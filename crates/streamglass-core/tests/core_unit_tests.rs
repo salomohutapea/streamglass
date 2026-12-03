@@ -25,6 +25,35 @@ use streamglass_core::{
     validate_streamed_header_edit, verify_approval_stamp, verify_bearer_token,
 };
 
+#[test]
+fn stale_response_save_keeps_resolved_simulator_attribution() {
+    let dir = TempDir::new("simulator-attribution");
+    let mut state = EngineState::open(&dir.path, 47821, None).expect("open state");
+    let mut response = make_record("capture", "https://example.test/", 100.0, 0);
+    let mut attributed = response.clone();
+    attributed.state = "pending".into();
+    attributed.client_is_local = Some(true);
+    attributed.device_id = Some("ios-simulator:example".into());
+    attributed.device_name = Some("Example Simulator".into());
+    attributed.device_kind = Some("iosSimulator".into());
+    state
+        .save_record(attributed)
+        .expect("save attributed capture");
+
+    response.status_code = Some(200);
+    state
+        .save_record(response)
+        .expect("save completed response");
+
+    let saved = &state.records["capture"];
+    assert_eq!(saved.state, "complete");
+    assert_eq!(saved.status_code, Some(200));
+    assert_eq!(saved.client_is_local, Some(true));
+    assert_eq!(saved.device_id.as_deref(), Some("ios-simulator:example"));
+    assert_eq!(saved.device_name.as_deref(), Some("Example Simulator"));
+    assert_eq!(saved.device_kind.as_deref(), Some("iosSimulator"));
+}
+
 struct TempDir {
     path: PathBuf,
 }

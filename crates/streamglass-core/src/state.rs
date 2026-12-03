@@ -727,6 +727,23 @@ impl EngineState {
         SseStatus::finish_diagnostics(&mut record);
 
         let record_id = record.id.clone();
+        // A response can finish using a record snapshot taken before socket attribution
+        // resolved. Keep the stored identity for the same trusted local capture.
+        if let Some(previous) = self.records.get(&record_id)
+            && previous.device == record.device
+            && previous.client_is_local == Some(true)
+            && record.client_is_local != Some(false)
+        {
+            record.client_is_local = Some(true);
+            if record.application.is_none() {
+                record.application.clone_from(&previous.application);
+            }
+            if record.device_id.is_none() && previous.device_id.is_some() {
+                record.device_id.clone_from(&previous.device_id);
+                record.device_name.clone_from(&previous.device_name);
+                record.device_kind.clone_from(&previous.device_kind);
+            }
+        }
         let (persisted_count, prev_event_bytes) =
             self.event_rows.get(&record_id).copied().unwrap_or((0, 0));
 

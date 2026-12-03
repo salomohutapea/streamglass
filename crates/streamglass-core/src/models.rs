@@ -2723,6 +2723,11 @@ pub struct AppAttributionResult {
 
 /// Trait implemented by `streamglass-platform` to resolve loopback socket ownership & icons.
 pub trait AppAttributionResolver: Send + Sync {
+    /// Whether this address can identify a process on the host.
+    fn can_attribute_client(&self, _client_host: &str) -> bool {
+        true
+    }
+
     fn resolve_client(
         &self,
         client_host: &str,

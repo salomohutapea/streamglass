@@ -168,6 +168,10 @@ struct PlatformAttributionAdapter {
 }
 
 impl AppAttributionResolver for PlatformAttributionAdapter {
+    fn can_attribute_client(&self, client_host: &str) -> bool {
+        self.resolver.is_local_host(client_host)
+    }
+
     fn resolve_client(
         &self,
         client_host: &str,

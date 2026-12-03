@@ -987,12 +987,16 @@ impl ApplicationResolver {
         rx.borrow().clone().flatten()
     }
 
-    async fn snapshot(&self, port: u16, refresh: bool) -> (SnapshotEntry, bool) {
+    async fn snapshot(
+        &self,
+        port: u16,
+        missed: Option<&Arc<Mutex<SharedSlot<SnapshotEntry>>>>,
+    ) -> (SnapshotEntry, Option<Arc<Mutex<SharedSlot<SnapshotEntry>>>>) {
         let key = port.to_string();
         let now = (self.cfg.now_ms)();
 
         enum Action {
-            Wait(Arc<Mutex<SharedSlot<SnapshotEntry>>>, bool),
+            Wait(Arc<Mutex<SharedSlot<SnapshotEntry>>>),
             Compute(Arc<Mutex<SharedSlot<SnapshotEntry>>>),
         }
 
@@ -1000,9 +1004,12 @@ impl ApplicationResolver {
             let mut map = self.snapshots.lock();
             if let Some(existing) = map.get(&key) {
                 let guard = existing.lock();
-                if !guard.cancelled && (guard.pending || (!refresh && now - guard.time_ms < 200)) {
-                    let was_reused = !guard.pending;
-                    Action::Wait(Arc::clone(&existing), was_reused)
+                let reusable = match missed {
+                    Some(previous) => !Arc::ptr_eq(previous, &existing),
+                    None => guard.pending || now - guard.time_ms < 200,
+                };
+                if !guard.cancelled && reusable {
+                    Action::Wait(Arc::clone(&existing))
                 } else {
                     drop(guard);
                     let slot = SharedSlot::new_pending(now);
@@ -1017,14 +1024,15 @@ impl ApplicationResolver {
         };
 
         match action {
-            Action::Wait(slot, was_reused) => {
-                let entry = Self::wait_slot(slot)
-                    .await
-                    .unwrap_or_else(|| SnapshotEntry {
-                        sockets: Vec::new(),
-                        processes: Arc::new(Mutex::new(HashMap::new())),
-                    });
-                (entry, was_reused)
+            Action::Wait(slot) => {
+                let entry =
+                    Self::wait_slot(Arc::clone(&slot))
+                        .await
+                        .unwrap_or_else(|| SnapshotEntry {
+                            sockets: Vec::new(),
+                            processes: Arc::new(Mutex::new(HashMap::new())),
+                        });
+                (entry, Some(slot))
             }
             Action::Compute(slot) => {
                 let owner_guard = SlotOwnerGuard::new(slot);
@@ -1034,7 +1042,7 @@ impl ApplicationResolver {
                     processes: Arc::new(Mutex::new(HashMap::new())),
                 };
                 owner_guard.finish(entry.clone(), (self.cfg.now_ms)());
-                (entry, false)
+                (entry, None)
             }
         }
     }
@@ -1448,7 +1456,7 @@ impl ApplicationResolver {
             return None;
         }
 
-        let (mut current, reused) = self.snapshot(port, false).await;
+        let (mut current, shared) = self.snapshot(port, None).await;
         let find_matches = |sockets: &[ApplicationSocket]| -> Vec<ApplicationSocket> {
             sockets
                 .iter()
@@ -1462,13 +1470,21 @@ impl ApplicationResolver {
                 .collect()
         };
         let mut matches = find_matches(&current.sockets);
-        if matches.is_empty() && reused {
-            let (refreshed, _) = self.snapshot(port, true).await;
+        // A shared scan, including one still running, may have started before this
+        // connection appeared. Never retry against the same snapshot.
+        if matches.is_empty()
+            && let Some(missed) = &shared
+        {
+            let (refreshed, _) = self.snapshot(port, Some(missed)).await;
             current = refreshed;
             matches = find_matches(&current.sockets);
         }
         let pids: HashSet<u32> = matches.iter().map(|s| s.pid).collect();
         if pids.len() != 1 {
+            tracing::debug!(
+                owners = pids.len(),
+                "could not determine a unique client socket owner"
+            );
             return None;
         }
         let socket = &matches[0];
@@ -1505,7 +1521,11 @@ impl ApplicationResolver {
         };
         match tokio::time::timeout(self.cfg.resolve_timeout, self.lookup(&input)).await {
             Ok(Some(res)) => res,
-            _ => fallback,
+            Ok(None) => fallback,
+            Err(_) => {
+                tracing::debug!("client attribution timed out");
+                fallback
+            }
         }
     }
 

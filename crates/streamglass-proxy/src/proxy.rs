@@ -354,6 +354,7 @@ struct ConnAttribution {
 struct AttributionManager {
     resolver: Option<Arc<dyn AppAttributionResolver>>,
     semaphore: Arc<Semaphore>,
+    backlog: Arc<Semaphore>,
     entries: Mutex<HashMap<String, Arc<ConnAttribution>>>,
     shutdown_cancel: Mutex<CancellationToken>,
 }
@@ -363,6 +364,7 @@ impl AttributionManager {
         Self {
             resolver,
             semaphore: Arc::new(Semaphore::new(16)),
+            backlog: Arc::new(Semaphore::new(16 + 64)),
             entries: Mutex::new(HashMap::new()),
             shutdown_cancel: Mutex::new(CancellationToken::new()),
         }
@@ -392,7 +394,13 @@ impl AttributionManager {
             return Some(Arc::clone(existing));
         }
         let resolver = self.resolver.as_ref()?.clone();
-        let permit = Arc::clone(&self.semaphore).try_acquire_owned().ok()?;
+        if !resolver.can_attribute_client(client_ip) {
+            return None;
+        }
+        let Ok(admission) = Arc::clone(&self.backlog).try_acquire_owned() else {
+            tracing::debug!("client attribution queue is full");
+            return None;
+        };
         let entry = Arc::new(ConnAttribution {
             result: RwLock::new(AppAttributionResult::default()),
             android_alias_routed: AtomicBool::new(false),
@@ -416,19 +424,32 @@ impl AttributionManager {
         let conn_id_bg = conn_id.to_string();
         let host = client_ip.to_string();
         let cancel = self.shutdown_cancel.lock().clone();
+        let slots = Arc::clone(&self.semaphore);
         tokio::spawn(async move {
-            let _permit = permit;
-            let lookup_fut = tokio::time::timeout(
-                Duration::from_secs(12),
-                tokio::task::spawn_blocking(move || {
+            let lookup_fut = async move {
+                let Ok(Ok(permit)) =
+                    tokio::time::timeout(Duration::from_secs(2), slots.acquire_owned()).await
+                else {
+                    tracing::debug!("client attribution queue wait expired");
+                    return None;
+                };
+                let worker = tokio::task::spawn_blocking(move || {
+                    let _permits = (permit, admission);
                     resolver.resolve_client(&host, client_port, proxy_port)
-                }),
-            );
+                });
+                match tokio::time::timeout(Duration::from_secs(12), worker).await {
+                    Ok(Ok(identity)) => identity,
+                    _ => {
+                        tracing::debug!("client attribution worker did not complete");
+                        None
+                    }
+                }
+            };
             let res = tokio::select! {
                 _ = cancel.cancelled() => None,
-                r = lookup_fut => Some(r),
+                r = lookup_fut => r,
             };
-            if let Some(Ok(Ok(Some(mut resolved)))) = res {
+            if let Some(mut resolved) = res {
                 if resolved.client_is_local != Some(true) {
                     resolved.application = None;
                     resolved.device = Default::default();
@@ -1138,13 +1159,31 @@ impl ProxyInner {
             if !recs.contains(&record.id) {
                 recs.push(record.id.clone());
             }
+        } else if let Some(resolver) = &self.attribution.resolver
+            && !resolver.can_attribute_client(&record.device)
+        {
+            // LAN clients still need the explicit remote marker for device setup.
+            record.client_is_local = Some(false);
         }
     }
 
     fn save_record_now(&self, record: CaptureRecord) {
+        self.save_record_with_connection(record, None);
+    }
+
+    fn save_record_for_connection(&self, conn_id: &str, record: CaptureRecord) {
+        self.save_record_with_connection(record, Some(conn_id));
+    }
+
+    fn save_record_with_connection(&self, mut record: CaptureRecord, conn_id: Option<&str>) {
         let id = record.id.clone();
         let state = record.state.clone();
         let mut guard = self.state.lock();
+        if let Some(conn_id) = conn_id {
+            // Register and persist the initial capture under the same state lock.
+            // An attribution result cannot backfill the capture before it exists.
+            self.attribute_record(conn_id, &mut record);
+        }
         if guard.save_record(record).is_ok() {
             let rev = guard.revision;
             drop(guard);
@@ -1403,7 +1442,7 @@ async fn handle_connect_request(
         None
     } else {
         let id = Uuid::new_v4().to_string();
-        let mut rec = CaptureRecord {
+        let rec = CaptureRecord {
             id: id.clone(),
             kind: "tunnel".to_string(),
             is_encrypted: Some(true),
@@ -1419,8 +1458,7 @@ async fn handle_connect_request(
             events: Vec::new(),
             ..Default::default()
         };
-        inner.attribute_record(&conn_id, &mut rec);
-        inner.save_record_now(rec);
+        inner.save_record_for_connection(&conn_id, rec);
         Some(id)
     };
 
@@ -1482,7 +1520,7 @@ async fn handle_connect_request(
                         }
                     } else if !paused_now {
                         let tid = Uuid::new_v4().to_string();
-                        let mut rec = CaptureRecord {
+                        let rec = CaptureRecord {
                             id: tid,
                             kind: "tunnel".to_string(),
                             is_encrypted: Some(true),
@@ -1498,8 +1536,7 @@ async fn handle_connect_request(
                             tls_failure: Some(failure),
                             ..Default::default()
                         };
-                        inner_mitm.attribute_record(&conn_id_mitm, &mut rec);
-                        inner_mitm.save_record_now(rec);
+                        inner_mitm.save_record_for_connection(&conn_id_mitm, rec);
                     }
                     return;
                 }
@@ -1790,7 +1827,7 @@ async fn handle_http_request(
             &headers,
         ) {
             drop(st);
-            let mut rec = CaptureRecord {
+            let rec = CaptureRecord {
                 id: flow_id.clone(),
                 kind: "request".to_string(),
                 is_encrypted: Some(false),
@@ -1812,8 +1849,7 @@ async fn handle_http_request(
                 }),
                 ..Default::default()
             };
-            inner.attribute_record(conn_id, &mut rec);
-            inner.save_record_now(rec);
+            inner.save_record_for_connection(conn_id, rec);
             return Ok(plain_response(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::PAYLOAD_TOO_LARGE),
                 &msg,
@@ -1853,7 +1889,7 @@ async fn handle_http_request(
                     "{prefix} require request uploads of at most 8 MiB; no upstream request was sent."
                 );
                 drop(st);
-                let mut rec = CaptureRecord {
+                let rec = CaptureRecord {
                     id: flow_id,
                     kind: "request".to_string(),
                     is_encrypted: Some(false),
@@ -1875,8 +1911,7 @@ async fn handle_http_request(
                     }),
                     ..Default::default()
                 };
-                inner.attribute_record(conn_id, &mut rec);
-                inner.save_record_now(rec);
+                inner.save_record_for_connection(conn_id, rec);
                 return Ok(plain_response(StatusCode::PAYLOAD_TOO_LARGE, &msg));
             }
             (collected, true, Some(rest))
@@ -1995,7 +2030,7 @@ async fn execute_http_flow(
     });
 
     if !ctx.bypass_rules(inner.state.lock().settings.capture_paused) {
-        let mut rec = CaptureRecord {
+        let rec = CaptureRecord {
             id: flow_id.clone(),
             kind: "request".to_string(),
             is_encrypted: Some(false),
@@ -2012,8 +2047,7 @@ async fn execute_http_flow(
             request: Some(original_req_msg),
             ..Default::default()
         };
-        inner.attribute_record(conn_id, &mut rec);
-        inner.save_record_now(rec);
+        inner.save_record_for_connection(conn_id, rec);
     }
 
     let pauses = Arc::new(Mutex::new(PauseAccumulator::default()));

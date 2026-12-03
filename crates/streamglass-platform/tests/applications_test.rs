@@ -431,6 +431,75 @@ async fn concurrent_lookups_share_work_and_next_snapshot_observes_pid_churn() {
 }
 
 #[tokio::test]
+async fn a_connection_missing_from_an_in_flight_snapshot_retries_for_its_simulator() {
+    use std::future::{Future as _, poll_fn};
+    use std::sync::atomic::AtomicUsize;
+    use std::task::Poll;
+    use tokio::sync::Notify;
+
+    const UDID: &str = "01234567-89AB-CDEF-0123-456789ABCDEF";
+    let snapshot_started = Arc::new(Notify::new());
+    let enable_first_result = Arc::new(Notify::new());
+    let scans = Arc::new(AtomicUsize::new(0));
+    let runner = MockCommandRunner::new({
+        let snapshot_started = Arc::clone(&snapshot_started);
+        let enable_first_result = Arc::clone(&enable_first_result);
+        let scans = Arc::clone(&scans);
+        move |command, _, _| {
+            let is_snapshot = command.ends_with("/lsof");
+            let is_process = command.ends_with("/ps");
+            let snapshot_started = Arc::clone(&snapshot_started);
+            let enable_first_result = Arc::clone(&enable_first_result);
+            let scans = Arc::clone(&scans);
+            async move {
+                if is_snapshot {
+                    let peer = if scans.fetch_add(1, Ordering::SeqCst) == 0 {
+                        snapshot_started.notify_one();
+                        enable_first_result.notified().await;
+                        "127.0.0.1:51234"
+                    } else {
+                        "127.0.0.1:51235"
+                    };
+                    return Ok(CommandOutput::ok(sock_line(42, peer, "127.0.0.1:8080")));
+                }
+                if is_process {
+                    return Ok(CommandOutput::ok(format!(
+                        "/Users/example/Library/Developer/CoreSimulator/Devices/{UDID}/client"
+                    )));
+                }
+                Ok(CommandOutput::ok(""))
+            }
+        }
+    });
+    let mut config = ApplicationResolverConfig::with_defaults(8080, Arc::new(runner));
+    config.platform = "darwin".into();
+    let resolver = Arc::new(ApplicationResolver::new(config));
+    let first = {
+        let resolver = Arc::clone(&resolver);
+        tokio::spawn(async move { resolver.resolve_client(client()).await })
+    };
+    snapshot_started.notified().await;
+    let second = resolver.resolve_client(ClientLookupInput {
+        client_port: 51235,
+        ..client()
+    });
+    tokio::pin!(second);
+    poll_fn(|cx| {
+        assert!(
+            second.as_mut().poll(cx).is_pending(),
+            "second lookup must await the first scan"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    enable_first_result.notify_one();
+    assert!(first.await.expect("first lookup").device.is_some());
+    let device = second.await.device.expect("device from refreshed scan");
+    assert_eq!(device.id, format!("ios-simulator:{UDID}"));
+    assert_eq!(scans.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn closed_sockets_and_unavailable_tools_degrade_and_icons_are_constrained() {
     for opts in [
         AppFixtureOpts {
