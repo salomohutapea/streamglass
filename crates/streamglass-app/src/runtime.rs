@@ -621,6 +621,11 @@ impl AppRuntime {
             &init.device_service,
             &bg_shutdown,
         ));
+        bg_tasks.push(spawn_launch_monitor_restore(
+            &handle,
+            &init.device_service,
+            &bg_shutdown,
+        ));
         let (shutdown_done_tx, _) = tokio::sync::watch::channel(false);
 
         let inner = Arc::new(RuntimeInner {
@@ -1576,6 +1581,30 @@ fn push_snapshot_to_sinks(
         build_engine_snapshot(&mut guard, &addrs)
     };
     broadcast_ui_event(sinks_proxy, UiEvent::StateUpdated(Box::new(snap)));
+}
+
+/// Resume Mac capture at launch, as the Electron app did (`restoreMonitor()` after the device
+/// service starts). Quitting restores the network's own proxy settings, so without this the
+/// Mac sends no traffic through Streamglass until capture is toggled. Does nothing unless Mac
+/// monitoring was enabled. Runs in the background so `networksetup` calls do not delay the
+/// window, and is cancelled by shutdown before quit-time restoration runs.
+fn spawn_launch_monitor_restore(
+    handle: &tokio::runtime::Handle,
+    device_service: &DeviceService,
+    shutdown: &CancellationToken,
+) -> JoinHandle<()> {
+    let devices = device_service.clone();
+    let cancel = shutdown.clone();
+    handle.spawn(async move {
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            res = devices.restore_monitor(true) => {
+                if let Err(err) = res {
+                    tracing::warn!(%err, "Mac proxy monitoring did not resume at launch");
+                }
+            }
+        }
+    })
 }
 
 /// Return the new `proxy_enabled` value when it differs from the last one seen. The first
