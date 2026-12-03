@@ -6,6 +6,7 @@
 
 - Retry simulator socket attribution after a shared scan misses a new connection, and queue short bursts of attribution work.
 - Keep one Applications entry for an iOS simulator app across reinstalls when its bundle identifier is available.
+- Attribute simulator and emulator connections that close within milliseconds, such as requests answered by an immediate 502. The Rust engine reads socket owners through `libproc`, and proxy-generated replies wait briefly for a pending lookup.
 
 ## [1.1.5] - 2026-11-19
 

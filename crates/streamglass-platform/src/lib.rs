@@ -12,6 +12,7 @@ pub mod os;
 pub mod power;
 pub mod runner;
 pub mod setup_site;
+pub mod socket_owners;
 pub mod system_proxy;
 pub mod updater;
 pub mod workspaces;

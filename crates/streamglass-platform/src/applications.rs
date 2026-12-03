@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use crate::devices;
 use crate::os::{HostCapabilities, HostPlatform};
 use crate::runner::{self, CommandRunner};
+use crate::socket_owners::SocketOwnerSource;
 
 const RENDER_ICON_JXA: &str = r#"ObjC.import('AppKit'); function run(paths) {
   for (const file of paths) {
@@ -760,6 +761,8 @@ pub struct ApplicationResolverConfig {
     pub home: PathBuf,
     pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
     pub resolve_timeout: Duration,
+    /// In-process socket scanner tried before `lsof`. `None` uses only the backend scan.
+    pub socket_source: Option<Arc<dyn SocketOwnerSource>>,
 }
 
 impl fmt::Debug for ApplicationResolverConfig {
@@ -770,6 +773,7 @@ impl fmt::Debug for ApplicationResolverConfig {
             .field("home", &self.home)
             .field("resolve_timeout", &self.resolve_timeout)
             .field("has_file_icon_provider", &self.file_icon_provider.is_some())
+            .field("has_socket_source", &self.socket_source.is_some())
             .finish()
     }
 }
@@ -799,6 +803,7 @@ impl ApplicationResolverConfig {
             home,
             now_ms: Arc::new(|| chrono::Utc::now().timestamp_millis()),
             resolve_timeout: Duration::from_secs(10),
+            socket_source: None,
         }
     }
 }
@@ -914,7 +919,16 @@ pub struct ApplicationResolver {
     snapshots: Mutex<LruMap<SnapshotEntry>>,
     bundles: Mutex<LruMap<BundleMetadata>>,
     devices: Mutex<LruMap<Option<DeviceIdentity>>>,
+    /// Identities found by the native scan, keyed by owner PID and proxy port.
+    identities: Mutex<LruMap<ClientIdentity>>,
+    /// Most recent socket owners first; scanned before a full process scan.
+    owner_hints: Mutex<VecDeque<u32>>,
 }
+
+/// Number of recent socket owner PIDs checked before scanning every process.
+const OWNER_HINT_LIMIT: usize = 16;
+/// How long a native-scan identity is reused for the same owner PID.
+const IDENTITY_TTL_MS: i64 = 5_000;
 
 impl fmt::Debug for ApplicationResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -945,6 +959,8 @@ impl ApplicationResolver {
             snapshots: Mutex::new(LruMap::new(4)),
             bundles: Mutex::new(LruMap::new(128)),
             devices: Mutex::new(LruMap::new(64)),
+            identities: Mutex::new(LruMap::new(64)),
+            owner_hints: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -1456,6 +1472,12 @@ impl ApplicationResolver {
             return None;
         }
 
+        if let Some(source) = self.cfg.socket_source.as_deref()
+            && let Some(identity) = self.native_lookup(source, &host, source_port, port).await
+        {
+            return Some(identity);
+        }
+
         let (mut current, shared) = self.snapshot(port, None).await;
         let find_matches = |sockets: &[ApplicationSocket]| -> Vec<ApplicationSocket> {
             sockets
@@ -1509,6 +1531,80 @@ impl ApplicationResolver {
             Some(ident)
         } else {
             Self::wait_slot(proc_slot).await
+        }
+    }
+
+    /// Find the client socket owner with the in-process scanner. Recent owners are checked
+    /// first, so a connection that closes within milliseconds is still found. Returns `None`
+    /// when the scan finds no unique owner; the caller then falls back to the backend scan.
+    async fn native_lookup(
+        &self,
+        source: &dyn SocketOwnerSource,
+        host: &str,
+        source_port: u16,
+        port: u16,
+    ) -> Option<ClientIdentity> {
+        let find_owner = |sockets: Vec<ApplicationSocket>| -> Option<ApplicationSocket> {
+            let matches: Vec<ApplicationSocket> = sockets
+                .into_iter()
+                .filter(|s| {
+                    s.source.host == host
+                        && s.source.port == source_port
+                        && s.destination.port == port
+                        && self.is_local(&s.destination.host)
+                })
+                .collect();
+            let pids: HashSet<u32> = matches.iter().map(|s| s.pid).collect();
+            if pids.len() == 1 {
+                matches.into_iter().next()
+            } else {
+                None
+            }
+        };
+
+        let hints: Vec<u32> = self.owner_hints.lock().iter().copied().collect();
+        let mut owner = None;
+        if !hints.is_empty() {
+            owner = source.sockets(port, Some(&hints)).and_then(find_owner);
+        }
+        if owner.is_none() {
+            owner = source.sockets(port, None).and_then(find_owner);
+        }
+        let socket = owner?;
+        {
+            let mut recent = self.owner_hints.lock();
+            recent.retain(|pid| *pid != socket.pid);
+            recent.push_front(socket.pid);
+            recent.truncate(OWNER_HINT_LIMIT);
+        }
+        self.cached_identity(&socket).await
+    }
+
+    async fn cached_identity(&self, socket: &ApplicationSocket) -> Option<ClientIdentity> {
+        let key = format!("{}:{}", socket.pid, socket.destination.port);
+        let now = (self.cfg.now_ms)();
+        let (slot, is_owner) = {
+            let mut map = self.identities.lock();
+            let reusable = map.get(&key).filter(|existing| {
+                let guard = existing.lock();
+                !guard.cancelled && (guard.pending || now - guard.time_ms < IDENTITY_TTL_MS)
+            });
+            match reusable {
+                Some(existing) => (existing, false),
+                None => {
+                    let slot = SharedSlot::new_pending(now);
+                    map.remember(key, Arc::clone(&slot));
+                    (slot, true)
+                }
+            }
+        };
+        if is_owner {
+            let owner_guard = SlotOwnerGuard::new(slot);
+            let identity = self.identify(socket).await;
+            owner_guard.finish(identity.clone(), (self.cfg.now_ms)());
+            Some(identity)
+        } else {
+            Self::wait_slot(slot).await
         }
     }
 

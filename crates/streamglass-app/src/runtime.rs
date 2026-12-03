@@ -510,6 +510,7 @@ impl AppRuntime {
         );
         let lan_for_resolver = Arc::clone(&lan_addresses);
         resolver_cfg.get_interface_addresses = Arc::new(move || lan_for_resolver.lock().clone());
+        resolver_cfg.socket_source = streamglass_platform::socket_owners::default_socket_source();
         let app_resolver = Arc::new(ApplicationResolver::new(resolver_cfg));
         let attribution_adapter: Arc<dyn AppAttributionResolver> =
             Arc::new(PlatformAttributionAdapter {
