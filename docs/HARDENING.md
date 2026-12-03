@@ -1,5 +1,7 @@
 # Pre-1.0.0 hardening result
 
+> **Historical record (Electron/Python baseline):** The checks and dependency table below record the 2026-10-18 pre-1.0.0 Electron + Python pass. For the current Rust desktop app, see [SECURITY.md](../SECURITY.md), [DEVELOPMENT.md](DEVELOPMENT.md#rust-workspace), [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md), and [Rust migration status](rust-migration/MIGRATION_STATUS.md).
+
 Reviewed 2026-10-18. **Hardening changes implemented; the follow-up dependency repair removed the four identified advisory blockers for Apple Silicon.** See [the compatibility build](DEPENDENCY_PATCH.md) for provenance and maintenance. No repository was initialized, version bumped, release published, or installed application replaced during this pass. Signed artifact and real-device qualification remain separate release gates.
 
 ## Result by area

@@ -1,83 +1,84 @@
 # Agent development guide
 
-Read this before implementing a feature. Source code is authoritative; verify the named files against the checkout rather than assuming this guide is current forever. Last source review: 2026-10-29.
+Read this before implementing a feature. Source code is authoritative; verify the named files against the checkout rather than assuming this guide is current forever.
 
 ## Reading order
 
 1. [README](../README.md): product scope and commands.
-2. [Architecture](ARCHITECTURE.md): processes, lifecycle, streaming limits, and isolation.
+2. [Architecture](ARCHITECTURE.md): Rust workspace crates, lifecycle, streaming limits, and isolation.
 3. [Feature contracts](FEATURE_CONTRACTS.md): behavior that new features must preserve.
 4. [Development](DEVELOPMENT.md): isolated profiles, packaging, and authorized verification.
 5. [Workflows](WORKFLOWS.md), [devices](DEVICES.md), or [MCP](MCP.md) for the affected user-facing contract.
+6. [Rust migration status](rust-migration/MIGRATION_STATUS.md): crate layout, state-file compatibility, and parity notes.
 
 Do not implement roadmap items merely because they are listed. Confirm the current task's scope from the user's request.
 
-Before release or dependency work, read [the hardening result](HARDENING.md), [security review](SECURITY_REVIEW.md) and [compatibility-build recipe](DEPENDENCY_PATCH.md). The patched mitmproxy metadata is deliberate; do not replace it with the public dependency caps or bypass pip validation. Do not mistake existing pins or passing tests for security approval.
+Before release or dependency work, read [the hardening result](HARDENING.md), [security review](SECURITY_REVIEW.md), and [third-party notices](../THIRD_PARTY_NOTICES.md). Run `python3 scripts/generate-rust-notices.py` after Rust dependency changes. For the legacy Python/Electron build, also read [compatibility-build recipe](DEPENDENCY_PATCH.md); its patched mitmproxy metadata is deliberate for the Python engine—do not replace it with the public dependency caps or bypass pip validation. Do not mistake existing pins or passing tests for security approval.
 
 ## Change map
 
-Paths below are relative to the repository root. Read the relevant caller and its downstream consumer before editing.
+Streamglass is a Rust Cargo workspace in `crates/` (8 crates, GPUI desktop UI + in-process proxy, API, MCP, QuickJS sandbox, and platform integration). Paths below are relative to the repository root. Read the relevant caller and its downstream consumer before editing.
 
-| Feature area | Source entry points | Existing verification to extend when appropriate |
+| Feature area | Rust source entry points | Existing verification to extend when appropriate |
 | --- | --- | --- |
-| Traffic table, sorting, search, column UI | `frontend/src/TrafficTable.tsx`, `frontend/src/App.tsx`, `backend/search.py` | `tests/table-desktop.test.mjs`, `backend/tests/test_search.py` |
-| Inspector and detached breakpoint editor | `frontend/src/App.tsx`, `frontend/src/EditorWindow.tsx` (rule editors), `frontend/src/PausedWindow.tsx` (Breakpoints window), `frontend/src/editor-draft.mjs`, `electron/main.mjs` | `frontend/src/editor-draft.test.mjs`, `tests/desktop.test.mjs` |
-| JSON display and editing | `frontend/src/JsonViewer.tsx`, `frontend/src/JsonBodyEditor.tsx`, `frontend/src/json-viewer.mjs` | `tests/json-viewer.test.mjs` |
-| Rules, folders, pending gates, capture settings | `backend/service.py`, `backend/api.py`, `frontend/src/RuleList.tsx` | `backend/tests/test_service.py`, `test_folders.py`, `test_pause.py` under `backend/tests/` |
-| SSE framing and async forwarding | `backend/sse.py`, `backend/engine.py`, `backend/service.py` | `backend/tests/test_sse.py`, `test_engine.py`, `test_integration.py` under `backend/tests/` |
-| Large response previews and limits | `backend/large_body.py`, `backend/service.py`, `frontend/src/EditorWindow.tsx` | `backend/tests/test_large_body.py`, `backend/tests/test_integration.py` |
-| Pins, Map Local, network conditions | `backend/traffic_tools.py`, `backend/api.py`, `backend/service.py`, `backend/engine.py`, `frontend/src/TrafficTools.tsx`, `electron/map-local-file.mjs` | `backend/tests/test_traffic_tools.py`, `backend/tests/test_integration.py`, `tests/map-local-file.test.mjs`, `tests/workbench-features.test.mjs` |
-| Workbench preferences and quick filters | `frontend/src/traffic-preferences.mjs`, `frontend/src/App.tsx`, `frontend/src/TrafficTable.tsx` | `frontend/src/traffic-preferences.test.mjs`, `tests/workbench-features.test.mjs` |
-| Testing tools and SSE diagnostics | `backend/lab.py`, `backend/service.py`, `backend/engine.py`, `frontend/src/LabPanel.tsx`, `frontend/src/SseTimeline.tsx` | `backend/tests/test_lab.py`, `backend/tests/test_integration.py`, `tests/lab-desktop.test.mjs` |
-| Comparison, redaction, request-body editing | `frontend/src/capture-tools.mjs`, `frontend/src/replay-body.mjs` | Colocated `*.test.mjs` files |
-| Configuration workspaces | `electron/workspaces.mjs`, `backend/api.py` workspace endpoint | `tests/workspaces.test.mjs`, `backend/tests/test_workspaces.py` |
-| Capture archives and streaming import/export | `backend/capture_sessions.py`, `electron/export-session.mjs`, `frontend/src/DailyTools.tsx` | `backend/tests/test_daily_tools.py`, `tests/export-session.test.mjs` |
-| Journeys, assertions, saved filters, notes | `backend/productivity.py`, `frontend/src/DailyTools.tsx`, `frontend/src/daily-tools.mjs`, `frontend/src/saved-filters.mjs`, `frontend/src/App.tsx` | `backend/tests/test_daily_tools.py`, `frontend/src/daily-tools.test.mjs`, `frontend/src/saved-filters.test.mjs` |
-| Custom fields (table column, inspector sections) | `backend/custom_fields.py`, `backend/productivity.py`, `frontend/src/CustomFields.tsx`, `frontend/src/custom-fields.mjs`, `frontend/src/TrafficTable.tsx` | `backend/tests/test_custom_fields.py`, `frontend/src/custom-fields.test.mjs` |
-| Sequential repeated replay | `backend/repeat_replay.py`, shared validators in `backend/lab.py`, `frontend/src/DailyTools.tsx` | `backend/tests/test_daily_tools.py`, `tests/daily-tools-desktop.test.mjs` for real-engine completion, cancellation and proxy restart |
-| Optional decoded response editing | `backend/codecs.py`, `frontend/src/CodecPanel.tsx`, `frontend/src/EditorWindow.tsx` | `backend/tests/test_codecs.py`, codec loopback cases in `test_integration.py` |
-| JavaScript execution | `electron/script-service.mjs`, `electron/script-worker.mjs`, `backend/service.py` | `tests/scripts.test.mjs`, backend integration coverage |
-| Device/certificate setup and Mac capture | `electron/devices.mjs`, `electron/main.mjs`, `frontend/src/App.tsx`, `frontend/src/ProxyAddress.tsx` | `tests/devices.test.mjs`; device-specific manual checks |
-| Application attribution and device labels | `electron/applications.mjs`, `frontend/src/applications.mjs`, `frontend/src/device-labels.mjs`, `backend/service.py` | `tests/applications*.test.mjs`, `frontend/src/applications.test.mjs`, `frontend/src/device-labels.test.mjs`, `backend/tests/test_applications.py` |
-| Native menu and renderer bridge | `electron/menu.mjs`, `electron/preload.cjs`, `electron/main.mjs`, `frontend/src/vite-env.d.ts` | Desktop integration and affected helper tests |
-| Independent Settings and Connect a device windows | `electron/utility-windows.mjs`, `electron/main.mjs`, `frontend/src/App.tsx`, `frontend/src/ConnectDevice.tsx` | `tests/tools-window.test.mjs`, `tests/workbench-features.test.mjs` |
-| Independent Tools window | `electron/tools-window.mjs`, `electron/main.mjs`, `frontend/src/App.tsx`, `frontend/src/LabPanel.tsx` | `tests/tools-window.test.mjs`, workbench and daily desktop checks for window reuse, live traffic interaction and source-window routing |
-| MCP tools and notifications | `electron/mcp-tools.mjs`, `electron/mcp-server.mjs`, `electron/mcp-config.mjs`, `frontend/src/McpSettings.tsx` | `tests/mcp-tools.test.mjs`, `mcp-server.test.mjs`, `mcp-config.test.mjs` under `tests/` |
-| LAN device approval, destination guard, MCP approval prompts | `backend/lan_guard.py`, `backend/service.py`, `backend/api.py` (`/api/lan-devices`), `electron/setup-site.mjs`, `electron/main.mjs` (`requestApproval`), `frontend/src/SecurityPrompts.tsx` | `backend/tests/test_lan_guard.py`, `tests/setup-site.test.mjs`, `tests/mcp-tools.test.mjs` |
+| Traffic table, sorting, search, column UI | `crates/streamglass-ui/src/workbench/traffic_table.rs`, `root.rs`, `filter_bar.rs`, `crates/streamglass-core/src/search.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-ui/tests/ui_parity.rs` |
+| Inspector and detached breakpoint editor | `crates/streamglass-ui/src/inspector/panel.rs`, `editors/rule_editor.rs`, `editors/paused_window.rs`, `window_manager.rs` | `crates/streamglass-ui/tests/ui_parity.rs` |
+| JSON display and editing | `crates/streamglass-ui/src/inspector/code_view.rs`, `json_format.rs`, `editors/json_body.rs` | Unit tests in `json_format.rs` / `json_body.rs`, `crates/streamglass-ui/tests/ui_parity.rs` |
+| Rules, folders, pending gates, capture settings, `.sgrules` import | `crates/streamglass-core/src/state.rs`, `rules.rs`, `crates/streamglass-api/src/routes_rules.rs`, `routes_state.rs`, `crates/streamglass-ui/src/editors/rule_tree.rs`, `rule_bundle.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-api/tests/api_exhaustive_routes.rs` |
+| SSE framing and async forwarding | `crates/streamglass-core/src/sse.rs`, `crates/streamglass-proxy/src/proxy.rs`, `sse_stream.rs`, `upstream_pool.rs`, `gates.rs` | `crates/streamglass-proxy/tests/proxy_integration.rs`, `proxy_deep_parity.rs`, `upstream_reuse.rs` |
+| Large response previews and limits | `crates/streamglass-core/src/large_body.rs`, `models.rs`, `crates/streamglass-proxy/src/proxy.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-proxy/tests/proxy_deep_parity.rs` |
+| Map Local, Map Remote, Rewrite, Block, network conditions, pins | `crates/streamglass-core/src/rules.rs`, `models.rs`, `crates/streamglass-api/src/routes_tools.rs`, `crates/streamglass-ui/src/windows/traffic_tools.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-proxy/tests/proxy_deep_parity.rs` |
+| Workbench preferences and quick filters | `crates/streamglass-ui/src/prefs.rs`, `state.rs`, `workbench/filter_bar.rs`, `sidebar.rs` | `crates/streamglass-ui/tests/ui_parity.rs` |
+| Testing tools and SSE diagnostics | `crates/streamglass-core/src/scenarios.rs`, `timings.rs`, `crates/streamglass-ui/src/windows/testing_tools.rs`, `compare_diff.rs`, `inspector/sse_view.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-ui/tests/ui_parity.rs` |
+| Configuration workspaces | `crates/streamglass-platform/src/workspaces.rs`, `crates/streamglass-api/src/routes_rules.rs` | `crates/streamglass-platform/tests/workspaces_updater_lock_test.rs` |
+| Capture archives and streaming `.sgsession` import/export | `crates/streamglass-core/src/storage.rs`, `export.rs`, `crates/streamglass-api/src/routes_sessions.rs`, `routes_records.rs`, `crates/streamglass-ui/src/windows/daily_tools.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-api/tests/api_parity.rs` |
+| Journeys, assertions, saved filters, notes | `crates/streamglass-core/src/productivity.rs`, `crates/streamglass-ui/src/windows/daily_tools.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-ui/tests/ui_parity.rs` |
+| Custom fields (table column, inspector sections) | `crates/streamglass-core/src/custom_fields.rs`, `crates/streamglass-ui/src/inspector/custom_fields.rs`, `windows/daily_tools.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-ui/tests/ui_parity.rs` |
+| Sequential repeated replay | `crates/streamglass-proxy/src/replay.rs`, `crates/streamglass-core/src/scenarios.rs`, `crates/streamglass-ui/src/windows/daily_tools.rs` | `crates/streamglass-proxy/tests/proxy_deep_parity.rs`, `crates/streamglass-app/tests/headless_e2e.rs` |
+| Optional decoded response editing (codecs) | `crates/streamglass-core/src/codecs.rs`, `crates/streamglass-app/src/bridge.rs`, `crates/streamglass-ui/src/windows/testing_tools.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-app/tests/headless_e2e.rs` |
+| JavaScript execution (QuickJS) | `crates/streamglass-scripts/src/sandbox.rs`, `types.rs`, `crates/streamglass-proxy/src/gates.rs` | `crates/streamglass-scripts/tests/scripts.rs`, `crates/streamglass-proxy/tests/proxy_integration.rs` |
+| Device/certificate setup, Mac capture, wake recovery | `crates/streamglass-platform/src/devices.rs`, `device_setup.rs`, `cert.rs`, `power.rs`, `crates/streamglass-ui/src/windows/connect_device.rs` | `crates/streamglass-platform/tests/devices_test.rs`, `device_setup_test.rs` |
+| Application attribution and device labels | `crates/streamglass-platform/src/applications.rs`, `socket_owners.rs`, `crates/streamglass-app/src/runtime.rs` | `crates/streamglass-platform/tests/applications_test.rs`, `crates/streamglass-proxy/tests/proxy_deep_parity.rs` |
+| Native menu, actions, and UI bridge | `crates/streamglass-ui/src/menu.rs`, `actions.rs`, `bridge.rs`, `crates/streamglass-app/src/bridge.rs` | `crates/streamglass-ui/tests/ui_parity.rs` |
+| Independent Settings, Connect a device, Tools, About windows | `crates/streamglass-ui/src/window_manager.rs`, `windows/settings_window.rs`, `connect_device.rs`, `tools_window.rs`, `about_window.rs` | `crates/streamglass-ui/tests/ui_parity.rs` |
+| MCP tools, diagnostics, and notifications | `crates/streamglass-mcp/src/tools.rs`, `traffic_tools.rs`, `diagnostics.rs`, `server.rs`, `config.rs` | `crates/streamglass-mcp/tests/mcp_all_75_tools.rs`, `mcp_parity.rs` |
+| LAN device approval, destination guard, MCP approval prompts | `crates/streamglass-core/src/lan_guard.rs`, `crates/streamglass-mcp/src/approvals.rs`, `crates/streamglass-platform/src/setup_site.rs`, `crates/streamglass-ui/src/overlays/security_prompts.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-platform/tests/setup_site_test.rs`, `crates/streamglass-mcp/tests/mcp_parity.rs` |
 | Removing the app and its data | `scripts/uninstall.sh` | `tests/uninstall.test.mjs` |
-| Export selected/all retained data | `backend/api.py`, `electron/export-session.mjs`, `electron/main.mjs` | `backend/tests/test_export_all.py`, `tests/export-session.test.mjs` |
-| Dev/release launchers | `scripts/dev.mjs`, `scripts/setup.mjs`, `scripts/release.mjs`, `scripts/developer-tools.mjs`, `scripts/package_engine.py`, `package.json` | `tests/developer-tools.test.mjs`; authorized packaging checks |
+| Export selected/all retained data | `crates/streamglass-core/src/export.rs`, `crates/streamglass-api/src/routes_records.rs`, `crates/streamglass-app/src/bridge.rs`, `crates/streamglass-ui/src/inspector/mod.rs` | `crates/streamglass-api/tests/api_parity.rs`, `crates/streamglass-app/tests/headless_e2e.rs` |
+| App entry point, headless runtime, and Rust bundling | `crates/streamglass-app/src/main.rs`, `cli.rs`, `runtime.rs`, `scripts/bundle-macos-rust.sh`, `scripts/generate-rust-notices.py` | `crates/streamglass-app/tests/headless_e2e.rs`, `perf_parity.rs` |
 
-Frontend design references are [PRODUCT.md](../frontend/PRODUCT.md) and [DESIGN.md](../frontend/DESIGN.md). Preserve the established interface, accessible names for icon buttons, keyboard navigation, and resizable panes. Use text for Breakpoints and Scripts actions, as in the current product.
+UI design references are [PRODUCT.md](../frontend/PRODUCT.md) and [DESIGN.md](../frontend/DESIGN.md), along with [03-ui-design-windows-spec.md](rust-migration/03-ui-design-windows-spec.md). Preserve the established interface, accessible labels, keyboard navigation, and resizable panes. Use text for Breakpoints and Scripts actions, as in the current product.
+
+> **Legacy Electron/Python codebase:** The previous Electron + React + Python/mitmproxy implementation still resides in `electron/`, `frontend/`, `backend/`, and `tests/` alongside `crates/`. If a task explicitly targets that legacy stack, check `electron/main.mjs`, `backend/api.py`, `backend/service.py`, `backend/engine.py`, and `frontend/src/App.tsx`.
 
 ## Useful symbols to locate
 
-- `create_app` in `backend/api.py` owns routes and the authentication boundary.
-- `Service.state` returns summary metadata; record detail is fetched separately. Keep large bodies out of table snapshots.
-- `Service.persist_config`, `matching_rules`, `process_rules`, and `set_capture_paused` in `backend/service.py` own configuration, matching, stage processing, and pause behavior. Rule writes use the persisted `rulesRevision` contract.
-- `SSEParser` and `serialize` in `backend/sse.py` own event parsing and edited-event serialization.
-- `trusted` / `handle` in `electron/main.mjs` wrap privileged IPC. New handlers must keep trusted-window checks.
-- `registerTools` / `serializeMutation` in `electron/mcp-tools.mjs` register tools and serialize MCP rule updates.
-- `sortRecords` / `RecordContextMenu` in `frontend/src/TrafficTable.tsx` handle ordering and row actions; preserve keyboard navigation and focus restoration.
-- `mutateRules` / `resolveGate` in `frontend/src/EditorWindow.tsx` handle rule updates and breakpoint resolution.
+- `AppRuntime::start` and `RuntimeInner` in `crates/streamglass-app/src/runtime.rs` own lifecycle, Tokio runtime, proxy, API, MCP, setup site, workspaces, devices, and wake recovery.
+- `RealEngineBridge` (`crates/streamglass-app/src/bridge.rs`) implements `UiBackendBridge` (`crates/streamglass-ui/src/bridge.rs`) in-process for the GPUI desktop.
+- `build_router` in `crates/streamglass-api/src/server.rs` and `auth::boundary_middleware` own the loopback HTTP/WebSocket management routes and authentication boundary.
+- `EngineState` (`crates/streamglass-core/src/state.rs`) and `Storage` (`crates/streamglass-core/src/storage.rs`) own SQLite WAL persistence, configuration, retention, and `rulesRevision` / `trafficToolsRevision` optimistic concurrency.
+- `ProxyRuntime` (`crates/streamglass-proxy/src/proxy.rs`), `GateManager` (`gates.rs`), and `UpstreamPools` (`upstream_pool.rs`) own HTTP/1.1, HTTP/2, TLS MITM, upstream connection reuse, and breakpoint gates.
+- `ScriptSandbox` (`crates/streamglass-scripts/src/sandbox.rs`) owns bounded in-process `rquickjs` JavaScript execution.
+- `ToolRegistry` (`crates/streamglass-mcp/src/tools.rs`) and `InteractiveApprovalBroker` (`approvals.rs`) register MCP tools and gate risky actions behind in-app Allow/Deny approval.
+- `WorkbenchRoot` (`crates/streamglass-ui/src/workbench/root.rs`), `TrafficTable` (`traffic_table.rs`), `RuleEditorWindow` (`editors/rule_editor.rs`), and `PausedWindow` (`editors/paused_window.rs`) own the main workbench and rule/breakpoint windows.
 
 ## API and module navigation
 
-`backend/api.py:create_app` registers the authenticated management routes. Begin at the route handler, then follow its `Service` call into `backend/service.py` and the module that owns the data or forwarding operation. The Electron desktop obtains a launch token and exposes narrow renderer actions through `electron/preload.cjs`; MCP adapts those same API routes in `electron/mcp-tools.mjs`.
+In desktop mode, `streamglass-ui` calls `EngineState`, `ProxyRuntime`, `WorkspaceService`, and `DeviceService` directly in-process via `RealEngineBridge` (`UiBackendBridge`). The authenticated loopback management API (`crates/streamglass-api/src/server.rs:build_router`) exposes the same operations over HTTP/WebSocket for `--headless` clients and integration tests, and `streamglass-mcp` adapts `EngineState`, `ProxyRuntime`, and `WorkspaceService` directly over Streamable HTTP (`/mcp`).
 
 | Question | Start here | Follow through |
 | --- | --- | --- |
-| Why is a capture visible or searchable? | `/api/state`, `/api/records/{id}`, `/api/search` in `backend/api.py` | `backend/service.py`, `backend/search.py`, `frontend/src/TrafficTable.tsx` |
-| How does a rule or gate change traffic? | `/api/rules`, `/api/pending/{token}` | `backend/service.py`, `backend/engine.py`, `frontend/src/EditorWindow.tsx`; compare `rulesRevision` before replacing rules |
-| Where do settings and workspaces persist? | `/api/settings`, `/api/workspace-config`, `/api/traffic-tools` | `backend/service.py`, `electron/workspaces.mjs`, `backend/traffic_tools.py` |
-| How are retained records exported or deleted? | `/api/export/{id}`, `/api/export-all`, `/api/records` | `backend/capture_sessions.py`, `electron/export-session.mjs`, `frontend/src/DailyTools.tsx` |
+| Why is a capture visible or searchable? | `EngineState` in `crates/streamglass-core/src/state.rs`, `/api/state`, `/api/records/{id}`, `/api/search` in `crates/streamglass-api/src/routes_records.rs` | `crates/streamglass-core/src/search.rs`, `crates/streamglass-ui/src/workbench/traffic_table.rs` |
+| How does a rule or gate change traffic? | `crates/streamglass-core/src/rules.rs`, `crates/streamglass-proxy/src/gates.rs`, `/api/rules`, `/api/pending/{token}` | `crates/streamglass-proxy/src/proxy.rs`, `crates/streamglass-ui/src/editors/rule_editor.rs`, `paused_window.rs`; compare `rulesRevision` before replacing rules |
+| Where do settings and workspaces persist? | `crates/streamglass-core/src/storage.rs`, `crates/streamglass-platform/src/workspaces.rs`, `/api/settings`, `/api/traffic-tools` | `crates/streamglass-core/src/state.rs`, `crates/streamglass-ui/src/prefs.rs` |
+| How are retained records exported or deleted? | `crates/streamglass-core/src/export.rs`, `storage.rs`, `/api/export/{id}`, `/api/export-all`, `/api/records` | `crates/streamglass-api/src/routes_records.rs`, `routes_sessions.rs`, `crates/streamglass-ui/src/windows/daily_tools.rs` |
 
 Use [the MCP guide](MCP.md) for the client-facing MCP surface. API paths above are source navigation, not a promise that the management listener is a public remote API.
 
 ## A feature delivery checklist
 
 1. State the observable behavior and whether it changes forwarding, retained data, UI-only state, or OS settings.
-2. Identify every affected layer from the table. A new engine capability may need API validation, persistence defaults, frontend types, native actions, MCP schemas, and exports.
+2. Identify every affected layer from the table. A new engine capability may need core model/storage migration, API routes/validation, `UiBackendBridge` + GPUI views, and MCP schemas/approvals.
 3. Define behavior while paused, on reconnect, with truncated captures, and with more than one editor or MCP client.
 4. Reuse existing helpers. Add focused regression coverage for non-trivial logic; do not run checks unless authorized.
 5. Update the relevant user guide and contract documentation. Clearly distinguish implemented behavior from proposals.
@@ -85,6 +86,6 @@ Use [the MCP guide](MCP.md) for the client-facing MCP surface. API paths above a
 
 ## Development isolation
 
-`npm run dev` uses `.streamglass-dev` and separate default ports. `npm run build:release` writes a new timestamped output directory. See [development](DEVELOPMENT.md) before launching either command. Do not use the installed app's real profile for automated experiments or change the user's system proxy/certificate settings to make a test pass.
+Run from source with `cargo run -p streamglass-app -- --data-dir .streamglass-dev --proxy-port 18080 --mcp-port 48723` so it uses an isolated profile and ports alongside any installed app (without flags, the binary defaults to `~/Library/Application Support/Streamglass` and ports `9090` / `47821` / `48722`). See [development](DEVELOPMENT.md) before launching builds or tests. Do not use the installed app's real profile for automated experiments or change the user's system proxy/certificate settings to make a test pass.
 
 Use synthetic fixtures for HTTP, encrypted tunnel metadata, REST bodies, and SSE. App-level encrypted response strings are valid opaque body content; lack of JSON does not mean lack of a response.

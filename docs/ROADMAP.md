@@ -38,9 +38,9 @@ Safer defaults (LAN access off, MCP off), LAN device approval and a LAN destinat
 2. Fixture directories and optional file watching with scoped path resolution.
 3. Revision checks for every concurrent desktop/MCP rule edit; workspace restoration is atomic, but individual editors still use fetch-latest conflict handling.
 4. Full SSE transport recording, including unretained heartbeat/comment frames, beyond retained event fixtures.
-5. Developer ID signing, notarization and the hardened runtime for local unsigned builds. Local builds use ad-hoc signing without the hardened runtime; the signed build path already enables the hardened runtime and notarization.
+5. Developer ID signing, notarization and the hardened runtime for local unsigned builds. `scripts/bundle-macos-rust.sh` and `release-rust.yml` produce ad-hoc signed Apple Silicon `.app` / ZIP builds without the hardened runtime or notarization; the legacy Electron `npm run build:release -- --signed` path already enables the hardened runtime and notarization when Apple credentials are configured.
 6. Encryption at rest for retained captures, which are stored unencrypted in the local SQLite database.
 
-Mitmproxy offers [local mapping options](https://docs.mitmproxy.org/stable/concepts/options/) and [replay features](https://docs.mitmproxy.org/stable/overview/features/). Reuse must preserve Streamglass's pause, validation and incremental SSE contracts. Upstream availability does not mean a capability is integrated here.
+(In the legacy Python/mitmproxy stack, mitmproxy offers [local mapping options](https://docs.mitmproxy.org/stable/concepts/options/) and [replay features](https://docs.mitmproxy.org/stable/overview/features/). Any feature additions in the Rust engine—`streamglass-core` and `streamglass-proxy`—must preserve Streamglass's pause, validation and incremental SSE contracts.)
 
 Use [feature contracts](FEATURE_CONTRACTS.md) and the [source/test map](AGENT_GUIDE.md) when implementing follow-ups. Only the user's requested scope authorizes work.

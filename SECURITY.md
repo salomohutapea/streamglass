@@ -1,6 +1,6 @@
 # Security
 
-The [security review](docs/SECURITY_REVIEW.md) records repairs, resolution of identified dependency advisories, and verification limits, including the 2026-10-29 hardening of default settings, LAN access and AI (MCP) access. The [Streamglass compatibility build](docs/DEPENDENCY_PATCH.md) carries a maintenance obligation and is qualified on Apple Silicon. Run both `npm run audit:js` and `npm run audit:python` before a release; failed lookups are not passing checks. Passing scans alone do not qualify a signed public release.
+The [security review](docs/SECURITY_REVIEW.md) records the historical hardening defaults, LAN and AI (MCP) access controls, and verification limits. For the Rust desktop app, Cargo dependencies are pinned in `Cargo.lock` and inventoried in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (`python3 scripts/generate-rust-notices.py --check`). Rust CI and the Rust release workflow run `cargo audit --file Cargo.lock` (cargo-audit 0.23.0) and fail on any RustSec vulnerability; unmaintained and yanked crates are reported as warnings for review. Run the same check before a local Rust release. For the legacy Electron/Python build, the [Streamglass compatibility build](docs/DEPENDENCY_PATCH.md) carries a maintenance obligation on Apple Silicon; run `npm run audit:js` and `npm run audit:python` before a legacy release (failed lookups are not passing checks). Passing scans alone do not qualify a signed public release.
 
 Streamglass inspects and can change traffic routed through its proxy. Use it with applications and devices you are authorized to inspect, with test accounts, and on staging or test services where you can.
 
@@ -28,7 +28,9 @@ Capture pause forwards traffic without new capture or rule execution; it does no
 
 ## Local listeners
 
-The engine management API binds to loopback, requires a per-launch bearer token, and checks Host and Origin values. The proxy is a separate listener and binds to loopback unless LAN access is on. LAN proxy access never exposes the management API or MCP.
+The engine management API binds to loopback, requires a per-launch bearer token, and checks Host and Origin values. The proxy is a separate listener and binds to loopback unless LAN access is on. LAN proxy access never exposes the management API or MCP. The proxy refuses, with a 502, any request whose upstream connection reaches its own listener, so a request addressed to the proxy (by URL or by `Host` header) cannot make it forward to itself until connections run out.
+
+The proxy does not limit concurrent connections or time out slow request headers. A local app, or an approved LAN device, can hold connections open and degrade the proxy for other clients; this is a known limitation.
 
 ### LAN access
 
@@ -40,7 +42,7 @@ LAN access is meant for physical test devices on a trusted network. While it is 
 
 ### Phone setup site
 
-While LAN access is enabled, a separate read-only HTTP listener (proxy port + 1, or `STREAMGLASS_SETUP_PORT`) helps phones install the certificate. It answers only requests addressed to one of this Mac's LAN IP addresses, which rejects requests sent through other host names (DNS rebinding). It accepts only GET and HEAD, serves a fixed set of routes (`/`, `/cert.pem`, `/cert.crt`, `/streamglass.mobileconfig`, `/proxy.pac`), rejects other paths, and reads no request data beyond the path and Host. Its only dynamic content is the Mac LAN address, proxy port and certificate fingerprint. It serves the public CA certificate only and refuses any file containing private key material; the iOS profile is unsigned and carries only the certificate payload. It exposes no captured data and no management or MCP access, and it stops when LAN access is turned off.
+While LAN access is enabled, a separate read-only HTTP listener (`streamglass-platform/src/setup_site.rs`, defaulting to proxy port + 1 while skipping common dev-server ports; `STREAMGLASS_SETUP_PORT` overrides it in the legacy Electron build) helps phones install the certificate. It answers only requests addressed to one of this Mac's LAN IP addresses, which rejects requests sent through other host names (DNS rebinding). It accepts only GET and HEAD, serves a fixed set of routes (`/`, `/cert.pem`, `/cert.crt`, `/streamglass.mobileconfig`, `/proxy.pac`), rejects other paths, and reads no request data beyond the path and Host. Its only dynamic content is the Mac LAN address, proxy port and certificate fingerprint. It serves the public CA certificate only and refuses any file containing private key material; the iOS profile is unsigned and carries only the certificate payload. It exposes no captured data and no management or MCP access, and it stops when LAN access is turned off.
 
 The setup page and Connect device in the app both show the certificate's SHA-256 fingerprint. Check that they match before trusting the certificate on a device.
 
@@ -62,11 +64,13 @@ Actions that send data elsewhere or widen what Streamglass can read wait for you
 | Transform custom field values (`upsert_custom_field`, `set_productivity_preferences`) | A scripted field is added or changed. The prompt shows the script and its matching locations |
 | Load a configuration workspace | Every time |
 
+Request-phase Rewrite rules do not ask, although they can change request headers, including `Host`, on traffic forwarded to the original server. Review Rewrite rules an AI client creates.
+
 MCP refuses patterns such as `*`, `*.com` and `*example.com`. Accepted TLS patterns still require approval. Desktop Settings retain their existing pattern controls. Reading and deleting captures, editing ordinary breakpoint definitions and pausing or stopping the proxy need no prompt. **Rotate token** in Settings → Agent (MCP) disconnects clients and requires them to update their configuration. See [MCP](docs/MCP.md) for authentication and tool limits.
 
 ## Certificates and system settings
 
-Streamglass generates a local private CA and offers only its public certificate for device setup. Never share the CA private key. HTTPS inspection requires client trust and an allowlisted domain; upstream certificate verification remains enabled. Remove certificate trust when it is no longer needed.
+Streamglass generates a local private CA and offers only its public certificate for device setup. Never share the CA private key. HTTPS inspection requires client trust and an allowlisted domain; upstream certificate verification remains enabled. The Rust app verifies upstream servers against the macOS trust store, which includes the Streamglass CA once you trust it on this Mac, so remove that trust when you finish. Remove certificate trust when it is no longer needed.
 
 Network and trust helpers use platform permissions and authorization prompts. They do not bypass MDM, application certificate pinning, or Android certificate-trust rules. On managed Macs, use the documented certificate-only flow and work with IT for proxy settings.
 
@@ -78,9 +82,9 @@ Proxy helpers save previous settings for restoration. Stopping the proxy restore
 
 ## Script isolation and distribution
 
-Traffic hooks run in bounded QuickJS workers without Node, filesystem, network, or device APIs. This limits script capabilities; it does not make an unreviewed transformation safe for a production service. Review scripts before enabling them.
+Traffic hooks run in bounded in-process QuickJS sandboxes (`rquickjs` in `crates/streamglass-scripts`, or disposable Node QuickJS workers in the legacy Electron build) without Node, filesystem, network, or device APIs. This limits script capabilities; it does not make an unreviewed transformation safe for a production service. Review scripts before enabling them.
 
-Default local releases are not distribution-signed or notarized and do not use the hardened runtime. Signed distribution requires a separate build with Apple credentials, which enables the hardened runtime and notarization, and verification of the resulting artifacts. Install only builds from a source and commit you have reviewed. There is no claim of a completed independent security audit or production qualification.
+Default local releases (including `scripts/bundle-macos-rust.sh` and the Rust GitHub prerelease workflow, whose DMG and ZIP contain the same app) are ad-hoc signed, not distribution-signed or notarized, and do not use the hardened runtime. Signed distribution requires a separate build with Apple credentials, which enables the hardened runtime and notarization, and verification of the resulting artifacts. Install only builds from a source and commit you have reviewed. There is no claim of a completed independent security audit or production qualification.
 
 ## Reporting a vulnerability
 

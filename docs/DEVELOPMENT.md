@@ -2,54 +2,64 @@
 
 ## Prerequisites
 
-For the Rust app, use macOS Apple Silicon with rustup and the toolchain pinned in `rust-toolchain.toml`. The backend and platform crates can be checked independently of GPUI. See [Rust and GPUI](#rust-and-gpui) for bundling.
+For the Rust desktop app, use macOS Apple Silicon (`aarch64-apple-darwin`) with `rustup` and the toolchain pinned in `rust-toolchain.toml` (`1.100.0`). Python 3 is needed only if you regenerate `THIRD_PARTY_NOTICES.md` with `scripts/generate-rust-notices.py`. The backend and platform crates can also be checked on Linux and Windows independently of GPUI. Xcode simulator tools and Android `adb` are needed only for their respective device helpers. See [Rust and GPUI](#rust-and-gpui) for bundling.
 
-For the Electron app, use macOS with Node.js 22.12 or newer and Python 3.12 or newer. The packaged app bundles its engine. Xcode simulator tools and Android `adb` are needed only for their respective device helpers.
+From the repository root, run the Rust desktop app with an isolated profile and ports so it can run alongside any installed copy:
 
-From the repository root:
+```sh
+cargo run -p streamglass-app -- --data-dir .streamglass-dev --proxy-port 18080 --mcp-port 48723
+```
+
+Without CLI flags, the binary uses `~/Library/Application Support/Streamglass` and defaults to proxy port `9090`, management API port `47821`, and MCP port `48722`. Add `--headless` to start without opening GUI windows (prints a readiness JSON line on stdout) and `--enable-mcp` to enable MCP on startup.
+
+For the legacy Electron and Python app, use macOS with Node.js 22.12 or newer and Python 3.12 or newer, and run:
 
 ```sh
 npm run dev
 ```
 
-The launcher installs missing Node dependencies, prepares `.venv`, installs Python project dependencies when needed, starts Vite and the engine, and opens Electron. `npm install` can also be run explicitly; use `npm ci` when you want a clean install from `package-lock.json`. `npm run setup` prepares dependencies without opening the app.
-
-A normal development profile uses `.streamglass-dev` in the checkout. Vite listens on `127.0.0.1:5173`, the proxy defaults to `127.0.0.1:18080`, and MCP uses `127.0.0.1:48723`. The engine management port is allocated at launch. Existing profile settings can override the proxy default. These defaults let development run alongside the packaged app; configure a client with the address shown in the running app.
+The legacy launcher installs missing Node dependencies, prepares `.venv`, installs Python project dependencies when needed, starts Vite (`127.0.0.1:5173`), starts the Python engine, and opens Electron using `.streamglass-dev`, proxy port `18080`, and MCP port `48723`. `npm run setup` prepares the legacy dependencies without opening the app.
 
 | Variable | Purpose |
 | --- | --- |
 | `STREAMGLASS_DATA_DIR` | Select a separate application-data profile |
-| `STREAMGLASS_PROXY_PORT` | Set the default proxy port for a new profile |
-| `STREAMGLASS_MCP_PORT` | Set the local MCP listener port |
-| `STREAMGLASS_PYTHON` | Use a preconfigured Python executable; setup does not modify that environment |
+| `STREAMGLASS_PROXY_PORT` | Set or override the proxy port (`0` for ephemeral) |
+| `STREAMGLASS_API_PORT` | Override the loopback management API port (`0` for ephemeral) |
+| `STREAMGLASS_MCP_PORT` | Set the local MCP listener port (`0` for ephemeral) |
+| `STREAMGLASS_NO_INSTANCE_LOCK` | Set to `1` to skip acquiring `<data_dir>/streamglass.lock` (Rust) |
+| `STREAMGLASS_KEEP_CAPTURES` | Set to `1` to keep captures across startup/shutdown for debugging |
+| `STREAMGLASS_DISABLE_UPDATE_CHECK` | Set to `1` to disable GitHub update checks in packaged builds |
+| `STREAMGLASS_PACKAGED` | Set to `1` to enable packaged-mode update checks in debug builds (Rust) |
+| `STREAMGLASS_ALLOW_DEV_ORIGIN` | Set to `1` to allow the Vite `:5173` origin on the management API |
+| `STREAMGLASS_MCP_APPROVAL_KEY` | Override the HMAC key used to sign MCP breakpoint approval proofs |
+| `STREAMGLASS_SETUP_PORT` | Override the phone setup HTTP port (legacy Electron build only) |
+| `STREAMGLASS_PYTHON` | Use a preconfigured Python executable (legacy Electron/Python setup only) |
 
 Profiles hold captures, credentials, certificate material, and saved network settings. Keep development profiles out of source control. To discard a profile, first restore any proxy changes through the app and close it; deleting the files alone does not restore system settings.
 
 ## Repository map
 
-- `crates/`: Rust proxy, management API, storage, scripts, MCP, platform integration, and GPUI desktop app.
-- `assets/`: Rust app bundle assets.
-- `frontend/src/`: React traffic inspector, detached editors, JSON viewers, device setup, and MCP settings.
-- `electron/`: Desktop lifecycle, menus, IPC, network/device helpers, application resolution, exports, scripting, and MCP.
-- `backend/`: Python management API, mitmproxy integration, rules, pending gates, captures, SSE, and large-body handling.
-- `backend/tests/`, `tests/`, and colocated `*.test.mjs`: Backend, JavaScript, and desktop checks.
-- `scripts/`: Development setup, engine freezing, icons, and release packaging.
-- `docs/`: User workflows, device configuration, MCP, architecture, and this guide.
+- `crates/`: Rust Cargo workspace — `streamglass-core`, `streamglass-scripts`, `streamglass-proxy`, `streamglass-api`, `streamglass-mcp`, `streamglass-platform`, `streamglass-ui`, and `streamglass-app`.
+- `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`: Rust workspace manifest, locked dependency graph, and pinned toolchain/formatting configuration.
+- `assets/`: Rust app bundle icons (`Streamglass.icns`, `streamglass.png`) and `rust-license-supplements.json`.
+- `scripts/`: Rust bundling (`bundle-macos-rust.sh`, `generate-rust-notices.py`), install/uninstall (`install.sh`, `uninstall.sh`, `enable-mac-proxy.sh`), icon generation (`build-icons.mjs`), and legacy Electron/Python dev/release helpers.
+- `docs/`: User workflows, device configuration, MCP, architecture, Rust migration notes (`docs/rust-migration/`), and this guide.
+- `frontend/src/`, `electron/`, `backend/`, `tests/`: Legacy React UI, Electron shell, Python/mitmproxy engine, and Node/Python test suites.
 
-Read [architecture](ARCHITECTURE.md) before changing contracts across these layers. The current engine dependencies are `mitmproxy==12.2.3+streamglass.2` and `aiohttp==3.14.5` in `pyproject.toml`. Setup first prepares the checksum-verified [compatibility wheel](DEPENDENCY_PATCH.md), applies `constraints-macos.txt`, and invalidates its Python dependency stamp when the recipe or pins change. The async SSE extension checks the pinned mitmproxy implementation at startup; dependency changes require compatibility review and integration testing. Run `npm run audit:js` and `npm run audit:python` separately to assess both ecosystems; see [security findings and resolution](SECURITY_REVIEW.md).
+Read [architecture](ARCHITECTURE.md) before changing contracts across these layers. For the legacy Python engine, dependencies (`mitmproxy==12.2.3+streamglass.2` and `aiohttp==3.14.5`) and `constraints-macos.txt` are documented in [DEPENDENCY_PATCH.md](DEPENDENCY_PATCH.md); run `npm run audit:js` and `npm run audit:python` when maintaining that stack.
 
 ## Continuous integration and releases
 
 GitHub Actions workflows live in `.github/workflows/` and run app verification/release packaging on `macos-15` (Apple Silicon) runners:
 
 - **CI** (`ci.yml`) runs on every pull request and every push to `main`: typecheck, shell tests, engine tests, UI build, and desktop tests. Require the `Test` check in branch protection.
-- **Bump version** (`bump-version.yml`) is started manually from the Actions tab (patch, minor, major, or an exact `x.y.z`). It runs `npm run bump`, which updates `package.json`, the lockfile root, and `pyproject.toml`, then opens a pull request. With the default workflow token, GitHub holds that PR's CI run until someone clicks "Approve and run workflows" on the PR; add a `BUMP_PR_TOKEN` repository secret (a personal access token with `repo` scope) to skip the approval. You can also run `npm run bump -- patch` locally.
+- **Bump version** (`bump-version.yml`) is started manually from the Actions tab (patch, minor, major, or an exact `x.y.z`). It runs `npm run bump`, which updates `package.json`, the lockfile root, and `pyproject.toml` (not `Cargo.toml`), then opens a pull request. With the default workflow token, GitHub holds that PR's CI run until someone clicks "Approve and run workflows" on the PR; add a `BUMP_PR_TOKEN` repository secret (a personal access token with `repo` scope) to skip the approval. You can also run `npm run bump -- patch` locally.
 - **Branch protection** on `main` requires a pull request, the `Test` check, and approval from a code owner (see `.github/CODEOWNERS`). A bump PR opened by the workflow is approved and merged by the owner. The repository has no other writers, so contributors work from forks (see the README). Administrators can still bypass the rules for their own changes.
-- **Release Electron** (`release.yml`) runs when `package.json` changes on `main`. If the version differs from the previous commit and the `vX.Y.Z` tag does not exist, it builds an unsigned macOS release and publishes the DMG, ZIP, and `SHA256SUMS.txt` on the GitHub Releases page. It can also be started manually to publish the current version when its tag is missing.
-- **Rust CI** (`ci-rust.yml`) checks formatting, runs Clippy across all targets and features, and runs the workspace test suite on macOS Apple Silicon. It also checks that the backend and platform crates compile on Linux and Windows independently of the desktop UI.
-- **Release Rust** (`release-rust.yml`) is dispatched manually on `main`. It reads the workspace version from `Cargo.toml`, then publishes `Streamglass-X.Y.Z-rust-arm64-mac.zip` and `SHA256SUMS.txt` under `rust-vX.Y.Z`. The Rust and Electron builds can share the same `X.Y.Z` because they use separate tags. Rust bundles check for newer `rust-vX.Y.Z` tags. The existing installer and Electron update notifications use the latest stable GitHub release.
+- **Release Electron (legacy)** (`release.yml`) runs when `package.json` changes on `main`. If the version differs from the previous commit and the `vX.Y.Z` tag does not exist, it builds an unsigned macOS release and publishes the DMG, ZIP, and `SHA256SUMS.txt` on the GitHub Releases page. It can also be started manually to publish the current version when its tag is missing.
+- **Rust CI** (`ci-rust.yml`) checks formatting, verifies `THIRD_PARTY_NOTICES.md`, runs Clippy across all targets and features, and runs the workspace test suite on macOS Apple Silicon. It also checks that the backend and platform crates compile on Linux and Windows independently of the desktop UI.
+- **Release Rust** (`release-rust.yml`) is dispatched manually on `main`. It reads the workspace version from `Cargo.toml`, checks `THIRD_PARTY_NOTICES.md`, builds `streamglass-app`, bundles `Streamglass.app`, and publishes `Streamglass-X.Y.Z-rust-arm64-mac.zip` and `SHA256SUMS.txt` under `rust-vX.Y.Z`. The Rust and Electron builds can share the same `X.Y.Z` because they use separate tags. Rust bundles check for newer `rust-vX.Y.Z` tags (`crates/streamglass-platform/src/updater.rs`). The existing `scripts/install.sh` and legacy Electron update notifications use the latest stable `vX.Y.Z` GitHub release.
 
-**Update notifications.** Packaged builds check the latest GitHub release at launch and every six hours, and show a banner when a newer version exists; "View release" opens the release page in the browser. This is a notification, not an automatic install: Electron's `autoUpdater` (Squirrel.Mac) only installs updates signed with the same Apple Developer ID, which unsigned builds do not have. Once releases are signed and notarized, replace the notifier in `electron/updater.mjs` with `autoUpdater` or `electron-updater`. Set `STREAMGLASS_DISABLE_UPDATE_CHECK=1` to turn the check off; development runs never check.
+**Update notifications.** Packaged builds check GitHub releases at launch and every six hours (`crates/streamglass-platform/src/updater.rs` for Rust checking `rust-vX.Y.Z`, or `electron/updater.mjs` for legacy Electron), and show a banner when a newer version exists; "View release" opens the release page in the browser. This is a notification, not an automatic install: automatic in-place updates require Developer ID signing, which ad-hoc/unsigned builds do not have. Set `STREAMGLASS_DISABLE_UPDATE_CHECK=1` to turn the check off; development/debug runs never check unless `STREAMGLASS_PACKAGED=1` is set.
 
 The release build is unsigned and not notarized; its checksum file is distributed alongside the artifacts and cannot independently authenticate them. Distribution authentication requires a separately trusted signing identity and verification process. See the Local releases section for what users see on first launch.
 
@@ -76,7 +86,7 @@ python3 scripts/generate-rust-notices.py
 
 The generator reads the locked Cargo graph for `streamglass-app` on Apple Silicon and collects license and attribution files from the resolved packages. For missing upstream notices, add the applicable license text and its source URL to `assets/rust-license-supplements.json`, then regenerate. Rust CI and the Rust release workflow check for stale output and dependencies whose notices still need review.
 
-### Electron and Python
+### Electron and Python (legacy)
 
 ```sh
 npm run build:release
@@ -100,6 +110,19 @@ The app logo source is `frontend/src/assets/streamglass.svg`. On macOS, `npm run
 
 Run only the checks appropriate to the change and authorized for the task. These commands are documented here; reading or updating documentation does not require running them.
 
+### Rust workspace
+
+| Command | Scope |
+| --- | --- |
+| `python3 scripts/generate-rust-notices.py --check` | Verify `THIRD_PARTY_NOTICES.md` matches the locked Cargo graph |
+| `cargo fmt --all -- --check` | Rust formatting across the workspace |
+| `cargo clippy --locked --workspace --all-targets --all-features` | Rust lints across all crates, tests, and examples |
+| `cargo test --locked --workspace --all-features -- --test-threads=1` | Unit, parity, proxy, API, MCP, platform, UI model, and headless E2E tests |
+| `cargo check --locked --lib -p streamglass-core -p streamglass-scripts -p streamglass-proxy -p streamglass-api -p streamglass-mcp -p streamglass-platform` | Cross-platform check of non-GPUI crates |
+| `cargo run -p streamglass-ui --example screenshot_harness --features screenshot-harness -- <out-dir>` | Off-screen Metal scene renders for visual UI verification |
+
+### Legacy Electron and Python
+
 | Command | Scope |
 | --- | --- |
 | `npm run typecheck` | Frontend TypeScript contracts |
@@ -109,17 +132,20 @@ Run only the checks appropriate to the change and authorized for the task. These
 | `npm run test:desktop` | Electron integration; requires built UI assets. Prefix `STREAMGLASS_BACKGROUND=1` to keep test windows invisible, so they don't take focus |
 | `npm run build:engine` | Frozen Python engine |
 
-For a desktop check against a packaged app, set `STREAMGLASS_TEST_APP` to that app's `Contents/MacOS/Streamglass` executable. Source checks and frozen-engine checks establish different things; report which target was used. Device certificate trust, proxy restoration, managed-device permissions, and application pinning need target-specific verification.
+For a legacy desktop check against a packaged app, set `STREAMGLASS_TEST_APP` to that app's `Contents/MacOS/Streamglass` executable. Source checks and packaged checks establish different things; report which target was used. Device certificate trust, proxy restoration, managed-device permissions, and application pinning need target-specific verification.
 
 ### Test matrix
 
 | Change or claim | Relevant checks | What remains separate |
 | --- | --- | --- |
-| React types and renderer behavior | `npm run typecheck`; focused colocated JavaScript tests, then `npm run test:shell` for affected helpers | A type check does not exercise Electron windows or proxy traffic |
-| Engine validation, capture, rules, body previews, or SSE | Focused `backend/tests/` case, then `npm run test:engine` | Unit tests alone do not prove device routing or long-lived stream behavior |
-| Electron bridge, MCP, exports, or scripts | Focused `tests/*.test.mjs`, then `npm run test:shell` | Listener tests need permission to bind local loopback addresses |
-| Main window and Tools interactions | `npm run build:ui` followed by `npm run test:desktop` | Desktop tests exercise the local app, not a signed installer or physical device |
-| Frozen engine or release packaging | `npm run build:engine`; `npm run build:release` when release qualification is requested | Source-engine results do not prove the frozen binary; local packaging does not prove signing or notarization |
+| Core models, storage, rules, codecs, search, SSE parsing | `cargo test -p streamglass-core` | Unit/parity tests alone do not exercise live network sockets or GPUI windows |
+| QuickJS script sandbox | `cargo test -p streamglass-scripts` | Sandbox tests do not exercise proxy flow integration |
+| Proxy forwarding, TLS MITM, upstream reuse, SSE streaming, replay | `cargo test -p streamglass-proxy` | Loopback integration tests do not prove physical device routing |
+| Management HTTP/WebSocket API and MCP server | `cargo test -p streamglass-api` and `cargo test -p streamglass-mcp` | Listener tests need permission to bind local loopback addresses |
+| Platform helpers, app attribution, workspaces, update checks | `cargo test -p streamglass-platform` | Platform tests mock `networksetup`/`security`/`adb`/`simctl` via `MockCommandRunner` |
+| GPUI UI models, bridge, actions, menus | `cargo test -p streamglass-ui` (plus `screenshot_harness` for off-screen Metal renders) | Pure model/off-screen tests do not replace interactive window testing |
+| Full Rust runtime and headless E2E | `cargo test -p streamglass-app` and `cargo test --locked --workspace --all-features -- --test-threads=1` | Headless E2E tests do not exercise a signed installer or physical devices |
+| Legacy React / Electron / Python changes | `npm run typecheck`, `npm run test:shell`, `npm run test:engine`, `npm run build:ui`, `npm run test:desktop` | Legacy checks only cover the Electron/Python implementation |
 | Mac, simulator, Android, physical iOS, TLS trust | Targeted manual checks using [device setup](DEVICES.md) | Report each tested OS/device/architecture separately; proxy and trust policies vary |
 
 Use synthetic endpoints and data. A socket-bind failure in a restricted test environment is an environment limit; record the failing command and error rather than counting the blocked cases as passes. Likewise, distinguish tests that completed from those not run.
@@ -132,17 +158,25 @@ Before labeling a 1.0.0 artifact, use the [release qualification checklist](RELE
 
 ### Performance baseline
 
+For Rust proxy and SSE parity benchmarks:
+
+```sh
+cargo test --release -p streamglass-app --test perf_parity -- --nocapture
+```
+
+For the legacy Electron/Python app:
+
 ```sh
 npm run build:ui && node scripts/perf-baseline.mjs [--quick] [--skip-sse]
 ```
 
-The script seeds 1,000 synthetic captures, sends synthetic HTTP and SSE traffic through the proxy, and prints renderer, Electron and engine metrics as JSON. It sets `STREAMGLASS_BACKGROUND=1`, which works only in unpackaged builds. In that mode windows are invisible and ignore the mouse, focus requests do nothing, and there's no Dock icon. Results and the findings they test are in the [performance audit](PERFORMANCE_AUDIT.md). Add `--ux` for cold start, scrolling, filter typing, large-body and Tools-window timings.
+The legacy script seeds 1,000 synthetic captures, sends synthetic HTTP and SSE traffic through the proxy, and prints renderer, Electron and engine metrics as JSON. It sets `STREAMGLASS_BACKGROUND=1`, which works only in unpackaged builds. In that mode windows are invisible and ignore the mouse, focus requests do nothing, and there's no Dock icon. Results and the findings they test are in the [performance audit](PERFORMANCE_AUDIT.md). Add `--ux` for cold start, scrolling, filter typing, large-body and Tools-window timings.
 
-For the engine alone, `.venv/bin/python scripts/perf-engine.py --out <new directory> [scenario ...]` starts the engine with a temporary profile against a synthetic loopback origin. It measures HTTP, throughput, SSE, large bodies, inspected HTTPS and management API scenarios. `--profile cprofile` records where engine time goes.
+For the legacy Python engine alone, `.venv/bin/python scripts/perf-engine.py --out <new directory> [scenario ...]` starts the engine with a temporary profile against a synthetic loopback origin.
 
 ### Showcase captures
 
-The screenshots and clips on the [product site](https://salomo.dev/streamglass) come from the real app. Regenerate them after UI changes:
+The screenshots and clips on the [product site](https://salomo.dev/streamglass) were captured using the legacy Electron app:
 
 ```sh
 npm run build:ui && node scripts/capture-showcase.mjs <output-dir> [live] [stills] [breakpoint] [connect] [tools]
