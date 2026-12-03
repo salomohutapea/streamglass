@@ -8,6 +8,7 @@
 //! open editor at a time. Groups (Map Remote / Rewrite / Block) can be enabled or disabled as a
 //! whole. Map Local reads its response body through the native `cx.prompt_for_paths` picker.
 
+use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -17,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px,
+    Styled as _, Subscription, Window, div,
 };
 use streamglass_core::{
     BlockRule, HeaderOp, MapLocalRule, MapRemoteRule, NetworkConditioner, RewriteRule,
@@ -1598,7 +1599,7 @@ impl Render for TrafficToolsPanel {
         } else {
             metrics::TOOLS_NAV_WIDTH
         };
-        let compact = f32::from(window.viewport_size().width) - nav - 28.0 <= 560.0;
+        let compact = zoom::logical(window.viewport_size().width) - nav - 28.0 <= 560.0;
         let body = match RuleList::for_tool(self.tool) {
             Some(list) => self.render_rule_list(list, compact, cx),
             None => self.render_network(window, cx),

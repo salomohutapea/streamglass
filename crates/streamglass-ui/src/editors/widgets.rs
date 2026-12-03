@@ -1,12 +1,13 @@
 //! Small presentational helpers shared by the editing windows (window header, banners, stage
 //! badges, labelled fields). Tokens come from [`crate::theme`]; nothing here owns state.
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::Input;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, Stateful, Styled as _, div, px,
+    MouseButton, ParentElement as _, SharedString, Stateful, Styled as _, div,
 };
 
 use crate::components::{aux_window_header_with_right, motion, window_header_frame};

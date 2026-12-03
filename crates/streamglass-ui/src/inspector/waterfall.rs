@@ -9,10 +9,11 @@
 //!
 //! Also holds the SSE gap statistics helpers shared with the Events tab.
 
+use crate::zoom::px;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px, relative,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, relative,
 };
 use streamglass_core::TimingBreakdown;
 

@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use crate::zoom::{fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -18,7 +19,7 @@ use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Div, FocusHandle,
     FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div,
-    fill, point, pulsating_between, px, size,
+    fill, point, pulsating_between, size,
 };
 use serde_json::{Value, json};
 use streamglass_core::{SettingsUpdate, StateRow};
@@ -125,11 +126,11 @@ pub fn qr_element(matrix: QrMatrix, side: f32, p: &StreamglassPalette) -> impl I
                 for x in 0..matrix.width {
                     if matrix.is_dark(x, y) {
                         let origin = point(
-                            bounds.origin.x + px((x + QR_QUIET_ZONE) as f32 * cell),
-                            bounds.origin.y + px((y + QR_QUIET_ZONE) as f32 * cell),
+                            bounds.origin.x + fixed_px((x + QR_QUIET_ZONE) as f32 * cell),
+                            bounds.origin.y + fixed_px((y + QR_QUIET_ZONE) as f32 * cell),
                         );
                         window.paint_quad(fill(
-                            Bounds::new(origin, size(px(cell + 0.25), px(cell + 0.25))),
+                            Bounds::new(origin, size(fixed_px(cell + 0.25), fixed_px(cell + 0.25))),
                             fg,
                         ));
                     }

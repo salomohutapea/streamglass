@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -24,7 +25,7 @@ use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px, relative,
+    Subscription, Task, Window, div, relative,
 };
 use serde_json::Value;
 use streamglass_core::{
@@ -878,9 +879,9 @@ impl PausedWindow {
             expanded_events: HashSet::new(),
             request_split: SplitterState::new(
                 SplitterAxis::Vertical,
-                request_pane_default(f32::from(window.viewport_size().width)),
+                request_pane_default(zoom::logical(window.viewport_size().width)),
                 REQUEST_PANE_MIN,
-                request_pane_max(f32::from(window.viewport_size().width)),
+                request_pane_max(zoom::logical(window.viewport_size().width)),
             ),
             request_split_focus: cx.focus_handle(),
             focus_handle: cx.focus_handle(),
@@ -918,7 +919,7 @@ impl PausedWindow {
         if !self.request_split_focus.is_focused(window) {
             return;
         }
-        self.request_split.max = request_pane_max(f32::from(window.viewport_size().width));
+        self.request_split.max = request_pane_max(zoom::logical(window.viewport_size().width));
         self.request_split.nudge(delta);
         cx.notify();
     }
@@ -929,7 +930,7 @@ impl PausedWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.request_split.max = request_pane_max(f32::from(window.viewport_size().width));
+        self.request_split.max = request_pane_max(zoom::logical(window.viewport_size().width));
         if !self.request_split.is_dragging() {
             self.request_split.begin(event.event.position);
         }
@@ -1962,7 +1963,7 @@ impl PausedWindow {
             ))
             .child(fields);
 
-        let stacked = f32::from(window.viewport_size().width) <= STACK_WIDTH;
+        let stacked = zoom::logical(window.viewport_size().width) <= STACK_WIDTH;
         let request_pane =
             (stage != "request").then(|| self.render_request_pane(&gate.token, palette, cx));
         // Resizable request context pane (drag, ←/→ when focused, double-click to reset).
@@ -2153,7 +2154,7 @@ fn mode_button(id: &'static str, label: &'static str, active: bool) -> Button {
 impl Render for PausedWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
-        let viewport_width = f32::from(window.viewport_size().width);
+        let viewport_width = zoom::logical(window.viewport_size().width);
         self.request_split.max = request_pane_max(viewport_width);
         if self.request_split.is_dragging() && !cx.has_active_drag() {
             self.request_split.end();
@@ -2277,7 +2278,7 @@ impl Render for PausedWindow {
                     .min_h_0()
                     .flex()
                     .when(
-                        f32::from(window.viewport_size().width) <= STACK_WIDTH,
+                        zoom::logical(window.viewport_size().width) <= STACK_WIDTH,
                         |layout| layout.flex_col(),
                     )
                     .child(self.render_rail(&palette, cx))

@@ -318,8 +318,10 @@ fn open_managed_window<V: Render + 'static>(
 ) -> anyhow::Result<(AnyWindowHandle, Entity<V>)> {
     let mut options = app::window_options(key.kind(), cx);
     options.focus = focus;
-    let (handle, view) =
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| build(window, cx)))?;
+    let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
+        crate::zoom::apply(window);
+        cx.new(|cx| build(window, cx))
+    })?;
     attach_lifecycle(key, handle, &view, focus, cx);
     Ok((handle, view))
 }

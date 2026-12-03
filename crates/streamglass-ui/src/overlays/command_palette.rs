@@ -8,12 +8,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::zoom::px;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Animation, AnimationExt as _, AnyElement, App, Context, Div, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, ease_out_quint, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, ease_out_quint,
 };
 
 use crate::actions::{self, contexts};

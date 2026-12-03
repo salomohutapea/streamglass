@@ -4,12 +4,13 @@
 //! tagline, a bordered list of four links (52px rows) and the copyright footer. The version comes
 //! from `UiBackendBridge::about_info`, falling back to this crate's version.
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     transparent_black,
 };
 

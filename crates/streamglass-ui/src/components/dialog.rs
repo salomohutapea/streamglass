@@ -20,13 +20,14 @@
 //! open). The only way a Cancel/OK press is "lost" is user code *inside* the callback that closes
 //! a window through a stale handle; use [`close_window`] / `window.remove_window()` there.
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, ClickEvent, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement, RenderOnce, SharedString, Styled, Window, div, px,
+    ParentElement, RenderOnce, SharedString, Styled, Window, div,
 };
 
 use super::primitives::{icon, menu_shadow, muted};

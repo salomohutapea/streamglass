@@ -7,11 +7,12 @@
 
 use std::time::Duration;
 
+use crate::zoom::{fixed_px, px};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Global,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    SharedString, Styled as _, Subscription, Window, div,
 };
 
 use super::command_palette::CommandPalette;
@@ -283,7 +284,7 @@ impl Render for OverlayHost {
             .children(toasts::update_banner("main-update", cx).map(|b| {
                 div()
                     .absolute()
-                    .top(px(metrics::TOOLBAR_HEIGHT))
+                    .top(fixed_px(metrics::TOOLBAR_HEIGHT))
                     .left_0()
                     .right_0()
                     .child(b)

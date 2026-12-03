@@ -7,11 +7,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, ParentElement as _,
-    SharedString, Stateful, Styled as _, Window, div, px,
+    SharedString, Stateful, Styled as _, Window, div,
 };
 
 use crate::bridge::{BridgeResult, UiBackendBridge};

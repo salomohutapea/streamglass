@@ -21,11 +21,12 @@
 
 use std::time::{Duration, Instant};
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, FontWeight,
     InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point, SharedString,
-    Stateful, Styled as _, div, ease_out_quint, px,
+    Stateful, Styled as _, div, ease_out_quint,
 };
 
 use super::primitives::icon;

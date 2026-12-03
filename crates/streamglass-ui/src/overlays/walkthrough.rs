@@ -10,13 +10,14 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::zoom::{self, px};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, Context, FontWeight, Global,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
-    SharedString, Styled as _, Window, canvas, div, ease_out_quint, pulsating_between, px,
+    SharedString, Styled as _, Window, canvas, div, ease_out_quint, pulsating_between,
 };
 
 use super::OverlayHost;
@@ -178,10 +179,10 @@ impl Rect {
     #[must_use]
     pub fn from_bounds(bounds: Bounds<Pixels>) -> Self {
         Self {
-            left: f32::from(bounds.origin.x),
-            top: f32::from(bounds.origin.y),
-            width: f32::from(bounds.size.width),
-            height: f32::from(bounds.size.height),
+            left: zoom::logical(bounds.origin.x),
+            top: zoom::logical(bounds.origin.y),
+            width: zoom::logical(bounds.size.width),
+            height: zoom::logical(bounds.size.height),
         }
     }
 }
@@ -391,7 +392,10 @@ impl OverlayHost {
     ) -> AnyElement {
         let p = ui::palette(cx);
         let viewport = window.viewport_size();
-        let vp = (f32::from(viewport.width), f32::from(viewport.height));
+        let vp = (
+            zoom::logical(viewport.width),
+            zoom::logical(viewport.height),
+        );
         let stops = cx.default_global::<WalkthroughTargets>().available_stops();
         if !cx.default_global::<MeasureTimer>().0 {
             cx.default_global::<MeasureTimer>().0 = true;

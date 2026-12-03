@@ -20,6 +20,7 @@
 - Refuse requests addressed to the proxy's own listener with a 502 instead of forwarding them to itself until connections run out.
 - Stopping the proxy in the Rust app restores saved Mac system proxy settings again, and starting it resumes Mac monitoring.
 - The sorted column's header highlight lines up with its column, and Map Local response headers stay inside their box.
+- Interface zoom (⌘+, ⌘-, ⌘0 and Settings → Appearance) resizes the Rust app again. The level was saved but nothing applied it.
 
 ## [1.1.5] - 2026-11-19
 

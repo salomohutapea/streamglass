@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, LazyLock};
 
-use gpui_kit::{Image, ImageFormat, Img, Styled as _, img, px};
+use crate::zoom::px;
+use gpui_kit::{Image, ImageFormat, Img, Styled as _, img};
 
 static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
     Arc::new(Image::from_bytes(

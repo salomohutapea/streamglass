@@ -8,6 +8,7 @@
 //! are session-only and never written to disk. The engine's codec formats are `base64`,
 //! `aes-cbc`, `aes-ctr` and `custom-js` (`validate_codecs`); there is no AES-GCM format.
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -19,7 +20,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use serde_json::{Map, Value, json};
 use streamglass_core::{CaptureRecord, CodecProfile, MapLocalRule, ScenarioConfig};

@@ -5,13 +5,14 @@
 //! engine through `settings_update`), opening Settings / Connect a Device / Tools windows, and
 //! copying the URL to the clipboard.
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, FontWeight, IntoElement, ParentElement as _,
-    SharedString, Styled as _, div, px,
+    SharedString, Styled as _, div,
 };
 use streamglass_core::{CaptureRecord, HttpMessage, TlsFailureInfo};
 

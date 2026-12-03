@@ -7,11 +7,12 @@
 //!   dragging, `col-resize` / `row-resize` cursor, optional focus handle + key context so arrow
 //!   keys can resize it, and an optional double-click reset.
 
+use crate::zoom::{self, px};
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::{
     App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, MouseButton, Pixels, Point, Render, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, Window, div,
 };
 
 use crate::theme::{StreamglassPalette, metrics};
@@ -30,8 +31,9 @@ impl SplitterAxis {
     #[must_use]
     pub fn coord(self, pointer: Point<Pixels>) -> f32 {
         match self {
-            Self::Vertical => f32::from(pointer.x),
-            Self::Horizontal => f32::from(pointer.y),
+            // Pointer positions are screen pixels; sizes are design pixels.
+            Self::Vertical => zoom::logical(pointer.x),
+            Self::Horizontal => zoom::logical(pointer.y),
         }
     }
 

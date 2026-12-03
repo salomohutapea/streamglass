@@ -8,8 +8,9 @@
 
 use std::str::FromStr;
 
+use crate::zoom::px;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div, px,
+    AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div,
 };
 use serde_json::Value;
 use streamglass_core::CaptureRecord;

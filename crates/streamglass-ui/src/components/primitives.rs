@@ -4,12 +4,13 @@
 //! renderer (`style.css`, `lab.css`, `aux-window.css`) are used in both themes. Nothing here owns
 //! state.
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     AnyElement, App, BoxShadow, Div, FontWeight, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement, Styled as _, div, point, px,
+    StatefulInteractiveElement, Styled as _, div, point,
 };
 
 use crate::theme::{

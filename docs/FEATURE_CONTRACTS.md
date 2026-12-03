@@ -204,7 +204,7 @@ focus, or an active pin), retaining their layout space to avoid label movement.
 
 ## Window zoom and settings routing
 
-In the GPUI app, UI zoom is shared across windows (`crates/streamglass-ui/src/prefs.rs`, persisted in `ui-preferences.json` and synced with `ui-zoom.json`).
+In the GPUI app, UI zoom is shared across windows (`crates/streamglass-ui/src/prefs.rs`, persisted in `ui-preferences.json` and synced with `ui-zoom.json`). View → Zoom In / Zoom Out / Actual Size (⌘+ or ⌘=, ⌘-, ⌘0) and Settings → Appearance → Interface zoom step the level from -2 to 2 in 0.5 steps (factor `1.2^level`, 48% to 144%). `crates/streamglass-ui/src/zoom.rs` applies it: UI code states sizes in design pixels through `zoom::px`, which multiplies by the factor, and the gpui-kit theme's rem size is rebuilt from the same factor. Window header strips, the toolbar height and the traffic-light inset stay fixed (`zoom::fixed_px`) because macOS draws the traffic lights. Screen measurements (window size, pointer positions, measured bounds) are converted back with `zoom::logical` before they feed design-pixel sizes; scroll offsets and painted canvases stay in screen pixels.
 
 Settings and Connect a device each open in their own native window, one instance
 each, like Tools (`WindowRegistry` in `crates/streamglass-ui/src/state.rs` and `crates/streamglass-ui/src/window_manager.rs`). Opening again focuses the window and
