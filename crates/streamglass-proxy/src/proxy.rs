@@ -3657,12 +3657,40 @@ async fn connect_upstream_dial(
     let stream = TcpStream::connect(addr_str)
         .await
         .map_err(|e| format!("Upstream connect failed ({addr_str}): {e}"))?;
-    let peer_ip = stream
+    let peer = stream
         .peer_addr()
-        .map(|a| a.ip())
         .map_err(|e| format!("Failed to read peer address: {e}"))?;
+    let listen = *inner.listen_addr_cache.lock();
+    if is_own_listener(listen, stream.local_addr().ok(), peer) {
+        // Forwarding would reconnect to this listener and repeat until descriptors run out.
+        return Err(format!(
+            "Proxy loop: {host}:{port} is this Streamglass proxy, so the request was not forwarded."
+        ));
+    }
+    let peer_ip = peer.ip();
     check_upstream_peer(inner, client_ip, host, port, peer_ip)?;
     Ok((stream, peer_ip))
+}
+
+/// True when an upstream connection reached this proxy's own listener.
+///
+/// A connection to one of this Mac's addresses uses that address as its local end, so a peer
+/// on the listening port that is loopback, equals the local end, or equals the bound address
+/// is the proxy itself.
+fn is_own_listener(
+    listen: Option<SocketAddr>,
+    local: Option<SocketAddr>,
+    peer: SocketAddr,
+) -> bool {
+    let Some(listen) = listen else {
+        return false;
+    };
+    let canonical = |ip: IpAddr| ip.to_canonical();
+    let peer_ip = canonical(peer.ip());
+    peer.port() == listen.port()
+        && (peer_ip.is_loopback()
+            || local.is_some_and(|l| canonical(l.ip()) == peer_ip)
+            || (!listen.ip().is_unspecified() && canonical(listen.ip()) == peer_ip))
 }
 
 /// LAN clients may only reach peers the LAN guard allows; checked on fresh and reused connections.

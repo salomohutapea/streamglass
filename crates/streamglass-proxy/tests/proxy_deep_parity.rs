@@ -2171,3 +2171,49 @@ async fn proxy_generated_reply_waits_for_pending_client_attribution() {
 
     proxy.stop(None).await;
 }
+
+#[tokio::test]
+async fn requests_addressed_to_the_proxy_itself_are_refused_instead_of_looping() {
+    let dir = TempDir::new("proxy-loop");
+    let (proxy, state) = make_proxy(&dir, vec![]);
+    let proxy_addr = proxy.start().await.unwrap();
+
+    // Absolute-form request whose target is the proxy's own listener.
+    let self_url = format!("http://127.0.0.1:{}/loop-absolute", proxy_addr.port());
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send_via_http_proxy(proxy_addr, Method::GET, &self_url, vec![], Bytes::new()),
+    )
+    .await
+    .expect("self-addressed request must not hang")
+    .unwrap();
+    assert_eq!(status, 502);
+    assert!(String::from_utf8_lossy(&body).contains("Proxy loop"));
+
+    // Origin-form request that names the proxy only in its Host header.
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let raw = format!(
+        "GET /loop-origin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        proxy_addr.port()
+    );
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("origin-form self request must not hang")
+        .unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(response.contains("Proxy loop"));
+
+    // Each request produced one capture; nothing recursed.
+    let looped = state
+        .lock()
+        .records
+        .values()
+        .filter(|r| r.url.contains("/loop-"))
+        .count();
+    assert_eq!(looped, 2);
+
+    proxy.stop(None).await;
+}
