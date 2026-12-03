@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Click a collapsed SSE event preview to expand it. Text is selectable in the expanded event.
+
 ### Fixed
 
 - Retry simulator socket attribution after a shared scan misses a new connection, and queue short bursts of attribution work.
