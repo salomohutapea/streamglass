@@ -8,17 +8,17 @@ A macOS traffic workbench for HTTP, HTTPS, and server-sent events. See what an a
 
 <p align="center"><sub>Screenshot uses synthetic example data.</sub></p>
 
-Streamglass combines an Electron desktop app, a React inspector, and a bundled mitmproxy engine. Rules and settings are stored on your Mac; captured traffic is kept only while the app runs and is deleted when you quit. The packaged app includes its engine; using it does not require Python, Node.js, or Xcode.
+Streamglass is a native macOS desktop app built in Rust (using GPUI for the desktop UI, an in-process Hyper/rustls HTTP(S) proxy engine, and an embedded QuickJS script sandbox). Rules and settings are stored on your Mac; captured traffic is kept only while the app runs and is deleted when you quit. The packaged app is self-contained; using it does not require Python, Node.js, or Xcode. (The legacy Electron, React, and Python/mitmproxy implementation remains in the repository during the transition.)
 
 ## How it works
 
 ```mermaid
 flowchart LR
-  Client[Mac apps and mobile devices] <-->|Proxy traffic| Proxy[mitmproxy engine]
+  Client[Mac apps and mobile devices] <-->|Proxy traffic| Proxy[Rust proxy engine]
   Proxy <-->|HTTP, HTTPS and SSE| Server[API server]
   Proxy -->|Captured traffic| Store[(Local SQLite)]
-  UI[Streamglass desktop] <-->|Inspect and control| Proxy
-  Proxy <-->|Allowed inspection only| Tools[Breakpoints and JS scripts]
+  UI[Streamglass GPUI desktop] <-->|In-process bridge| Proxy
+  Proxy <-->|Allowed inspection only| Tools[Breakpoints and QuickJS scripts]
   Agent[AI agent] <-->|Authenticated local MCP, off by default| UI
 ```
 
@@ -47,6 +47,8 @@ On an Apple silicon Mac, run:
 ```sh
 curl -fsSL https://salomo.dev/streamglass/install.sh | bash
 ```
+
+> GitHub Releases also publish a drag-to-install `Streamglass-X.Y.Z-arm64-mac.dmg` alongside the `.zip` used by `scripts/install.sh`.
 
 The script asks where to install Streamglass:
 - `/Applications`, which may need an administrator password;
@@ -87,13 +89,21 @@ It quits the app, restores the Mac proxy settings Streamglass changed, removes t
 
 ## Run from source
 
-Requires macOS, Node.js 22.12 or newer, and Python 3.12 or newer.
+Requires macOS Apple Silicon and the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml).
+
+```sh
+cargo run -p streamglass-app -- --data-dir .streamglass-dev --proxy-port 18080 --mcp-port 48723
+```
+
+Passing `--data-dir`, `--proxy-port`, and `--mcp-port` isolates the source run from an installed copy (without flags, the binary uses `~/Library/Application Support/Streamglass` and ports `9090` / `48722`). Add `--headless` to run without opening desktop windows.
+
+For the legacy Electron, React, and Python/mitmproxy app (requires macOS, Node.js 22.12 or newer, and Python 3.12 or newer):
 
 ```sh
 npm run dev
 ```
 
-The development launcher installs missing dependencies, prepares the Python environment, starts the UI and engine, and opens Electron. Development uses an isolated data directory and ports so it can run alongside the packaged app. See the [development guide](docs/DEVELOPMENT.md) for details and troubleshooting.
+The legacy launcher installs missing dependencies, prepares `.venv`, starts Vite and the Python engine, and opens Electron with `.streamglass-dev`. See the [development guide](docs/DEVELOPMENT.md) for details and troubleshooting.
 
 ## Build a local release
 
@@ -104,15 +114,15 @@ cargo build --locked --release -p streamglass-app
 bash scripts/bundle-macos-rust.sh
 ```
 
-The bundle is `target/bundle/Streamglass.app`. Published releases contain this app; see the [development guide](docs/DEVELOPMENT.md#continuous-integration-and-releases).
+The bundle is `target/bundle/Streamglass.app` (ad-hoc signed, unnotarized). Published releases contain this app; see the [development guide](docs/DEVELOPMENT.md#continuous-integration-and-releases).
 
-The Electron and Python app can still be built locally, but it is no longer released or tested in CI:
+The legacy Electron and Python app can still be built locally, but it is no longer released or tested in CI:
 
 ```sh
 npm run build:release
 ```
 
-This builds the UI, freezes the engine, and packages a macOS app and installers. Local releases are unsigned and unnotarized. Signing and notarization require Apple credentials and an explicit signed release. See the [release instructions](docs/DEVELOPMENT.md#electron-and-python).
+This builds the UI, freezes the Python engine, and packages a macOS app and installers. Local releases are unsigned and unnotarized. Signing and notarization require Apple credentials and an explicit signed release. See the [release instructions](docs/DEVELOPMENT.md#electron-and-python-legacy).
 
 ## Guides
 
@@ -134,14 +144,15 @@ Start with [workflows](docs/WORKFLOWS.md) for capture and breakpoints, [testing 
 | [Feature roadmap](docs/ROADMAP.md) | Implemented workbench additions and follow-up ideas |
 | [Contributing](CONTRIBUTING.md) | Focused changes and useful verification |
 | [Security](SECURITY.md) | Captured secrets, local access, certificate handling, and reporting |
-| [Security review](docs/SECURITY_REVIEW.md) | Hardening evidence, the 2026-10-29 defaults and approvals, dependency repairs and qualification limits |
-| [Dependency compatibility build](docs/DEPENDENCY_PATCH.md) | Reproducible mitmproxy patch, provenance and maintenance |
-| [Architecture review](docs/ARCHITECTURE_REVIEW.md) | SOLID assessment, extension seams, and remaining design limits |
-| [Performance audit](docs/PERFORMANCE_AUDIT.md) | Hot paths in the engine, renderer and main process, ranked fixes, and a measurement plan |
+| [Security review](docs/SECURITY_REVIEW.md) | Historical hardening evidence, defaults and approvals, dependency repairs and qualification limits |
+| [Dependency compatibility build](docs/DEPENDENCY_PATCH.md) | Legacy Python mitmproxy patch, provenance and maintenance |
+| [Architecture review](docs/ARCHITECTURE_REVIEW.md) | Historical SOLID assessment, extension seams, and design limits |
+| [Performance audit](docs/PERFORMANCE_AUDIT.md) | Historical Electron/Python hot paths and measurement plan |
+| [Rust migration status](docs/rust-migration/MIGRATION_STATUS.md) | Rust + GPUI workspace snapshot, migration log, and parity status |
 
 ## Current limits
 
-The current dependency build targets macOS Apple Silicon; Intel is not qualified because the updated cryptography package no longer provides Intel macOS wheels. Local application attribution is best-effort; remote devices are identified by peer address and may share an address. Apps that ignore system proxies or pin certificates may need app-specific debug configuration. OS and organization policies still apply.
+Current desktop builds target macOS Apple Silicon (`aarch64-apple-darwin`); Intel macOS, Windows, and Linux desktop packaging are not qualified (though the Rust backend and platform crates compile on Linux and Windows). Local application attribution is best-effort; remote devices are identified by peer address and may share an address. Apps that ignore system proxies or pin certificates may need app-specific debug configuration. OS and organization policies still apply.
 
 Capture retention, viewers, scripting, and editable bodies are bounded. Streamed bodies may have previews rather than complete retained content; exports identify unavailable data. Streamglass does not recover events that were forwarded without retention. Physical-device workflows, Intel packaging, signed distribution, and long-duration load need qualification on the intended target. Captures are stored unencrypted on your Mac, and local builds are not Developer ID signed or notarized.
 
@@ -157,10 +168,10 @@ Direct pull requests are not accepted from branches in this repository. Contribu
    git remote add upstream https://github.com/salomohutapea/streamglass.git
    ```
 3. Create a branch from the latest `main` (`git fetch upstream && git checkout -b my-change upstream/main`).
-4. Run `npm run setup`, then make your change. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [development guide](docs/DEVELOPMENT.md) first. Use synthetic data only, never real captures or credentials.
-5. Check your work with `npm run typecheck` and the tests that cover what you changed (see the test matrix in the development guide).
+4. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [development guide](docs/DEVELOPMENT.md) first. For Rust changes, use the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml); for legacy Electron/Python changes, run `npm run setup`. Use synthetic data only, never real captures or credentials.
+5. Check your work with the tests that cover what you changed (`cargo fmt`, `cargo clippy`, `cargo test`, and `python3 scripts/generate-rust-notices.py --check` for Rust; `npm run typecheck` and `npm test` for legacy Electron/Python — see the [test matrix](docs/DEVELOPMENT.md#test-matrix)).
 6. Push the branch to your fork and open a pull request against `main` here. Describe the problem, the resulting behavior, and which checks you ran.
-7. The `Test` check must pass (a maintainer approves the first run for new contributors), and a code owner must approve the PR before it is merged.
+7. The required CI check (`Test`) must pass (a maintainer approves the first run for new contributors), and a code owner must approve the PR before it is merged.
 
 ## License
 

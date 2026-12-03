@@ -4,11 +4,11 @@
 //! shortcuts" with ×, then the groups of [`crate::actions::SHORTCUTS`] in two columns (one
 //! below 600px), each row a label and its `kbd` glyphs. Esc, × or a backdrop click close it.
 
+use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::{
     AnyElement, Context, Div, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
 };
 
 use super::OverlayHost;
@@ -42,7 +42,7 @@ impl OverlayHost {
     ) -> AnyElement {
         let p = ui::palette(cx);
         let viewport = window.viewport_size();
-        let columns = if f32::from(viewport.width) >= 600.0 {
+        let columns = if zoom::logical(viewport.width) >= 600.0 {
             2
         } else {
             1

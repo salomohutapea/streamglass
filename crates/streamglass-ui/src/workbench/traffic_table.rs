@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,7 +27,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, anchored, canvas, deferred, div, point, px, uniform_list,
+    Window, anchored, canvas, deferred, div, point, uniform_list,
 };
 use streamglass_core::{SseStatus, StateRow};
 
@@ -118,6 +119,10 @@ pub fn drop_after(columns: &[ColumnId], dragged: ColumnId, target: ColumnId) -> 
     let at = |c| columns.iter().position(|x| *x == c);
     matches!((at(dragged), at(target)), (Some(from), Some(to)) if from < to)
 }
+
+/// Horizontal space in a context menu row outside its text: menu padding, item padding and
+/// the icon column.
+const CONTEXT_MENU_TEXT_INSET: f32 = 48.0;
 
 /// Header sort glyph: `↕` (none), `↑`, `↓`.
 pub fn sort_glyph(sort: Option<SortDirection>) -> &'static str {
@@ -590,10 +595,24 @@ impl TrafficTable {
             let pin_ids = targets.clone();
             let delete_ids = targets.clone();
             let many = targets.len() > 1;
+            // A plain menu label does not wrap or clip, so a long URL ran past the menu. Show it
+            // on one line, clipped with an ellipsis inside the menu's text column.
+            let request_line = SharedString::from(format!("{} {}", row.method, row.url));
             let mut menu = menu
                 .min_w(px(metrics::CONTEXT_MENU_WIDTH))
                 .max_w(px(metrics::CONTEXT_MENU_WIDTH))
-                .label(format!("{} {}", row.method, row.url));
+                .item(
+                    PopupMenuItem::element(move |_, _| {
+                        div()
+                            .min_w_0()
+                            .max_w(px(metrics::CONTEXT_MENU_WIDTH - CONTEXT_MENU_TEXT_INSET))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(request_line.clone())
+                    })
+                    .disabled(true),
+                );
             if !decrypted {
                 menu = menu.label("Encrypted. Allowlist this host to inspect it.");
             }
@@ -876,7 +895,7 @@ impl TrafficTable {
                             .w(px(9.0))
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .justify_end()
                             .cursor_col_resize()
                             .tooltip_text("Drag to resize · ←/→ · double-click to reset")
                             .on_mouse_down(
@@ -885,7 +904,7 @@ impl TrafficTable {
                                     cx.stop_propagation();
                                     this.resizer_focus.get(&id).inspect(|h| h.focus(window, cx));
                                     this.resize_anchor =
-                                        Some((id, f32::from(event.position.x), width));
+                                        Some((id, zoom::logical(event.position.x), width));
                                 }),
                             )
                             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
@@ -961,7 +980,7 @@ impl TrafficTable {
         let mono = common::mono_font(cx);
         let (columns, selection) = {
             let s = self.store.read(cx);
-            let width = self.bounds.map(|b| f32::from(b.size.width));
+            let width = self.bounds.map(|b| zoom::logical(b.size.width));
             (s.column_config(width), s.selection.clone())
         };
         let len = self.rows.len();
@@ -1637,7 +1656,7 @@ impl Render for TrafficTable {
         let palette = ActiveStreamglassTheme::palette(cx);
         let (columns, bulk, warning) = {
             let s = self.store.read(cx);
-            let width = self.bounds.map(|b| f32::from(b.size.width));
+            let width = self.bounds.map(|b| zoom::logical(b.size.width));
             (
                 s.column_config(width),
                 s.selection.bulk_count(),
@@ -1685,12 +1704,13 @@ impl Render for TrafficTable {
             (max > 1.0 && view > 0.0).then(|| {
                 let width = (view * view / (view + max)).max(24.0);
                 let left = (view - width) * (offset / max).clamp(0.0, 1.0);
+                // Thumb geometry comes from screen-pixel scroll metrics.
                 div()
                     .absolute()
-                    .left(px(left))
+                    .left(fixed_px(left))
                     .bottom(px(2.))
                     .h(px(6.))
-                    .w(px(width))
+                    .w(fixed_px(width))
                     .rounded_full()
                     .bg(palette.scrollbar_thumb(1).to_hsla())
             })
@@ -1811,7 +1831,7 @@ impl Render for TrafficTable {
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<ResizeDrag>, _, cx| {
                     let drag = *event.drag(cx);
-                    let current_x = f32::from(event.event.position.x);
+                    let current_x = zoom::logical(event.event.position.x);
                     let state = this.resize.get_or_insert_with(|| {
                         let (start_x, start_width) = this
                             .resize_anchor

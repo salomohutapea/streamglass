@@ -29,6 +29,7 @@ pub mod theme;
 pub mod window_manager;
 pub mod windows;
 pub mod workbench;
+pub mod zoom;
 
 pub use app::{
     EVENT_PUMP_INTERVAL, FocusedMenuRole, GlobalBridge, bridge, init_streamglass, launch_desktop,

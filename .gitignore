@@ -20,3 +20,6 @@ __pycache__/
 *.key
 *.p12
 /target/
+
+# Local security assessments; keep out of the public repository.
+/streamglass-security-assessment-*.md

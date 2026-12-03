@@ -39,13 +39,13 @@ Either side can be **Custom JSON** instead of a capture. Type it, paste it, or u
 
 **Compare only** narrows the comparison to part of each body, for example `data`, `$.data.flights[0]` or the JSON Pointer `/data/flights/0`. For SSE events, it applies to each event's data. A side that lacks the path shows `"(path not found)"`. Setting a path compares bodies only, so status and headers are left out.
 
-Both captures appear as pretty JSON in a side-by-side diff (VS Code's diff editor). Changed text is red on A and green on B, and long identical stretches fold away. Object keys and header names are sorted so reordered fields line up; arrays keep their order. JSON numeric lexemes are preserved, including integers larger than JavaScript's safe integer range. **Changed paths** below the diff lists every differing path.
+Both captures appear as pretty JSON in a side-by-side (or unified) diff view. Changed text is red on A and green on B, and long identical stretches fold away. Object keys and header names are sorted so reordered fields line up; arrays keep their order. JSON numeric lexemes are preserved in the JSON comparison helpers (custom-text and body-viewer formatting preserve large integers verbatim). **Changed paths** below the diff lists every differing path.
 
 Ignore comma-separated property names or paths, for example `timestamp,id` or `date,x-nonce` for volatile headers. Headers compare case-insensitively while keeping duplicate values. SSE can align by sequence or event ID; repeated IDs remain separate occurrences.
 
 The changed-path list shows the first 500 differences. Incomplete capture warnings prevent an apparent match from being reported as full equality.
 
-The comparison runs in a background worker that fetches and parses both captures itself, so the Tools window stays usable while a spinner shows progress. It reads up to 80 MiB of retained text in total, which covers two captures at the 32 MiB retention limit. Two 30 MB SSE captures take a few seconds. Documents over 2 MiB keep JSON colours but drop JSON language features (validation, folding, breadcrumbs) to stay responsive. A comparison over the budget is reported as not evaluated, which is not a zero-difference result.
+The comparison runs in a background task that reads both captures itself, so the Tools window stays usable while a spinner shows progress. It reads up to 80 MiB of retained text in total, which covers two captures at the 32 MiB retention limit. Body code viewers disable folding above 2 MiB to stay responsive. A comparison over the budget is reported as not evaluated, which is not a zero-difference result.
 
 ## Capture to mock
 

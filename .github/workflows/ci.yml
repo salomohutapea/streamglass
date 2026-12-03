@@ -31,6 +31,17 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --all-features
       - run: cargo test --locked --workspace --all-features -- --test-threads=1
 
+  audit:
+    name: Rust advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      # Fails on RustSec vulnerabilities. Unmaintained and yanked crates are reported as
+      # warnings so they are visible without blocking merges.
+      - run: cargo audit --file Cargo.lock
+
   backend:
     name: Rust backend (${{ matrix.os }})
     strategy:

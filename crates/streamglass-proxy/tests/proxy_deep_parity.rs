@@ -2066,3 +2066,154 @@ async fn network_conditioner_delay_throttle_and_immediate_pause_cancel() {
 
     proxy.stop(None).await;
 }
+
+/// Resolver that takes `delay` and records when each lookup finished.
+struct SlowAttributionResolver {
+    delay: Duration,
+    finished: Mutex<Vec<Instant>>,
+}
+
+impl AppAttributionResolver for SlowAttributionResolver {
+    fn resolve_client(
+        &self,
+        _client_host: &str,
+        _client_port: u16,
+        _proxy_port: u16,
+    ) -> Option<AppAttributionResult> {
+        std::thread::sleep(self.delay);
+        self.finished.lock().push(Instant::now());
+        Some(AppAttributionResult {
+            client_is_local: Some(true),
+            application: Some(ApplicationInfo {
+                id: Some("app:7".into()),
+                name: Some("SampleApp".into()),
+                kind: Some("application".into()),
+                pid: Some(7),
+                bundle_id: Some("com.example.sampleapp".into()),
+                platform: Some("iosSimulator".into()),
+                icon: None,
+                extra: Default::default(),
+            }),
+            device: DeviceIdentity {
+                device_id: Some("ios-simulator:00000000-0000-4000-8000-000000000002".into()),
+                device_name: Some("iPhone Example (iOS 18.0)".into()),
+                device_kind: Some("iosSimulator".into()),
+            },
+        })
+    }
+
+    fn resolve_icon(&self, _app_id: &str) -> Option<String> {
+        None
+    }
+}
+
+#[tokio::test]
+async fn proxy_generated_reply_waits_for_pending_client_attribution() {
+    let origin = spawn_http_origin(|_req| async move {
+        Response::builder()
+            .status(200)
+            .body(boxed_bytes("ok"))
+            .unwrap()
+    })
+    .await;
+    let resolver = Arc::new(SlowAttributionResolver {
+        delay: Duration::from_millis(300),
+        finished: Mutex::new(Vec::new()),
+    });
+    let dir = TempDir::new("attribution-hold");
+    let (proxy, state) = make_proxy_with_config(
+        &dir,
+        vec![],
+        Some(Arc::clone(&resolver) as Arc<dyn AppAttributionResolver>),
+        0,
+    );
+    let proxy_addr = proxy.start().await.unwrap();
+
+    // A refused upstream gets an immediate proxy-generated 502. The client may close the
+    // connection after it, so the reply must wait for the socket owner lookup.
+    let refused_url = format!("http://127.0.0.1:{}/events", free_port());
+    let (status, _, _) =
+        send_via_http_proxy(proxy_addr, Method::POST, &refused_url, vec![], Bytes::new())
+            .await
+            .unwrap();
+    let replied_at = Instant::now();
+    assert_eq!(status, 502);
+    let lookup_done = *resolver.finished.lock().first().expect("lookup finished");
+    assert!(
+        lookup_done <= replied_at,
+        "502 was sent before attribution settled"
+    );
+    let record = state
+        .lock()
+        .records
+        .values()
+        .find(|r| r.url.ends_with("/events"))
+        .cloned()
+        .expect("error capture");
+    assert_eq!(
+        record.device_id.as_deref(),
+        Some("ios-simulator:00000000-0000-4000-8000-000000000002")
+    );
+    assert!(record.application.is_some());
+
+    // An upstream reply on a keep-alive connection is not delayed.
+    let ok_url = format!("http://127.0.0.1:{}/ok", origin.port());
+    let started = Instant::now();
+    let (status, _, _) =
+        send_via_http_proxy(proxy_addr, Method::GET, &ok_url, vec![], Bytes::new())
+            .await
+            .unwrap();
+    assert_eq!(status, 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "upstream reply was held for attribution"
+    );
+
+    proxy.stop(None).await;
+}
+
+#[tokio::test]
+async fn requests_addressed_to_the_proxy_itself_are_refused_instead_of_looping() {
+    let dir = TempDir::new("proxy-loop");
+    let (proxy, state) = make_proxy(&dir, vec![]);
+    let proxy_addr = proxy.start().await.unwrap();
+
+    // Absolute-form request whose target is the proxy's own listener.
+    let self_url = format!("http://127.0.0.1:{}/loop-absolute", proxy_addr.port());
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        send_via_http_proxy(proxy_addr, Method::GET, &self_url, vec![], Bytes::new()),
+    )
+    .await
+    .expect("self-addressed request must not hang")
+    .unwrap();
+    assert_eq!(status, 502);
+    assert!(String::from_utf8_lossy(&body).contains("Proxy loop"));
+
+    // Origin-form request that names the proxy only in its Host header.
+    let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
+    let raw = format!(
+        "GET /loop-origin HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        proxy_addr.port()
+    );
+    stream.write_all(raw.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("origin-form self request must not hang")
+        .unwrap();
+    let response = String::from_utf8_lossy(&response);
+    assert!(response.starts_with("HTTP/1.1 502"), "{response}");
+    assert!(response.contains("Proxy loop"));
+
+    // Each request produced one capture; nothing recursed.
+    let looped = state
+        .lock()
+        .records
+        .values()
+        .filter(|r| r.url.contains("/loop-"))
+        .count();
+    assert_eq!(looped, 2);
+
+    proxy.stop(None).await;
+}

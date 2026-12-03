@@ -7,6 +7,7 @@
 //! `UiBackendBridge::settings_update` (the engine validates) and closes the window. The
 //! "Forget approved devices after 24 hours" toggle and LAN approvals apply immediately.
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -16,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use streamglass_core::{LanPendingRequest, Settings, SettingsUpdate};
 
@@ -1019,15 +1020,7 @@ impl SettingsWindow {
                     .label(label)
                     .small()
                     .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        let store = crate::store(cx);
-                        store.update(cx, |s, cx| {
-                            s.prefs.step_ui_zoom(change);
-                            s.save_prefs();
-                            cx.notify();
-                        });
-                        cx.refresh_windows();
-                    })
+                    .on_click(move |_, _, cx| crate::zoom::change(change, cx))
             };
         div()
             .flex()

@@ -1,6 +1,7 @@
 //! Small presentational helpers shared by the inspector tabs (h3 headings, `dl` rows, pills,
 //! mono text, callouts, disclosure headers). Everything here is display-only.
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::Icon;
@@ -8,7 +9,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px,
 };
 
 use crate::components::primitives;

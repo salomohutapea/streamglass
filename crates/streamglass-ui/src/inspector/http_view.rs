@@ -8,13 +8,14 @@
 
 use std::borrow::Cow;
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, IntoElement, ObjectFit, ParentElement as _, SharedString,
-    Styled as _, StyledImage as _, Window, div, img, px,
+    Styled as _, StyledImage as _, Window, div, img,
 };
 use streamglass_core::CaptureRecord;
 

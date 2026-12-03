@@ -11,12 +11,13 @@
 
 use std::time::Duration;
 
+use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Animation, AnimationExt as _, App, Context, Entity, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, pulsating_between, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, pulsating_between,
 };
 
 use super::common::{self, TooltipText as _, icon};
@@ -194,7 +195,7 @@ fn dispatch(action: impl Action) -> impl Fn(&mut Window, &mut App) + 'static {
 impl Render for Toolbar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
-        let width = f32::from(window.viewport_size().width);
+        let width = zoom::logical(window.viewport_size().width);
         let layout = ToolbarLayout::for_width(width);
         let fullscreen = window.is_fullscreen();
 
@@ -592,7 +593,7 @@ impl Render for Toolbar {
         // with `window_drag_root`, so dragging straight down out of the bar keeps moving it.
         window_header_frame("toolbar", metrics::TOOLBAR_HEIGHT, &palette)
             .gap(px(if layout.compact { 6. } else { 12. }))
-            .pl(px(if fullscreen {
+            .pl(fixed_px(if fullscreen {
                 metrics::TITLEBAR_INSET_LEFT_FULLSCREEN
             } else {
                 metrics::TITLEBAR_INSET_LEFT

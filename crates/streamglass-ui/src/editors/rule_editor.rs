@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -33,7 +34,7 @@ use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, relative,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, relative,
 };
 use streamglass_core::{CaptureRecord, FolderMutation, Rule, RuleFolder};
 
@@ -1061,7 +1062,7 @@ impl RuleEditorWindow {
                 SplitterAxis::Vertical,
                 FORM_PANE_DEFAULT,
                 FORM_PANE_MIN,
-                form_pane_max(f32::from(window.viewport_size().width)),
+                form_pane_max(zoom::logical(window.viewport_size().width)),
             )
             .inverted(),
             form_split_focus: cx.focus_handle(),
@@ -1199,7 +1200,7 @@ impl RuleEditorWindow {
         if !self.form_split_focus.is_focused(window) {
             return;
         }
-        self.form_split.max = form_pane_max(f32::from(window.viewport_size().width));
+        self.form_split.max = form_pane_max(zoom::logical(window.viewport_size().width));
         self.form_split.nudge(delta);
         cx.notify();
     }
@@ -1210,7 +1211,7 @@ impl RuleEditorWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.form_split.max = form_pane_max(f32::from(window.viewport_size().width));
+        self.form_split.max = form_pane_max(zoom::logical(window.viewport_size().width));
         if !self.form_split.is_dragging() {
             self.form_split.begin(event.event.position);
         }
@@ -2432,7 +2433,7 @@ impl Render for RuleEditorWindow {
         let editing = self.model.editing.is_some();
         let seeded = self.model.seed_record_id.is_some();
         let dirty = self.model.is_dirty();
-        let viewport_width = f32::from(window.viewport_size().width);
+        let viewport_width = zoom::logical(window.viewport_size().width);
         let wide = viewport_width >= SPLIT_MIN_WIDTH;
         let title = self.model.title();
 

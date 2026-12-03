@@ -7,6 +7,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, Context, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, pulsating_between, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, pulsating_between,
 };
 use streamglass_core::{CaptureRecord, SseEvent, SseStatus, StateRow};
 
@@ -863,6 +864,8 @@ impl InspectorPanel {
                 let gap = gaps.get(index).copied().flatten().filter(|g| g.is_finite());
                 let toggle =
                     cx.listener(move |this, _, window, cx| this.toggle_event(index, window, cx));
+                let expand_from_preview =
+                    cx.listener(move |this, _, window, cx| this.toggle_event(index, window, cx));
                 let gap_badge = gap.map(|g| {
                     let long = g > limit;
                     div()
@@ -933,22 +936,25 @@ impl InspectorPanel {
                 let body: AnyElement = match expanded {
                     Some(viewer) => viewer.into_any_element(),
                     None => {
+                        // The collapsed preview is a summary: clicking it expands the event,
+                        // whose viewer supports selection, so the preview is plain text.
                         let preview_text = preview(event);
                         div()
+                            .id(SharedString::from(format!("event-prev-{index}")))
                             .rounded(px(4.0))
                             .bg(palette.input.to_hsla())
                             .px(px(9.0))
                             .py(px(6.0))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(palette.hover.to_hsla()))
+                            .tooltip(|window, cx| Tooltip::new("Expand event").build(window, cx))
+                            .on_click(expand_from_preview)
                             .when(!preview_text.is_empty(), |d| {
                                 d.child(
-                                    ui::selectable_mono(
-                                        format!("event-prev-{index}"),
-                                        preview_text,
-                                        cx,
-                                    )
-                                    .max_h(px(58.0))
-                                    .overflow_hidden()
-                                    .text_color(palette.text_secondary.to_hsla()),
+                                    ui::mono(preview_text, cx)
+                                        .max_h(px(58.0))
+                                        .overflow_hidden()
+                                        .text_color(palette.text_secondary.to_hsla()),
                                 )
                             })
                             .into_any_element()

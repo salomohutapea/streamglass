@@ -2,12 +2,13 @@
 
 use std::time::Duration;
 
+use crate::zoom::{self, px};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Context, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    Subscription, Task, Window, div,
 };
 
 use super::common;
@@ -167,7 +168,7 @@ impl WorkbenchRoot {
         let mut layout = self
             .store
             .read(cx)
-            .inspector_layout(f32::from(size.width), f32::from(size.height));
+            .inspector_layout(zoom::logical(size.width), zoom::logical(size.height));
         match self.live_split {
             Some(LiveSplit {
                 split: Split::InspectorWidth,
@@ -221,7 +222,7 @@ impl WorkbenchRoot {
         cx: &mut Context<Self>,
     ) {
         let size = window.viewport_size();
-        let (w, h) = (f32::from(size.width), f32::from(size.height));
+        let (w, h) = (zoom::logical(size.width), zoom::logical(size.height));
         let layout = self.layout(window, cx);
         common::update_store(cx, false, |s, _| match split {
             Split::Sidebar => s.set_sidebar_width(s.prefs.sidebar_width + delta),
@@ -247,7 +248,7 @@ impl WorkbenchRoot {
             return;
         };
         let size = window.viewport_size();
-        let (w, h) = (f32::from(size.width), f32::from(size.height));
+        let (w, h) = (zoom::logical(size.width), zoom::logical(size.height));
         common::update_store(cx, false, |s, _| match live.split {
             Split::Sidebar => s.set_sidebar_width(live.value),
             Split::InspectorWidth => s.drag_inspector_width(live.value, w),
@@ -265,10 +266,12 @@ impl WorkbenchRoot {
         let size = window.viewport_size();
         let pos = event.event.position;
         let value = match split {
-            Split::Sidebar => sidebar_drag_width(f32::from(pos.x)),
-            Split::InspectorWidth => inspector_drag_width(f32::from(pos.x), f32::from(size.width)),
+            Split::Sidebar => sidebar_drag_width(zoom::logical(pos.x)),
+            Split::InspectorWidth => {
+                inspector_drag_width(zoom::logical(pos.x), zoom::logical(size.width))
+            }
             Split::InspectorHeight => {
-                inspector_drag_height(f32::from(pos.y), f32::from(size.height))
+                inspector_drag_height(zoom::logical(pos.y), zoom::logical(size.height))
             }
         };
         let next = Some(LiveSplit { split, value });
@@ -294,7 +297,7 @@ impl WorkbenchRoot {
         } else {
             metrics::SIDEBAR_RAIL_WIDTH
         };
-        let inside = f32::from(event.position.x) < edge
+        let inside = zoom::logical(event.position.x) < edge
             && f32::from(event.position.y) > metrics::TOOLBAR_HEIGHT;
         if inside != hovered {
             self.sidebar

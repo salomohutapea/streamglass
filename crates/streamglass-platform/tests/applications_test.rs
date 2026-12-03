@@ -4,12 +4,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use streamglass_platform::applications::{
-    ApplicationResolver, ApplicationResolverConfig, ClientIdentity, ClientLookupInput,
-    DeviceIdentity, FileIconProvider, adb_reverse_targets, emulator_avd_name, parse_adb_devices,
-    parse_application_sockets, simulator_device_directory, simulator_runtime_name,
+    ApplicationResolver, ApplicationResolverConfig, ApplicationSocket, ClientIdentity,
+    ClientLookupInput, DeviceIdentity, FileIconProvider, SocketEndpoint, adb_reverse_targets,
+    emulator_avd_name, parse_adb_devices, parse_application_sockets, simulator_device_directory,
+    simulator_runtime_name,
 };
 use streamglass_platform::runner::testing::MockCommandRunner;
 use streamglass_platform::runner::{CommandOutput, PlatformError};
+use streamglass_platform::socket_owners::{
+    SOCKET_FDINFO_SIZE, SocketOwnerSource, parse_tcp_socket_info,
+};
 
 fn sock_line(pid: u32, source: &str, destination: &str) -> String {
     format!("p{pid}\ncBrowser Helper\nf4\nn{source}->{destination}\nTST=ESTABLISHED\n")
@@ -58,6 +62,7 @@ struct AppFixtureOpts {
     commands: HashMap<String, String>,
     hang_commands: bool,
     resolve_timeout: std::time::Duration,
+    socket_source: Option<Arc<dyn SocketOwnerSource>>,
 }
 
 impl Default for AppFixtureOpts {
@@ -83,6 +88,7 @@ impl Default for AppFixtureOpts {
             commands: HashMap::new(),
             hang_commands: false,
             resolve_timeout: std::time::Duration::from_secs(10),
+            socket_source: None,
         }
     }
 }
@@ -202,6 +208,7 @@ impl AppFixture {
             home: PathBuf::from("/Users/example"),
             now_ms: Arc::new(move || clk.load(Ordering::SeqCst)),
             resolve_timeout: opts_arc.resolve_timeout,
+            socket_source: opts_arc.socket_source.clone(),
         };
         Self {
             resolver: ApplicationResolver::new(cfg),
@@ -1215,4 +1222,191 @@ async fn macos_rust_os_constant_resolves_local_app() {
     assert_eq!(app.id, "app:/Applications/Dia.app");
     assert_eq!(app.name, "Dia");
     assert_eq!(app.platform.as_deref(), Some("mac"));
+}
+
+/// Synthetic `struct socket_fdinfo` buffer for an IPv4 or IPv6 TCP socket.
+fn socket_fdinfo(local: (&str, u16), foreign: (&str, u16), state: i32) -> Vec<u8> {
+    let mut buf = vec![0u8; SOCKET_FDINFO_SIZE];
+    buf[256..260].copy_from_slice(&2i32.to_ne_bytes());
+    buf[264..266].copy_from_slice(&foreign.1.to_be_bytes());
+    buf[268..270].copy_from_slice(&local.1.to_be_bytes());
+    let write_addr = |buf: &mut Vec<u8>, offset: usize, host: &str| -> u8 {
+        match host.parse::<std::net::IpAddr>().unwrap() {
+            std::net::IpAddr::V4(v4) => {
+                buf[offset + 12..offset + 16].copy_from_slice(&v4.octets());
+                1
+            }
+            std::net::IpAddr::V6(v6) => {
+                buf[offset..offset + 16].copy_from_slice(&v6.octets());
+                2
+            }
+        }
+    };
+    let vflag = write_addr(&mut buf, 296, foreign.0);
+    write_addr(&mut buf, 312, local.0);
+    buf[288] = vflag;
+    buf[344..348].copy_from_slice(&state.to_ne_bytes());
+    buf
+}
+
+#[test]
+fn native_socket_info_decodes_tcp_endpoints_and_skips_unusable_sockets() {
+    let (local, foreign) =
+        parse_tcp_socket_info(&socket_fdinfo(("127.0.0.1", 51234), ("127.0.0.1", 8080), 4))
+            .unwrap();
+    assert_eq!(
+        (
+            local.host.as_str(),
+            local.port,
+            foreign.host.as_str(),
+            foreign.port
+        ),
+        ("127.0.0.1", 51234, "127.0.0.1", 8080)
+    );
+    let (local, _) =
+        parse_tcp_socket_info(&socket_fdinfo(("::1", 51235), ("::1", 8080), 9)).unwrap();
+    assert_eq!(local.host, "::1");
+
+    // Listening, TIME_WAIT, non-TCP, and truncated buffers are not attributable.
+    assert!(
+        parse_tcp_socket_info(&socket_fdinfo(("127.0.0.1", 8080), ("0.0.0.0", 1), 1)).is_none()
+    );
+    assert!(
+        parse_tcp_socket_info(&socket_fdinfo(("127.0.0.1", 1), ("127.0.0.1", 8080), 10)).is_none()
+    );
+    let mut udp = socket_fdinfo(("127.0.0.1", 1), ("127.0.0.1", 8080), 4);
+    udp[256..260].copy_from_slice(&1i32.to_ne_bytes());
+    assert!(parse_tcp_socket_info(&udp).is_none());
+    assert!(parse_tcp_socket_info(&[0u8; 64]).is_none());
+}
+
+#[derive(Default)]
+struct MockSocketSource {
+    sockets: Mutex<Vec<ApplicationSocket>>,
+    scans: Mutex<Vec<Option<Vec<u32>>>>,
+}
+
+impl SocketOwnerSource for MockSocketSource {
+    fn sockets(&self, port: u16, pids: Option<&[u32]>) -> Option<Vec<ApplicationSocket>> {
+        self.scans.lock().push(pids.map(<[u32]>::to_vec));
+        Some(
+            self.sockets
+                .lock()
+                .iter()
+                .filter(|s| s.destination.port == port)
+                .filter(|s| pids.is_none_or(|list| list.contains(&s.pid)))
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+fn native_socket(pid: u32, client_port: u16) -> ApplicationSocket {
+    ApplicationSocket {
+        pid,
+        command: String::new(),
+        source: SocketEndpoint {
+            host: "127.0.0.1".into(),
+            port: client_port,
+        },
+        destination: SocketEndpoint {
+            host: "127.0.0.1".into(),
+            port: 8080,
+        },
+    }
+}
+
+#[tokio::test]
+async fn native_socket_scan_attributes_without_lsof_and_checks_recent_owners_first() {
+    let source = Arc::new(MockSocketSource::default());
+    source.sockets.lock().push(native_socket(42, 51234));
+    let f = AppFixture::new(AppFixtureOpts {
+        socket_source: Some(Arc::clone(&source) as Arc<dyn SocketOwnerSource>),
+        ..AppFixtureOpts::default()
+    });
+
+    let app = f.resolver.resolve(client()).await.unwrap();
+    assert_eq!(
+        (app.id.as_str(), app.pid),
+        ("app:/Applications/Dia.app", 42)
+    );
+
+    // A later connection from the same process is found by scanning only that PID.
+    source.sockets.lock().push(native_socket(42, 51240));
+    let next = ClientLookupInput {
+        client_port: 51240,
+        ..client()
+    };
+    assert_eq!(f.resolver.resolve(next).await.unwrap().pid, 42);
+
+    assert_eq!(source.scans.lock().as_slice(), &[None, Some(vec![42])]);
+    let cmds = f.runner.commands();
+    assert!(!cmds.iter().any(|c| c.program.ends_with("/lsof")));
+    // The owner identity is reused instead of running `ps` for every connection.
+    assert_eq!(
+        cmds.iter().filter(|c| c.program.ends_with("/ps")).count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn native_socket_scan_falls_back_to_lsof_when_it_finds_no_unique_owner() {
+    let source = Arc::new(MockSocketSource::default());
+    // Two processes share the client socket, so the native result is ambiguous.
+    source.sockets.lock().push(native_socket(42, 51234));
+    source.sockets.lock().push(native_socket(43, 51234));
+    let f = AppFixture::new(AppFixtureOpts {
+        socket_source: Some(Arc::clone(&source) as Arc<dyn SocketOwnerSource>),
+        ..AppFixtureOpts::default()
+    });
+
+    let app = f.resolver.resolve(client()).await.unwrap();
+    assert_eq!(app.pid, 42);
+    assert!(
+        f.runner
+            .commands()
+            .iter()
+            .any(|c| c.program.ends_with("/lsof"))
+    );
+}
+
+/// Exercises the real `libproc` calls: this test process opens a loopback connection and the
+/// scanner must report it with the correct owner, endpoints and direction.
+#[cfg(target_os = "macos")]
+#[test]
+fn libproc_scan_finds_a_live_loopback_client_socket() {
+    use streamglass_platform::socket_owners::LibprocSocketSource;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let client = std::net::TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+    let (_accepted, _) = listener.accept().unwrap();
+    let client_port = client.local_addr().unwrap().port();
+    let pid = std::process::id();
+
+    let find = |pids: Option<&[u32]>| {
+        LibprocSocketSource
+            .sockets(proxy_port, pids)
+            .expect("libproc scan available on macOS")
+            .into_iter()
+            .find(|s| s.source.port == client_port)
+    };
+
+    for found in [find(Some(&[pid])), find(None)] {
+        let socket = found.expect("client socket found");
+        assert_eq!(socket.pid, pid);
+        assert_eq!(socket.source.host, "127.0.0.1");
+        assert_eq!(socket.destination.host, "127.0.0.1");
+        assert_eq!(socket.destination.port, proxy_port);
+    }
+    // The accepted side points back at the client port, not the proxy port, so it is
+    // never mistaken for a client socket.
+    let all = LibprocSocketSource
+        .sockets(proxy_port, Some(&[pid]))
+        .unwrap();
+    assert_eq!(all.len(), 1);
+
+    // A closed client socket is no longer reported.
+    drop(client);
+    assert!(find(Some(&[pid])).is_none());
 }

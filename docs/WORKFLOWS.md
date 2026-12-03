@@ -74,7 +74,7 @@ function onEvent(context, url, request, event) {
 
 Requests and responses contain headers as `[name, value]` pairs, a text `body`, and `bodyBase64` for the raw bytes. Request objects also include `url` and `method`; response objects include `statusCode`. SSE event objects expose `event`, `data`, `id`, and `retry`. `onEvent` may edit those four fields. Unchanged SSE events retain their original bytes; edited events are serialized again.
 
-Scripts run in a limited QuickJS runtime without Node APIs or network access. A script error fails the matching flow and is shown by the application. SSE interception depends on a version-pinned mitmproxy engine patch; if the expected engine implementation differs, startup refuses the patch. Unsupported content encodings, editing limits, and paused-stream queue limits are reported explicitly.
+Scripts run in a limited QuickJS runtime without Node APIs or network access. A script error fails the matching flow and is shown by the application. SSE interception is built directly into the Rust proxy engine (`streamglass-proxy` and `streamglass-core`). Unsupported content encodings, editing limits, and paused-stream queue limits are reported explicitly.
 
 ## Large responses
 
@@ -93,7 +93,7 @@ The proxy listens on `127.0.0.1` unless you turn on **Allow devices on the local
 
 Device labels support a custom name, color, and icon using the pencil beside each device. Automatic icons use platform hints from request user agents; unknown or mixed platforms remain generic. Labels persist locally by device IP. New traffic gets a subtle half-second highlight, disabled with reduced motion.
 
-JSON and text bodies use the same editor as VS Code (Monaco, bundled locally): line numbers, folding, bracket matching, Command-F find, multi-cursor, and native select/copy. Read-only inspectors cannot be edited. Breakpoint body editors are fully editable text with JSON validation squiggles; Command-Return still continues the paused request. Bodies over 2 MB disable folding and bracket matching to stay responsive. The JavaScript field in the JavaScript rules window uses the same editor with JavaScript syntax colors (highlighting only; no completion or type checking), and warns when the script exceeds the 100,000-character limit.
+JSON and text bodies use the native code editor (`gpui-kit` `Editor` with tree-sitter syntax highlighting): line numbers, folding, soft wrap, Command-F find, and native select/copy. Read-only inspectors cannot be edited. Breakpoint body editors are editable text; Command-Return still continues the paused request. Bodies over 2 MiB disable folding to stay responsive. The JavaScript field in the JavaScript rules window uses the same editor with JavaScript syntax colors (highlighting only; no completion or type checking), and warns when the script exceeds the 100,000-character limit.
 
 ## Applications on this Mac
 
@@ -103,7 +103,7 @@ The Devices list and the table's Device column show a device's custom label, els
 
 ## Controls and session export
 
-The toolbar has one Play/Pause capture control. Play starts the listener if needed and resumes capture and rules; Pause keeps traffic passing through without rules. Stop Proxy remains an advanced menu action; it also restores saved Mac proxy settings that still point at Streamglass within about 3 seconds, and Mac capture reapplies them when the proxy starts again. Single-capture deletion is immediate. Clearing all captures or an entire device requires confirmation.
+The toolbar has one Play/Pause capture control. Play starts the listener if needed and resumes capture and rules; Pause keeps traffic passing through without rules. Stop Proxy remains an advanced menu action; it also restores saved Mac proxy settings that still point at Streamglass, and Mac capture reapplies them when the proxy starts again. Single-capture deletion is immediate. Clearing all captures or an entire device requires confirmation.
 
 Export all captures (toolbar or File menu) writes a JSON session containing the complete retained request/response headers, bodies, SSE events, logs and connection metadata, regardless of current UI filters. The selected capture set is fixed when export begins; active records are serialized as the export progresses and may continue afterward. Existing bodyUnavailable and captureWarning flags remain in the export: data not retained cannot be recovered. Exports stream directly to a temporary file and replace the chosen destination only after a successful transfer.
 

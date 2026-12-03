@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -20,7 +21,7 @@ use gpui_kit::{
     EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Pixels, Point, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    anchored, canvas, deferred, div, px, relative,
+    anchored, canvas, deferred, div, relative,
 };
 use streamglass_core::{Rule, RuleFolder};
 
@@ -2111,7 +2112,7 @@ impl Render for RuleTree {
             .child(
                 canvas(
                     move |bounds, _, cx| {
-                        let width = f32::from(bounds.size.width);
+                        let width = zoom::logical(bounds.size.width);
                         entity.update(cx, |this, cx| {
                             let before = this.cols();
                             this.width = Some(width);

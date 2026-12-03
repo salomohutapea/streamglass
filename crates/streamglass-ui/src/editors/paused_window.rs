@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -24,7 +25,7 @@ use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px, relative,
+    Subscription, Task, Window, div, relative,
 };
 use serde_json::Value;
 use streamglass_core::{
@@ -54,12 +55,19 @@ use crate::theme::{
 /// Invisible settle before auto-closing, so a follow-up response/event gate stays in this window.
 pub const CLOSE_SETTLE: Duration = Duration::from_millis(350);
 const LIST_WIDTH: f32 = 260.0;
-/// Request context pane (starts compact at 300px so the editable response pane stays spacious).
-const REQUEST_PANE_DEFAULT: f32 = 300.0;
+/// Request context pane: starts at 45% of the editor area, so request and response split
+/// about 45:55 and the editable response pane stays the larger one.
+const REQUEST_PANE_DEFAULT_FRACTION: f32 = 0.45;
 const REQUEST_PANE_MIN: f32 = 220.0;
 const REQUEST_PANE_MAX_FRACTION: f32 = 0.55;
 
-/// Widest the request pane may grow: 65% of the editor area (the window minus the rail).
+/// Initial request pane width for a window `viewport_width` wide, within the drag limits.
+pub fn request_pane_default(viewport_width: f32) -> f32 {
+    ((viewport_width - LIST_WIDTH) * REQUEST_PANE_DEFAULT_FRACTION)
+        .clamp(REQUEST_PANE_MIN, request_pane_max(viewport_width))
+}
+
+/// Widest the request pane may grow: 55% of the editor area (the window minus the rail).
 pub fn request_pane_max(viewport_width: f32) -> f32 {
     ((viewport_width - LIST_WIDTH) * REQUEST_PANE_MAX_FRACTION).max(REQUEST_PANE_MIN)
 }
@@ -871,9 +879,9 @@ impl PausedWindow {
             expanded_events: HashSet::new(),
             request_split: SplitterState::new(
                 SplitterAxis::Vertical,
-                REQUEST_PANE_DEFAULT,
+                request_pane_default(zoom::logical(window.viewport_size().width)),
                 REQUEST_PANE_MIN,
-                request_pane_max(f32::from(window.viewport_size().width)),
+                request_pane_max(zoom::logical(window.viewport_size().width)),
             ),
             request_split_focus: cx.focus_handle(),
             focus_handle: cx.focus_handle(),
@@ -911,7 +919,7 @@ impl PausedWindow {
         if !self.request_split_focus.is_focused(window) {
             return;
         }
-        self.request_split.max = request_pane_max(f32::from(window.viewport_size().width));
+        self.request_split.max = request_pane_max(zoom::logical(window.viewport_size().width));
         self.request_split.nudge(delta);
         cx.notify();
     }
@@ -922,7 +930,7 @@ impl PausedWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.request_split.max = request_pane_max(f32::from(window.viewport_size().width));
+        self.request_split.max = request_pane_max(zoom::logical(window.viewport_size().width));
         if !self.request_split.is_dragging() {
             self.request_split.begin(event.event.position);
         }
@@ -1955,7 +1963,7 @@ impl PausedWindow {
             ))
             .child(fields);
 
-        let stacked = f32::from(window.viewport_size().width) <= STACK_WIDTH;
+        let stacked = zoom::logical(window.viewport_size().width) <= STACK_WIDTH;
         let request_pane =
             (stage != "request").then(|| self.render_request_pane(&gate.token, palette, cx));
         // Resizable request context pane (drag, ←/→ when focused, double-click to reset).
@@ -2146,7 +2154,7 @@ fn mode_button(id: &'static str, label: &'static str, active: bool) -> Button {
 impl Render for PausedWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
-        let viewport_width = f32::from(window.viewport_size().width);
+        let viewport_width = zoom::logical(window.viewport_size().width);
         self.request_split.max = request_pane_max(viewport_width);
         if self.request_split.is_dragging() && !cx.has_active_drag() {
             self.request_split.end();
@@ -2270,7 +2278,7 @@ impl Render for PausedWindow {
                     .min_h_0()
                     .flex()
                     .when(
-                        f32::from(window.viewport_size().width) <= STACK_WIDTH,
+                        zoom::logical(window.viewport_size().width) <= STACK_WIDTH,
                         |layout| layout.flex_col(),
                     )
                     .child(self.render_rail(&palette, cx))
@@ -2332,9 +2340,12 @@ mod tests {
         assert_eq!(request_pane_max(1260.0), 550.0);
         // Very narrow windows keep the minimum instead of a negative range.
         assert_eq!(request_pane_max(400.0), REQUEST_PANE_MIN);
+        // The request pane starts at 45% of the editor area, inside the limits.
+        assert_eq!(request_pane_default(1260.0), 450.0);
+        assert_eq!(request_pane_default(400.0), REQUEST_PANE_MIN);
         let mut split = SplitterState::new(
             SplitterAxis::Vertical,
-            REQUEST_PANE_DEFAULT,
+            300.0,
             REQUEST_PANE_MIN,
             request_pane_max(1260.0),
         );

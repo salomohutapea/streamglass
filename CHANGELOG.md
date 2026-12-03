@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- Releases also publish a drag-to-install DMG next to the ZIP.
+- CI and the release workflow fail on RustSec vulnerabilities (`cargo audit`).
+
+### Changed
+
+- Click a collapsed SSE event preview to expand it. Text is selectable in the expanded event.
+- The breakpoint window's request pane starts at 45% of the editor area instead of 300px.
+
+### Fixed
+
+- Attribute simulator and emulator connections that close within milliseconds, such as requests answered by an immediate 502. The Rust engine reads socket owners through `libproc`, and proxy-generated replies wait briefly for a pending lookup.
+- Refuse requests addressed to the proxy's own listener with a 502 instead of forwarding them to itself until connections run out.
+- Stopping the proxy in the Rust app restores saved Mac system proxy settings again, and starting it resumes Mac monitoring.
+- Mac capture resumes when the Rust app launches. Quitting restores the network's own proxy settings, and the app did not reapply them at the next launch, so Mac traffic stayed missing until capture was toggled.
+- The sorted column's header highlight lines up with its column, and Map Local response headers stay inside their box.
+- Interface zoom (⌘+, ⌘-, ⌘0 and Settings → Appearance) resizes the Rust app again. The level was saved but nothing applied it.
+- A long request URL at the top of the traffic table's context menu is clipped with an ellipsis instead of running past the menu.
+- Connect a device's footer shows a saved-proxy count with the targets in its tooltip, so the labels no longer push the Done button out of view.
+
 ## [1.1.7] - 2026-12-03
 
 ### Changed

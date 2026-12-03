@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use crate::zoom::{fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,7 +23,7 @@ use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    linear_color_stop, linear_gradient, point, px,
+    linear_color_stop, linear_gradient, point,
 };
 use streamglass_core::SavedFilter;
 
@@ -726,7 +727,8 @@ impl FilterBar {
                             f32::from(scroll.max_offset().x),
                             direction,
                         );
-                        scroll.set_offset(point(px(target), scroll.offset().y));
+                        // Scroll offsets are screen pixels.
+                        scroll.set_offset(point(fixed_px(target), scroll.offset().y));
                         window.refresh();
                         let _ = entity.update(cx, |_, cx| cx.notify());
                     })

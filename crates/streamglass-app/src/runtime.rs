@@ -510,6 +510,7 @@ impl AppRuntime {
         );
         let lan_for_resolver = Arc::clone(&lan_addresses);
         resolver_cfg.get_interface_addresses = Arc::new(move || lan_for_resolver.lock().clone());
+        resolver_cfg.socket_source = streamglass_platform::socket_owners::default_socket_source();
         let app_resolver = Arc::new(ApplicationResolver::new(resolver_cfg));
         let attribution_adapter: Arc<dyn AppAttributionResolver> =
             Arc::new(PlatformAttributionAdapter {
@@ -604,7 +605,7 @@ impl AppRuntime {
 
         let api_task = Mutex::new(resources.api_task.take());
         let bg_shutdown = CancellationToken::new();
-        let bg_tasks = spawn_event_forwarders(
+        let mut bg_tasks = spawn_event_forwarders(
             &handle,
             &proxy,
             &state,
@@ -613,6 +614,18 @@ impl AppRuntime {
             &ui_sinks,
             &bg_shutdown,
         );
+        bg_tasks.push(spawn_system_proxy_follower(
+            &handle,
+            &proxy,
+            &state,
+            &init.device_service,
+            &bg_shutdown,
+        ));
+        bg_tasks.push(spawn_launch_monitor_restore(
+            &handle,
+            &init.device_service,
+            &bg_shutdown,
+        ));
         let (shutdown_done_tx, _) = tokio::sync::watch::channel(false);
 
         let inner = Arc::new(RuntimeInner {
@@ -1570,6 +1583,95 @@ fn push_snapshot_to_sinks(
     broadcast_ui_event(sinks_proxy, UiEvent::StateUpdated(Box::new(snap)));
 }
 
+/// Resume Mac capture at launch, as the Electron app did (`restoreMonitor()` after the device
+/// service starts). Quitting restores the network's own proxy settings, so without this the
+/// Mac sends no traffic through Streamglass until capture is toggled. Does nothing unless Mac
+/// monitoring was enabled. Runs in the background so `networksetup` calls do not delay the
+/// window, and is cancelled by shutdown before quit-time restoration runs.
+fn spawn_launch_monitor_restore(
+    handle: &tokio::runtime::Handle,
+    device_service: &DeviceService,
+    shutdown: &CancellationToken,
+) -> JoinHandle<()> {
+    let devices = device_service.clone();
+    let cancel = shutdown.clone();
+    handle.spawn(async move {
+        tokio::select! {
+            _ = cancel.cancelled() => {}
+            res = devices.restore_monitor(true) => {
+                if let Err(err) = res {
+                    tracing::warn!(%err, "Mac proxy monitoring did not resume at launch");
+                }
+            }
+        }
+    })
+}
+
+/// Return the new `proxy_enabled` value when it differs from the last one seen. The first
+/// observation only records the startup value.
+fn proxy_enabled_transition(last: &mut Option<bool>, now: bool) -> Option<bool> {
+    let previous = last.replace(now);
+    previous.filter(|was| *was != now).map(|_| now)
+}
+
+/// Hand the Mac's network back when the user stops the proxy, and resume Mac monitoring when
+/// it starts again. Follows the `proxy_enabled` setting, not listener status, so port
+/// conflicts and wake restarts do not release anything. Quit restoration is handled by
+/// `shutdown_async_components`, which cancels this task first.
+fn spawn_system_proxy_follower(
+    handle: &tokio::runtime::Handle,
+    proxy: &ProxyRuntime,
+    state: &SharedProxyState,
+    device_service: &DeviceService,
+    shutdown: &CancellationToken,
+) -> JoinHandle<()> {
+    let mut rx = proxy.subscribe();
+    let state = Arc::clone(state);
+    let devices = device_service.clone();
+    let cancel = shutdown.clone();
+    handle.spawn(async move {
+        let mut last = Some(state.lock().settings.proxy_enabled);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = rx.recv() => match res {
+                    Ok(ProxyEvent::StateChanged { .. } | ProxyEvent::ProxyStatusChanged { .. })
+                    | Err(RecvError::Lagged(_)) => {}
+                    Ok(_) => continue,
+                    Err(RecvError::Closed) => break,
+                },
+            }
+            let enabled = state.lock().settings.proxy_enabled;
+            let Some(enabled) = proxy_enabled_transition(&mut last, enabled) else {
+                continue;
+            };
+            if cancel.is_cancelled() {
+                break;
+            }
+            if enabled {
+                if let Err(err) = devices.restore_monitor(false).await {
+                    tracing::warn!(%err, "Mac proxy monitoring did not resume after proxy start");
+                }
+            } else {
+                match devices.release_system_proxy().await {
+                    Ok(result)
+                        if !result.errors.is_empty()
+                            || !result.remaining_proxy_targets.is_empty() =>
+                    {
+                        tracing::warn!(errors = ?result.errors,
+                            remaining = ?result.remaining_proxy_targets,
+                            "system proxy restoration was incomplete after proxy stop");
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "system proxy was not restored after proxy stop");
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+}
+
 fn spawn_event_forwarders(
     handle: &tokio::runtime::Handle,
     proxy: &ProxyRuntime,
@@ -1923,6 +2025,19 @@ pub(crate) fn sanitize_export_stem(raw: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn proxy_enabled_transition_reports_only_changes_after_startup() {
+        let mut last = None;
+        assert_eq!(super::proxy_enabled_transition(&mut last, true), None);
+        assert_eq!(super::proxy_enabled_transition(&mut last, true), None);
+        assert_eq!(
+            super::proxy_enabled_transition(&mut last, false),
+            Some(false)
+        );
+        assert_eq!(super::proxy_enabled_transition(&mut last, false), None);
+        assert_eq!(super::proxy_enabled_transition(&mut last, true), Some(true));
+    }
+
     use streamglass_core::SseEvent;
 
     use super::*;

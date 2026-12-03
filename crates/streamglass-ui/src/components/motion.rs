@@ -6,9 +6,10 @@
 
 use std::time::Duration;
 
+use crate::zoom::px;
 use gpui_kit::{
     Animation, AnimationElement, AnimationExt as _, Div, ElementId, IntoElement, Styled, div,
-    ease_out_quint, px,
+    ease_out_quint,
 };
 
 use crate::theme::{Color, motion};

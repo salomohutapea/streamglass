@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,7 +17,6 @@ use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, Context, FontWeight, Global,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, ease_out_quint, pulsating_between,
-    px,
 };
 
 use super::OverlayHost;

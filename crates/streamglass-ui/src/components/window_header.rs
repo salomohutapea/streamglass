@@ -31,11 +31,12 @@
 
 use std::collections::HashMap;
 
+use crate::zoom::{fixed_px, px};
 use gpui_kit::base::{GlobalState, InteractiveElementExt as _, TextSelection};
 use gpui_kit::{
     App, Div, ElementId, FontWeight, Global, InteractiveElement, IntoElement, MouseButton,
     MouseMoveEvent, ParentElement as _, SharedString, Stateful, Styled as _, Window,
-    WindowControlArea, WindowId, div, px,
+    WindowControlArea, WindowId, div,
 };
 
 use crate::theme::{StreamglassPalette, metrics, typography};
@@ -191,7 +192,8 @@ pub fn prevent_window_drag<E: InteractiveElement>(element: E) -> E {
 pub fn window_drag_bar(id: impl Into<ElementId>, height: f32) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(height))
+        // Header strips hold the macOS traffic lights, which do not zoom.
+        .h(fixed_px(height))
         .w_full()
         .flex_none()
         .window_control_area(WindowControlArea::Drag)
@@ -232,7 +234,7 @@ pub fn window_header_frame(
     window_drag_bar(id, height)
         .flex()
         .items_center()
-        .pl(px(metrics::TITLEBAR_INSET_LEFT))
+        .pl(fixed_px(metrics::TITLEBAR_INSET_LEFT))
         .border_b_1()
         .border_color(palette.line.to_hsla())
         .bg(palette.panel.to_hsla())

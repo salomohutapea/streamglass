@@ -14,9 +14,10 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::zoom::px;
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeMode as ComponentThemeMode};
-use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Window, px};
+use gpui_kit::{App, Global, Hsla, Pixels, Rgba, Window};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -913,7 +914,8 @@ pub mod typography {
 
 /// Layout dimensions and responsive breakpoints in CSS pixels.
 pub mod metrics {
-    /// Toolbar height `calc(52px/--ui-zoom)` (§M.3).
+    /// Toolbar height `calc(52px/--ui-zoom)` (§M.3): fixed on screen (`zoom::fixed_px`), like
+    /// window headers and the traffic-light inset, because macOS draws the traffic lights.
     pub const TOOLBAR_HEIGHT: f32 = 52.0;
     pub const WINDOW_HEADER_HEIGHT: f32 = 46.0;
     pub const PANE_TITLE_HEIGHT: f32 = 38.0;

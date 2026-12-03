@@ -1,10 +1,11 @@
 //! Status footer (`App.tsx:525`, 26px): capture status dot + label, request count, and the
 //! `active-tools` chips aligned to the right.
 
+use crate::zoom::px;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, div,
 };
 
 use super::common::TooltipText as _;

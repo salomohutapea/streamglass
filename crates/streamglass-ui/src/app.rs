@@ -3,10 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::zoom::px;
 use gpui_kit::assets::AllAssets;
 use gpui_kit::{
     Action, App, AppContext as _, Bounds, Entity, Global, PromptLevel, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, point, px, size,
+    WindowBounds, WindowOptions, point, size,
 };
 
 use crate::actions;
@@ -233,23 +234,9 @@ pub fn register_app_actions(cx: &mut App) {
         set_theme(mode, cx);
     });
 
-    let zoom = |change: ZoomChange| {
-        move |cx: &mut App| {
-            let store = store(cx);
-            store.update(cx, |store, cx| {
-                store.prefs.step_ui_zoom(change);
-                store.save_prefs();
-                cx.notify();
-            });
-            cx.refresh_windows();
-        }
-    };
-    let zoom_in = zoom(ZoomChange::In);
-    let zoom_out = zoom(ZoomChange::Out);
-    let zoom_reset = zoom(ZoomChange::Reset);
-    cx.on_action(move |_: &ZoomIn, cx| zoom_in(cx));
-    cx.on_action(move |_: &ZoomOut, cx| zoom_out(cx));
-    cx.on_action(move |_: &ZoomReset, cx| zoom_reset(cx));
+    cx.on_action(|_: &ZoomIn, cx| crate::zoom::change(ZoomChange::In, cx));
+    cx.on_action(|_: &ZoomOut, cx| crate::zoom::change(ZoomChange::Out, cx));
+    cx.on_action(|_: &ZoomReset, cx| crate::zoom::change(ZoomChange::Reset, cx));
 
     on_route::<OpenAbout>(cx, UtilityWindowRoute::About);
     on_route::<OpenSettings>(cx, UtilityWindowRoute::Settings { section: None });
@@ -363,6 +350,7 @@ fn spawn_event_pump(rx: UiEventReceiver, store: Entity<AppStore>, cx: &mut App) 
 pub fn init_streamglass(bridge: SharedBridge, cx: &mut App) -> Entity<AppStore> {
     let data_dir = bridge.data_dir();
     let prefs = prefs::load_preferences(&data_dir);
+    crate::zoom::set_factor(prefs.ui_zoom_factor());
     theme::apply_streamglass_theme(prefs.theme, None, cx);
     actions::bind_keys(cx);
     register_app_actions(cx);
@@ -399,6 +387,7 @@ pub fn init_streamglass(bridge: SharedBridge, cx: &mut App) -> Entity<AppStore> 
 pub fn open_main_window(cx: &mut App) -> anyhow::Result<()> {
     let options = window_options(WindowKind::Main, cx);
     let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
+        crate::zoom::apply(window);
         cx.new(|cx| {
             let mut root = WorkbenchRoot::new(window, cx);
             let inspector = cx.new(|cx| InspectorPanel::new(window, cx));

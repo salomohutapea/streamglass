@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -23,7 +24,7 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FontWeight, Image,
     ImageFormat, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
     SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, anchored, canvas, deferred, div, point, px,
+    Window, anchored, canvas, deferred, div, point,
 };
 use streamglass_core::{CaptureRecord, PendingGate, SettingsUpdate, StateRow};
 
@@ -1398,7 +1399,7 @@ impl Render for InspectorPanel {
             .child(
                 canvas(
                     move |bounds, _, cx| {
-                        let w = f32::from(bounds.size.width);
+                        let w = zoom::logical(bounds.size.width);
                         entity.update(cx, |this, cx| {
                             if this.panel_width.is_none_or(|prev| (prev - w).abs() > 0.5) {
                                 this.panel_width = Some(w);

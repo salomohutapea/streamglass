@@ -1,18 +1,37 @@
 # Release qualification
 
-This checklist records what was actually verified for a specific Streamglass artifact. A passing source suite, frozen engine, local installer, signed distribution, and device test are different claims. Keep the release record beside the artifact; do not infer an unchecked result from another gate.
+This checklist records what was actually verified for a specific Streamglass artifact. A passing source suite, local `.app` bundle, signed distribution, and device test are different claims. Keep the release record beside the artifact; do not infer an unchecked result from another gate.
 
 ## Prepare the candidate
 
-The identified dependency advisories are resolved by the reviewed [compatibility build](DEPENDENCY_PATCH.md) for Apple Silicon. Rerun both audits for the actual candidate and record new advisories or lookup failures before choosing the 1.0.0 version. Signing, notarization and claimed device-platform checks remain separate gates.
+### Rust and GPUI macOS release
 
-1. Confirm `package.json` and `package-lock.json` have the intended same version and dependency set. Review release notes and update the [README](../README.md), [security guide](../SECURITY.md), [device guide](DEVICES.md), and [roadmap](ROADMAP.md) where the candidate changes behavior.
-2. Review the source tree for generated profiles, captures, keys, credentials, and machine-specific paths. Use synthetic fixtures in the repository. The packaged app should include only the intended app assets and frozen engine.
-3. Record the source revision or source archive identifier, macOS version, CPU architecture, Node and Python versions used to build, and exact command. Keep unsigned local output separate from signed distribution output.
+1. Confirm [Cargo.toml](../Cargo.toml) and [Cargo.lock](../Cargo.lock) have the intended workspace version and locked dependency set. Verify `python3 scripts/generate-rust-notices.py --check` passes and [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) is current. Review release notes and update the [README](../README.md), [security guide](../SECURITY.md), [device guide](DEVICES.md), and [roadmap](ROADMAP.md) where the candidate changes behavior.
+2. Review the source tree for generated profiles, captures, keys, credentials, and machine-specific paths. Use synthetic fixtures in the repository. The packaged `.app` should include only the `streamglass` binary, `Info.plist`, `Streamglass.icns`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, and `Rust-Standard-Library-Copyright.html` (from `rust-docs`).
+3. Record the source revision, macOS version, CPU architecture (`aarch64-apple-darwin`), pinned Rust toolchain (`rust-toolchain.toml`), and exact commands. Keep ad-hoc local output separate from signed distribution output.
+
+### Legacy Electron and Python release
+
+The identified legacy Python dependency advisories are resolved by the reviewed [compatibility build](DEPENDENCY_PATCH.md) for Apple Silicon. Rerun both audits (`npm run audit:js` and `npm run audit:python`) for a legacy candidate and confirm `package.json`, `package-lock.json`, and `pyproject.toml` match before building with `npm run build:release`.
 
 ## Verify the candidate
 
 Run checks only when authorized for the release task. The [test matrix](DEVELOPMENT.md#test-matrix) explains their scope.
+
+### Rust workspace and bundle gates
+
+| Gate | Suggested command or exercise | Record |
+| --- | --- | --- |
+| Rust advisories | `cargo install cargo-audit --locked --version 0.23.0`, then `cargo audit --file Cargo.lock` | Vulnerability count (must be 0) and unmaintained or yanked warnings |
+| Notices and licenses | `python3 scripts/generate-rust-notices.py --check` | Pass/fail and toolchain version |
+| Formatting and lints | `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets --all-features` | Pass/fail and warnings |
+| Rust workspace suite | `cargo test --locked --workspace --all-features -- --test-threads=1` | Counts and any environment-blocked cases |
+| Cross-platform backend check | `cargo check --locked --lib -p streamglass-core -p streamglass-scripts -p streamglass-proxy -p streamglass-api -p streamglass-mcp -p streamglass-platform` | Pass/fail on Linux/Windows |
+| Local `.app` bundle | `cargo build --locked --release -p streamglass-app` then `bash scripts/bundle-macos-rust.sh` | `.app` path, `codesign --verify --deep --strict` result, and launch result |
+| Release archive | `ditto -c -k --keepParent target/bundle/Streamglass.app Streamglass-<ver>-arm64-mac.zip` + `shasum -a 256` | Archive path and SHA-256 digest (ad-hoc signed, unnotarized) |
+| Release disk image | `bash scripts/package-dmg-rust.sh --app target/bundle/Streamglass.app --out Streamglass-<ver>-arm64-mac.dmg` + `shasum -a 256` | DMG path, SHA-256 digest, and that the mounted volume shows the app next to an Applications shortcut |
+
+### Legacy Electron and Python gates
 
 | Gate | Suggested command or exercise | Record |
 | --- | --- | --- |
@@ -25,7 +44,7 @@ Run checks only when authorized for the release task. The [test matrix](DEVELOPM
 | Local package | `npm run build:release` | `.app`, DMG, ZIP paths and launch result |
 | Signed distribution, if applicable | `npm run build:release -- --signed` | Signature, notarization, and install/open result |
 
-For a package-level desktop run, set `STREAMGLASS_TEST_APP` to the built app's `Contents/MacOS/Streamglass` executable. Do not reuse a live application profile for verification. A local build is unsigned unless the signed release path was requested and independently checked.
+For any packaged verification run, launch with an isolated `--data-dir` (or `STREAMGLASS_DATA_DIR`) and distinct `--proxy-port` / `--api-port` (or `STREAMGLASS_TEST_APP` for legacy desktop tests). Do not reuse a live application profile for verification. Local Rust bundles (`scripts/bundle-macos-rust.sh`) and `release.yml` artifacts are ad-hoc signed and unnotarized.
 
 Use controlled clients and endpoints for these manual checks on each intended target:
 
