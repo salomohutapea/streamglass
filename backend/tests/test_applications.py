@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from mitmproxy.test.tflow import tflow
 from backend.api import create_app
 from backend.capture_sessions import validate_record
-from backend.service import Service, MAX_RECORDS, device_platform, device_value
+from backend.service import Service, device_platform, device_value
 
 
 APP = {'id': 'app:42', 'name': 'SampleApp', 'pid': 42, 'bundleId': 'com.example.sampleapp',
@@ -195,12 +195,19 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.applications, {})
 
     async def test_lookup_concurrency_and_tracking_are_bounded(self):
-        for _ in range(30):
-            self.service.client_connected(self.flow().client_conn)
-        self.assertEqual(len(self.service.applications), 16)
-        entry = next(iter(self.service.applications.values()))
-        self.assertIsNotNone(entry['task'])
-        self.assertLessEqual(len(entry['records']), MAX_RECORDS)
+        clients = [self.flow().client_conn for _ in range(81)]
+        for client in clients:
+            self.service.client_connected(client)
+        self.assertEqual(set(self.service.applications), {client.id for client in clients[:80]})
+
+        # Let the scheduled lookups reach their first wait while responses are held.
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.calls), 16)
+
+        tasks = [entry['task'] for entry in self.service.applications.values()]
+        self.release.set()
+        await asyncio.gather(*tasks)
+        self.assertEqual(len(self.calls), 80)
 
     async def connect_with(self, result, user_agent=None):
         """One loopback connection whose lookup answers `result`; returns the captured request's state row."""
