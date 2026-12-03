@@ -24,11 +24,24 @@ export async function applyVersion(directory, version) {
   };
   await json('package.json', value => { value.version = version; });
   await json('package-lock.json', value => { value.version = version; if (value.packages?.['']) value.packages[''].version = version; });
-  const pyproject = path.join(directory, 'pyproject.toml');
-  const text = await readFile(pyproject, 'utf8');
-  const updated = text.replace(/^version = "[^"]*"/m, `version = "${version}"`);
-  if (updated === text && !text.includes(`version = "${version}"`)) throw new Error('Could not find the project version in pyproject.toml.');
-  await writeFile(pyproject, updated);
+  const text = async (file, pattern, replacement, description) => {
+    const target = path.join(directory, file);
+    const original = await readFile(target, 'utf8');
+    const updated = original.replace(pattern, replacement);
+    if (updated === original && !pattern.test(original)) throw new Error(`Could not find ${description} in ${file}.`);
+    await writeFile(target, updated);
+  };
+  await text('pyproject.toml', /^version = "[^"]*"/m, `version = "${version}"`, 'the project version');
+  await text('Cargo.toml', /(\[workspace\.package\]\nversion = )"[^"]*"/, `$1"${version}"`, 'the workspace version');
+  await text('Cargo.lock', /(name = "streamglass-[a-z]+"\nversion = )"[^"]*"/g, `$1"${version}"`, 'the workspace crates');
+  await text('scripts/bundle-macos-rust.sh', /(?<prefix>VERSION="\$\{VERSION:-)[^}]*\}"/, `$<prefix>${version}}"`, 'the fallback version');
+}
+
+export async function currentVersion(directory) {
+  const manifest = await readFile(path.join(directory, 'Cargo.toml'), 'utf8');
+  const match = /\[workspace\.package\]\nversion = "([^"]*)"/.exec(manifest);
+  if (!match) throw new Error('Could not find the workspace version in Cargo.toml.');
+  return match[1];
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
@@ -36,7 +49,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const request = process.argv[2];
     if (!request || process.argv.length > 3) throw new Error('Usage: npm run bump -- <patch|minor|major|x.y.z>');
-    const { version } = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
+    const version = await currentVersion(root);
     const next = nextVersion(version, request);
     if (next === version) throw new Error(`Version is already ${version}.`);
     await applyVersion(root, next);

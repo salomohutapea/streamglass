@@ -1,13 +1,17 @@
-name: Release Electron
+name: Release
 
 on:
   push:
     branches: [main]
-    paths: [package.json]
+    paths: [Cargo.toml]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   detect:
@@ -25,7 +29,9 @@ jobs:
           BEFORE: ${{ github.event.before }}
           EVENT: ${{ github.event_name }}
         run: |
-          version=$(node -p "require('./package.json').version")
+          workspace_version() { awk -F'"' '/^version = "/ { print $2; exit }'; }
+          version=$(workspace_version < Cargo.toml)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
           release=false
           if git rev-parse -q --verify "refs/tags/v${version}" >/dev/null; then
@@ -33,7 +39,7 @@ jobs:
           elif [ "$EVENT" = "workflow_dispatch" ]; then
             release=true
           elif [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$'; then
-            previous=$(git show "${BEFORE}:package.json" | node -pe "JSON.parse(require('fs').readFileSync(0,'utf8')).version")
+            previous=$(git show "${BEFORE}:Cargo.toml" | workspace_version)
             if [ "$previous" != "$version" ]; then release=true; fi
           fi
           echo "release=$release" >> "$GITHUB_OUTPUT"
@@ -41,36 +47,41 @@ jobs:
   build:
     name: Build and publish macOS release
     needs: detect
-    if: needs.detect.outputs.release == 'true'
+    if: needs.detect.outputs.release == 'true' && github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-          cache: npm
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - run: npm ci
-      - name: Build unsigned macOS release
-        run: npm run build:release
+      - name: Build, sign and archive Streamglass.app
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+        run: |
+          rustup component add rust-docs
+          python3 scripts/generate-rust-notices.py --check
+          cargo build --locked --release -p streamglass-app
+          bash scripts/bundle-macos-rust.sh --out-dir "$RUNNER_TEMP/streamglass"
+          cd "$RUNNER_TEMP/streamglass"
+          archive="Streamglass-${VERSION}-arm64-mac.zip"
+          ditto -c -k --keepParent Streamglass.app "$archive"
+          shasum -a 256 "$archive" > SHA256SUMS.txt
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.detect.outputs.version }}
         run: |
-          folder=$(ls -d release/local/*/ | head -n 1)
-          cd "$folder"
-          shasum -a 256 *.dmg *.zip > SHA256SUMS.txt
+          cd "$RUNNER_TEMP/streamglass"
           cat > notes.md <<NOTES
-          Unsigned macOS (Apple Silicon) build of Streamglass ${VERSION}.
+          macOS (Apple Silicon) build of Streamglass ${VERSION}. The ZIP contains Streamglass.app with an ad-hoc signature; it is not notarized.
 
           macOS will warn that the app is from an unidentified developer. After installing, either open System Settings > Privacy & Security and click Open Anyway, or run:
 
               xattr -dr com.apple.quarantine /Applications/Streamglass.app
           NOTES
-          gh release create "v${VERSION}" *.dmg *.zip SHA256SUMS.txt \
+          gh release create "v${VERSION}" "Streamglass-${VERSION}-arm64-mac.zip" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Streamglass ${VERSION}" --notes-file notes.md --generate-notes
