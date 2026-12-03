@@ -69,7 +69,10 @@ pub fn compare_versions(a: &str, b: &str) -> i64 {
     0
 }
 
-/// Find the highest published Rust version newer than the installed version.
+/// Find the highest published version newer than the installed version.
+///
+/// Releases are tagged `vX.Y.Z`. Earlier Rust-only prereleases used `rust-vX.Y.Z`, which is still
+/// accepted.
 #[must_use]
 pub fn parse_latest_release(
     releases: &[GithubRelease],
@@ -83,7 +86,10 @@ pub fn parse_latest_release(
         .filter(|release| !release.draft)
         .filter_map(|release| {
             let tag = release.tag_name.as_deref()?;
-            Some((tag, tag.strip_prefix("rust-v")?))
+            let version = tag
+                .strip_prefix("rust-v")
+                .or_else(|| tag.strip_prefix('v'))?;
+            Some((tag, version))
         })
         .filter(|(_, version)| {
             !version.starts_with('v') && compare_versions(version, current_version) > 0

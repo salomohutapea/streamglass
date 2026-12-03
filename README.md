@@ -48,7 +48,7 @@ On an Apple silicon Mac, run:
 curl -fsSL https://salomo.dev/streamglass/install.sh | bash
 ```
 
-> **Release channels:** `scripts/install.sh` installs the latest `vX.Y.Z` GitHub release (`Streamglass-X.Y.Z-arm64-mac.zip`, currently the legacy Electron/Python build). Rust macOS builds are published separately as prereleases (`rust-vX.Y.Z`, as `Streamglass-X.Y.Z-rust-arm64-mac.dmg` and `.zip`) on GitHub Releases, or can be built locally from source.
+> GitHub Releases also publish a drag-to-install `Streamglass-X.Y.Z-arm64-mac.dmg` alongside the `.zip` used by `scripts/install.sh`.
 
 The script asks where to install Streamglass:
 - `/Applications`, which may need an administrator password;
@@ -114,9 +114,9 @@ cargo build --locked --release -p streamglass-app
 bash scripts/bundle-macos-rust.sh
 ```
 
-The bundle is `target/bundle/Streamglass.app` (ad-hoc signed, unnotarized). See the [development guide](docs/DEVELOPMENT.md#continuous-integration-and-releases) for the separate release channels.
+The bundle is `target/bundle/Streamglass.app` (ad-hoc signed, unnotarized). Published releases contain this app; see the [development guide](docs/DEVELOPMENT.md#continuous-integration-and-releases).
 
-For the legacy Electron and Python app:
+The legacy Electron and Python app can still be built locally, but it is no longer released or tested in CI:
 
 ```sh
 npm run build:release
@@ -171,7 +171,7 @@ Direct pull requests are not accepted from branches in this repository. Contribu
 4. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [development guide](docs/DEVELOPMENT.md) first. For Rust changes, use the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml); for legacy Electron/Python changes, run `npm run setup`. Use synthetic data only, never real captures or credentials.
 5. Check your work with the tests that cover what you changed (`cargo fmt`, `cargo clippy`, `cargo test`, and `python3 scripts/generate-rust-notices.py --check` for Rust; `npm run typecheck` and `npm test` for legacy Electron/Python — see the [test matrix](docs/DEVELOPMENT.md#test-matrix)).
 6. Push the branch to your fork and open a pull request against `main` here. Describe the problem, the resulting behavior, and which checks you ran.
-7. The required CI checks (`Rust CI` and, for legacy paths, `Test`) must pass (a maintainer approves the first run for new contributors), and a code owner must approve the PR before it is merged.
+7. The required CI check (`Test`) must pass (a maintainer approves the first run for new contributors), and a code owner must approve the PR before it is merged.
 
 ## License
 

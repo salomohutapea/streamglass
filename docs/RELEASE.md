@@ -28,8 +28,8 @@ Run checks only when authorized for the release task. The [test matrix](DEVELOPM
 | Rust workspace suite | `cargo test --locked --workspace --all-features -- --test-threads=1` | Counts and any environment-blocked cases |
 | Cross-platform backend check | `cargo check --locked --lib -p streamglass-core -p streamglass-scripts -p streamglass-proxy -p streamglass-api -p streamglass-mcp -p streamglass-platform` | Pass/fail on Linux/Windows |
 | Local `.app` bundle | `cargo build --locked --release -p streamglass-app` then `bash scripts/bundle-macos-rust.sh` | `.app` path, `codesign --verify --deep --strict` result, and launch result |
-| Release archive | `ditto -c -k --keepParent target/bundle/Streamglass.app Streamglass-<ver>-rust-arm64-mac.zip` + `shasum -a 256` | Archive path and SHA-256 digest (ad-hoc signed, unnotarized) |
-| Release disk image | `bash scripts/package-dmg-rust.sh --app target/bundle/Streamglass.app --out Streamglass-<ver>-rust-arm64-mac.dmg` + `shasum -a 256` | DMG path, SHA-256 digest, and that the mounted volume shows the app next to an Applications shortcut |
+| Release archive | `ditto -c -k --keepParent target/bundle/Streamglass.app Streamglass-<ver>-arm64-mac.zip` + `shasum -a 256` | Archive path and SHA-256 digest (ad-hoc signed, unnotarized) |
+| Release disk image | `bash scripts/package-dmg-rust.sh --app target/bundle/Streamglass.app --out Streamglass-<ver>-arm64-mac.dmg` + `shasum -a 256` | DMG path, SHA-256 digest, and that the mounted volume shows the app next to an Applications shortcut |
 
 ### Legacy Electron and Python gates
 
@@ -44,7 +44,7 @@ Run checks only when authorized for the release task. The [test matrix](DEVELOPM
 | Local package | `npm run build:release` | `.app`, DMG, ZIP paths and launch result |
 | Signed distribution, if applicable | `npm run build:release -- --signed` | Signature, notarization, and install/open result |
 
-For any packaged verification run, launch with an isolated `--data-dir` (or `STREAMGLASS_DATA_DIR`) and distinct `--proxy-port` / `--api-port` (or `STREAMGLASS_TEST_APP` for legacy desktop tests). Do not reuse a live application profile for verification. Local Rust bundles (`scripts/bundle-macos-rust.sh`) and `release-rust.yml` artifacts are ad-hoc signed and unnotarized.
+For any packaged verification run, launch with an isolated `--data-dir` (or `STREAMGLASS_DATA_DIR`) and distinct `--proxy-port` / `--api-port` (or `STREAMGLASS_TEST_APP` for legacy desktop tests). Do not reuse a live application profile for verification. Local Rust bundles (`scripts/bundle-macos-rust.sh`) and `release.yml` artifacts are ad-hoc signed and unnotarized.
 
 Use controlled clients and endpoints for these manual checks on each intended target:
 

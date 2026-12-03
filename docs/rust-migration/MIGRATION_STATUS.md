@@ -8,7 +8,7 @@ The Rust + GPUI port lives in `crates/` in the Streamglass repository alongside 
 
 ### Workspace snapshot
 - **Crates & code footprint**: 8 workspace crates, **137 `.rs` files**, **116,993 total Rust LOC** (`find crates -name '*.rs'`, including `examples/screenshot_harness.rs`), **0 `TODO` / `FIXME` / `unimplemented!` markers**.
-- **Crate version**: `1.1.5` ([`Cargo.toml`](../../Cargo.toml), [`scripts/bundle-macos-rust.sh`](../../scripts/bundle-macos-rust.sh)).
+- **Crate version**: `1.1.7` ([`Cargo.toml`](../../Cargo.toml), [`scripts/bundle-macos-rust.sh`](../../scripts/bundle-macos-rust.sh)).
 - **Toolchain & key dependencies** ([`Cargo.toml`](../../Cargo.toml), [`rust-toolchain.toml`](../../rust-toolchain.toml)):
   - Rust edition `2024`, `rust-version = "1.95"`, pinned toolchain `1.100.0` (`aarch64-apple-darwin`)
   - UI stack: `gpui-kit = "=0.12.0"` (`default-features = false`, features: `gpui-pre`, `component`, `assets`, `tree-sitter`, `tree-sitter-javascript`, `tree-sitter-html`, `tree-sitter-css`; optional `screenshot-harness = ["gpui-kit/test-support"]` example feature)

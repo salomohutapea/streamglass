@@ -4,8 +4,8 @@
 
 ### Added
 
-- Rust releases also publish a drag-to-install DMG next to the ZIP.
-- Rust CI and the Rust release workflow fail on RustSec vulnerabilities (`cargo audit`).
+- Releases also publish a drag-to-install DMG next to the ZIP.
+- CI and the release workflow fail on RustSec vulnerabilities (`cargo audit`).
 
 ### Changed
 
@@ -14,8 +14,6 @@
 
 ### Fixed
 
-- Retry simulator socket attribution after a shared scan misses a new connection, and queue short bursts of attribution work.
-- Keep one Applications entry for an iOS simulator app across reinstalls when its bundle identifier is available.
 - Attribute simulator and emulator connections that close within milliseconds, such as requests answered by an immediate 502. The Rust engine reads socket owners through `libproc`, and proxy-generated replies wait briefly for a pending lookup.
 - Refuse requests addressed to the proxy's own listener with a 502 instead of forwarding them to itself until connections run out.
 - Stopping the proxy in the Rust app restores saved Mac system proxy settings again, and starting it resumes Mac monitoring.
@@ -24,6 +22,37 @@
 - Interface zoom (⌘+, ⌘-, ⌘0 and Settings → Appearance) resizes the Rust app again. The level was saved but nothing applied it.
 - A long request URL at the top of the traffic table's context menu is clipped with an ellipsis instead of running past the menu.
 - Connect a device's footer shows a saved-proxy count with the targets in its tooltip, so the labels no longer push the Done button out of view.
+
+## [1.1.7] - 2026-12-03
+
+### Changed
+
+- Releases now ship the Rust app only. The release ZIP keeps the `Streamglass-X.Y.Z-arm64-mac.zip` name, so the install script installs the Rust app over an existing Electron copy in the same folder. Both apps use the same bundle identifier and data profile.
+- CI builds, lints and tests only the Rust workspace. The Electron and Python app is no longer tested or released by CI.
+- The Rust app's update check recognizes `vX.Y.Z` release tags as well as earlier `rust-vX.Y.Z` prerelease tags.
+- `npm run bump` reads the version from `Cargo.toml` and updates the Rust workspace, `package.json`, `package-lock.json` and `pyproject.toml` together.
+
+## [1.1.6] - 2026-12-03
+
+### Added
+
+- Add the native Rust and GPUI desktop app for macOS Apple Silicon, built from the same workspace version. See the [README](README.md) to bundle it with `scripts/bundle-macos-rust.sh`.
+- Show generated third-party licenses in About.
+- Add a setting to include capture metadata in JSON exports.
+
+### Changed
+
+- JSON export writes the body only by default.
+- The inspector keeps request and response bodies and SSE events above secondary panels.
+
+### Security
+
+- Update Hono and its Node server, and remediate npm dependency advisories.
+
+### Fixed
+
+- Retry simulator socket attribution after a shared scan misses a new connection, and queue short bursts of attribution work.
+- Keep one Applications entry for an iOS simulator app across reinstalls when its bundle identifier is available.
 
 ## [1.1.5] - 2026-11-19
 

@@ -77,7 +77,7 @@ done
 
 if [[ -z "${VERSION}" ]]; then
   VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-  VERSION="${VERSION:-1.1.5}"
+  VERSION="${VERSION:-1.1.7}"
 fi
 
 APP_DIR="${OUT_DIR}/Streamglass.app"
