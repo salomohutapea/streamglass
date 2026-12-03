@@ -21,6 +21,7 @@
 - Stopping the proxy in the Rust app restores saved Mac system proxy settings again, and starting it resumes Mac monitoring.
 - The sorted column's header highlight lines up with its column, and Map Local response headers stay inside their box.
 - Interface zoom (⌘+, ⌘-, ⌘0 and Settings → Appearance) resizes the Rust app again. The level was saved but nothing applied it.
+- A long request URL at the top of the traffic table's context menu is clipped with an ellipsis instead of running past the menu.
 
 ## [1.1.5] - 2026-11-19
 

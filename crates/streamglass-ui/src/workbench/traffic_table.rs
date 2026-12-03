@@ -120,6 +120,10 @@ pub fn drop_after(columns: &[ColumnId], dragged: ColumnId, target: ColumnId) -> 
     matches!((at(dragged), at(target)), (Some(from), Some(to)) if from < to)
 }
 
+/// Horizontal space in a context menu row outside its text: menu padding, item padding and
+/// the icon column.
+const CONTEXT_MENU_TEXT_INSET: f32 = 48.0;
+
 /// Header sort glyph: `↕` (none), `↑`, `↓`.
 pub fn sort_glyph(sort: Option<SortDirection>) -> &'static str {
     sort.map(SortDirection::glyph).unwrap_or("↕")
@@ -591,10 +595,24 @@ impl TrafficTable {
             let pin_ids = targets.clone();
             let delete_ids = targets.clone();
             let many = targets.len() > 1;
+            // A plain menu label does not wrap or clip, so a long URL ran past the menu. Show it
+            // on one line, clipped with an ellipsis inside the menu's text column.
+            let request_line = SharedString::from(format!("{} {}", row.method, row.url));
             let mut menu = menu
                 .min_w(px(metrics::CONTEXT_MENU_WIDTH))
                 .max_w(px(metrics::CONTEXT_MENU_WIDTH))
-                .label(format!("{} {}", row.method, row.url));
+                .item(
+                    PopupMenuItem::element(move |_, _| {
+                        div()
+                            .min_w_0()
+                            .max_w(px(metrics::CONTEXT_MENU_WIDTH - CONTEXT_MENU_TEXT_INSET))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(request_line.clone())
+                    })
+                    .disabled(true),
+                );
             if !decrypted {
                 menu = menu.label("Encrypted. Allowlist this host to inspect it.");
             }
