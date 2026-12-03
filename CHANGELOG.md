@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [1.1.6] - 2026-12-03
+
+### Added
+
+- Add the native Rust and GPUI desktop app for macOS Apple Silicon, built from the same workspace version. See the [README](README.md) to bundle it with `scripts/bundle-macos-rust.sh`.
+- Show generated third-party licenses in About.
+- Add a setting to include capture metadata in JSON exports.
+
+### Changed
+
+- JSON export writes the body only by default.
+- The inspector keeps request and response bodies and SSE events above secondary panels.
+
+### Security
+
+- Update Hono and its Node server, and remediate npm dependency advisories.
+
 ### Fixed
 
 - Retry simulator socket attribution after a shared scan misses a new connection, and queue short bursts of attribution work.
