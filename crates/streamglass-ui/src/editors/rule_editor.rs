@@ -1,0 +1,3055 @@
+//! Breakpoint rules and JavaScript rules window (`F/EditorWindow.tsx`, spec §3.D).
+//!
+//! [`RuleEditorModel`] is the window's state machine, free of GPUI so it is unit tested against
+//! [`crate::bridge::MockBridge`]: kind-filtered rules and folders, the search query, the edit
+//! draft with its base revision, and every write (rule list `save_rules`, folder
+//! `rules_*_folder`). A stale save (`BridgeError::Conflict`, HTTP 409 `revision_conflict`) keeps
+//! the draft and raises a conflict banner offering **Reload** (take the newer rule) or **Keep
+//! local draft** (rebase onto the newer revision and save again to overwrite).
+//!
+//! [`RuleEditorWindow`] is the view: header with the "Applies to all connected devices" globe,
+//! banners, the searchable [`RuleTree`] browser and the rule form (Name, Folder, URL wildcard,
+//! Method, Pause at / Run hooks at stages, Enabled, and for scripts a JavaScript editor with
+//! tree-sitter highlighting, hook snippets, the 100 000 character limit and a dirty indicator).
+//! While editing in a wide window the tree stays visible on the left (split pane, resizable with
+//! the shared [`Splitter`]: drag, ←/→ when focused, double-click to reset) and the edited row is
+//! highlighted; windows opened from a captured request show only the form and close after
+//! saving, like the original.
+
+use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, ExternalPaths,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, relative,
+};
+use streamglass_core::{CaptureRecord, FolderMutation, Rule, RuleFolder};
+
+use super::rule_bundle::{imported_rule_notice, read_rule_bundle_files, serialize_rule_bundle};
+use super::rule_tree::{
+    DropZone, FolderForm, Placement, RuleRow, RuleTree, RuleTreeEvent, TreeItemKind, TreeRef,
+    apply_placement, drop_placement, duplicate_rule, filter_rule_tree, folder_path, move_to_folder,
+    reorder_item, rule_label, rule_name, set_rule_name, upsert_rule,
+};
+use super::widgets::{banner, bordered_input, field, footer, mono_font, window_header_inline};
+use crate::actions::{self, contexts};
+use crate::bridge::{BridgeError, RuleKind, SharedBridge, UiBackendBridge};
+use crate::components::splitter::clamp_size;
+use crate::components::{
+    DialogFooter, DialogFrame, DialogHeader, Splitter, SplitterAxis, SplitterState, cancel_button,
+    close_button, close_current_window, motion, primary_button, window_drag_root,
+};
+use crate::state::{StoreEvent, WindowKey};
+use crate::theme::{
+    ActiveStreamglassTheme, BannerTone, StreamglassPalette, WindowKind, metrics, radii, typography,
+};
+
+// ===========================================================================
+// Constants
+// ===========================================================================
+
+/// JavaScript hook snippets, in template order.
+pub const SCRIPT_SNIPPETS: [(&str, &str); 3] = [
+    (
+        "onRequest",
+        "async function onRequest(context, url, request) {\n  return request;\n}",
+    ),
+    (
+        "onResponse",
+        "async function onResponse(context, url, request, response) {\n  return response;\n}",
+    ),
+    (
+        "onEvent",
+        "async function onEvent(context, url, request, event) {\n  return event;\n}",
+    ),
+];
+
+/// New script rule source (`scriptTemplate`, `F/EditorWindow.tsx:20`).
+pub const SCRIPT_TEMPLATE: &str = "async function onRequest(context, url, request) {\n  return request;\n}\n\nasync function onResponse(context, url, request, response) {\n  return response;\n}\n\nasync function onEvent(context, url, request, event) {\n  return event;\n}";
+
+/// Script source limit in characters (`scriptLimit`, engine `validate_rules`).
+pub const SCRIPT_LIMIT: usize = 100_000;
+
+/// Method suggestions (`<datalist id="http-methods">`).
+pub const METHOD_OPTIONS: [&str; 8] = [
+    "*", "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
+];
+
+/// URL wildcard placeholder.
+pub const URL_PLACEHOLDER: &str = "*api.example.com/v1/*";
+
+/// Stage checkboxes: engine key and label.
+pub const STAGE_OPTIONS: [(&str, &str); 3] = [
+    ("request", "Request"),
+    ("response", "Response"),
+    ("event", "Each SSE event"),
+];
+
+const SPLIT_MIN_WIDTH: f32 = 900.0;
+/// Detail (form) pane of the split: default, minimum and the room the rule list must keep.
+const FORM_PANE_DEFAULT: f32 = 440.0;
+const FORM_PANE_MIN: f32 = 300.0;
+const LIST_PANE_MIN: f32 = 260.0;
+
+/// Widest the form pane may grow in a window `viewport_width` wide: the list keeps
+/// [`LIST_PANE_MIN`], but the form never drops below [`FORM_PANE_MIN`].
+pub fn form_pane_max(viewport_width: f32) -> f32 {
+    (viewport_width - LIST_PANE_MIN).max(FORM_PANE_MIN)
+}
+
+/// Drag payload of the list ⇄ form splitter.
+#[derive(Clone, Copy)]
+struct FormSplitDrag;
+
+// ===========================================================================
+// Mode
+// ===========================================================================
+
+/// Which rule set the window edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuleEditorMode {
+    Breakpoints,
+    Scripts,
+}
+
+impl RuleEditorMode {
+    pub fn kind(self) -> RuleKind {
+        match self {
+            Self::Breakpoints => RuleKind::Breakpoints,
+            Self::Scripts => RuleKind::Scripts,
+        }
+    }
+
+    /// Folder `kind` string.
+    pub fn kind_str(self) -> &'static str {
+        match self {
+            Self::Breakpoints => "breakpoints",
+            Self::Scripts => "scripts",
+        }
+    }
+
+    pub fn window_kind(self) -> WindowKind {
+        match self {
+            Self::Breakpoints => WindowKind::Breakpoints,
+            Self::Scripts => WindowKind::Scripts,
+        }
+    }
+
+    pub fn window_key(self, record_id: Option<String>) -> WindowKey {
+        match self {
+            Self::Breakpoints => WindowKey::Breakpoints { record_id },
+            Self::Scripts => WindowKey::Scripts { record_id },
+        }
+    }
+
+    /// Whether `rule` belongs to this set (`breakpoint === false` marks scripts).
+    pub fn owns(self, rule: &Rule) -> bool {
+        match self {
+            Self::Breakpoints => rule.breakpoint != Some(false),
+            Self::Scripts => rule.breakpoint == Some(false),
+        }
+    }
+
+    /// "Breakpoint rules" / "JavaScript rules", or "New breakpoint" / "New JavaScript rule"
+    /// when opened from a captured request.
+    pub fn title(self, seeded: bool) -> &'static str {
+        match (self, seeded) {
+            (Self::Breakpoints, false) => "Breakpoint rules",
+            (Self::Scripts, false) => "JavaScript rules",
+            (Self::Breakpoints, true) => "New breakpoint",
+            (Self::Scripts, true) => "New JavaScript rule",
+        }
+    }
+
+    pub fn stages_legend(self) -> &'static str {
+        match self {
+            Self::Breakpoints => "Pause at",
+            Self::Scripts => "Run hooks at",
+        }
+    }
+
+    pub fn search_label(self) -> &'static str {
+        match self {
+            Self::Breakpoints => "Search breakpoints",
+            Self::Scripts => "Search scripts",
+        }
+    }
+
+    pub fn search_placeholder(self) -> &'static str {
+        match self {
+            Self::Breakpoints => "Search name, URL, method or stage…",
+            Self::Scripts => "Search name, URL, method or script…",
+        }
+    }
+
+    pub fn empty_message(self, searching: bool) -> &'static str {
+        match (self, searching) {
+            (_, true) => "No matching rules. Clear search to show the list.",
+            (Self::Breakpoints, false) => "No breakpoints yet",
+            (Self::Scripts, false) => "No scripts yet",
+        }
+    }
+
+    /// `newRule` stage defaults: breakpoints pause at request and response, scripts run on request.
+    pub fn default_stages(self) -> Vec<String> {
+        match self {
+            Self::Breakpoints => vec!["request".into(), "response".into()],
+            Self::Scripts => vec!["request".into()],
+        }
+    }
+}
+
+// ===========================================================================
+// Pure helpers
+// ===========================================================================
+
+/// A fresh random rule id in UUID v4 shape (`crypto.randomUUID()`).
+pub fn new_rule_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let word = |salt: u64| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(nanos);
+        hasher.write_u64(count);
+        hasher.write_u64(salt);
+        hasher.finish()
+    };
+    let (a, b) = (word(1), word(2));
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:x}{:03x}-{:012x}",
+        a >> 32,
+        (a >> 16) & 0xffff,
+        a & 0x0fff,
+        8 + ((b >> 60) & 0x3),
+        (b >> 48) & 0x0fff,
+        b & 0xffff_ffff_ffff
+    )
+}
+
+/// `newRule()`: enabled, `*` pattern and method, mode stage defaults, the script template for
+/// script rules, optionally inside a folder.
+pub fn new_rule(mode: RuleEditorMode, folder_id: Option<String>) -> Rule {
+    let mut rule = Rule {
+        id: new_rule_id(),
+        pattern: "*".into(),
+        method: "*".into(),
+        stages: mode.default_stages(),
+        script: (mode == RuleEditorMode::Scripts).then(|| SCRIPT_TEMPLATE.to_string()),
+        breakpoint: Some(mode == RuleEditorMode::Breakpoints),
+        enabled: Some(true),
+        order: None,
+        folder_id,
+        extra: Default::default(),
+    };
+    set_rule_name(&mut rule, "");
+    rule
+}
+
+/// A new rule seeded from a captured request's URL and method. Encrypted tunnels cannot seed
+/// inspection rules.
+pub fn seed_rule(mode: RuleEditorMode, record: &CaptureRecord) -> Result<Rule, String> {
+    if record.is_encrypted == Some(true) || record.kind == "tunnel" {
+        return Err("Encrypted connections cannot seed inspection rules.".into());
+    }
+    let mut rule = new_rule(mode, None);
+    rule.pattern = record.url.clone();
+    rule.method = record.method.clone();
+    Ok(rule)
+}
+
+/// Append a hook snippet unless the script already defines that hook.
+pub fn insert_snippet(script: &str, hook: &str) -> Option<String> {
+    let (_, snippet) = SCRIPT_SNIPPETS.iter().find(|(name, _)| *name == hook)?;
+    if script.contains(&format!("function {hook}(")) {
+        return None;
+    }
+    let trimmed = script.trim_end();
+    Some(if trimmed.is_empty() {
+        snippet.to_string()
+    } else {
+        format!("{trimmed}\n\n{snippet}")
+    })
+}
+
+/// `1234567` → `1,234,567` (`toLocaleString()` in en-US).
+pub fn group_digits(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Whether the script editor is shown for `rule` (Scripts window, or a breakpoint carrying a script).
+pub fn rule_shows_script(mode: RuleEditorMode, rule: &Rule, original: Option<&Rule>) -> bool {
+    mode == RuleEditorMode::Scripts
+        || rule.script.as_deref().is_some_and(|s| !s.is_empty())
+        || original
+            .and_then(|o| o.script.as_deref())
+            .is_some_and(|s| !s.is_empty())
+}
+
+/// Form validation before a save (`saveRule`). The engine validates again.
+pub fn validate_rule_draft(mode: RuleEditorMode, rule: &Rule) -> Result<(), String> {
+    if rule.pattern.trim().is_empty() || rule.stages.is_empty() {
+        return Err("Enter a URL wildcard and select at least one stage.".into());
+    }
+    if mode == RuleEditorMode::Scripts || rule.script.as_deref().is_some_and(|s| !s.is_empty()) {
+        let length = rule.script.as_deref().map_or(0, |s| s.chars().count());
+        if length > SCRIPT_LIMIT {
+            return Err(format!(
+                "Script is {} characters; the limit is {}.",
+                group_digits(length),
+                group_digits(SCRIPT_LIMIT)
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// Model
+// ===========================================================================
+
+/// The rule being created or edited.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuleDraft {
+    pub rule: Rule,
+    /// Revision the edit started from; `None` for new rules (saved against the latest).
+    pub base_revision: Option<u64>,
+    /// The stored rule when editing an existing one.
+    pub original: Option<Rule>,
+}
+
+impl RuleDraft {
+    pub fn is_new(&self) -> bool {
+        self.original.is_none()
+    }
+
+    /// Unsaved changes: always for a new rule, otherwise any difference from the stored rule.
+    pub fn is_dirty(&self) -> bool {
+        self.original.as_ref() != Some(&self.rule)
+    }
+}
+
+/// A stale-write rejection waiting for the user's decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevisionConflictState {
+    pub message: String,
+}
+
+/// Result of [`RuleEditorModel::save_draft`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Written. `close_window` for windows opened from a captured request.
+    Saved {
+        close_window: bool,
+    },
+    Invalid(String),
+    /// 409: the draft is kept and [`RuleEditorModel::conflict`] is set.
+    Conflict(String),
+    Failed(String),
+}
+
+/// Rules window state (`EditorWindow`), independent of GPUI.
+#[derive(Debug, Clone)]
+pub struct RuleEditorModel {
+    pub mode: RuleEditorMode,
+    /// Capture the window was opened from (form-only window that closes after saving).
+    pub seed_record_id: Option<String>,
+    /// All rules (both kinds), engine order.
+    rules: Vec<Rule>,
+    /// All folders (both kinds).
+    folders: Vec<RuleFolder>,
+    revision: u64,
+    loaded: bool,
+    pub editing: Option<RuleDraft>,
+    pub conflict: Option<RevisionConflictState>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub query: String,
+    /// Waiting for the seed capture.
+    pub seed_loading: bool,
+}
+
+impl RuleEditorModel {
+    pub fn new(mode: RuleEditorMode, seed_record_id: Option<String>) -> Self {
+        Self {
+            mode,
+            seed_loading: seed_record_id.is_some(),
+            seed_record_id,
+            rules: Vec::new(),
+            folders: Vec::new(),
+            revision: 0,
+            loaded: false,
+            editing: None,
+            conflict: None,
+            error: None,
+            notice: None,
+            query: String::new(),
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        self.mode.title(self.seed_record_id.is_some())
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Take the engine's current rules (store sync). The draft is never touched; a stale draft
+    /// surfaces as a conflict on save.
+    pub fn apply_snapshot(&mut self, rules: &[Rule], folders: &[RuleFolder], revision: u64) {
+        self.rules = rules.to_vec();
+        self.folders = folders.to_vec();
+        self.revision = revision;
+        self.loaded = true;
+    }
+
+    /// Whether a store snapshot differs from what the model shows.
+    pub fn is_stale(&self, rules: &[Rule], folders: &[RuleFolder], revision: u64) -> bool {
+        !self.loaded
+            || self.revision != revision
+            || self.folders != folders
+            || self.rules.len() != rules.len()
+    }
+
+    /// Pull the latest rules straight from the engine.
+    pub fn refresh(&mut self, bridge: &dyn UiBackendBridge) -> Result<(), BridgeError> {
+        let snapshot = bridge.snapshot()?;
+        self.apply_snapshot(&snapshot.rules, &snapshot.folders, snapshot.rules_revision);
+        Ok(())
+    }
+
+    /// Rules of this window's kind, engine order.
+    pub fn rules(&self) -> Vec<Rule> {
+        self.rules
+            .iter()
+            .filter(|r| self.mode.owns(r))
+            .cloned()
+            .collect()
+    }
+
+    /// Folders of this window's kind.
+    pub fn folders(&self) -> Vec<RuleFolder> {
+        self.folders
+            .iter()
+            .filter(|f| f.kind == self.mode.kind_str())
+            .cloned()
+            .collect()
+    }
+
+    pub fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// Table rows for the current query.
+    pub fn rows(&self) -> Vec<RuleRow> {
+        filter_rule_tree(&self.rules(), &self.folders(), &self.query)
+    }
+
+    /// "N of M" for the search field.
+    pub fn match_counts(&self, rows: &[RuleRow]) -> (usize, usize) {
+        let shown = rows
+            .iter()
+            .filter(|r| r.kind() == TreeItemKind::Rule)
+            .count();
+        (shown, self.rules().len())
+    }
+
+    // --- draft -------------------------------------------------------------
+
+    /// "Add rule" / "+" on a folder.
+    pub fn begin_new(&mut self, folder_id: Option<String>) {
+        self.editing = Some(RuleDraft {
+            rule: new_rule(self.mode, folder_id),
+            base_revision: None,
+            original: None,
+        });
+        self.error = None;
+        self.conflict = None;
+    }
+
+    /// Open an existing rule; the edit is based on the current revision.
+    pub fn begin_edit(&mut self, id: &str) -> bool {
+        let Some(rule) = self.rules().into_iter().find(|r| r.id == id) else {
+            return false;
+        };
+        self.editing = Some(RuleDraft {
+            rule: rule.clone(),
+            base_revision: Some(self.revision),
+            original: Some(rule),
+        });
+        self.error = None;
+        self.conflict = None;
+        true
+    }
+
+    /// Seed a new rule from the capture the window was opened from.
+    pub fn seed_from_record(&mut self, record: Option<&CaptureRecord>) {
+        self.seed_loading = false;
+        match record.map(|r| seed_rule(self.mode, r)) {
+            Some(Ok(rule)) => {
+                self.editing = Some(RuleDraft {
+                    rule,
+                    base_revision: None,
+                    original: None,
+                })
+            }
+            Some(Err(error)) => self.error = Some(error),
+            None => self.error = Some("The captured request is no longer available.".into()),
+        }
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.editing = None;
+        self.error = None;
+        self.conflict = None;
+    }
+
+    /// Edit the draft in place.
+    pub fn update_draft(&mut self, edit: impl FnOnce(&mut Rule)) {
+        if let Some(draft) = self.editing.as_mut() {
+            edit(&mut draft.rule);
+        }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.editing.as_ref().is_some_and(RuleDraft::is_dirty)
+    }
+
+    /// Write the rule list for this kind. `expected` is the base revision of an edit; list
+    /// operations (`None`) write against the latest revision and retry once after a refresh, like
+    /// `mutateRules` reading `/api/state` first.
+    fn write_rules(
+        &mut self,
+        bridge: &dyn UiBackendBridge,
+        change: &dyn Fn(Vec<Rule>) -> Vec<Rule>,
+        expected: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        let mut retried = false;
+        loop {
+            let next = change(self.rules());
+            match bridge.save_rules(
+                self.mode.kind(),
+                next.clone(),
+                expected.unwrap_or(self.revision),
+            ) {
+                Ok(revision) => {
+                    let mode = self.mode;
+                    self.rules.retain(|r| !mode.owns(r));
+                    self.rules.extend(next);
+                    self.revision = revision;
+                    return Ok(());
+                }
+                Err(BridgeError::Conflict(_)) if expected.is_none() && !retried => {
+                    retried = true;
+                    self.refresh(bridge)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn report(&mut self, result: Result<(), BridgeError>) -> bool {
+        match result {
+            Ok(()) => {
+                self.error = None;
+                true
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// "Save rule". On a 409 the draft is preserved and [`Self::conflict`] is raised.
+    pub fn save_draft(&mut self, bridge: &dyn UiBackendBridge) -> SaveOutcome {
+        let Some(draft) = self.editing.clone() else {
+            return SaveOutcome::Invalid("Nothing to save.".into());
+        };
+        if let Err(message) = validate_rule_draft(self.mode, &draft.rule) {
+            self.error = Some(message.clone());
+            return SaveOutcome::Invalid(message);
+        }
+        self.error = None;
+        self.conflict = None;
+        let rule = draft.rule.clone();
+        match self.write_rules(
+            bridge,
+            &|rules| upsert_rule(&rules, &rule),
+            draft.base_revision,
+        ) {
+            Ok(()) => {
+                self.editing = None;
+                self.notice = None;
+                SaveOutcome::Saved {
+                    close_window: self.seed_record_id.is_some(),
+                }
+            }
+            Err(BridgeError::Conflict(message)) => {
+                self.conflict = Some(RevisionConflictState {
+                    message: message.clone(),
+                });
+                SaveOutcome::Conflict(message)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.error = Some(message.clone());
+                SaveOutcome::Failed(message)
+            }
+        }
+    }
+
+    /// Conflict banner → **Reload**: discard local edits and show the newer stored rule.
+    pub fn reload_after_conflict(&mut self, bridge: &dyn UiBackendBridge) -> Result<(), String> {
+        self.refresh(bridge).map_err(|e| e.to_string())?;
+        self.conflict = None;
+        let Some(draft) = self.editing.take() else {
+            return Ok(());
+        };
+        let latest = self.rules().into_iter().find(|r| r.id == draft.rule.id);
+        match (draft.original, latest) {
+            (Some(_), Some(latest)) => {
+                self.editing = Some(RuleDraft {
+                    rule: latest.clone(),
+                    base_revision: Some(self.revision),
+                    original: Some(latest),
+                });
+                self.notice = Some("Reloaded the latest version of this rule.".into());
+            }
+            (Some(_), None) => self.notice = Some("This rule was deleted elsewhere.".into()),
+            (None, _) => self.notice = Some("Discarded the new rule draft.".into()),
+        }
+        Ok(())
+    }
+
+    /// Conflict banner → **Keep local draft**: rebase the draft on the newer revision; the next
+    /// save overwrites the newer stored rule.
+    pub fn keep_local_after_conflict(
+        &mut self,
+        bridge: &dyn UiBackendBridge,
+    ) -> Result<(), String> {
+        self.refresh(bridge).map_err(|e| e.to_string())?;
+        self.conflict = None;
+        let revision = self.revision;
+        if let Some(draft) = self.editing.as_mut() {
+            draft.base_revision = Some(revision);
+            self.notice =
+                Some("Your draft is kept. Save rule to replace the newer version.".into());
+        }
+        Ok(())
+    }
+
+    // --- rule list operations ------------------------------------------------
+
+    pub fn toggle_rule(&mut self, bridge: &dyn UiBackendBridge, id: &str, enabled: bool) -> bool {
+        let result = self.write_rules(
+            bridge,
+            &|rules| {
+                rules
+                    .into_iter()
+                    .map(|mut r| {
+                        if r.id == id {
+                            r.enabled = Some(enabled);
+                        }
+                        r
+                    })
+                    .collect()
+            },
+            None,
+        );
+        self.report(result)
+    }
+
+    pub fn delete_rule(&mut self, bridge: &dyn UiBackendBridge, id: &str) -> bool {
+        let result = self.write_rules(
+            bridge,
+            &|rules| rules.into_iter().filter(|r| r.id != id).collect(),
+            None,
+        );
+        let ok = self.report(result);
+        if ok && self.editing.as_ref().is_some_and(|d| d.rule.id == id) {
+            self.editing = None;
+        }
+        ok
+    }
+
+    /// Duplicate a rule right after the original; returns the copy's id.
+    pub fn duplicate_rule(&mut self, bridge: &dyn UiBackendBridge, id: &str) -> Option<String> {
+        let copy = duplicate_rule(&self.rules(), &self.folders(), id, new_rule_id())?;
+        let copy_id = copy.id.clone();
+        let result = self.write_rules(bridge, &|rules| upsert_rule(&rules, &copy), None);
+        self.report(result).then_some(copy_id)
+    }
+
+    /// Persist a placement: folders through the folder route, rules through the rule list.
+    pub fn apply_tree_placement(
+        &mut self,
+        bridge: &dyn UiBackendBridge,
+        item: &TreeRef,
+        placement: Option<Placement>,
+    ) -> bool {
+        let Some(placement) = placement else {
+            return false;
+        };
+        match item.kind {
+            TreeItemKind::Folder => {
+                let input = FolderMutation {
+                    parent_id: Some(placement.parent_id.clone()),
+                    order: Some(placement.order),
+                    ..Default::default()
+                };
+                let result = bridge
+                    .rules_update_folder(item.id.clone(), input)
+                    .map(|_| ());
+                self.folder_result(bridge, result)
+            }
+            TreeItemKind::Rule => {
+                let item = item.clone();
+                let result = self.write_rules(
+                    bridge,
+                    &|mut rules| {
+                        let mut folders: Vec<RuleFolder> = Vec::new();
+                        apply_placement(&mut rules, &mut folders, &item, &placement);
+                        rules
+                    },
+                    None,
+                );
+                self.report(result)
+            }
+        }
+    }
+
+    /// Drag and drop.
+    pub fn place(
+        &mut self,
+        bridge: &dyn UiBackendBridge,
+        dragged: &TreeRef,
+        target: &TreeRef,
+        zone: DropZone,
+    ) -> bool {
+        let placement = drop_placement(&self.rules(), &self.folders(), dragged, target, zone);
+        self.apply_tree_placement(bridge, dragged, placement)
+    }
+
+    /// ⌥↑ / ⌥↓.
+    pub fn step(&mut self, bridge: &dyn UiBackendBridge, item: &TreeRef, direction: i32) -> bool {
+        let placement = reorder_item(&self.rules(), &self.folders(), item, direction);
+        self.apply_tree_placement(bridge, item, placement)
+    }
+
+    /// "Move to ▸".
+    pub fn move_to(
+        &mut self,
+        bridge: &dyn UiBackendBridge,
+        item: &TreeRef,
+        folder: Option<&str>,
+    ) -> bool {
+        let placement = move_to_folder(&self.rules(), &self.folders(), item, folder);
+        self.apply_tree_placement(bridge, item, placement)
+    }
+
+    // --- folders ---------------------------------------------------------------
+
+    fn folder_result(
+        &mut self,
+        bridge: &dyn UiBackendBridge,
+        result: Result<(), BridgeError>,
+    ) -> bool {
+        let result = result.and_then(|()| self.refresh(bridge));
+        self.report(result)
+    }
+
+    /// Inline folder form: create (top level or inside a folder) or rename.
+    pub fn save_folder(&mut self, bridge: &dyn UiBackendBridge, form: &FolderForm) -> bool {
+        let name = form.name.trim().to_string();
+        if name.is_empty() {
+            self.error = Some("Enter a folder name.".into());
+            return false;
+        }
+        let result = match &form.id {
+            Some(id) => bridge
+                .rules_update_folder(
+                    id.clone(),
+                    FolderMutation {
+                        name: Some(name),
+                        ..Default::default()
+                    },
+                )
+                .map(|_| ()),
+            None => bridge
+                .rules_create_folder(FolderMutation {
+                    name: Some(name),
+                    kind: Some(self.mode.kind_str().into()),
+                    parent_id: form.parent_id.clone().map(Some),
+                    ..Default::default()
+                })
+                .map(|_| ()),
+        };
+        self.folder_result(bridge, result)
+    }
+
+    /// Tri-state folder checkbox; the engine cascades to everything below the folder.
+    pub fn toggle_folder(&mut self, bridge: &dyn UiBackendBridge, id: &str, enabled: bool) -> bool {
+        let result = bridge
+            .rules_update_folder(
+                id.into(),
+                FolderMutation {
+                    enabled: Some(enabled),
+                    ..Default::default()
+                },
+            )
+            .map(|_| ());
+        self.folder_result(bridge, result)
+    }
+
+    /// Expand / collapse: shown at once, the saved state follows.
+    pub fn expand_folder(
+        &mut self,
+        bridge: &dyn UiBackendBridge,
+        id: &str,
+        expanded: bool,
+    ) -> bool {
+        if let Some(folder) = self.folders.iter_mut().find(|f| f.id == id) {
+            folder.expanded = Some(expanded);
+        }
+        let result = bridge
+            .rules_update_folder(
+                id.into(),
+                FolderMutation {
+                    expanded: Some(expanded),
+                    ..Default::default()
+                },
+            )
+            .map(|_| ());
+        self.folder_result(bridge, result)
+    }
+
+    /// Delete a folder (after confirmation); its rules and folders move up one level.
+    pub fn delete_folder(&mut self, bridge: &dyn UiBackendBridge, id: &str) -> bool {
+        let result = bridge.rules_delete_folder(id.into());
+        self.folder_result(bridge, result)
+    }
+
+    pub fn folder_name(&self, id: &str) -> Option<String> {
+        self.folders
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.name.clone())
+    }
+}
+
+// ===========================================================================
+// View
+// ===========================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormField {
+    Name,
+    Pattern,
+    Method,
+    Script,
+}
+
+struct SharePickerState {
+    selected: HashSet<String>,
+    saving: bool,
+    error: Option<String>,
+}
+
+/// Breakpoint rules / JavaScript rules window.
+pub struct RuleEditorWindow {
+    model: RuleEditorModel,
+    bridge: SharedBridge,
+    tree: Entity<RuleTree>,
+    search: Entity<InputState>,
+    name_input: Entity<InputState>,
+    pattern_input: Entity<InputState>,
+    method_input: Entity<InputState>,
+    script_editor: Entity<EditorState>,
+    folder_picker_open: bool,
+    method_picker_open: bool,
+    hook_menu_open: bool,
+    share_picker: Option<SharePickerState>,
+    busy: bool,
+    seen_import_notice: u64,
+    /// Width of the detail pane in the split (anchored to the right edge).
+    form_split: SplitterState,
+    form_split_focus: FocusHandle,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for RuleEditorWindow {
+    fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl RuleEditorWindow {
+    /// Open the rules window for `mode`; `seed_capture_id` seeds a new rule from that capture's
+    /// URL and method and makes this a form-only window.
+    pub fn new(
+        mode: RuleEditorMode,
+        seed_capture_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let store = crate::store(cx);
+        let bridge = crate::bridge(cx);
+        let mut model = RuleEditorModel::new(mode, seed_capture_id.clone());
+        let initial_notice = (seed_capture_id.is_none())
+            .then(|| store.read(cx).rule_import_notice(mode.kind()))
+            .flatten();
+        let seen_import_notice = initial_notice.map_or(0, |n| n.id);
+        {
+            let snapshot = &store.read(cx).snapshot;
+            model.apply_snapshot(&snapshot.rules, &snapshot.folders, snapshot.rules_revision);
+        }
+        if let Some(notice) = initial_notice {
+            model.notice = Some(imported_rule_notice(mode.kind(), notice.count));
+        }
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder(mode.search_placeholder()));
+        let name_input = cx.new(|cx| InputState::new(window, cx));
+        let pattern_input = cx.new(|cx| InputState::new(window, cx).placeholder(URL_PLACEHOLDER));
+        let method_input = cx.new(|cx| InputState::new(window, cx).placeholder("*"));
+        let script_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("javascript")
+                .line_number(true)
+                // Electron's CodeMirror shows no fold chevrons; soft wrap keeps long lines inside
+                // the (resizable, sometimes narrow) pane instead of clipping them at the border.
+                .folding(false)
+                .searchable(true)
+                .soft_wrap(true)
+        });
+        let tree = cx.new(|cx| RuleTree::new(window, cx));
+
+        let mut subscriptions = vec![
+            cx.subscribe_in(&tree, window, Self::on_tree_event),
+            cx.subscribe_in(
+                &search,
+                window,
+                |this, input, event: &InputEvent, _window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.model.query = input.read(cx).value().to_string();
+                        this.refresh_tree(cx);
+                    }
+                },
+            ),
+            cx.observe_in(&store, window, |this, store, window, cx| {
+                let mut changed = false;
+                {
+                    let snapshot = &store.read(cx).snapshot;
+                    if this.model.is_stale(
+                        &snapshot.rules,
+                        &snapshot.folders,
+                        snapshot.rules_revision,
+                    ) {
+                        let (rules, folders, revision) = (
+                            snapshot.rules.clone(),
+                            snapshot.folders.clone(),
+                            snapshot.rules_revision,
+                        );
+                        this.model.apply_snapshot(&rules, &folders, revision);
+                        changed = true;
+                    }
+                }
+                let kind = this.model.mode.kind();
+                if this.model.seed_record_id.is_none()
+                    && let Some(notice) = store.read(cx).rule_import_notice(kind)
+                    && notice.id > this.seen_import_notice
+                {
+                    this.seen_import_notice = notice.id;
+                    this.model.query.clear();
+                    this.search
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    this.model.notice = Some(imported_rule_notice(kind, notice.count));
+                    changed = true;
+                    let store = store.clone();
+                    cx.defer_in(window, move |_this, _window, cx| {
+                        store.update(cx, |s, _| s.dismiss_rule_import_notice(kind, notice.id));
+                    });
+                }
+                if changed {
+                    this.refresh_tree(cx);
+                    window.set_window_title(this.model.title());
+                }
+            }),
+        ];
+        for (input, field) in [
+            (&name_input, FormField::Name),
+            (&pattern_input, FormField::Pattern),
+            (&method_input, FormField::Method),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, input, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        let value = input.read(cx).value().to_string();
+                        this.on_field_change(field, value, cx);
+                    }
+                    InputEvent::PressEnter { .. } => this.save(window, cx),
+                    _ => {}
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &script_editor,
+            window,
+            |this, editor, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let value = editor.read(cx).value().to_string();
+                    this.on_field_change(FormField::Script, value, cx);
+                }
+            },
+        ));
+
+        if let Some(notice) = initial_notice {
+            cx.defer_in(window, move |this, _window, cx| {
+                let kind = this.model.mode.kind();
+                crate::store(cx).update(cx, |s, _| s.dismiss_rule_import_notice(kind, notice.id));
+            });
+        }
+
+        window.set_window_title(model.title());
+        let mut this = Self {
+            model,
+            bridge,
+            tree,
+            search,
+            name_input,
+            pattern_input,
+            method_input,
+            script_editor,
+            folder_picker_open: false,
+            method_picker_open: false,
+            hook_menu_open: false,
+            share_picker: None,
+            busy: false,
+            seen_import_notice,
+            form_split: SplitterState::new(
+                SplitterAxis::Vertical,
+                FORM_PANE_DEFAULT,
+                FORM_PANE_MIN,
+                form_pane_max(f32::from(window.viewport_size().width)),
+            )
+            .inverted(),
+            form_split_focus: cx.focus_handle(),
+            focus_handle: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
+        this.load_draft_into_inputs(window, cx);
+        this.refresh_tree(cx);
+        if let Some(id) = seed_capture_id {
+            let bridge = this.bridge.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { bridge.get_record_detail(id).ok().flatten() });
+            cx.spawn_in(window, async move |this, cx| {
+                let record = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.model.seed_from_record(record.as_ref());
+                    this.load_draft_into_inputs(window, cx);
+                    this.refresh_tree(cx);
+                });
+            })
+            .detach();
+        }
+        this
+    }
+
+    /// Screenshot-harness hook (feature `screenshot-harness` only): select a rule exactly as a
+    /// tree-row click does.
+    #[cfg(feature = "screenshot-harness")]
+    pub fn harness_begin_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_edit(id, window, cx);
+    }
+
+    /// The model (tests, window layer).
+    pub fn model(&self) -> &RuleEditorModel {
+        &self.model
+    }
+
+    pub fn mode(&self) -> RuleEditorMode {
+        self.model.mode
+    }
+
+    fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let rows = self.model.rows();
+        let folders = self.model.folders();
+        let searching = self.model.searching();
+        let empty = self.model.mode.empty_message(searching);
+        self.tree.update(cx, |tree, cx| {
+            tree.set_data(rows, folders, searching, empty, cx)
+        });
+        self.sync_editing_row(cx);
+        cx.notify();
+    }
+
+    /// Tell the tree which stored rule is open in the detail pane so its row stays highlighted
+    /// (a new, unsaved rule highlights nothing).
+    fn sync_editing_row(&mut self, cx: &mut Context<Self>) {
+        let id = self
+            .model
+            .editing
+            .as_ref()
+            .filter(|draft| !draft.is_new())
+            .map(|draft| draft.rule.id.clone());
+        self.tree.update(cx, |tree, cx| tree.set_editing(id, cx));
+    }
+
+    fn load_draft_into_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.folder_picker_open = false;
+        self.method_picker_open = false;
+        self.hook_menu_open = false;
+        let Some(draft) = self.model.editing.clone() else {
+            return;
+        };
+        let rule = draft.rule;
+        let name = rule_name(&rule).unwrap_or("").to_string();
+        self.name_input
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+        self.pattern_input.update(cx, |input, cx| {
+            input.set_value(rule.pattern.clone(), window, cx)
+        });
+        self.method_input.update(cx, |input, cx| {
+            input.set_value(rule.method.clone(), window, cx)
+        });
+        let script = rule.script.clone().unwrap_or_default();
+        self.script_editor
+            .update(cx, |editor, cx| editor.set_value(script, window, cx));
+    }
+
+    fn on_field_change(&mut self, field: FormField, value: String, cx: &mut Context<Self>) {
+        self.model.update_draft(|rule| match field {
+            FormField::Name => set_rule_name(rule, &value),
+            FormField::Pattern => rule.pattern = value.chars().take(4096).collect(),
+            FormField::Method => rule.method = value,
+            FormField::Script => rule.script = Some(value),
+        });
+        cx.notify();
+    }
+
+    fn begin_new(&mut self, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.begin_new(folder);
+        self.tree.update(cx, |tree, cx| tree.close_folder_form(cx));
+        self.load_draft_into_inputs(window, cx);
+        self.sync_editing_row(cx);
+        self.focus_first_field(window, cx);
+        cx.notify();
+    }
+
+    fn begin_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.begin_edit(id) {
+            self.load_draft_into_inputs(window, cx);
+            self.sync_editing_row(cx);
+            self.focus_first_field(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn focus_first_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.name_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// Split / list mode: close the draft and show the list again. Seeded (form-only) windows have
+    /// nothing to go back to, so Cancel closes the window directly.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.seed_record_id.is_some() {
+            close_current_window(window, cx);
+            return;
+        }
+        self.model.cancel_edit();
+        self.sync_editing_row(cx);
+        cx.notify();
+    }
+
+    fn nudge_form_split(&mut self, delta: f32, window: &Window, cx: &mut Context<Self>) {
+        if !self.form_split_focus.is_focused(window) {
+            return;
+        }
+        self.form_split.max = form_pane_max(f32::from(window.viewport_size().width));
+        self.form_split.nudge(delta);
+        cx.notify();
+    }
+
+    fn on_form_split_move(
+        &mut self,
+        event: &DragMoveEvent<FormSplitDrag>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.form_split.max = form_pane_max(f32::from(window.viewport_size().width));
+        if !self.form_split.is_dragging() {
+            self.form_split.begin(event.event.position);
+        }
+        if self.form_split.update(event.event.position).is_some() {
+            cx.notify();
+        }
+    }
+
+    fn commit_form_split(&mut self, cx: &mut Context<Self>) {
+        if self.form_split.end().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(submitted) = self.model.editing.clone() else {
+            return;
+        };
+        self.run_model_operation(
+            window,
+            cx,
+            RuleEditorModel::save_draft,
+            move |this, model, outcome, window, cx| {
+                let unchanged = this.model.editing.as_ref() == Some(&submitted);
+                if unchanged {
+                    this.model.editing = model.editing;
+                    this.model.conflict = model.conflict;
+                    this.model.notice = model.notice;
+                    if matches!(outcome, SaveOutcome::Saved { close_window: true }) {
+                        close_current_window(window, cx);
+                    }
+                } else if matches!(outcome, SaveOutcome::Saved { .. })
+                    && let Some(draft) = this.model.editing.as_mut()
+                    && draft.rule.id == submitted.rule.id
+                {
+                    draft.original = Some(submitted.rule);
+                    draft.base_revision = Some(model.revision);
+                }
+            },
+        );
+    }
+
+    fn run_model_operation<T: Send + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        operation: impl FnOnce(&mut RuleEditorModel, &dyn UiBackendBridge) -> T + Send + 'static,
+        finish: impl FnOnce(&mut Self, RuleEditorModel, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        let bridge = self.bridge.clone();
+        let mut model = self.model.clone();
+        let task = cx.background_executor().spawn(async move {
+            let result = operation(&mut model, bridge.as_ref());
+            (model, result)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (model, result) = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                if model.revision >= this.model.revision {
+                    this.model
+                        .apply_snapshot(&model.rules, &model.folders, model.revision);
+                }
+                this.model.error.clone_from(&model.error);
+                finish(this, model, result, window, cx);
+                this.refresh_tree(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_tree_event(
+        &mut self,
+        _tree: &Entity<RuleTree>,
+        event: &RuleTreeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RuleTreeEvent::Edit(id) => self.begin_edit(id, window, cx),
+            RuleTreeEvent::ShareRule(id) => {
+                if let Some(rule) = self.model.rules().into_iter().find(|r| r.id == *id) {
+                    self.export_rules(vec![rule], false, window, cx);
+                }
+            }
+            RuleTreeEvent::DeleteFolder(id) => self.confirm_delete_folder(id.clone(), window, cx),
+            RuleTreeEvent::AddRule(folder) => self.begin_new(folder.clone(), window, cx),
+            event => {
+                let event = event.clone();
+                self.run_model_operation(
+                    window,
+                    cx,
+                    move |model, bridge| {
+                        let mut focus = None;
+                        let mut close_folder = false;
+                        match event {
+                            RuleTreeEvent::ToggleRule { id, enabled } => {
+                                model.toggle_rule(bridge, &id, enabled);
+                            }
+                            RuleTreeEvent::ToggleFolder { id, enabled } => {
+                                model.toggle_folder(bridge, &id, enabled);
+                            }
+                            RuleTreeEvent::Expand { id, expanded } => {
+                                model.expand_folder(bridge, &id, expanded);
+                            }
+                            RuleTreeEvent::DuplicateRule(id) => {
+                                focus = model.duplicate_rule(bridge, &id).map(TreeRef::rule);
+                            }
+                            RuleTreeEvent::DeleteRule(id) => {
+                                model.delete_rule(bridge, &id);
+                            }
+                            RuleTreeEvent::Place {
+                                dragged,
+                                target,
+                                zone,
+                            } => {
+                                model.place(bridge, &dragged, &target, zone);
+                            }
+                            RuleTreeEvent::MoveTo { item, folder } => {
+                                model.move_to(bridge, &item, folder.as_deref());
+                            }
+                            RuleTreeEvent::Step { item, direction } => {
+                                focus = model.step(bridge, &item, direction).then_some(item);
+                            }
+                            RuleTreeEvent::SaveFolder(form) => {
+                                close_folder = model.save_folder(bridge, &form);
+                            }
+                            _ => {}
+                        }
+                        (focus, close_folder)
+                    },
+                    |this, _, (focus, close_folder), window, cx| {
+                        if let Some(item) = focus {
+                            this.refresh_tree(cx);
+                            this.tree
+                                .update(cx, |tree, cx| tree.focus_row(item, window, cx));
+                        }
+                        if close_folder {
+                            this.tree.update(cx, |tree, cx| tree.close_folder_form(cx));
+                        }
+                    },
+                );
+            }
+        }
+        self.refresh_tree(cx);
+    }
+
+    fn confirm_delete_folder(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .model
+            .folder_name(&id)
+            .unwrap_or_else(|| "folder".into());
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _window, _cx| {
+            let this = this.clone();
+            let id = id.clone();
+            alert
+                .title(SharedString::from(format!("Delete the folder {name}?")))
+                .description(SharedString::from(
+                    "Its rules and folders move up one level. Nothing inside is deleted.",
+                ))
+                .ok_text("Delete folder")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let id = id.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        this.run_model_operation(
+                            window,
+                            cx,
+                            move |model, bridge| model.delete_folder(bridge, &id),
+                            |_, _, _, _, _| {},
+                        );
+                    });
+                    true
+                })
+        });
+    }
+
+    fn resolve_conflict(&mut self, keep_local: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let editing = self.model.editing.clone();
+        self.run_model_operation(
+            window,
+            cx,
+            move |model, bridge| {
+                if keep_local {
+                    model.keep_local_after_conflict(bridge)
+                } else {
+                    model.reload_after_conflict(bridge)
+                }
+            },
+            move |this, model, result, window, cx| match result {
+                Ok(()) if this.model.editing == editing => {
+                    this.model.editing = model.editing;
+                    this.model.conflict = model.conflict;
+                    this.model.notice = model.notice;
+                    if !keep_local {
+                        this.load_draft_into_inputs(window, cx);
+                    }
+                }
+                Ok(()) => {}
+                Err(error) => this.model.error = Some(error),
+            },
+        );
+    }
+
+    fn toggle_stage(&mut self, stage: &'static str, checked: bool, cx: &mut Context<Self>) {
+        self.model.update_draft(|rule| {
+            rule.stages.retain(|s| s != stage);
+            if checked {
+                rule.stages.push(stage.into());
+            }
+        });
+        cx.notify();
+    }
+
+    fn set_method(&mut self, method: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.method_picker_open = false;
+        self.model.update_draft(|rule| rule.method = method.into());
+        self.method_input
+            .update(cx, |input, cx| input.set_value(method, window, cx));
+        cx.notify();
+    }
+
+    fn set_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        self.model.update_draft(|rule| rule.folder_id = folder);
+        self.folder_picker_open = false;
+        cx.notify();
+    }
+
+    fn insert_hook(&mut self, hook: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.hook_menu_open = false;
+        let current = self.script_editor.read(cx).value().to_string();
+        if let Some(next) = insert_snippet(&current, hook) {
+            self.script_editor
+                .update(cx, |editor, cx| editor.set_value(next.clone(), window, cx));
+            self.model.update_draft(|rule| rule.script = Some(next));
+        }
+        cx.notify();
+    }
+
+    // --- rendering ---------------------------------------------------------------
+
+    fn render_banners(
+        &self,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut banners = Vec::new();
+        if let Some(conflict) = &self.model.conflict {
+            banners.push(
+                banner(
+                    BannerTone::Warn,
+                    format!("{} These rules changed elsewhere while you edited. Reload the latest version, or keep your draft and save again to replace it.", conflict.message),
+                    vec![
+                        Button::new("conflict-reload")
+                            .label("Reload")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.resolve_conflict(false, window, cx)))
+                            .into_any_element(),
+                        Button::new("conflict-keep")
+                            .label("Keep local draft")
+                            .primary()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.resolve_conflict(true, window, cx)))
+                            .into_any_element(),
+                    ],
+                    palette,
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(error) = &self.model.error {
+            banners.push(
+                banner(
+                    BannerTone::Error,
+                    error.clone(),
+                    vec![
+                        Button::new("error-dismiss")
+                            .label("Dismiss")
+                            .small()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.model.error = None;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    ],
+                    palette,
+                )
+                .into_any_element(),
+            );
+        }
+        if let Some(notice) = &self.model.notice {
+            banners.push(
+                banner(
+                    BannerTone::Info,
+                    notice.clone(),
+                    vec![
+                        Button::new("notice-dismiss")
+                            .label("Dismiss")
+                            .small()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.model.notice = None;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    ],
+                    palette,
+                )
+                .into_any_element(),
+            );
+        }
+        banners
+    }
+
+    fn render_browser(&self, palette: &StreamglassPalette, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.model.rows();
+        let (shown, total) = self.model.match_counts(&rows);
+        let searching = self.model.searching();
+        let muted = Hsla::from(palette.muted);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .child(
+                        div()
+                            .key_context(contexts::LIST_SEARCH)
+                            .on_action(cx.listener(
+                                |this, _: &actions::ClearListSearch, window, cx| {
+                                    this.search
+                                        .update(cx, |input, cx| input.set_value("", window, cx));
+                                    this.model.query.clear();
+                                    this.refresh_tree(cx);
+                                },
+                            ))
+                            .flex_1()
+                            .min_w_0()
+                            .child(bordered_input(
+                                Input::new(&self.search)
+                                    .aria_label(self.model.mode.search_label())
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .size(px(14.0))
+                                            .text_color(muted),
+                                    )
+                                    .cleanable(true),
+                                palette,
+                            )),
+                    )
+                    // `ListSearch` only shows "N of M" while a query is typed.
+                    .when(searching, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(typography::H3))
+                                .text_color(muted)
+                                .child(format!("{shown} of {total}")),
+                        )
+                    })
+                    .child(
+                        Button::new("new-folder")
+                            .label("New folder")
+                            .icon(Icon::new(IconName::FolderPlus))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.model.error = None;
+                                this.tree.update(cx, |tree, cx| {
+                                    tree.open_folder_form(
+                                        FolderForm {
+                                            id: None,
+                                            parent_id: None,
+                                            name: String::new(),
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(self.tree.clone()))
+            .into_any_element()
+    }
+
+    /// Open one inline picker (folder, method suggestions, script hooks) and close the others.
+    fn toggle_picker(&mut self, which: Picker, cx: &mut Context<Self>) {
+        let was = match which {
+            Picker::Folder => self.folder_picker_open,
+            Picker::Method => self.method_picker_open,
+            Picker::Hook => self.hook_menu_open,
+        };
+        self.folder_picker_open = false;
+        self.method_picker_open = false;
+        self.hook_menu_open = false;
+        match which {
+            Picker::Folder => self.folder_picker_open = !was,
+            Picker::Method => self.method_picker_open = !was,
+            Picker::Hook => self.hook_menu_open = !was,
+        }
+        cx.notify();
+    }
+
+    fn render_form(&self, palette: &StreamglassPalette, cx: &mut Context<Self>) -> AnyElement {
+        let Some(draft) = self.model.editing.as_ref() else {
+            return div().into_any_element();
+        };
+        let rule = draft.rule.clone();
+        let mode = self.model.mode;
+        let mono = mono_font(cx);
+        let folders = self.model.folders();
+        let folder_label = rule
+            .folder_id
+            .as_deref()
+            .map(|id| folder_path(&folders, id))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "Top level".into());
+
+        let line_strong = Hsla::from(palette.line_strong);
+        let input_fill = Hsla::from(palette.input);
+        let muted = Hsla::from(palette.muted);
+        let selection = Hsla::from(palette.selection);
+
+        // Select-style trigger: left-aligned label, caret on the right, Electron's 1px bordered
+        // `select` look. Focusable; Enter / Space / ↓ open it, Esc closes it.
+        let select_trigger =
+            |id: &'static str, label: String, which: Picker, cx: &mut Context<Self>| {
+                div()
+                    .id(id)
+                    .h(px(30.0))
+                    .w_full()
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .rounded(px(radii::INPUT))
+                    .border_1()
+                    .border_color(line_strong)
+                    .bg(input_fill)
+                    .cursor_pointer()
+                    .tab_index(0)
+                    .focus(|s| s.border_color(Hsla::from(palette.accent)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.toggle_picker(which, cx)
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _w, cx| {
+                        match event.keystroke.key.as_str() {
+                            "enter" | "space" | "down" => {
+                                cx.stop_propagation();
+                                this.toggle_picker(which, cx);
+                            }
+                            "escape" => {
+                                let open = match which {
+                                    Picker::Folder => this.folder_picker_open,
+                                    Picker::Method => this.method_picker_open,
+                                    Picker::Hook => this.hook_menu_open,
+                                };
+                                if open {
+                                    cx.stop_propagation();
+                                    this.toggle_picker(which, cx);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }))
+                    .child(div().min_w_0().truncate().child(label))
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(14.0))
+                            .text_color(muted),
+                    )
+            };
+        let option = |id: gpui_kit::ElementId, label: SharedString, selected: bool| {
+            div()
+                .id(id)
+                .h(px(26.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded(px(radii::COLUMN_MENU_ITEM))
+                .cursor_pointer()
+                .hover(|s| s.bg(selection))
+                .when(selected, |d| d.bg(selection))
+                .child(label)
+                .when(selected, |d| d.child("✓"))
+        };
+        let menu_panel = |id: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .flex_col()
+                .p(px(4.0))
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .rounded(px(radii::POPUP_MENU))
+                .border_1()
+                .border_color(Hsla::from(palette.line))
+                .bg(Hsla::from(palette.raised))
+        };
+
+        let folder_picker = {
+            let mut picker = div().flex().flex_col().gap(px(4.0)).child(select_trigger(
+                "folder-picker",
+                folder_label,
+                Picker::Folder,
+                cx,
+            ));
+            if self.folder_picker_open {
+                let mut list = menu_panel("folder-panel").child(
+                    option(
+                        "folder-option-top".into(),
+                        "Top level".into(),
+                        rule.folder_id.is_none(),
+                    )
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _w, cx| this.set_folder(None, cx)),
+                    ),
+                );
+                for (ix, folder) in folders.iter().enumerate() {
+                    let id = folder.id.clone();
+                    list = list.child(
+                        option(
+                            ("folder-option", ix).into(),
+                            folder_path(&folders, &folder.id).into(),
+                            rule.folder_id.as_deref() == Some(folder.id.as_str()),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _: &ClickEvent, _w, cx| {
+                                this.set_folder(Some(id.clone()), cx)
+                            },
+                        )),
+                    );
+                }
+                picker = picker.child(list);
+            }
+            picker
+        };
+
+        // Method: a single bordered input like Electron's `<input list="http-methods">`; the caret
+        // opens the verb suggestions (no duplicate chip row).
+        let method_control =
+            {
+                let suggest = div()
+                    .id("method-suggest")
+                    .flex_none()
+                    .size(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(radii::BADGE))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(Hsla::from(palette.hover)))
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(14.0))
+                            .text_color(muted),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                        this.toggle_picker(Picker::Method, cx)
+                    }));
+                let mut control = div().flex().flex_col().gap(px(4.0)).child(
+                    div().font_family(mono.clone()).child(bordered_input(
+                        Input::new(&self.method_input).suffix(suggest),
+                        palette,
+                    )),
+                );
+                if self.method_picker_open {
+                    let mut list = menu_panel("method-panel");
+                    for (ix, method) in METHOD_OPTIONS.iter().enumerate() {
+                        let method: &'static str = method;
+                        list = list.child(
+                            option(
+                                ("method-option", ix).into(),
+                                method.into(),
+                                rule.method == method,
+                            )
+                            .font_family(mono.clone())
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, window, cx| {
+                                    this.set_method(method, window, cx)
+                                },
+                            )),
+                        );
+                    }
+                    control = control.child(list);
+                }
+                control
+            };
+
+        // `<fieldset><legend>`: bordered group with the legend notched into the top border.
+        // Put the legend on an unbordered outer wrapper at top(0) so GPUI doesn't clip `.top(-9)`.
+        let stages = div()
+            .relative()
+            .pt(px(8.0))
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pt(px(14.0))
+                    .pb(px(12.0))
+                    .rounded(px(radii::INPUT))
+                    .border_1()
+                    .border_color(line_strong)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(px(18.0))
+                            .gap_y(px(8.0))
+                            .children(STAGE_OPTIONS.iter().map(|(key, label)| {
+                                let key: &'static str = key;
+                                Checkbox::new(SharedString::from(format!("stage-{key}")))
+                                    .label(*label)
+                                    .checked(rule.stages.iter().any(|s| s == key))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, checked: &bool, _w, cx| {
+                                        this.toggle_stage(key, *checked, cx)
+                                    }))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(12.0))
+                    .px(px(4.0))
+                    .bg(Hsla::from(palette.panel))
+                    .text_size(px(typography::BASE))
+                    .line_height(px(16.0))
+                    .text_color(Hsla::from(palette.text_secondary))
+                    .child(mode.stages_legend()),
+            );
+
+        let enabled = Checkbox::new("rule-enabled")
+            .label("Enabled")
+            .checked(rule.is_enabled())
+            .cursor_pointer()
+            .on_click(cx.listener(|this, checked: &bool, _w, cx| {
+                let checked = *checked;
+                this.model.update_draft(|rule| rule.enabled = Some(checked));
+                cx.notify();
+            }));
+
+        let mut form = div()
+            .id("rule-form")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .p(px(16.0))
+            .bg(Hsla::from(palette.panel))
+            .child(
+                field(
+                    "Name",
+                    bordered_input(Input::new(&self.name_input), palette),
+                    palette,
+                )
+                .flex_none(),
+            )
+            .child(field("Folder", folder_picker, palette).flex_none())
+            .child(
+                field(
+                    "URL wildcard",
+                    div()
+                        .font_family(mono.clone())
+                        .child(bordered_input(Input::new(&self.pattern_input), palette)),
+                    palette,
+                )
+                .flex_none(),
+            )
+            .child(field("Method", method_control, palette).flex_none())
+            .child(stages.flex_none())
+            .child(div().flex_none().child(enabled));
+
+        if rule_shows_script(mode, &rule, draft.original.as_ref()) {
+            let length = rule.script.as_deref().map_or(0, |s| s.chars().count());
+            // One compact "Insert hook" menu instead of three buttons that wrap in a narrow pane.
+            let hook_button =
+                Button::new("insert-hook")
+                    .label("Insert hook")
+                    .small()
+                    .ghost()
+                    .dropdown_caret(true)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                        this.toggle_picker(Picker::Hook, cx)
+                    }));
+            let hook_panel = self.hook_menu_open.then(|| {
+                menu_panel("hook-panel").children(SCRIPT_SNIPPETS.iter().enumerate().map(
+                    |(ix, (hook, _))| {
+                        let hook: &'static str = hook;
+                        let present = rule
+                            .script
+                            .as_deref()
+                            .is_some_and(|s| s.contains(&format!("function {hook}(")));
+                        option(("hook-option", ix).into(), hook.into(), false)
+                            .font_family(mono.clone())
+                            .when(present, |d| d.opacity(0.5).cursor_default())
+                            .when(!present, |d| {
+                                d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.insert_hook(hook, window, cx)
+                                }))
+                            })
+                    },
+                ))
+            });
+            // The editor fills whatever height is left under the other fields (min 220px) and
+            // soft-wraps, so lines never run into the border at any pane width.
+            form = form.child(
+                div()
+                    .flex_1()
+                    .min_h(px(220.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(typography::BASE))
+                                    .text_color(Hsla::from(palette.text))
+                                    .child("JavaScript"),
+                            )
+                            .child(hook_button),
+                    )
+                    .children(hook_panel)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(180.0))
+                            .relative()
+                            .overflow_hidden()
+                            .rounded(px(radii::INPUT))
+                            .border_1()
+                            .border_color(line_strong)
+                            .bg(input_fill)
+                            .font_family(mono.clone())
+                            .pr(px(6.0))
+                            .child(
+                                Editor::new(&self.script_editor)
+                                    .h(relative(1.0))
+                                    .bordered(false)
+                                    .aria_label("JavaScript"),
+                            ),
+                    )
+                    .when(length > SCRIPT_LIMIT, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(Hsla::from(palette.danger))
+                                .text_size(px(typography::H3))
+                                .child(format!(
+                                    "Script is {} characters; the limit is {}.",
+                                    group_digits(length),
+                                    group_digits(SCRIPT_LIMIT)
+                                )),
+                        )
+                    }),
+            );
+        }
+        form.into_any_element()
+    }
+
+    fn export_rules(
+        &mut self,
+        rules: Vec<Rule>,
+        from_picker: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if rules.is_empty() {
+            return;
+        }
+        let (filename, bytes) = match serialize_rule_bundle(&rules) {
+            Ok(pair) => pair,
+            Err(error) => {
+                if from_picker {
+                    if let Some(picker) = self.share_picker.as_mut() {
+                        picker.error = Some(error);
+                    }
+                } else {
+                    self.model.error = Some(error);
+                }
+                cx.notify();
+                return;
+            }
+        };
+        if from_picker && let Some(picker) = self.share_picker.as_mut() {
+            picker.saving = true;
+            picker.error = None;
+            cx.notify();
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let directory = std::env::var_os("HOME")
+                .map(|home| {
+                    let dl = PathBuf::from(&home).join("Downloads");
+                    if dl.is_dir() { dl } else { PathBuf::from(home) }
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            let Ok(receiver) =
+                cx.update(|_, cx| cx.prompt_for_new_path(&directory, Some(&filename)))
+            else {
+                let _ = this.update(cx, |this, cx| {
+                    if from_picker && let Some(picker) = this.share_picker.as_mut() {
+                        picker.saving = false;
+                    }
+                    cx.notify();
+                });
+                return;
+            };
+            let path = match receiver.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if from_picker && let Some(picker) = this.share_picker.as_mut() {
+                            picker.saving = false;
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        if from_picker {
+                            if let Some(picker) = this.share_picker.as_mut() {
+                                picker.saving = false;
+                                picker.error = Some(msg);
+                            }
+                        } else {
+                            this.model.error = Some(msg);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        if from_picker {
+                            if let Some(picker) = this.share_picker.as_mut() {
+                                picker.saving = false;
+                                picker.error = Some(msg);
+                            }
+                        } else {
+                            this.model.error = Some(msg);
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let background = cx.background_executor().clone();
+            let written = background
+                .spawn(async move { std::fs::write(&path, &bytes) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match written {
+                    Ok(()) => {
+                        if from_picker {
+                            this.share_picker = None;
+                        }
+                    }
+                    Err(error) => {
+                        let msg = error.to_string();
+                        if from_picker {
+                            if let Some(picker) = this.share_picker.as_mut() {
+                                picker.saving = false;
+                                picker.error = Some(msg);
+                            }
+                        } else {
+                            this.model.error = Some(msg);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_share_picker(&mut self, cx: &mut Context<Self>) {
+        self.model.error = None;
+        self.share_picker = Some(SharePickerState {
+            selected: HashSet::new(),
+            saving: false,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn toggle_share_rule(&mut self, id: &str, checked: bool, cx: &mut Context<Self>) {
+        let Some(picker) = self.share_picker.as_mut() else {
+            return;
+        };
+        if picker.saving {
+            return;
+        }
+        if checked {
+            picker.selected.insert(id.to_string());
+        } else {
+            picker.selected.remove(id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_share_all(&mut self, cx: &mut Context<Self>) {
+        let rules = self.model.rules();
+        let Some(picker) = self.share_picker.as_mut() else {
+            return;
+        };
+        if picker.saving {
+            return;
+        }
+        let all_selected =
+            !rules.is_empty() && rules.iter().all(|r| picker.selected.contains(&r.id));
+        if all_selected {
+            picker.selected.clear();
+        } else {
+            picker.selected = rules.into_iter().map(|r| r.id).collect();
+        }
+        cx.notify();
+    }
+
+    fn confirm_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected_ids = match self.share_picker.as_ref() {
+            Some(picker) if !picker.saving && !picker.selected.is_empty() => {
+                picker.selected.clone()
+            }
+            _ => return,
+        };
+        let rules: Vec<Rule> = self
+            .model
+            .rules()
+            .into_iter()
+            .filter(|r| selected_ids.contains(&r.id))
+            .collect();
+        self.export_rules(rules, true, window, cx);
+    }
+
+    fn import_via_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.error = None;
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Import rules".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update_in(cx, |this, window, cx| this.import_paths(paths, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn import_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let bridge = self.bridge.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let result = background
+                .spawn(async move {
+                    let bundles =
+                        read_rule_bundle_files(&paths).map_err(BridgeError::Validation)?;
+                    let summary = bridge.rules_import(bundles)?;
+                    let snapshot = bridge.snapshot()?;
+                    Ok::<_, BridgeError>((summary, snapshot))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok((summary, snapshot)) => {
+                    let kind = this.model.mode.kind();
+                    let count = match kind {
+                        RuleKind::Breakpoints => summary.breakpoints,
+                        RuleKind::Scripts => summary.scripts,
+                    };
+                    let store = crate::store(cx);
+                    let notice_id = store.update(cx, |s, cx| {
+                        let events = s.apply_event(crate::bridge::UiEvent::StateUpdated(Box::new(
+                            snapshot.clone(),
+                        )));
+                        for event in events {
+                            cx.emit(event);
+                        }
+                        for route in s.report_rule_import(&summary, Some(kind)) {
+                            cx.emit(StoreEvent::RouteRequested(route));
+                        }
+                        let id = s
+                            .rule_import_notice(kind)
+                            .map_or(this.seen_import_notice, |n| n.id);
+                        if count > 0 {
+                            s.dismiss_rule_import_notice(kind, id);
+                        }
+                        cx.notify();
+                        id
+                    });
+                    this.model.apply_snapshot(
+                        &snapshot.rules,
+                        &snapshot.folders,
+                        snapshot.rules_revision,
+                    );
+                    this.model.error = None;
+                    if count > 0 {
+                        this.seen_import_notice = notice_id;
+                        this.model.query.clear();
+                        this.search
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.model.notice = Some(imported_rule_notice(kind, count));
+                    }
+                    this.refresh_tree(cx);
+                }
+                Err(error) => {
+                    this.model.error = Some(error.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_share_picker(
+        &self,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let picker = self.share_picker.as_ref()?;
+        let rules = self.model.rules();
+        let all_selected =
+            !rules.is_empty() && rules.iter().all(|r| picker.selected.contains(&r.id));
+        let saving = picker.saving;
+        let selected_empty = picker.selected.is_empty();
+        let mut list = div()
+            .id("share-rules-list")
+            .max_h(px(280.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .rounded(px(radii::INPUT))
+            .border_1()
+            .border_color(palette.line.to_hsla())
+            .bg(palette.input.to_hsla())
+            .p(px(8.0));
+        for (idx, rule) in rules.iter().enumerate() {
+            let id = rule.id.clone();
+            let summary = rule_label(rule);
+            let checked = picker.selected.contains(&id);
+            let pattern_hint = format!("{} · {}", rule.method, rule.pattern);
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .py(px(2.0))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Checkbox::new(SharedString::from(format!("share-rule-{idx}")))
+                                .label(summary.label)
+                                .checked(checked)
+                                .when(!saving, |c| c.cursor_pointer())
+                                .on_click(cx.listener(move |this, next: &bool, _w, cx| {
+                                    this.toggle_share_rule(&id, *next, cx);
+                                })),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(200.0))
+                            .truncate()
+                            .text_size(px(typography::H3))
+                            .text_color(palette.muted.to_hsla())
+                            .child(pattern_hint),
+                    ),
+            );
+        }
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .px(px(18.0))
+            .py(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(typography::H3))
+                            .text_color(palette.muted.to_hsla())
+                            .child(format!("{} selected", picker.selected.len())),
+                    )
+                    .child(
+                        Button::new("share-toggle-all")
+                            .small()
+                            .label(if all_selected {
+                                "Clear selection"
+                            } else {
+                                "Select all"
+                            })
+                            .disabled(saving || rules.is_empty())
+                            .when(!saving && !rules.is_empty(), |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.toggle_share_all(cx)
+                            })),
+                    ),
+            )
+            .child(list)
+            .children(picker.error.as_ref().map(|e| {
+                div()
+                    .text_size(px(typography::BASE))
+                    .text_color(palette.danger.to_hsla())
+                    .child(e.clone())
+            }));
+        let dialog = DialogFrame::new(480.0, palette)
+            .child(
+                DialogHeader::new("Share rules", palette)
+                    .message("The file includes URL patterns and JavaScript source."),
+            )
+            .child(body)
+            .child(
+                DialogFooter::new(palette)
+                    .child(
+                        Button::new("share-cancel")
+                            .label("Cancel")
+                            .disabled(saving)
+                            .when(!saving, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                if this.share_picker.as_ref().is_some_and(|p| !p.saving) {
+                                    this.share_picker = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(primary_button(
+                        "share-confirm",
+                        if saving { "Sharing…" } else { "Share" },
+                        saving || selected_empty,
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.confirm_share_picker(window, cx)
+                        }),
+                    )),
+            );
+        Some(
+            div()
+                .id("share-rules-overlay")
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .id("share-rules-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(palette.dialog_backdrop.to_hsla())
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                                if this.share_picker.as_ref().is_some_and(|p| !p.saving) {
+                                    this.share_picker = None;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(16.0))
+                        .child(dialog),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+/// Which inline picker of the form is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Folder,
+    Method,
+    Hook,
+}
+
+impl Render for RuleEditorWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let editing = self.model.editing.is_some();
+        let seeded = self.model.seed_record_id.is_some();
+        let dirty = self.model.is_dirty();
+        let viewport_width = f32::from(window.viewport_size().width);
+        let wide = viewport_width >= SPLIT_MIN_WIDTH;
+        let title = self.model.title();
+
+        // Keep the splitter bounds in step with the window; a release outside any drop target
+        // still ends the drag.
+        self.form_split.max = form_pane_max(viewport_width);
+        if self.form_split.is_dragging() && !cx.has_active_drag() {
+            self.form_split.end();
+        }
+        if !self.form_split.is_dragging() {
+            self.form_split.size = clamp_size(
+                self.form_split.size,
+                self.form_split.min,
+                self.form_split.max,
+            );
+        }
+
+        // The "applies to all devices" globe sits right after the title, like Electron.
+        let header_globe = div()
+            .id("applies-everywhere")
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new("Applies to all connected devices")
+                    .build(window, cx)
+            })
+            .child(Icon::new(IconName::Globe).size(px(14.0)));
+
+        let content: AnyElement = if self.model.seed_loading {
+            div()
+                .p(px(16.0))
+                .text_color(Hsla::from(palette.muted))
+                .child("Loading…")
+                .into_any_element()
+        } else if !self.model.is_loaded() {
+            div()
+                .p(px(16.0))
+                .text_color(Hsla::from(palette.muted))
+                .child("Connecting…")
+                .into_any_element()
+        } else if editing && !seeded && wide {
+            let this = cx.entity().downgrade();
+            let handle = Splitter::new("form-splitter", SplitterAxis::Vertical)
+                .dragging(self.form_split.is_dragging())
+                .focus_handle(&self.form_split_focus)
+                .key_context(contexts::SPLITTER_VERTICAL)
+                .on_reset(move |_window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.form_split.reset();
+                        cx.notify();
+                    });
+                })
+                .render(FormSplitDrag, &palette);
+            let form_pane = motion::fade_slide_right(
+                div()
+                    .w(px(self.form_split.size))
+                    .h_full()
+                    .flex_none()
+                    .bg(Hsla::from(palette.panel))
+                    .child(self.render_form(&palette, cx)),
+                "rule-form-pane",
+                14.0,
+                180,
+            );
+            div()
+                .size_full()
+                .flex()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_browser(&palette, cx)),
+                )
+                .child(handle)
+                .child(form_pane)
+                .into_any_element()
+        } else if editing {
+            self.render_form(&palette, cx)
+        } else {
+            self.render_browser(&palette, cx)
+        };
+
+        let busy = self.busy;
+        let footer_bar = if editing {
+            footer(&palette)
+                .when(dirty, |f| {
+                    f.child(
+                        div()
+                            .mr_auto()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(typography::H3))
+                            .text_color(Hsla::from(palette.q_warn))
+                            .child(
+                                div()
+                                    .size(px(7.0))
+                                    .rounded(px(radii::PILL))
+                                    .bg(Hsla::from(palette.q_warn)),
+                            )
+                            .child("Unsaved changes"),
+                    )
+                })
+                .child(cancel_button(
+                    "cancel",
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.cancel(window, cx)),
+                ))
+                .child(primary_button(
+                    "save-rule",
+                    "Save rule",
+                    busy,
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
+                ))
+        } else {
+            let add_disabled = !self.model.is_loaded() || self.model.seed_loading;
+            let share_disabled = add_disabled || self.model.rules().is_empty();
+            footer(&palette)
+                .child(
+                    div()
+                        .mr_auto()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Button::new("import-rules")
+                                .label("Import…")
+                                .icon(Icon::new(IconName::FileInput))
+                                .disabled(add_disabled)
+                                .when(!add_disabled, |b| b.cursor_pointer())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.import_via_picker(window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("share-rules")
+                                .label("Share…")
+                                .icon(Icon::new(IconName::Share2))
+                                .disabled(share_disabled)
+                                .when(!share_disabled, |b| b.cursor_pointer())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.open_share_picker(cx)
+                                })),
+                        ),
+                )
+                .child(close_button(
+                    "close",
+                    "Close",
+                    cx.listener(|_, _: &ClickEvent, window, cx| close_current_window(window, cx)),
+                ))
+                .child(
+                    primary_button(
+                        "add-rule",
+                        "Add rule",
+                        add_disabled,
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.begin_new(None, window, cx)
+                        }),
+                    )
+                    .icon(Icon::new(IconName::Plus)),
+                )
+        };
+
+        let banners = self.render_banners(&palette, cx);
+        let share_dialog = self.render_share_picker(&palette, cx);
+        let can_drop = !seeded && !editing && self.share_picker.is_none() && self.model.is_loaded();
+        let accent = Hsla::from(palette.accent);
+        window_drag_root(div().id("rule-editor-window"))
+            .key_context(contexts::LIST_SEARCH_HOST)
+            .track_focus(&self.focus_handle)
+            .relative()
+            .on_action(
+                cx.listener(|this, _: &actions::FocusListSearch, window, cx| {
+                    this.search.update(cx, |input, cx| input.focus(window, cx));
+                }),
+            )
+            // The detail pane is anchored to the right edge: ← widens it, → narrows it.
+            .on_action(
+                cx.listener(|this, _: &actions::SplitterDecrease, window, cx| {
+                    this.nudge_form_split(metrics::SPLITTER_KEY_STEP, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::SplitterIncrease, window, cx| {
+                    this.nudge_form_split(-metrics::SPLITTER_KEY_STEP, window, cx)
+                }),
+            )
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<FormSplitDrag>, window, cx| {
+                    this.on_form_split_move(event, window, cx)
+                }),
+            )
+            .on_drop(cx.listener(|this, _: &FormSplitDrag, _window, cx| this.commit_form_split(cx)))
+            .when(can_drop, |d| {
+                d.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_2().border_color(accent)
+                })
+                .on_drop(cx.listener(
+                    |this, paths: &ExternalPaths, window, cx| {
+                        this.import_paths(paths.paths().to_vec(), window, cx);
+                    },
+                ))
+            })
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(Hsla::from(palette.bg))
+            .text_color(Hsla::from(palette.text))
+            .text_size(px(typography::BASE))
+            .child(window_header_inline(title, header_globe, &palette))
+            .children(banners)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .font_weight(FontWeight::NORMAL)
+                    .child(content),
+            )
+            .child(footer_bar)
+            .children(share_dialog)
+    }
+}
+
+// ===========================================================================
+// Tests
+// ===========================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{EngineSnapshot, MockBridge};
+    use crate::editors::rule_tree::tests::{folder, rule};
+
+    fn bridge_with(rules: Vec<Rule>, folders: Vec<RuleFolder>, revision: u64) -> MockBridge {
+        MockBridge::new("/tmp/streamglass-editor-tests").with_snapshot(EngineSnapshot {
+            rules,
+            folders,
+            rules_revision: revision,
+            ..EngineSnapshot::default()
+        })
+    }
+
+    fn loaded_model(mode: RuleEditorMode, bridge: &MockBridge) -> RuleEditorModel {
+        let mut model = RuleEditorModel::new(mode, None);
+        model.refresh(bridge).unwrap();
+        model
+    }
+
+    #[test]
+    fn new_rule_defaults_per_mode() {
+        let bp = new_rule(RuleEditorMode::Breakpoints, None);
+        assert_eq!(bp.stages, vec!["request", "response"]);
+        assert_eq!(bp.breakpoint, Some(true));
+        assert_eq!(bp.script, None);
+        assert_eq!(
+            (bp.pattern.as_str(), bp.method.as_str(), bp.enabled),
+            ("*", "*", Some(true))
+        );
+        let script = new_rule(RuleEditorMode::Scripts, Some("f1".into()));
+        assert_eq!(script.stages, vec!["request"]);
+        assert_eq!(script.breakpoint, Some(false));
+        assert_eq!(script.script.as_deref(), Some(SCRIPT_TEMPLATE));
+        assert_eq!(script.folder_id.as_deref(), Some("f1"));
+        assert_ne!(new_rule_id(), new_rule_id());
+        assert_eq!(new_rule_id().len(), 36);
+        assert_eq!(
+            SCRIPT_TEMPLATE,
+            SCRIPT_SNIPPETS.map(|(_, s)| s).join("\n\n")
+        );
+    }
+
+    #[test]
+    fn seeded_rule_creation_from_capture() {
+        let record = CaptureRecord {
+            id: "rec1".into(),
+            url: "https://api.example.com/v1/items?x=1".into(),
+            method: "POST".into(),
+            kind: "http".into(),
+            ..Default::default()
+        };
+        let bridge = bridge_with(vec![], vec![], 3);
+        bridge.insert_detail(record.clone());
+        let mut model = RuleEditorModel::new(RuleEditorMode::Breakpoints, Some("rec1".into()));
+        assert!(model.seed_loading);
+        assert_eq!(model.title(), "New breakpoint");
+        model.refresh(&bridge).unwrap();
+        model.seed_from_record(bridge.get_record_detail("rec1".into()).unwrap().as_ref());
+        assert!(!model.seed_loading);
+        let draft = model.editing.clone().unwrap();
+        assert!(draft.is_new() && draft.is_dirty());
+        assert_eq!(draft.rule.pattern, record.url);
+        assert_eq!(draft.rule.method, "POST");
+        assert_eq!(draft.rule.stages, vec!["request", "response"]);
+        // Saving a seeded rule closes the window.
+        assert_eq!(
+            model.save_draft(&bridge),
+            SaveOutcome::Saved { close_window: true }
+        );
+        assert_eq!(model.rules().len(), 1);
+        assert_eq!(model.revision(), 4);
+
+        let tunnel = CaptureRecord {
+            kind: "tunnel".into(),
+            ..record.clone()
+        };
+        let mut model = RuleEditorModel::new(RuleEditorMode::Scripts, Some("rec1".into()));
+        model.seed_from_record(Some(&tunnel));
+        assert!(model.editing.is_none());
+        assert_eq!(
+            model.error.as_deref(),
+            Some("Encrypted connections cannot seed inspection rules.")
+        );
+        let mut model = RuleEditorModel::new(RuleEditorMode::Scripts, Some("gone".into()));
+        model.seed_from_record(None);
+        assert!(model.error.is_some());
+    }
+
+    #[test]
+    fn validation_blocks_empty_pattern_stages_and_long_scripts() {
+        let bridge = bridge_with(vec![], vec![], 0);
+        let mut model = loaded_model(RuleEditorMode::Scripts, &bridge);
+        model.begin_new(None);
+        model.update_draft(|r| r.stages.clear());
+        assert_eq!(
+            model.save_draft(&bridge),
+            SaveOutcome::Invalid("Enter a URL wildcard and select at least one stage.".into())
+        );
+        model.update_draft(|r| {
+            r.stages = vec!["request".into()];
+            r.script = Some("x".repeat(SCRIPT_LIMIT + 1));
+        });
+        assert_eq!(
+            model.save_draft(&bridge),
+            SaveOutcome::Invalid("Script is 100,001 characters; the limit is 100,000.".into())
+        );
+        assert!(model.editing.is_some(), "invalid drafts stay open");
+        assert!(bridge.calls().iter().all(|c| c != "save_rules"));
+    }
+
+    #[test]
+    fn breakpoint_with_script_shows_editor_and_validates_limit() {
+        let mut bp = rule("bp-script", None, Some(1.0));
+        bp.breakpoint = Some(true);
+        bp.script = Some("async function onRequest(c,u,r){return r;}".into());
+        assert!(rule_shows_script(
+            RuleEditorMode::Breakpoints,
+            &bp,
+            Some(&bp)
+        ));
+
+        let mut cleared = bp.clone();
+        cleared.script = Some(String::new());
+        assert!(rule_shows_script(
+            RuleEditorMode::Breakpoints,
+            &cleared,
+            Some(&bp)
+        ));
+        assert!(!rule_shows_script(
+            RuleEditorMode::Breakpoints,
+            &cleared,
+            None
+        ));
+
+        let mut oversized = bp.clone();
+        oversized.script = Some("x".repeat(SCRIPT_LIMIT + 1));
+        assert_eq!(
+            validate_rule_draft(RuleEditorMode::Breakpoints, &oversized),
+            Err("Script is 100,001 characters; the limit is 100,000.".into())
+        );
+    }
+
+    #[test]
+    fn revision_conflict_preserves_draft_and_keep_local_overwrites() {
+        let bridge = bridge_with(vec![rule("a", None, Some(1.0))], vec![], 1);
+        let mut model = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        assert!(model.begin_edit("a"));
+        model.update_draft(|r| r.pattern = "*local-edit*".into());
+        assert!(model.is_dirty());
+
+        // Someone else saves first (revision 1 → 2).
+        let mut other = rule("a", None, Some(1.0));
+        other.pattern = "*remote-edit*".into();
+        bridge
+            .save_rules(RuleKind::Breakpoints, vec![other], 1)
+            .unwrap();
+
+        let outcome = model.save_draft(&bridge);
+        assert!(matches!(outcome, SaveOutcome::Conflict(_)));
+        assert!(model.conflict.is_some());
+        let draft = model.editing.clone().expect("draft kept after 409");
+        assert_eq!(draft.rule.pattern, "*local-edit*");
+        assert_eq!(draft.base_revision, Some(1));
+
+        model.keep_local_after_conflict(&bridge).unwrap();
+        assert!(model.conflict.is_none());
+        assert_eq!(model.editing.as_ref().unwrap().base_revision, Some(2));
+        assert_eq!(
+            model.save_draft(&bridge),
+            SaveOutcome::Saved {
+                close_window: false
+            }
+        );
+        assert_eq!(model.rules()[0].pattern, "*local-edit*");
+        assert_eq!(bridge.snapshot().unwrap().rules[0].pattern, "*local-edit*");
+    }
+
+    #[test]
+    fn revision_conflict_reload_takes_newer_rule() {
+        let bridge = bridge_with(vec![rule("a", None, Some(1.0))], vec![], 1);
+        let mut model = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        model.begin_edit("a");
+        model.update_draft(|r| r.pattern = "*mine*".into());
+        let mut other = rule("a", None, Some(1.0));
+        other.pattern = "*theirs*".into();
+        bridge
+            .save_rules(RuleKind::Breakpoints, vec![other], 1)
+            .unwrap();
+        assert!(matches!(
+            model.save_draft(&bridge),
+            SaveOutcome::Conflict(_)
+        ));
+        model.reload_after_conflict(&bridge).unwrap();
+        let draft = model.editing.clone().unwrap();
+        assert_eq!(draft.rule.pattern, "*theirs*");
+        assert_eq!(draft.base_revision, Some(2));
+        assert!(!draft.is_dirty());
+    }
+
+    #[test]
+    fn list_operations_retry_against_latest_revision() {
+        let bridge = bridge_with(
+            vec![rule("a", None, Some(1.0)), rule("b", None, Some(2.0))],
+            vec![],
+            5,
+        );
+        let mut model = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        // The engine moved on without the model noticing.
+        bridge
+            .save_rules(
+                RuleKind::Breakpoints,
+                vec![
+                    rule("a", None, Some(1.0)),
+                    rule("b", None, Some(2.0)),
+                    rule("c", None, Some(3.0)),
+                ],
+                5,
+            )
+            .unwrap();
+        assert!(model.toggle_rule(&bridge, "a", false));
+        let rules = model.rules();
+        assert_eq!(rules.len(), 3, "the retry used the refreshed list");
+        assert_eq!(
+            rules.iter().find(|r| r.id == "a").unwrap().enabled,
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn keyboard_and_drag_reorder_persist_rule_order() {
+        let bridge = bridge_with(
+            vec![
+                rule("a", None, Some(1.0)),
+                rule("b", None, Some(2.0)),
+                rule("c", None, Some(3.0)),
+            ],
+            vec![],
+            0,
+        );
+        let mut model = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        let order = |m: &RuleEditorModel| m.rows().iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        assert!(model.step(&bridge, &TreeRef::rule("a"), 1));
+        assert_eq!(order(&model), vec!["b", "a", "c"]);
+        assert!(model.step(&bridge, &TreeRef::rule("c"), -1));
+        assert_eq!(order(&model), vec!["b", "c", "a"]);
+        assert!(!model.step(&bridge, &TreeRef::rule("b"), -1), "top of list");
+        assert!(model.place(
+            &bridge,
+            &TreeRef::rule("a"),
+            &TreeRef::rule("b"),
+            DropZone::Before
+        ));
+        assert_eq!(order(&model), vec!["a", "b", "c"]);
+        let saved = bridge.snapshot().unwrap().rules;
+        assert_eq!(saved.iter().find(|r| r.id == "a").unwrap().order, Some(1.0));
+    }
+
+    #[test]
+    fn folder_moves_and_duplicates() {
+        let mut f1 = folder("f1", None, Some(10.0));
+        f1.kind = "breakpoints".into();
+        let bridge = bridge_with(vec![rule("a", None, Some(1.0))], vec![f1], 0);
+        let mut model = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        assert!(model.move_to(&bridge, &TreeRef::rule("a"), Some("f1")));
+        assert_eq!(model.rules()[0].folder_id.as_deref(), Some("f1"));
+        let copy = model.duplicate_rule(&bridge, "a").unwrap();
+        let copy_rule = model.rules().into_iter().find(|r| r.id == copy).unwrap();
+        assert_eq!(copy_rule.folder_id.as_deref(), Some("f1"));
+        assert!(model.move_to(&bridge, &TreeRef::rule("a"), None));
+        assert_eq!(
+            model
+                .rules()
+                .iter()
+                .find(|r| r.id == "a")
+                .unwrap()
+                .folder_id,
+            None
+        );
+        // Folder placement goes through the folder route.
+        assert!(model.save_folder(
+            &bridge,
+            &FolderForm {
+                id: None,
+                parent_id: Some("f1".into()),
+                name: "  Inner ".into()
+            }
+        ));
+        assert!(bridge.calls().contains(&"rules_create_folder".to_string()));
+        let inner = model
+            .folders()
+            .into_iter()
+            .find(|f| f.name == "Inner")
+            .unwrap();
+        assert_eq!(inner.parent_id.as_deref(), Some("f1"));
+        assert!(!model.save_folder(
+            &bridge,
+            &FolderForm {
+                id: None,
+                parent_id: None,
+                name: "   ".into()
+            }
+        ));
+        assert_eq!(model.error.as_deref(), Some("Enter a folder name."));
+    }
+
+    #[test]
+    fn kinds_are_separated() {
+        let mut script = rule("s", None, None);
+        script.breakpoint = Some(false);
+        let mut script_folder = folder("sf", None, None);
+        script_folder.kind = "scripts".into();
+        let bridge = bridge_with(
+            vec![rule("b", None, None), script],
+            vec![folder("bf", None, None), script_folder],
+            0,
+        );
+        let bp = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        let sc = loaded_model(RuleEditorMode::Scripts, &bridge);
+        assert_eq!(
+            bp.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["b"]
+        );
+        assert_eq!(
+            sc.rules().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["s"]
+        );
+        assert_eq!(bp.folders().len(), 1);
+        assert_eq!(sc.folders()[0].id, "sf");
+    }
+
+    #[test]
+    fn form_pane_keeps_the_list_readable_and_never_drops_below_its_minimum() {
+        // 900px window: the list keeps 260px, the form may grow to 640px.
+        assert_eq!(form_pane_max(900.0), 640.0);
+        assert_eq!(form_pane_max(1400.0), 1140.0);
+        // A window too narrow for both: the minimum wins instead of a negative range.
+        assert_eq!(form_pane_max(400.0), FORM_PANE_MIN);
+        let split = SplitterState::new(
+            SplitterAxis::Vertical,
+            FORM_PANE_DEFAULT,
+            FORM_PANE_MIN,
+            form_pane_max(900.0),
+        )
+        .inverted();
+        assert_eq!(split.size, 440.0);
+        // Inverted: dragging the handle left widens the form pane; the bounds clamp it.
+        let mut split = split;
+        split.begin(gpui_kit::Point {
+            x: px(460.0),
+            y: px(10.0),
+        });
+        assert_eq!(
+            split.update(gpui_kit::Point {
+                x: px(360.0),
+                y: px(10.0)
+            }),
+            Some(540.0)
+        );
+        assert_eq!(
+            split.update(gpui_kit::Point {
+                x: px(0.0),
+                y: px(10.0)
+            }),
+            Some(640.0)
+        );
+        assert_eq!(
+            split.update(gpui_kit::Point {
+                x: px(900.0),
+                y: px(10.0)
+            }),
+            Some(300.0)
+        );
+        assert_eq!(split.reset(), 440.0);
+    }
+
+    #[test]
+    fn snippets_and_digit_grouping() {
+        assert_eq!(insert_snippet(SCRIPT_TEMPLATE, "onEvent"), None);
+        let only_request = SCRIPT_SNIPPETS[0].1;
+        let with_event = insert_snippet(only_request, "onEvent").unwrap();
+        assert!(with_event.starts_with(only_request) && with_event.ends_with(SCRIPT_SNIPPETS[2].1));
+        assert_eq!(
+            insert_snippet("", "onResponse").as_deref(),
+            Some(SCRIPT_SNIPPETS[1].1)
+        );
+        assert_eq!(group_digits(100_000), "100,000");
+        assert_eq!(group_digits(999), "999");
+        assert_eq!(group_digits(1_234_567), "1,234,567");
+    }
+}

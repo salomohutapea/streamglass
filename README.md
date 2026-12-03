@@ -97,11 +97,22 @@ The development launcher installs missing dependencies, prepares the Python envi
 
 ## Build a local release
 
+For the Rust and GPUI app on macOS Apple Silicon:
+
+```sh
+cargo build --locked --release -p streamglass-app
+bash scripts/bundle-macos-rust.sh
+```
+
+The bundle is `target/bundle/Streamglass.app`. See the [development guide](docs/DEVELOPMENT.md#continuous-integration-and-releases) for the separate release channels.
+
+For the Electron and Python app:
+
 ```sh
 npm run build:release
 ```
 
-This builds the UI, freezes the engine, and packages a macOS app and installers. Local releases are unsigned and unnotarized. Signing and notarization require Apple credentials and an explicit signed release; see [release instructions](docs/DEVELOPMENT.md#local-releases).
+This builds the UI, freezes the engine, and packages a macOS app and installers. Local releases are unsigned and unnotarized. Signing and notarization require Apple credentials and an explicit signed release. See the [release instructions](docs/DEVELOPMENT.md#electron-and-python).
 
 ## Guides
 

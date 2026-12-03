@@ -1,0 +1,1904 @@
+//! The UI to engine boundary.
+//!
+//! `streamglass-app` implements [`UiBackendBridge`] directly over the in-process
+//! `streamglass-core` / `-proxy` / `-platform` / `-mcp` engine (no loopback HTTP, no JSON
+//! round trips). Headless UI tests use [`MockBridge`].
+//!
+//! Threading contract:
+//! - Every method is synchronous and may be called from any thread (`Send + Sync`).
+//! - GPUI views call cheap reads (`snapshot`, `get_record_detail`) inline and wrap anything that
+//!   can block (exports, replay, device actions, session I/O) in `cx.background_spawn`.
+//! - The engine pushes changes through the [`UiEventSink`] handed to [`UiBackendBridge::subscribe`];
+//!   the GPUI side drains the matching [`UiEventReceiver`] on its foreground executor.
+//!   No tokio runtime is ever required inside GPUI views.
+//!
+//! Security contract (`AGENTS.md`): validation, persistence and approvals live in the engine.
+//! The UI never re-implements rule validation, and the inspector only uses read methods.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::error::Error as StdError;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use streamglass_core::{
+    CaptureAnnotation, CaptureRecord, CaptureSessionMeta, CodecDecodeResult, CodecProfile,
+    FolderMutation, GateResolution, HttpMessage, LanPendingRequest, MAX_RULE_BUNDLE_FILES,
+    MAX_RULES, PendingGate, ProductivityConfig, RULE_BUNDLE_FORMAT, RULE_BUNDLE_VERSION, Rule,
+    RuleFolder, RuleImportSummary, SavedFilter, ScenarioConfig, SearchCondition, Settings,
+    SettingsUpdate, StateRow, TrafficRulesConfig, TrafficToolsSummary,
+};
+use streamglass_platform::device_setup::DeviceInventory;
+use streamglass_platform::devices::QuitPrepareResult;
+use streamglass_platform::updater::UpdateInfo;
+use streamglass_platform::workspaces::WorkspaceList;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Error returned by [`UiBackendBridge`] operations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[must_use]
+pub enum BridgeError {
+    /// Engine not reachable (the "Disconnected" state).
+    Unavailable(String),
+    /// Engine validation rejected the input; message is user-facing.
+    Validation(String),
+    /// Revision conflict (stale rules/tools/productivity save).
+    Conflict(String),
+    /// Requested entity does not exist.
+    NotFound(String),
+    /// Approval denied or an operation the current state forbids.
+    Denied(String),
+    /// Filesystem or transport I/O error.
+    Io(String),
+    /// Unexpected internal failure.
+    Internal(String),
+}
+
+impl fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unavailable(m)
+            | Self::Validation(m)
+            | Self::Conflict(m)
+            | Self::NotFound(m)
+            | Self::Denied(m)
+            | Self::Io(m)
+            | Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl StdError for BridgeError {}
+
+/// Convenience result alias for [`UiBackendBridge`] calls.
+pub type BridgeResult<T> = Result<T, BridgeError>;
+
+// ---------------------------------------------------------------------------
+// Snapshot & DTOs
+// ---------------------------------------------------------------------------
+
+/// Settings plus runtime proxy status (`/api/state` `settings`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSnapshot {
+    #[serde(flatten)]
+    pub settings: Settings,
+    pub proxy_running: bool,
+    #[serde(default)]
+    pub proxy_error: String,
+}
+
+/// `/api/state` `productivity` summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductivitySummary {
+    pub revision: u64,
+    pub fields: usize,
+    pub assertions: usize,
+    pub replay_running: bool,
+}
+
+/// Everything the workbench renders, equivalent to the renderer's `Snapshot`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineSnapshot {
+    /// Engine process-lifetime revision (bumps on every change).
+    pub revision: u64,
+    pub instance: String,
+    pub settings: SettingsSnapshot,
+    /// Newest first (engine order).
+    pub records: Vec<StateRow>,
+    /// Application icons keyed by application id (sent once instead of per row).
+    pub app_icons: HashMap<String, String>,
+    pub lan_requests: Vec<LanPendingRequest>,
+    pub lan_device_ttl_seconds: u64,
+    pub lan_addresses: Vec<String>,
+    pub rules: Vec<Rule>,
+    pub rules_revision: u64,
+    pub folders: Vec<RuleFolder>,
+    pub traffic_tools: TrafficToolsSummary,
+    pub traffic_tools_revision: u64,
+    pub pending: Vec<PendingGate>,
+    pub productivity: ProductivitySummary,
+    pub scenarios: Vec<ScenarioConfig>,
+    pub saved_filters: Vec<SavedFilter>,
+}
+
+impl Default for EngineSnapshot {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            instance: String::new(),
+            settings: SettingsSnapshot::default(),
+            records: Vec::new(),
+            app_icons: HashMap::new(),
+            lan_requests: Vec::new(),
+            lan_device_ttl_seconds: 0,
+            lan_addresses: Vec::new(),
+            rules: Vec::new(),
+            rules_revision: 0,
+            folders: Vec::new(),
+            traffic_tools: TrafficRulesConfig::default().summary(),
+            traffic_tools_revision: 0,
+            pending: Vec::new(),
+            productivity: ProductivitySummary::default(),
+            scenarios: Vec::new(),
+            saved_filters: Vec::new(),
+        }
+    }
+}
+
+/// Which rule set a rules window edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleKind {
+    Breakpoints,
+    Scripts,
+}
+
+/// Content search request (`GET /api/search` + compound conditions).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchRequest {
+    /// `url | request | response | event`.
+    pub scope: String,
+    /// `contains | not_contains | equals | starts_with | ends_with | wildcard`.
+    pub mode: String,
+    pub query: String,
+    pub conditions: Vec<SearchCondition>,
+}
+
+/// Content search result returned by [`UiBackendBridge::search`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub ids: Vec<String>,
+    pub warning: Option<String>,
+}
+
+/// Single-record export formats (context menu, inspector Export menu, File > Export Selected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportKind {
+    Curl,
+    Request,
+    Response,
+    SseEvents,
+    /// Redacted share export (Tools > Share).
+    Redacted,
+    /// Map Local fixture ("Save as mock...").
+    Fixture,
+}
+
+/// File content produced by the engine; the UI chooses the path with `cx.prompt_for_new_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPayload {
+    pub suggested_name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Agent (MCP) server status for Settings > Agent (MCP).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub url: String,
+    /// Masked bearer token for display; `mcp_copy_config` returns the real config text.
+    pub token_masked: String,
+    pub warning: Option<String>,
+    /// "Previous redirect approvals".
+    pub redirect_approvals: Vec<String>,
+}
+
+/// MCP approval categories (`SecurityPrompts.tsx` `kindLabels`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalKind {
+    Send,
+    Redirect,
+    Response,
+    Unlock,
+    Script,
+    Workspace,
+    #[serde(other)]
+    Other,
+}
+
+impl ApprovalKind {
+    /// Human-readable description of the requested capability.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Send => "Sends a request",
+            Self::Redirect => "Redirects traffic",
+            Self::Response => "Changes responses",
+            Self::Unlock => "Unlocks HTTPS sites",
+            Self::Script => "Runs JavaScript",
+            Self::Workspace => "Replaces configuration",
+            Self::Other => "Needs approval",
+        }
+    }
+}
+
+/// A pending AI-agent (MCP) approval.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub kind: ApprovalKind,
+    pub title: String,
+    /// Ordered label -> value detail rows (multi-line values render mono pre-wrap).
+    pub details: Vec<(String, String)>,
+    pub source: Option<String>,
+    /// Epoch ms when the request auto-denies.
+    pub expires_at_ms: i64,
+}
+
+/// User decision for a pending MCP or LAN prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+}
+
+/// Application version metadata for the About window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AboutInfo {
+    pub version: String,
+}
+
+/// Device-setup pages (Connect a Device window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SetupPage {
+    Mac,
+    IosDevice,
+    IosSimulator,
+    AndroidDevice,
+    AndroidEmulator,
+}
+
+/// Settings window sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SettingsSection {
+    #[default]
+    Proxy,
+    Tls,
+    Storage,
+    Export,
+    Agent,
+    Appearance,
+}
+
+/// Tools window tools (`LabPanel.tsx` groups Traffic, Daily work, Testing, Setup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolId {
+    MapLocal,
+    MapRemote,
+    Rewrite,
+    Block,
+    NetworkConditioner,
+    Sessions,
+    Journeys,
+    CustomFields,
+    Assertions,
+    Repeat,
+    SavedFilters,
+    Notes,
+    Compare,
+    Replay,
+    Scenarios,
+    CreateMock,
+    Share,
+    Workspaces,
+    Codecs,
+}
+
+impl ToolId {
+    /// Every tool in Tools-sidebar order.
+    pub const ALL: [ToolId; 19] = [
+        Self::MapLocal,
+        Self::MapRemote,
+        Self::Rewrite,
+        Self::Block,
+        Self::NetworkConditioner,
+        Self::Sessions,
+        Self::Journeys,
+        Self::CustomFields,
+        Self::Assertions,
+        Self::Repeat,
+        Self::SavedFilters,
+        Self::Notes,
+        Self::Compare,
+        Self::Replay,
+        Self::Scenarios,
+        Self::CreateMock,
+        Self::Share,
+        Self::Workspaces,
+        Self::Codecs,
+    ];
+
+    /// Human-readable display label for the tool.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MapLocal => "Map Local",
+            Self::MapRemote => "Map Remote",
+            Self::Rewrite => "Rewrite",
+            Self::Block => "Block",
+            Self::NetworkConditioner => "Network Conditioner",
+            Self::Sessions => "Sessions",
+            Self::Journeys => "Journeys",
+            Self::CustomFields => "Custom Fields",
+            Self::Assertions => "Assertions",
+            Self::Repeat => "Repeat",
+            Self::SavedFilters => "Saved filters",
+            Self::Notes => "Notes",
+            Self::Compare => "Compare",
+            Self::Replay => "Replay",
+            Self::Scenarios => "Scenarios",
+            Self::CreateMock => "Create mock",
+            Self::Share => "Share",
+            Self::Workspaces => "Workspaces",
+            Self::Codecs => "Codecs",
+        }
+    }
+
+    /// Tools sidebar group heading.
+    #[must_use]
+    pub fn group(self) -> &'static str {
+        match self {
+            Self::MapLocal
+            | Self::MapRemote
+            | Self::Rewrite
+            | Self::Block
+            | Self::NetworkConditioner => "Traffic",
+            Self::Sessions
+            | Self::Journeys
+            | Self::CustomFields
+            | Self::Assertions
+            | Self::Repeat
+            | Self::SavedFilters
+            | Self::Notes => "Daily work",
+            Self::Compare | Self::Replay | Self::Scenarios | Self::CreateMock | Self::Share => {
+                "Testing"
+            }
+            Self::Workspaces | Self::Codecs => "Setup",
+        }
+    }
+}
+
+/// Request to show a utility window (from the engine, MCP, a menu or another window).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "window", rename_all = "camelCase")]
+pub enum UtilityWindowRoute {
+    Breakpoints {
+        record_id: Option<String>,
+    },
+    Scripts {
+        record_id: Option<String>,
+    },
+    /// Live Breakpoints window. `automatic` arrivals (new gates) must not steal focus.
+    Paused {
+        token: Option<String>,
+        automatic: bool,
+    },
+    Tools {
+        tool: Option<ToolId>,
+        record_id: Option<String>,
+    },
+    Settings {
+        section: Option<SettingsSection>,
+    },
+    ConnectDevice {
+        page: Option<SetupPage>,
+    },
+    About,
+    DetachedInspector {
+        record_id: String,
+    },
+}
+
+/// Icon variant shown on a toast notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToastIcon {
+    Deleted,
+    Copied,
+    #[default]
+    Shield,
+}
+
+/// A transient toast (bottom-right, 5s, held while hovered).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Toast {
+    pub message: String,
+    pub icon: ToastIcon,
+    /// Optional action label, e.g. "Undo".
+    pub action: Option<String>,
+}
+
+impl Toast {
+    /// Icon rule from `style.css:176-179`: "...deleted" -> trash, "Copied..." -> check, else
+    /// shield.
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let icon = if message.ends_with("deleted") {
+            ToastIcon::Deleted
+        } else if message.starts_with("Copied") {
+            ToastIcon::Copied
+        } else {
+            ToastIcon::Shield
+        };
+        Self {
+            message,
+            icon,
+            action: None,
+        }
+    }
+
+    /// Attach an interactive action label (such as `"Undo"`) to this toast.
+    #[must_use]
+    pub fn with_action(mut self, action: impl Into<String>) -> Self {
+        self.action = Some(action.into());
+        self
+    }
+}
+
+/// Engine -> UI push events.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiEvent {
+    /// Full state refresh (rows, settings, rules, pending, productivity).
+    StateUpdated(Box<EngineSnapshot>),
+    /// A single record changed (e.g. finished, pinned, annotated); detail views refetch.
+    RecordUpdated {
+        record_id: String,
+        revision: u64,
+    },
+    /// New SSE events appended to a live record (inspector Events tab / timeline).
+    SseEventsAppended {
+        record_id: String,
+        event_count: u64,
+    },
+    PendingGatesChanged(Vec<PendingGate>),
+    /// MCP approval list changed (may be empty).
+    ApprovalRequested(Vec<ApprovalRequest>),
+    DeviceStatusChanged(Box<DeviceInventory>),
+    McpStatusChanged(McpStatus),
+    UpdateAvailable(Option<UpdateInfo>),
+    UtilityWindowRoute(UtilityWindowRoute),
+    Toast(Toast),
+    ConnectionLost(String),
+    ConnectionRestored,
+}
+
+// ---------------------------------------------------------------------------
+// Channel
+// ---------------------------------------------------------------------------
+
+/// Cloneable, thread-safe sending half handed to the engine.
+#[derive(Debug, Clone)]
+pub struct UiEventSink {
+    tx: Sender<UiEvent>,
+}
+
+impl UiEventSink {
+    /// Returns `false` once the UI side has gone away.
+    #[must_use]
+    pub fn send(&self, event: UiEvent) -> bool {
+        self.tx.send(event).is_ok()
+    }
+}
+
+/// Receiving half owned by the GPUI foreground task.
+#[derive(Debug)]
+pub struct UiEventReceiver {
+    rx: Receiver<UiEvent>,
+}
+
+impl UiEventReceiver {
+    /// Drain every queued event without blocking, coalescing snapshots and redundant
+    /// per-record/status updates across the whole batch in linear time.
+    ///
+    /// Returns `None` once all senders have disconnected and no buffered events remain.
+    #[must_use]
+    pub fn try_drain(&self) -> Option<Vec<UiEvent>> {
+        let mut raw = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => raw.push(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if raw.is_empty() {
+            return if disconnected { None } else { Some(Vec::new()) };
+        }
+
+        let mut out = Vec::with_capacity(raw.len());
+        let mut seen_state = false;
+        let mut seen_pending = false;
+        let mut seen_approvals = false;
+        let mut seen_devices = false;
+        let mut seen_mcp = false;
+        let mut seen_update = false;
+        let mut seen_records = HashSet::new();
+        let mut seen_sse = HashSet::new();
+
+        for event in raw.into_iter().rev() {
+            let keep = match &event {
+                UiEvent::StateUpdated(_) => {
+                    let first = !seen_state;
+                    seen_state = true;
+                    first
+                }
+                UiEvent::RecordUpdated { record_id, .. } => seen_records.insert(record_id.clone()),
+                UiEvent::SseEventsAppended { record_id, .. } => seen_sse.insert(record_id.clone()),
+                UiEvent::PendingGatesChanged(_) => {
+                    let first = !seen_pending;
+                    seen_pending = true;
+                    first
+                }
+                UiEvent::ApprovalRequested(_) => {
+                    let first = !seen_approvals;
+                    seen_approvals = true;
+                    first
+                }
+                UiEvent::DeviceStatusChanged(_) => {
+                    let first = !seen_devices;
+                    seen_devices = true;
+                    first
+                }
+                UiEvent::McpStatusChanged(_) => {
+                    let first = !seen_mcp;
+                    seen_mcp = true;
+                    first
+                }
+                UiEvent::UpdateAvailable(_) => {
+                    let first = !seen_update;
+                    seen_update = true;
+                    first
+                }
+                UiEvent::UtilityWindowRoute(_)
+                | UiEvent::Toast(_)
+                | UiEvent::ConnectionLost(_)
+                | UiEvent::ConnectionRestored => true,
+            };
+            if keep {
+                out.push(event);
+            }
+        }
+        out.reverse();
+        Some(out)
+    }
+
+    /// Drain every queued event without blocking, returning an empty vector if disconnected.
+    #[must_use]
+    pub fn drain(&self) -> Vec<UiEvent> {
+        self.try_drain().unwrap_or_default()
+    }
+
+    /// Block up to `timeout` waiting for the next event.
+    #[must_use]
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<UiEvent> {
+        self.rx.recv_timeout(timeout).ok()
+    }
+}
+
+/// Create a paired UI event sink and receiver.
+#[must_use]
+pub fn ui_event_channel() -> (UiEventSink, UiEventReceiver) {
+    let (tx, rx) = mpsc::channel();
+    (UiEventSink { tx }, UiEventReceiver { rx })
+}
+
+// ---------------------------------------------------------------------------
+// The bridge trait
+// ---------------------------------------------------------------------------
+
+/// Every operation the desktop UI performs against the engine.
+///
+/// Grouped like the Electron preload bridge + `/api` client it replaces. Payloads that are
+/// platform-specific and still evolving in `streamglass-platform` (device actions, replay jobs,
+/// session files) travel as `serde_json::Value` with the same shape as today's IPC payloads.
+pub trait UiBackendBridge: Send + Sync {
+    // --- lifecycle -------------------------------------------------------
+    /// Restore owned proxy settings before the desktop exits.
+    fn prepare_quit(&self) -> BridgeResult<QuitPrepareResult> {
+        Ok(QuitPrepareResult {
+            remaining_proxy_targets: Vec::new(),
+            errors: Vec::new(),
+        })
+    }
+    /// Resume monitoring after the user cancels a quit attempt.
+    fn resume_after_cancelled_quit(&self) -> BridgeResult<()> {
+        Ok(())
+    }
+    /// `<userData>` directory (preferences, zoom, workspaces).
+    fn data_dir(&self) -> PathBuf;
+    /// Register the UI's event sink; the engine pushes [`UiEvent`]s to it.
+    fn subscribe(&self, sink: UiEventSink);
+    /// Full current state (`/api/state`).
+    fn snapshot(&self) -> BridgeResult<EngineSnapshot>;
+    fn about_info(&self) -> BridgeResult<AboutInfo>;
+    fn update_status(&self, force: bool) -> BridgeResult<Option<UpdateInfo>>;
+
+    // --- capture -----------------------------------------------------------
+    /// Pause/resume (or start, when the proxy is stopped) capture and rules.
+    fn toggle_capture(&self) -> BridgeResult<SettingsSnapshot>;
+    fn toggle_proxy(&self) -> BridgeResult<SettingsSnapshot>;
+    /// Delete unpinned captures, optionally only one device's. Returns the number removed.
+    fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize>;
+    fn delete_records(&self, ids: Vec<String>) -> BridgeResult<usize>;
+    fn pin_record(&self, id: String, pinned: bool) -> BridgeResult<()>;
+    fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()>;
+    /// Full record with bodies/events for the read-only inspector.
+    fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>>;
+    fn get_record_analysis(&self, id: String) -> BridgeResult<Value>;
+    fn search(&self, request: SearchRequest) -> BridgeResult<SearchResponse>;
+    /// Reverse-DNS names for LAN client addresses.
+    fn device_names(&self, addresses: Vec<String>) -> BridgeResult<BTreeMap<String, String>>;
+
+    // --- settings & LAN ------------------------------------------------------
+    fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot>;
+    fn settings_resolve_lan_device(&self, address: String, allow: bool) -> BridgeResult<()>;
+    fn settings_forget_lan_device(&self, address: String) -> BridgeResult<()>;
+
+    // --- rules (breakpoints & scripts; validated by the engine) -------------
+    fn save_rules(
+        &self,
+        kind: RuleKind,
+        rules: Vec<Rule>,
+        expected_revision: u64,
+    ) -> BridgeResult<u64>;
+    fn rules_import(&self, bundles: Vec<Value>) -> BridgeResult<RuleImportSummary>;
+    fn rules_create_folder(&self, input: FolderMutation) -> BridgeResult<RuleFolder>;
+    fn rules_update_folder(&self, id: String, input: FolderMutation) -> BridgeResult<RuleFolder>;
+    fn rules_delete_folder(&self, id: String) -> BridgeResult<()>;
+
+    // --- traffic tools, scenarios, codecs, productivity ----------------------
+    fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig>;
+    fn save_traffic_tools(
+        &self,
+        config: TrafficRulesConfig,
+        expected_revision: u64,
+    ) -> BridgeResult<u64>;
+    fn save_scenarios(&self, scenarios: Vec<ScenarioConfig>) -> BridgeResult<()>;
+    fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>>;
+    fn save_codecs(&self, codecs: Vec<CodecProfile>) -> BridgeResult<()>;
+    /// Session-only codec key; never persisted.
+    fn set_codec_key(&self, codec_id: String, key: String) -> BridgeResult<()>;
+    /// Decode a captured record's response body using the engine's codecs and session keys.
+    ///
+    /// Default fallback runs `streamglass_core::decode_message` with empty session keys so
+    /// keyless codecs work on mocks and existing implementors stay compatible.
+    fn decode_record(&self, id: &str, codec_id: Option<&str>) -> BridgeResult<Value> {
+        let record = self
+            .get_record_detail(id.to_string())?
+            .ok_or_else(|| BridgeError::NotFound(format!("Record {id} not found")))?;
+        let response = record.response.as_ref().ok_or_else(|| {
+            BridgeError::Validation("Record has no response body to decode".into())
+        })?;
+        let codecs = self.get_codecs()?;
+        let url = response.url.as_deref().unwrap_or(&record.url);
+        let decoded = streamglass_core::decode_message(
+            &codecs,
+            &HashMap::new(),
+            None,
+            url,
+            response,
+            codec_id,
+            record.request.as_ref(),
+        )
+        .map_err(|e| BridgeError::Validation(e.to_string()))?;
+        serde_json::to_value(decoded).map_err(|e| BridgeError::Internal(e.to_string()))
+    }
+    /// Decode a paused breakpoint gate's response body using the engine's codecs and session keys.
+    ///
+    /// Default fallback runs `streamglass_core::decode_message` with empty session keys so
+    /// keyless codecs work on mocks and existing implementors stay compatible.
+    fn decode_pending_gate(&self, token: &str, codec_id: Option<&str>) -> BridgeResult<Value> {
+        let snapshot = self.snapshot()?;
+        let gate = snapshot
+            .pending
+            .iter()
+            .find(|g| g.token == token)
+            .ok_or_else(|| BridgeError::NotFound(format!("Pending gate {token} not found")))?;
+        let response: HttpMessage = serde_json::from_value(gate.value.clone()).map_err(|e| {
+            BridgeError::Validation(format!("Paused gate is not an HTTP message: {e}"))
+        })?;
+        let codecs = self.get_codecs()?;
+        let record = self
+            .get_record_detail(gate.record_id.clone())
+            .ok()
+            .flatten();
+        let url = response
+            .url
+            .as_deref()
+            .or(gate.url.as_deref())
+            .or_else(|| record.as_ref().map(|r| r.url.as_str()))
+            .unwrap_or_default();
+        let decoded = streamglass_core::decode_message(
+            &codecs,
+            &HashMap::new(),
+            None,
+            url,
+            &response,
+            codec_id,
+            record.as_ref().and_then(|r| r.request.as_ref()),
+        )
+        .map_err(|e| BridgeError::Validation(e.to_string()))?;
+        serde_json::to_value(decoded).map_err(|e| BridgeError::Internal(e.to_string()))
+    }
+    fn get_productivity(&self) -> BridgeResult<ProductivityConfig>;
+    fn save_productivity(
+        &self,
+        config: ProductivityConfig,
+        expected_revision: u64,
+    ) -> BridgeResult<u64>;
+
+    // --- breakpoint gates & approvals ---------------------------------------
+    fn resolve_gate(&self, token: String, resolution: GateResolution) -> BridgeResult<()>;
+    fn approvals(&self) -> BridgeResult<Vec<ApprovalRequest>>;
+    /// Resolve an MCP approval (`AiApprovalPrompt`).
+    fn approve_mcp(&self, id: String, decision: ApprovalDecision) -> BridgeResult<()>;
+    /// Resolve a LAN device prompt (`LanDevicePrompt`).
+    fn approve_lan(&self, address: String, decision: ApprovalDecision) -> BridgeResult<()>;
+
+    // --- replay / repeat ------------------------------------------------------
+    /// Edit-and-resend (Tools > Replay). Returns the new record id.
+    fn replay(&self, request: Value) -> BridgeResult<String>;
+    /// Start a repeated replay job (Tools > Repeat). Returns the job id.
+    fn repeat_start(&self, config: Value) -> BridgeResult<String>;
+    fn repeat_cancel(&self, job_id: String) -> BridgeResult<()>;
+    fn repeat_jobs(&self) -> BridgeResult<Value>;
+
+    // --- capture sessions -----------------------------------------------------
+    fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>>;
+    fn sessions_save(&self, name: String) -> BridgeResult<CaptureSessionMeta>;
+    fn sessions_get(&self, id: String) -> BridgeResult<Value>;
+    fn sessions_delete(&self, id: String) -> BridgeResult<()>;
+    fn sessions_import(&self, bytes: Vec<u8>) -> BridgeResult<CaptureSessionMeta>;
+    fn sessions_export(&self, id: String) -> BridgeResult<ExportPayload>;
+
+    // --- configuration workspaces ---------------------------------------------
+    fn workspaces_list(&self) -> BridgeResult<WorkspaceList>;
+    fn workspaces_save(&self, id: Option<String>, name: String) -> BridgeResult<WorkspaceList>;
+    fn workspaces_load(&self, id: String) -> BridgeResult<WorkspaceList>;
+    fn workspaces_rename(&self, id: String, name: String) -> BridgeResult<WorkspaceList>;
+    fn workspaces_delete(&self, id: String) -> BridgeResult<WorkspaceList>;
+
+    // --- devices & setup ---------------------------------------------------------
+    fn devices_inventory(&self) -> BridgeResult<DeviceInventory>;
+    /// Watch inventory only while the Connect a Device window is open.
+    fn devices_watch(&self, enabled: bool) -> BridgeResult<()>;
+    fn devices_list(&self, options: Value) -> BridgeResult<Value>;
+    fn devices_connect(&self, input: Value) -> BridgeResult<Value>;
+    fn devices_disconnect(&self, input: Value) -> BridgeResult<Value>;
+    fn devices_revert_all(&self, input: Value) -> BridgeResult<Value>;
+    fn devices_set_options(&self, patch: Value) -> BridgeResult<Value>;
+    fn devices_action(&self, action: Value) -> BridgeResult<Value>;
+    fn devices_confirm_user_cert(&self, input: Value) -> BridgeResult<Value>;
+    fn devices_reopen_cert_installer(&self, input: Value) -> BridgeResult<Value>;
+    fn devices_start_adb_pairing(&self, input: Value) -> BridgeResult<Value>;
+    fn devices_cancel_adb_pairing(&self, input: Value) -> BridgeResult<Value>;
+    fn devices_setup_site(&self, input: Value) -> BridgeResult<Value>;
+    fn devices_reboot_simulator(&self, input: Value) -> BridgeResult<Value>;
+
+    // --- agent (MCP) -------------------------------------------------------------
+    fn mcp_status(&self) -> BridgeResult<McpStatus>;
+    fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
+    fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
+    fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
+    /// Client config text for "Copy config" (contains the bearer token).
+    fn mcp_copy_config(&self) -> BridgeResult<String>;
+
+    // --- export --------------------------------------------------------------------
+    fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload>;
+    fn export_all(&self) -> BridgeResult<ExportPayload>;
+    /// cURL command text for Cmd+C / "Export cURL".
+    fn curl_command(&self, id: String) -> BridgeResult<String>;
+}
+
+/// Names of every [`UiBackendBridge`] operation, in trait order (documentation and coverage
+/// tests).
+pub const BRIDGE_OPERATIONS: &[&str] = &[
+    "data_dir",
+    "subscribe",
+    "snapshot",
+    "about_info",
+    "update_status",
+    "toggle_capture",
+    "toggle_proxy",
+    "clear_captures",
+    "delete_records",
+    "pin_record",
+    "annotate_record",
+    "get_record_detail",
+    "get_record_analysis",
+    "search",
+    "device_names",
+    "settings_update",
+    "settings_resolve_lan_device",
+    "settings_forget_lan_device",
+    "save_rules",
+    "rules_import",
+    "rules_create_folder",
+    "rules_update_folder",
+    "rules_delete_folder",
+    "get_traffic_tools",
+    "save_traffic_tools",
+    "save_scenarios",
+    "get_codecs",
+    "save_codecs",
+    "set_codec_key",
+    "decode_record",
+    "decode_pending_gate",
+    "get_productivity",
+    "save_productivity",
+    "resolve_gate",
+    "approvals",
+    "approve_mcp",
+    "approve_lan",
+    "replay",
+    "repeat_start",
+    "repeat_cancel",
+    "repeat_jobs",
+    "sessions_list",
+    "sessions_save",
+    "sessions_get",
+    "sessions_delete",
+    "sessions_import",
+    "sessions_export",
+    "workspaces_list",
+    "workspaces_save",
+    "workspaces_load",
+    "workspaces_rename",
+    "workspaces_delete",
+    "devices_inventory",
+    "devices_watch",
+    "devices_list",
+    "devices_connect",
+    "devices_disconnect",
+    "devices_revert_all",
+    "devices_set_options",
+    "devices_action",
+    "devices_confirm_user_cert",
+    "devices_reopen_cert_installer",
+    "devices_start_adb_pairing",
+    "devices_cancel_adb_pairing",
+    "devices_setup_site",
+    "devices_reboot_simulator",
+    "mcp_status",
+    "mcp_set_enabled",
+    "mcp_rotate_token",
+    "mcp_forget_redirect",
+    "mcp_copy_config",
+    "export_record",
+    "export_all",
+    "curl_command",
+];
+
+/// Thread-safe handle to a [`UiBackendBridge`] implementation.
+pub type SharedBridge = Arc<dyn UiBackendBridge>;
+
+/// Parse the JSON payload returned by [`UiBackendBridge::decode_record`] and
+/// [`UiBackendBridge::decode_pending_gate`].
+pub fn parse_codec_decode(value: Value) -> Result<CodecDecodeResult, String> {
+    if let Ok(decoded) = serde_json::from_value::<CodecDecodeResult>(value.clone()) {
+        return Ok(decoded);
+    }
+    let body = value
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Decoded response payload is missing 'body'".to_string())?
+        .to_string();
+    let codec_id = value
+        .get("codecId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let warning = value
+        .get("warning")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let editable = value
+        .get("editable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(CodecDecodeResult {
+        codec_id,
+        body,
+        editable,
+        warning,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// In-memory mock
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MockInner {
+    snapshot: EngineSnapshot,
+    details: HashMap<String, CaptureRecord>,
+    calls: Vec<String>,
+    sinks: Vec<UiEventSink>,
+    mcp: McpStatus,
+    approvals: Vec<ApprovalRequest>,
+    import_seq: u64,
+    fail_next: Option<BridgeError>,
+}
+
+/// In-memory bridge for headless UI tests and previews. Mutating calls update the snapshot
+/// like the engine would and broadcast `StateUpdated`; every call is recorded in
+/// [`MockBridge::calls`].
+#[derive(Clone, Default)]
+pub struct MockBridge {
+    inner: Arc<Mutex<MockInner>>,
+    data_dir: PathBuf,
+}
+
+impl MockBridge {
+    /// Create a mock bridge rooted at `data_dir`.
+    #[must_use]
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(MockInner::default())),
+            data_dir: data_dir.into(),
+        }
+    }
+
+    /// Seed the initial snapshot before subscribing views.
+    #[must_use]
+    pub fn with_snapshot(self, snapshot: EngineSnapshot) -> Self {
+        self.inner.lock().snapshot = snapshot;
+        self
+    }
+
+    /// Insert a full [`CaptureRecord`] detail returned by `get_record_detail` and `export_record`.
+    pub fn insert_detail(&self, record: CaptureRecord) {
+        self.inner.lock().details.insert(record.id.clone(), record);
+    }
+
+    /// Replace the snapshot and broadcast [`UiEvent::StateUpdated`] to subscribers.
+    pub fn set_snapshot(&self, snapshot: EngineSnapshot) {
+        self.inner.lock().snapshot = snapshot;
+        self.broadcast_state();
+    }
+
+    /// Make the next fallible call return `error`.
+    pub fn fail_next(&self, error: BridgeError) {
+        self.inner.lock().fail_next = Some(error);
+    }
+
+    /// Return the sequence of bridge operation names invoked so far.
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        self.inner.lock().calls.clone()
+    }
+
+    /// Push an arbitrary event to every subscriber.
+    pub fn emit(&self, event: UiEvent) {
+        let sinks = self.inner.lock().sinks.clone();
+        for sink in sinks {
+            let _ = sink.send(event.clone());
+        }
+    }
+
+    fn broadcast_state(&self) {
+        let snapshot = self.inner.lock().snapshot.clone();
+        self.emit(UiEvent::StateUpdated(Box::new(snapshot)));
+    }
+
+    fn call(&self, name: &str) -> BridgeResult<()> {
+        let mut inner = self.inner.lock();
+        inner.calls.push(name.to_string());
+        match inner.fail_next.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn mutate<R>(
+        &self,
+        name: &str,
+        edit: impl FnOnce(&mut EngineSnapshot) -> R,
+    ) -> BridgeResult<R> {
+        self.try_mutate(name, |s| Ok(edit(s)))
+    }
+
+    fn try_mutate<R>(
+        &self,
+        name: &str,
+        edit: impl FnOnce(&mut EngineSnapshot) -> BridgeResult<R>,
+    ) -> BridgeResult<R> {
+        self.call(name)?;
+        let result = {
+            let mut inner = self.inner.lock();
+            let value = edit(&mut inner.snapshot)?;
+            inner.snapshot.revision += 1;
+            value
+        };
+        self.broadcast_state();
+        Ok(result)
+    }
+}
+
+fn not_found(what: &str) -> BridgeError {
+    BridgeError::NotFound(format!("{what} not found"))
+}
+
+impl UiBackendBridge for MockBridge {
+    fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
+    }
+    fn subscribe(&self, sink: UiEventSink) {
+        let mut inner = self.inner.lock();
+        inner.calls.push("subscribe".into());
+        inner.sinks.push(sink);
+    }
+    fn snapshot(&self) -> BridgeResult<EngineSnapshot> {
+        self.call("snapshot")?;
+        Ok(self.inner.lock().snapshot.clone())
+    }
+    fn about_info(&self) -> BridgeResult<AboutInfo> {
+        self.call("about_info")?;
+        Ok(AboutInfo {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        })
+    }
+    fn update_status(&self, _force: bool) -> BridgeResult<Option<UpdateInfo>> {
+        self.call("update_status")?;
+        Ok(None)
+    }
+    fn toggle_capture(&self) -> BridgeResult<SettingsSnapshot> {
+        self.mutate("toggle_capture", |s| {
+            if !s.settings.proxy_running {
+                s.settings.proxy_running = true;
+                s.settings.settings.proxy_enabled = true;
+                s.settings.settings.capture_paused = false;
+            } else {
+                s.settings.settings.capture_paused = !s.settings.settings.capture_paused;
+            }
+            s.settings.clone()
+        })
+    }
+    fn toggle_proxy(&self) -> BridgeResult<SettingsSnapshot> {
+        self.mutate("toggle_proxy", |s| {
+            s.settings.proxy_running = !s.settings.proxy_running;
+            s.settings.settings.proxy_enabled = s.settings.proxy_running;
+            s.settings.clone()
+        })
+    }
+    fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize> {
+        self.mutate("clear_captures", |s| {
+            let before = s.records.len();
+            s.records.retain(|r| {
+                r.pinned
+                    || device.as_deref().is_some_and(|d| {
+                        r.device_id
+                            .as_deref()
+                            .filter(|id| !id.is_empty())
+                            .unwrap_or(&r.device)
+                            != d
+                    })
+            });
+            before - s.records.len()
+        })
+    }
+    fn delete_records(&self, ids: Vec<String>) -> BridgeResult<usize> {
+        self.mutate("delete_records", |s| {
+            let before = s.records.len();
+            s.records.retain(|r| !ids.contains(&r.id));
+            before - s.records.len()
+        })
+    }
+    fn pin_record(&self, id: String, pinned: bool) -> BridgeResult<()> {
+        self.try_mutate("pin_record", |s| {
+            let row = s
+                .records
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| not_found("Record"))?;
+            row.pinned = pinned;
+            Ok(())
+        })
+    }
+    fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()> {
+        self.try_mutate("annotate_record", |s| {
+            let row = s
+                .records
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| not_found("Record"))?;
+            row.annotation = Some(annotation);
+            Ok(())
+        })
+    }
+    fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>> {
+        self.call("get_record_detail")?;
+        Ok(self.inner.lock().details.get(&id).cloned())
+    }
+    fn get_record_analysis(&self, _id: String) -> BridgeResult<Value> {
+        self.call("get_record_analysis")?;
+        Ok(Value::Null)
+    }
+    fn search(&self, request: SearchRequest) -> BridgeResult<SearchResponse> {
+        self.call("search")?;
+        let needle = request.query.to_lowercase();
+        let ids = self
+            .inner
+            .lock()
+            .snapshot
+            .records
+            .iter()
+            .filter(|r| r.url.to_lowercase().contains(&needle))
+            .map(|r| r.id.clone())
+            .collect();
+        Ok(SearchResponse { ids, warning: None })
+    }
+    fn device_names(&self, _addresses: Vec<String>) -> BridgeResult<BTreeMap<String, String>> {
+        self.call("device_names")?;
+        Ok(BTreeMap::new())
+    }
+    fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot> {
+        self.mutate("settings_update", |s| {
+            let target = &mut s.settings.settings;
+            if let Some(v) = update.capture_paused {
+                target.capture_paused = v;
+            }
+            if let Some(v) = update.proxy_port {
+                target.proxy_port = v;
+            }
+            if let Some(v) = update.listen_host {
+                target.listen_host = v;
+            }
+            if let Some(v) = update.tls_domains {
+                target.tls_domains = v;
+            }
+            if let Some(v) = update.lan_allowed_destinations {
+                target.lan_allowed_destinations = v;
+            }
+            if let Some(v) = update.lan_device_expiry {
+                target.lan_device_expiry = v;
+            }
+            if let Some(v) = update.inspected_storage_mib {
+                target.inspected_storage_mib = v;
+            }
+            if let Some(v) = update.export_include_metadata {
+                target.export_include_metadata = v;
+            }
+            s.settings.clone()
+        })
+    }
+    fn settings_resolve_lan_device(&self, address: String, _allow: bool) -> BridgeResult<()> {
+        self.mutate("settings_resolve_lan_device", |s| {
+            s.lan_requests.retain(|r| r.address != address)
+        })
+    }
+    fn settings_forget_lan_device(&self, address: String) -> BridgeResult<()> {
+        self.mutate("settings_forget_lan_device", |s| {
+            s.settings.settings.lan_devices.retain(|d| *d != address)
+        })
+    }
+    fn save_rules(
+        &self,
+        kind: RuleKind,
+        rules: Vec<Rule>,
+        expected_revision: u64,
+    ) -> BridgeResult<u64> {
+        self.try_mutate("save_rules", |s| {
+            if expected_revision != s.rules_revision {
+                return Err(BridgeError::Conflict(
+                    "Rules changed elsewhere. Reload and try again.".into(),
+                ));
+            }
+            let other = |r: &Rule| r.kind() != kind_name(kind);
+            s.rules.retain(other);
+            s.rules.extend(rules);
+            s.rules_revision += 1;
+            Ok(s.rules_revision)
+        })
+    }
+    fn rules_import(&self, bundles: Vec<Value>) -> BridgeResult<RuleImportSummary> {
+        self.call("rules_import")?;
+        if bundles.is_empty() || bundles.len() > MAX_RULE_BUNDLE_FILES {
+            return Err(BridgeError::Validation(
+                "Choose one or more Streamglass rule files".into(),
+            ));
+        }
+        const PORTABLE_KEYS: &[&str] = &[
+            "name",
+            "pattern",
+            "method",
+            "stages",
+            "breakpoint",
+            "script",
+        ];
+        let summary = {
+            let mut inner = self.inner.lock();
+            let mut order = (inner.snapshot.rules.len() + 1) as f64;
+            for folder in &inner.snapshot.folders {
+                if folder.parent_id.is_none()
+                    && let Some(o) = folder.order
+                    && o.is_finite()
+                {
+                    order = order.max(o);
+                }
+            }
+            for rule in &inner.snapshot.rules {
+                if rule.folder_id.is_none()
+                    && let Some(o) = rule.order
+                    && o.is_finite()
+                {
+                    order = order.max(o);
+                }
+            }
+            let mut seq = inner.import_seq;
+            let mut imported = Vec::new();
+            for bundle in &bundles {
+                let Some(obj) = bundle.as_object() else {
+                    return Err(BridgeError::Validation(
+                        "Expected a Streamglass rule file (version 1)".into(),
+                    ));
+                };
+                let valid_envelope = obj.len() == 3
+                    && obj.get("format").and_then(Value::as_str) == Some(RULE_BUNDLE_FORMAT)
+                    && obj.get("version").and_then(Value::as_i64) == Some(RULE_BUNDLE_VERSION);
+                let Some(rules_arr) = obj.get("rules").and_then(Value::as_array) else {
+                    return Err(BridgeError::Validation(
+                        "Expected a Streamglass rule file (version 1)".into(),
+                    ));
+                };
+                if !valid_envelope || rules_arr.is_empty() {
+                    return Err(BridgeError::Validation(
+                        "Expected a Streamglass rule file (version 1)".into(),
+                    ));
+                }
+                if inner.snapshot.rules.len() + imported.len() + rules_arr.len() > MAX_RULES {
+                    return Err(BridgeError::Validation(
+                        "Import would exceed the profile limit of 500 rules".into(),
+                    ));
+                }
+                for entry in rules_arr {
+                    let rule_obj = entry
+                        .as_object()
+                        .ok_or_else(|| BridgeError::Validation("Invalid shared rule".into()))?;
+                    if rule_obj
+                        .keys()
+                        .any(|key| !PORTABLE_KEYS.contains(&key.as_str()))
+                    {
+                        return Err(BridgeError::Validation("Invalid shared rule".into()));
+                    }
+                    let mut extra = Map::new();
+                    if let Some(name_val) = rule_obj.get("name") {
+                        let name_str = name_val
+                            .as_str()
+                            .ok_or_else(|| BridgeError::Validation("Invalid shared rule".into()))?;
+                        extra.insert("name".into(), Value::String(name_str.to_string()));
+                    }
+                    let pattern = match rule_obj.get("pattern") {
+                        None => String::new(),
+                        Some(v) => v
+                            .as_str()
+                            .ok_or_else(|| BridgeError::Validation("Invalid shared rule".into()))?
+                            .to_string(),
+                    };
+                    let method = match rule_obj.get("method") {
+                        None => "*".into(),
+                        Some(v) => v
+                            .as_str()
+                            .ok_or_else(|| BridgeError::Validation("Invalid shared rule".into()))?
+                            .to_string(),
+                    };
+                    let stages = match rule_obj.get("stages") {
+                        None => Vec::new(),
+                        Some(v) => {
+                            let arr = v.as_array().ok_or_else(|| {
+                                BridgeError::Validation("Invalid shared rule".into())
+                            })?;
+                            let mut parsed = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                let stage = item.as_str().ok_or_else(|| {
+                                    BridgeError::Validation("Invalid shared rule".into())
+                                })?;
+                                parsed.push(stage.to_string());
+                            }
+                            parsed
+                        }
+                    };
+                    let breakpoint = match rule_obj.get("breakpoint") {
+                        None => true,
+                        Some(v) => v
+                            .as_bool()
+                            .ok_or_else(|| BridgeError::Validation("Invalid shared rule".into()))?,
+                    };
+                    let script = match rule_obj.get("script") {
+                        None => None,
+                        Some(v) => Some(
+                            v.as_str()
+                                .ok_or_else(|| {
+                                    BridgeError::Validation("Invalid shared rule".into())
+                                })?
+                                .to_string(),
+                        ),
+                    };
+                    order += 1.0;
+                    seq += 1;
+                    imported.push(Rule {
+                        id: format!("mock-imported-{seq}"),
+                        pattern,
+                        method,
+                        stages,
+                        script,
+                        breakpoint: Some(breakpoint),
+                        enabled: Some(false),
+                        order: Some(order),
+                        folder_id: None,
+                        extra,
+                    });
+                }
+            }
+            let mut combined = inner.snapshot.rules.clone();
+            combined.extend(imported.iter().cloned());
+            streamglass_core::validate_rules(&combined, &inner.snapshot.folders)
+                .map_err(|e| BridgeError::Validation(e.to_string()))?;
+            let ordered = streamglass_core::ordered_rules(&combined, &inner.snapshot.folders);
+            inner.import_seq = seq;
+            inner.snapshot.rules = ordered;
+            inner.snapshot.rules_revision += 1;
+            inner.snapshot.revision += 1;
+            let scripts = imported
+                .iter()
+                .filter(|r| r.breakpoint == Some(false))
+                .count();
+            RuleImportSummary {
+                breakpoints: imported.len() - scripts,
+                scripts,
+            }
+        };
+        self.broadcast_state();
+        Ok(summary)
+    }
+    fn rules_create_folder(&self, input: FolderMutation) -> BridgeResult<RuleFolder> {
+        self.mutate("rules_create_folder", |s| {
+            let folder = RuleFolder {
+                id: format!("folder-{}", s.folders.len() + 1),
+                name: input.name.unwrap_or_default(),
+                kind: input.kind.unwrap_or_else(|| "breakpoints".into()),
+                parent_id: input.parent_id.flatten(),
+                enabled: input.enabled,
+                expanded: input.expanded,
+                order: input.order,
+            };
+            s.folders.push(folder.clone());
+            folder
+        })
+    }
+    fn rules_update_folder(&self, id: String, input: FolderMutation) -> BridgeResult<RuleFolder> {
+        self.try_mutate("rules_update_folder", |s| {
+            let folder = s
+                .folders
+                .iter_mut()
+                .find(|f| f.id == id)
+                .ok_or_else(|| not_found("Folder"))?;
+            if let Some(name) = input.name {
+                folder.name = name;
+            }
+            if let Some(parent) = input.parent_id {
+                folder.parent_id = parent;
+            }
+            if input.enabled.is_some() {
+                folder.enabled = input.enabled;
+            }
+            if input.expanded.is_some() {
+                folder.expanded = input.expanded;
+            }
+            Ok(folder.clone())
+        })
+    }
+    fn rules_delete_folder(&self, id: String) -> BridgeResult<()> {
+        self.mutate("rules_delete_folder", |s| s.folders.retain(|f| f.id != id))
+    }
+    fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
+        self.call("get_traffic_tools")?;
+        Ok(TrafficRulesConfig::default())
+    }
+    fn save_traffic_tools(
+        &self,
+        config: TrafficRulesConfig,
+        _expected_revision: u64,
+    ) -> BridgeResult<u64> {
+        self.mutate("save_traffic_tools", |s| {
+            s.traffic_tools = config.summary();
+            s.traffic_tools_revision += 1;
+            s.traffic_tools_revision
+        })
+    }
+    fn save_scenarios(&self, scenarios: Vec<ScenarioConfig>) -> BridgeResult<()> {
+        self.mutate("save_scenarios", |s| s.scenarios = scenarios)
+    }
+    fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>> {
+        self.call("get_codecs")?;
+        Ok(Vec::new())
+    }
+    fn save_codecs(&self, _codecs: Vec<CodecProfile>) -> BridgeResult<()> {
+        self.call("save_codecs")
+    }
+    fn set_codec_key(&self, _codec_id: String, _key: String) -> BridgeResult<()> {
+        self.call("set_codec_key")
+    }
+    fn get_productivity(&self) -> BridgeResult<ProductivityConfig> {
+        self.call("get_productivity")?;
+        Ok(ProductivityConfig::default())
+    }
+    fn save_productivity(
+        &self,
+        config: ProductivityConfig,
+        _expected_revision: u64,
+    ) -> BridgeResult<u64> {
+        self.mutate("save_productivity", |s| {
+            s.productivity.fields = config.fields.len();
+            s.productivity.assertions = config.assertions.len();
+            s.saved_filters = config.views;
+            s.productivity.revision += 1;
+            s.productivity.revision
+        })
+    }
+    fn resolve_gate(&self, token: String, _resolution: GateResolution) -> BridgeResult<()> {
+        self.mutate("resolve_gate", |s| s.pending.retain(|g| g.token != token))?;
+        let pending = self.inner.lock().snapshot.pending.clone();
+        self.emit(UiEvent::PendingGatesChanged(pending));
+        Ok(())
+    }
+    fn approvals(&self) -> BridgeResult<Vec<ApprovalRequest>> {
+        self.call("approvals")?;
+        Ok(self.inner.lock().approvals.clone())
+    }
+    fn approve_mcp(&self, id: String, _decision: ApprovalDecision) -> BridgeResult<()> {
+        self.call("approve_mcp")?;
+        let remaining = {
+            let mut inner = self.inner.lock();
+            inner.approvals.retain(|a| a.id != id);
+            inner.approvals.clone()
+        };
+        self.emit(UiEvent::ApprovalRequested(remaining));
+        Ok(())
+    }
+    fn approve_lan(&self, address: String, _decision: ApprovalDecision) -> BridgeResult<()> {
+        self.mutate("approve_lan", |s| {
+            s.lan_requests.retain(|r| r.address != address)
+        })
+    }
+    fn replay(&self, _request: Value) -> BridgeResult<String> {
+        self.call("replay")?;
+        Ok("replay-1".into())
+    }
+    fn repeat_start(&self, _config: Value) -> BridgeResult<String> {
+        self.call("repeat_start")?;
+        Ok("job-1".into())
+    }
+    fn repeat_cancel(&self, _job_id: String) -> BridgeResult<()> {
+        self.call("repeat_cancel")
+    }
+    fn repeat_jobs(&self) -> BridgeResult<Value> {
+        self.call("repeat_jobs")?;
+        Ok(Value::Array(Vec::new()))
+    }
+    fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>> {
+        self.call("sessions_list")?;
+        Ok(Vec::new())
+    }
+    fn sessions_save(&self, _name: String) -> BridgeResult<CaptureSessionMeta> {
+        self.call("sessions_save")?;
+        Err(BridgeError::Internal(
+            "MockBridge does not store sessions".into(),
+        ))
+    }
+    fn sessions_get(&self, _id: String) -> BridgeResult<Value> {
+        self.call("sessions_get")?;
+        Err(not_found("Session"))
+    }
+    fn sessions_delete(&self, _id: String) -> BridgeResult<()> {
+        self.call("sessions_delete")
+    }
+    fn sessions_import(&self, _bytes: Vec<u8>) -> BridgeResult<CaptureSessionMeta> {
+        self.call("sessions_import")?;
+        Err(BridgeError::Internal(
+            "MockBridge does not store sessions".into(),
+        ))
+    }
+    fn sessions_export(&self, _id: String) -> BridgeResult<ExportPayload> {
+        self.call("sessions_export")?;
+        Err(not_found("Session"))
+    }
+    fn workspaces_list(&self) -> BridgeResult<WorkspaceList> {
+        self.call("workspaces_list")?;
+        Ok(WorkspaceList {
+            active_id: None,
+            workspaces: Vec::new(),
+        })
+    }
+    fn workspaces_save(&self, _id: Option<String>, _name: String) -> BridgeResult<WorkspaceList> {
+        self.call("workspaces_save")?;
+        Ok(WorkspaceList {
+            active_id: None,
+            workspaces: Vec::new(),
+        })
+    }
+    fn workspaces_load(&self, _id: String) -> BridgeResult<WorkspaceList> {
+        self.call("workspaces_load")?;
+        Err(not_found("Workspace"))
+    }
+    fn workspaces_rename(&self, _id: String, _name: String) -> BridgeResult<WorkspaceList> {
+        self.call("workspaces_rename")?;
+        Err(not_found("Workspace"))
+    }
+    fn workspaces_delete(&self, _id: String) -> BridgeResult<WorkspaceList> {
+        self.call("workspaces_delete")?;
+        Ok(WorkspaceList {
+            active_id: None,
+            workspaces: Vec::new(),
+        })
+    }
+    fn devices_inventory(&self) -> BridgeResult<DeviceInventory> {
+        self.call("devices_inventory")?;
+        Err(BridgeError::Unavailable(
+            "MockBridge has no device inventory".into(),
+        ))
+    }
+    fn devices_watch(&self, _enabled: bool) -> BridgeResult<()> {
+        self.call("devices_watch")
+    }
+    fn devices_list(&self, _options: Value) -> BridgeResult<Value> {
+        self.call("devices_list")?;
+        Ok(Value::Null)
+    }
+    fn devices_connect(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_connect")?;
+        Ok(Value::Null)
+    }
+    fn devices_disconnect(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_disconnect")?;
+        Ok(Value::Null)
+    }
+    fn devices_revert_all(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_revert_all")?;
+        Ok(Value::Null)
+    }
+    fn devices_set_options(&self, _patch: Value) -> BridgeResult<Value> {
+        self.call("devices_set_options")?;
+        Ok(Value::Null)
+    }
+    fn devices_action(&self, _action: Value) -> BridgeResult<Value> {
+        self.call("devices_action")?;
+        Ok(Value::Null)
+    }
+    fn devices_confirm_user_cert(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_confirm_user_cert")?;
+        Ok(Value::Null)
+    }
+    fn devices_reopen_cert_installer(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_reopen_cert_installer")?;
+        Ok(Value::Null)
+    }
+    fn devices_start_adb_pairing(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_start_adb_pairing")?;
+        Ok(Value::Null)
+    }
+    fn devices_cancel_adb_pairing(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_cancel_adb_pairing")?;
+        Ok(Value::Null)
+    }
+    fn devices_setup_site(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_setup_site")?;
+        Ok(Value::Null)
+    }
+    fn devices_reboot_simulator(&self, _input: Value) -> BridgeResult<Value> {
+        self.call("devices_reboot_simulator")?;
+        Ok(serde_json::json!({ "message": "Simulator rebooted." }))
+    }
+    fn mcp_status(&self) -> BridgeResult<McpStatus> {
+        self.call("mcp_status")?;
+        Ok(self.inner.lock().mcp.clone())
+    }
+    fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus> {
+        self.call("mcp_set_enabled")?;
+        let status = {
+            let mut inner = self.inner.lock();
+            inner.mcp.enabled = enabled;
+            inner.mcp.running = enabled;
+            inner.mcp.clone()
+        };
+        self.emit(UiEvent::McpStatusChanged(status.clone()));
+        Ok(status)
+    }
+    fn mcp_rotate_token(&self) -> BridgeResult<McpStatus> {
+        self.call("mcp_rotate_token")?;
+        Ok(self.inner.lock().mcp.clone())
+    }
+    fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus> {
+        self.call("mcp_forget_redirect")?;
+        let mut inner = self.inner.lock();
+        inner.mcp.redirect_approvals.retain(|t| *t != target);
+        Ok(inner.mcp.clone())
+    }
+    fn mcp_copy_config(&self) -> BridgeResult<String> {
+        self.call("mcp_copy_config")?;
+        Ok("{}".into())
+    }
+    fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload> {
+        self.call("export_record")?;
+        let inner = self.inner.lock();
+        if let Some(record) = inner.details.get(&id)
+            && let Some(fmt) = match kind {
+                ExportKind::Curl => Some("curl"),
+                ExportKind::Request => Some("request"),
+                ExportKind::Response => Some("response"),
+                ExportKind::SseEvents => Some("events"),
+                ExportKind::Redacted | ExportKind::Fixture => None,
+            }
+        {
+            let include_metadata = inner.snapshot.settings.settings.export_include_metadata;
+            let exported = streamglass_core::export_record_data(record, fmt, include_metadata)
+                .map_err(|e| BridgeError::Validation(e.to_string()))?;
+            return Ok(ExportPayload {
+                suggested_name: exported.filename,
+                mime: exported.content_type.into(),
+                bytes: exported.text.into_bytes(),
+            });
+        }
+        Ok(ExportPayload {
+            suggested_name: format!("{id}-{kind:?}.txt").to_lowercase(),
+            mime: "text/plain".into(),
+            bytes: Vec::new(),
+        })
+    }
+    fn export_all(&self) -> BridgeResult<ExportPayload> {
+        self.call("export_all")?;
+        Ok(ExportPayload {
+            suggested_name: "streamglass-captures.json".into(),
+            mime: "application/json".into(),
+            bytes: b"[]".to_vec(),
+        })
+    }
+    fn curl_command(&self, id: String) -> BridgeResult<String> {
+        self.call("curl_command")?;
+        let inner = self.inner.lock();
+        let row = inner
+            .snapshot
+            .records
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| not_found("Record"))?;
+        Ok(format!(
+            "curl -X {} '{}'",
+            row.method,
+            row.url.replace('\'', "'\\''")
+        ))
+    }
+}
+
+fn kind_name(kind: RuleKind) -> &'static str {
+    match kind {
+        RuleKind::Breakpoints => "breakpoints",
+        RuleKind::Scripts => "scripts",
+    }
+}
+
+/// Synthetic `StateRow` builder for tests and previews (never real captures).
+#[must_use]
+pub fn synthetic_row(id: &str, method: &str, url: &str, started_at: f64) -> StateRow {
+    StateRow {
+        id: id.to_string(),
+        url: url.to_string(),
+        method: method.to_string(),
+        status_code: Some(200),
+        device: "127.0.0.1".into(),
+        started_at,
+        ended_at: Some(started_at + 0.05),
+        duration_ms: Some(50.0),
+        state: "complete".into(),
+        event_count: 0,
+        error: None,
+        interruption_reason: None,
+        kind: "request".into(),
+        is_encrypted: None,
+        ssl_inspected: None,
+        host: None,
+        port: None,
+        application: None,
+        client_is_local: Some(true),
+        pinned: false,
+        annotation: None,
+        tls_failure: None,
+        device_id: None,
+        device_name: None,
+        is_sse: false,
+        server_ms: Some(30.0),
+        device_platform: None,
+        sse_status: None,
+        assertion_summary: None,
+        rev: 1,
+        request_content_type: String::new(),
+        response_content_type: "application/json".into(),
+        has_json_events: false,
+        fields: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock() -> MockBridge {
+        let snapshot = EngineSnapshot {
+            settings: SettingsSnapshot {
+                proxy_running: true,
+                ..Default::default()
+            },
+            records: vec![
+                synthetic_row("a", "GET", "https://api.example.com/v1/items", 2.0),
+                synthetic_row("b", "POST", "http://example.test/login", 1.0),
+            ],
+            ..Default::default()
+        };
+        MockBridge::new(std::env::temp_dir()).with_snapshot(snapshot)
+    }
+
+    #[test]
+    fn operations_list_is_unique_and_complete() {
+        let mut seen = HashSet::new();
+        for op in BRIDGE_OPERATIONS {
+            assert!(seen.insert(*op), "duplicate {op}");
+        }
+        assert_eq!(BRIDGE_OPERATIONS.len(), 74);
+    }
+
+    #[test]
+    fn default_decode_methods_validate_missing_records_and_gates() {
+        let bridge = mock();
+        assert!(matches!(
+            bridge.decode_record("missing", None),
+            Err(BridgeError::NotFound(_))
+        ));
+        assert!(matches!(
+            bridge.decode_pending_gate("missing", None),
+            Err(BridgeError::NotFound(_))
+        ));
+        let parsed = parse_codec_decode(serde_json::json!({
+            "codecId": "c1",
+            "body": "hello",
+            "editable": true,
+            "warning": ""
+        }))
+        .unwrap();
+        assert_eq!(parsed.codec_id, "c1");
+        assert_eq!(parsed.body, "hello");
+        assert!(parsed.editable);
+    }
+
+    #[test]
+    fn mock_pushes_events_and_coalesces_state() {
+        let bridge = mock();
+        let (sink, rx) = ui_event_channel();
+        bridge.subscribe(sink);
+        bridge.toggle_capture().unwrap();
+        bridge.pin_record("a".into(), true).unwrap();
+        let events = rx.drain();
+        assert_eq!(events.len(), 1, "two StateUpdated events coalesce");
+        let UiEvent::StateUpdated(snapshot) = &events[0] else {
+            panic!("expected state");
+        };
+        assert!(snapshot.settings.settings.capture_paused);
+        assert!(snapshot.records[0].pinned);
+        assert_eq!(
+            bridge.calls(),
+            ["subscribe", "toggle_capture", "pin_record"]
+        );
+    }
+
+    #[test]
+    fn try_drain_reports_disconnect_once_empty() {
+        let (sink, rx) = ui_event_channel();
+        assert!(sink.send(UiEvent::Toast(Toast::new("hello"))));
+        drop(sink);
+        assert_eq!(rx.try_drain().map(|v| v.len()), Some(1));
+        assert_eq!(rx.try_drain(), None);
+    }
+
+    #[test]
+    fn mock_delete_clear_and_errors_do_not_bump_revision() {
+        let bridge = mock();
+        let (sink, rx) = ui_event_channel();
+        bridge.subscribe(sink);
+        bridge.pin_record("a".into(), true).unwrap();
+        assert_eq!(
+            bridge.clear_captures(None).unwrap(),
+            1,
+            "pinned records survive"
+        );
+        assert_eq!(bridge.delete_records(vec!["a".into()]).unwrap(), 1);
+        let _ = rx.drain();
+        let rev_before = bridge.snapshot().unwrap().revision;
+        assert_eq!(
+            bridge.pin_record("zzz".into(), true),
+            Err(not_found("Record"))
+        );
+        assert_eq!(bridge.snapshot().unwrap().revision, rev_before);
+        assert!(
+            rx.drain().is_empty(),
+            "NotFound must not broadcast StateUpdated"
+        );
+        bridge.fail_next(BridgeError::Unavailable("down".into()));
+        assert!(matches!(
+            bridge.snapshot(),
+            Err(BridgeError::Unavailable(_))
+        ));
+        assert!(bridge.snapshot().is_ok());
+        assert!(matches!(
+            bridge.save_rules(RuleKind::Breakpoints, Vec::new(), 99),
+            Err(BridgeError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn toast_icon_rules_and_defaults() {
+        assert_eq!(
+            Toast::default(),
+            Toast {
+                message: String::new(),
+                icon: ToastIcon::Shield,
+                action: None
+            }
+        );
+        assert_eq!(Toast::new("2 requests deleted").icon, ToastIcon::Deleted);
+        assert_eq!(Toast::new("Copied api.example.com").icon, ToastIcon::Copied);
+        assert_eq!(Toast::new("SSL inspection enabled").icon, ToastIcon::Shield);
+        assert_eq!(ApprovalKind::Response.label(), "Changes responses");
+        assert_eq!(ToolId::ALL.len(), 19);
+    }
+}

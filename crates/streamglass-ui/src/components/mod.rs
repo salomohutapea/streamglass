@@ -1,0 +1,41 @@
+//! Shared, reusable GPUI building blocks for every Streamglass window.
+//!
+//! The modules here own *behavior that must be identical everywhere*:
+//!
+//! - [`window_header`]: full-header window drag and double-click zoom (every 52px/46px header).
+//! - [`hover_button`]: the oscillation-proof expand-on-hover icon button tracker.
+//! - [`splitter`]: vertical/horizontal splitter math and the splitter handle element.
+//! - [`dialog`]: safe window closing plus the dialog/window footer frames.
+//! - [`primitives`]: tokens-based text, pill, badge, card, banner, … primitives.
+//! - [`motion`]: reduced-motion-safe entrance and pulse animations.
+//!
+//! Windows must build on these instead of re-implementing them; `windows::ui` re-exports the
+//! subset it used to own so existing callers keep compiling.
+
+pub(crate) mod brand;
+pub mod dialog;
+pub mod hover_button;
+pub mod motion;
+pub mod primitives;
+pub mod splitter;
+pub mod window_header;
+
+pub use dialog::{
+    DialogFooter, DialogFrame, DialogHeader, WindowFooter, cancel_button, close_button,
+    close_current_window, close_window, confirm_dialog_body, done_button, primary_button,
+    secondary_button,
+};
+pub use hover_button::{
+    COLLAPSE_CLEANUP_MS, CURSOR_EPSILON_PX, EXPAND_IN_MS, EXPAND_OUT_MS, HoverExpandTracker,
+    HoverUpdate, SETTLE_WINDOW_MS, expand_icon_button, schedule_collapse_cleanup,
+};
+pub use motion::{fade_in, fade_slide_down, fade_slide_right, fade_slide_up, pulse_ring};
+pub use primitives::{
+    TooltipText, badge, banner, callout, card, chip, code, divider, empty_state, field, h2, h3,
+    icon, kbd, menu_shadow, mono_font, muted, pill, section_heading, strong,
+};
+pub use splitter::{Splitter, SplitterAxis, SplitterState};
+pub use window_header::{
+    WindowDragRegistry, WindowDragState, aux_window_header, aux_window_header_with_right,
+    prevent_window_drag, window_drag_bar, window_drag_root, window_header_frame,
+};

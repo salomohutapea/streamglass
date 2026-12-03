@@ -1,0 +1,1563 @@
+//! Traffic pane filter rows (spec §3.A "Traffic pane" 1-4, `F/FilterBar.tsx`, `F/QuickFilters.tsx`):
+//!
+//! 1. Domain chip (`Domain: host[path]`, 24% accent, ×) while a domain filter is set.
+//! 2. Quick-filter strip (no wrap, ‹ › scroll buttons): All · HTTP HTTPS SSE · content types ·
+//!    1xx–5xx · TLS errors (OR within a group, AND across groups), then the fixed end group:
+//!    Saved filters selector, Columns, and "Show inspector" while the inspector is hidden.
+//! 3. The ⌘F filter bar: scope (URL / Request / Response / SSE events), match mode, text (max 1024,
+//!    spinner while searching, × clear), "+" (up to 8 conditions), × "Clear and close (Esc)", and
+//!    the extra AND/OR condition rows. Engine search runs 250ms after typing.
+//! 4. "Showing N of M · …" summary with "Clear all", plus the incomplete-retained-content warning.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    linear_color_stop, linear_gradient, point, px,
+};
+use streamglass_core::SavedFilter;
+
+use super::common::{self, TooltipText as _, icon};
+use super::toolbar::{close_filter, search_filter_active};
+use crate::actions::{AddFilterCondition, DismissFilter, contexts};
+use crate::bridge::ToolId;
+use crate::components::{fade_slide_down, schedule_collapse_cleanup};
+use crate::prefs::InspectorPosition;
+use crate::state::{
+    ActiveOverlay, AppStore, ContentType, ExtraCondition, Joiner, Library, MAX_EXTRA_CONDITIONS,
+    MatchMode, Protocol, QuickFilters, SearchScope, StoreEvent, TrafficFilters,
+};
+use crate::theme::{ActiveStreamglassTheme, Color, StreamglassPalette, metrics, motion, radii};
+
+/// Filter text limit (`maxLength={1024}`).
+pub const MAX_QUERY_CHARS: usize = 1024;
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+// ---------------------------------------------------------------------------
+
+pub fn clamp_query(text: &str) -> String {
+    text.chars().take(MAX_QUERY_CHARS).collect()
+}
+
+pub fn scope_from_api(value: &str) -> SearchScope {
+    SearchScope::ALL
+        .into_iter()
+        .find(|s| s.as_api() == value)
+        .unwrap_or_default()
+}
+
+pub fn mode_from_api(value: &str) -> MatchMode {
+    MatchMode::ALL
+        .into_iter()
+        .find(|m| m.as_api() == value)
+        .unwrap_or_default()
+}
+
+pub fn joiner_from_api(value: &str) -> Joiner {
+    if value.eq_ignore_ascii_case("or") {
+        Joiner::Or
+    } else {
+        Joiner::And
+    }
+}
+
+pub fn library_from_api(value: &str) -> Library {
+    match value {
+        "sse" => Library::Sse,
+        "pinned" => Library::Pinned,
+        _ => Library::All,
+    }
+}
+
+pub fn library_as_api(library: Library) -> &'static str {
+    match library {
+        Library::All => "all",
+        Library::Sse => "sse",
+        Library::Pinned => "pinned",
+    }
+}
+
+pub fn protocol_from_label(value: &str) -> Option<Protocol> {
+    Protocol::ALL
+        .into_iter()
+        .find(|p| p.label().eq_ignore_ascii_case(value))
+}
+
+/// `normalizeExtraConditions`: at most 7 rows.
+pub fn conditions_from_view(view: &SavedFilter) -> Vec<ExtraCondition> {
+    view.conditions
+        .iter()
+        .flatten()
+        .take(MAX_EXTRA_CONDITIONS)
+        .map(|c| ExtraCondition {
+            joiner: joiner_from_api(&c.joiner),
+            scope: scope_from_api(&c.scope),
+            mode: mode_from_api(&c.mode),
+            text: clamp_query(&c.filter),
+        })
+        .collect()
+}
+
+/// `applySavedView`: replaces text, scope, mode, conditions, quick filters, device, app and
+/// library. Domain and the TLS-errors pill are left alone, as in the renderer.
+pub fn apply_saved_view(filters: &mut TrafficFilters, view: &SavedFilter) {
+    filters.applied_view_id = Some(view.id.clone());
+    let search = &mut filters.search;
+    search.text = clamp_query(&view.filter);
+    search.scope = scope_from_api(&view.scope);
+    search.mode = mode_from_api(&view.mode);
+    search.conditions = conditions_from_view(view);
+    search.matching_ids = None;
+    filters.quick.protocols = view
+        .protocols
+        .iter()
+        .filter_map(|p| protocol_from_label(p))
+        .collect();
+    filters.quick.statuses = view
+        .statuses
+        .iter()
+        .copied()
+        .filter(|s| (1..=5).contains(s))
+        .collect();
+    filters.quick.content_types = view
+        .content_types
+        .iter()
+        .flatten()
+        .filter_map(|t| ContentType::parse(t))
+        .collect();
+    filters.device = Some(view.device.clone()).filter(|d| !d.is_empty() && d != "all");
+    filters.application = view.application.clone().filter(|a| !a.is_empty());
+    filters.library = library_from_api(&view.library);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NormalizedView {
+    filter: String,
+    scope: String,
+    mode: String,
+    conditions: Vec<(String, String, String, String)>,
+    content_types: Vec<String>,
+    protocols: Vec<String>,
+    statuses: Vec<u8>,
+    device: String,
+    application: Option<String>,
+    library: String,
+}
+
+fn normalize_view(view: &SavedFilter) -> NormalizedView {
+    let mut content_types: Vec<String> = view.content_types.clone().unwrap_or_default();
+    content_types.sort();
+    let mut protocols = view.protocols.clone();
+    protocols.sort();
+    let mut statuses = view.statuses.clone();
+    statuses.sort();
+    NormalizedView {
+        filter: view.filter.clone(),
+        scope: view.scope.clone(),
+        mode: view.mode.clone(),
+        conditions: conditions_from_view(view)
+            .into_iter()
+            .map(|c| {
+                (
+                    c.joiner.as_api().into(),
+                    c.scope.as_api().into(),
+                    c.mode.as_api().into(),
+                    c.text,
+                )
+            })
+            .collect(),
+        content_types,
+        protocols,
+        statuses,
+        device: if view.device.is_empty() {
+            "all".into()
+        } else {
+            view.device.clone()
+        },
+        application: view.application.clone().filter(|a| !a.is_empty()),
+        library: if view.library.is_empty() {
+            "all".into()
+        } else {
+            view.library.clone()
+        },
+    }
+}
+
+/// The current table filters expressed as a saved view (`currentToolsView`).
+pub fn current_view(filters: &TrafficFilters) -> SavedFilter {
+    let search = &filters.search;
+    SavedFilter {
+        id: String::new(),
+        name: String::new(),
+        filter: search.text.clone(),
+        scope: search.scope.as_api().into(),
+        mode: search.mode.as_api().into(),
+        protocols: filters
+            .quick
+            .protocols
+            .iter()
+            .map(|p| p.label().to_string())
+            .collect(),
+        statuses: filters.quick.statuses.clone(),
+        device: filters.device.clone().unwrap_or_else(|| "all".into()),
+        application: filters.application.clone(),
+        library: library_as_api(filters.library).into(),
+        conditions: Some(
+            search
+                .conditions
+                .iter()
+                .map(|c| streamglass_core::SearchCondition {
+                    joiner: c.joiner.as_api().into(),
+                    scope: c.scope.as_api().into(),
+                    mode: c.mode.as_api().into(),
+                    filter: c.text.clone(),
+                })
+                .collect(),
+        ),
+        content_types: Some(
+            filters
+                .quick
+                .content_types
+                .iter()
+                .map(|t| t.as_str().to_string())
+                .collect(),
+        ),
+    }
+}
+
+/// `viewMatches`.
+pub fn view_matches(view: &SavedFilter, filters: &TrafficFilters) -> bool {
+    normalize_view(view) == normalize_view(&current_view(filters))
+}
+
+/// `matchingViewId`: the applied view while it still matches, else the first matching one.
+pub fn matching_view_id(views: &[SavedFilter], filters: &TrafficFilters) -> Option<String> {
+    if let Some(applied) = filters
+        .applied_view_id
+        .as_ref()
+        .and_then(|id| views.iter().find(|v| &v.id == id))
+        && view_matches(applied, filters)
+    {
+        return Some(applied.id.clone());
+    }
+    views
+        .iter()
+        .find(|v| view_matches(v, filters))
+        .map(|v| v.id.clone())
+}
+
+/// "Showing N of M" prefix of the summary line.
+pub fn summary_prefix(shown: usize, total: usize) -> String {
+    format!("Showing {shown} of {total}")
+}
+
+/// Quick-filter "All" is pressed when no group has a selection.
+pub fn quick_all_pressed(quick: &QuickFilters) -> bool {
+    quick.is_empty()
+}
+
+/// Horizontal scroll target for the quick-filter chevrons (`max(160, width × .65)`).
+/// GPUI scroll offsets are ≤ 0; `max_offset` is the positive scrollable extent.
+pub fn quick_scroll_target(
+    offset_x: f32,
+    viewport_width: f32,
+    max_offset_x: f32,
+    direction: f32,
+) -> f32 {
+    let step = (viewport_width * 0.65).max(160.);
+    (offset_x - direction * step).clamp(-max_offset_x.max(0.), 0.)
+}
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
+
+pub struct FilterBar {
+    store: Entity<AppStore>,
+    query: Entity<InputState>,
+    conditions: Vec<Entity<InputState>>,
+    quick_scroll: ScrollHandle,
+    last_quick_max_x: f32,
+    hover: common::HoverExpandTracker,
+    search_task: Option<Task<()>>,
+    last_revision: u64,
+    scheduled: Option<crate::bridge::SearchRequest>,
+    _subscriptions: Vec<Subscription>,
+    condition_subscriptions: Vec<Subscription>,
+}
+
+impl FilterBar {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = crate::store(cx);
+        let scope = store.read(cx).filters.search.scope;
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder(scope.placeholder()));
+        let mut subscriptions =
+            vec![
+                cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
+                    if matches!(event, StoreEvent::Changed) {
+                        this.sync_from_store(window, cx);
+                        cx.notify();
+                    }
+                }),
+            ];
+        subscriptions.push(cx.subscribe_in(
+            &query,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    let raw = input.read(cx).value().to_string();
+                    let text = clamp_query(&raw);
+                    if text != raw {
+                        input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
+                    }
+                    this.update_search(cx, |s| s.text = text);
+                }
+            },
+        ));
+        let last_revision = store.read(cx).snapshot.revision;
+        let mut this = Self {
+            store,
+            query,
+            conditions: Vec::new(),
+            quick_scroll: ScrollHandle::new(),
+            last_quick_max_x: 0.0,
+            hover: common::HoverExpandTracker::default(),
+            search_task: None,
+            last_revision,
+            scheduled: None,
+            _subscriptions: subscriptions,
+            condition_subscriptions: Vec::new(),
+        };
+        this.sync_from_store(window, cx);
+        this
+    }
+
+    /// ⌘F: open the bar, focus and select the text.
+    pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        common::update_store(cx, false, |s, _| s.filters.search.open = true);
+        self.query.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
+    /// Esc in the bar: clear the text first, then close (`FilterBar.tsx`).
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text_empty = self.store.read(cx).filters.search.text.is_empty();
+        if text_empty {
+            common::update_store(cx, false, |s, _| close_filter(s));
+            window.focus_prev(cx);
+        } else {
+            self.update_search(cx, |s| s.text.clear());
+            self.query
+                .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        }
+    }
+
+    pub fn add_condition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let added = common::update_store(cx, false, |s, _| s.filters.search.add_condition());
+        if added {
+            self.sync_from_store(window, cx);
+            if let Some(input) = self.conditions.last() {
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+        }
+    }
+
+    fn remove_condition(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_search(cx, |s| {
+            if index < s.conditions.len() {
+                s.conditions.remove(index);
+            }
+        });
+        self.sync_from_store(window, cx);
+    }
+
+    /// Mutate the search state, then schedule the debounced engine search.
+    fn update_search(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut crate::state::SearchState),
+    ) {
+        common::update_store(cx, false, |s, _| {
+            f(&mut s.filters.search);
+            s.filters.search.open = true;
+        });
+        self.schedule_search(cx);
+    }
+
+    fn schedule_search(&mut self, cx: &mut Context<Self>) {
+        let request = self.store.read(cx).filters.search.request();
+        let active = self.store.read(cx).filters.search.any_conditions();
+        if !active {
+            self.search_task = None;
+            self.scheduled = None;
+            common::update_store(cx, false, |s, _| {
+                let search = &mut s.filters.search;
+                search.matching_ids = None;
+                search.searching = false;
+                search.warning = None;
+                search.error = None;
+            });
+            return;
+        }
+        self.scheduled = Some(request.clone());
+        common::update_store(cx, false, |s, _| s.filters.search.searching = true);
+        self.search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(motion::SEARCH_DEBOUNCE_MS))
+                .await;
+            let Ok(bridge) = this.update(cx, |_, cx| crate::bridge(cx)) else {
+                return;
+            };
+            let sent = request.clone();
+            let result = cx
+                .background_spawn(async move { bridge.search(request) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.search_task = None;
+                common::update_store(cx, false, |s, _| {
+                    let search = &mut s.filters.search;
+                    if search.request() != sent {
+                        return; // stale: a newer query is pending
+                    }
+                    search.searching = false;
+                    match result {
+                        Ok(response) => {
+                            search.matching_ids =
+                                Some(response.ids.into_iter().collect::<HashSet<_>>());
+                            search.warning = response.warning;
+                            search.error = None;
+                        }
+                        Err(error) => {
+                            search.matching_ids = Some(HashSet::new());
+                            search.error = Some(error.to_string());
+                        }
+                    }
+                });
+            })
+            .ok();
+        }));
+    }
+
+    /// Mirror externally driven changes (saved views, Clear all, close) into the inputs, and
+    /// re-run the search when new traffic arrives while a query is active.
+    fn sync_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, scope, conditions, revision, active, request) = {
+            let s = self.store.read(cx);
+            let search = &s.filters.search;
+            (
+                search.text.clone(),
+                search.scope,
+                search.conditions.clone(),
+                s.snapshot.revision,
+                search.any_conditions(),
+                search.request(),
+            )
+        };
+        if self.query.read(cx).value().as_ref() != text {
+            self.query.update(cx, |i, cx| i.set_value(text, window, cx));
+        }
+        if self.query.read(cx).presentation().placeholder().as_ref() != scope.placeholder() {
+            self.query.update(cx, |i, cx| {
+                i.set_placeholder(scope.placeholder(), window, cx)
+            });
+        }
+        while self.conditions.len() > conditions.len() {
+            self.conditions.pop();
+            self.condition_subscriptions.pop();
+        }
+        while self.conditions.len() < conditions.len() {
+            let index = self.conditions.len();
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let sub = cx.subscribe_in(
+                &input,
+                window,
+                move |this, input, event: &InputEvent, window, cx| {
+                    if let InputEvent::Change = event {
+                        let raw = input.read(cx).value().to_string();
+                        let text = clamp_query(&raw);
+                        if text != raw {
+                            input.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
+                        }
+                        this.update_search(cx, |s| {
+                            if let Some(c) = s.conditions.get_mut(index) {
+                                c.text = text;
+                            }
+                        });
+                    }
+                },
+            );
+            self.condition_subscriptions.push(sub);
+            self.conditions.push(input);
+        }
+        for (input, condition) in self.conditions.iter().zip(&conditions) {
+            if input.read(cx).value().as_ref() != condition.text {
+                let text = condition.text.clone();
+                input.update(cx, |i, cx| i.set_value(text, window, cx));
+            }
+            let placeholder = condition.scope.placeholder();
+            if input.read(cx).presentation().placeholder().as_ref() != placeholder {
+                input.update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
+            }
+        }
+        let new_traffic = revision != self.last_revision;
+        self.last_revision = revision;
+        if active
+            && (self.scheduled.as_ref() != Some(&request)
+                || (new_traffic && self.search_task.is_none()))
+        {
+            self.schedule_search(cx);
+        } else if !active && self.scheduled.is_some() {
+            self.schedule_search(cx);
+        }
+    }
+
+    // --- rendering ------------------------------------------------------------------------
+
+    fn render_domain_chip(
+        &self,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let domain = self.store.read(cx).filters.domain.clone()?;
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .px(px(10.))
+                .pt(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(10.))
+                        .pr(px(4.))
+                        .h(px(24.))
+                        .rounded_full()
+                        .bg(palette.domain_chip_fill().to_hsla())
+                        .text_size(px(11.))
+                        .text_color(palette.text.to_hsla())
+                        .child(SharedString::from(format!("Domain: {}", domain.label())))
+                        .child(
+                            div()
+                                .id("domain-chip-clear")
+                                .size(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.hover.to_hsla()))
+                                .tooltip_text("Clear domain filter")
+                                .on_click(|_, _, cx| {
+                                    common::update_store(cx, false, |s, _| s.filters.domain = None)
+                                })
+                                .child(icon(IconName::X, 12., palette.text_secondary)),
+                        ),
+                ),
+        )
+    }
+
+    fn pill(
+        id: impl Into<gpui_kit::ElementId>,
+        label: SharedString,
+        pressed: bool,
+        palette: &StreamglassPalette,
+        on_click: impl Fn(&mut gpui_kit::App) + 'static,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        div()
+            .id(id)
+            .flex_none()
+            .h(px(22.))
+            .px(px(9.))
+            .flex()
+            .items_center()
+            .rounded_full()
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .when_else(
+                pressed,
+                |el| {
+                    el.bg(palette.selection.to_hsla())
+                        .text_color(palette.selection_text.to_hsla())
+                },
+                |el| {
+                    el.text_color(palette.text_secondary.to_hsla())
+                        .hover(|s| s.bg(palette.hover.to_hsla()))
+                },
+            )
+            .on_click(move |_, _, cx| on_click(cx))
+            .child(label)
+    }
+
+    fn render_quick_filters(
+        &self,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (quick, views, matching, inspector_hidden, inspector_position) = {
+            let s = self.store.read(cx);
+            (
+                s.filters.quick.clone(),
+                s.snapshot.saved_filters.clone(),
+                matching_view_id(&s.snapshot.saved_filters, &s.filters),
+                s.prefs.inspector_hidden,
+                s.prefs.inspector_position,
+            )
+        };
+        let group = |children: Vec<gpui_kit::AnyElement>| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .pl(px(6.))
+                .ml(px(4.))
+                .border_l_1()
+                .border_color(palette.line.to_hsla())
+                .children(children)
+        };
+        let set_quick = |f: fn(&mut QuickFilters)| {
+            move |cx: &mut gpui_kit::App| {
+                common::update_store(cx, false, |s, _| f(&mut s.filters.quick))
+            }
+        };
+
+        let protocols: Vec<gpui_kit::AnyElement> = Protocol::ALL
+            .into_iter()
+            .map(|p| {
+                Self::pill(
+                    ("qf-protocol", p as usize),
+                    p.label().into(),
+                    quick.protocols.contains(&p),
+                    palette,
+                    move |cx| {
+                        common::update_store(cx, false, |s, _| s.filters.quick.toggle_protocol(p))
+                    },
+                )
+                .into_any_element()
+            })
+            .collect();
+        let types: Vec<gpui_kit::AnyElement> = ContentType::ALL
+            .into_iter()
+            .map(|t| {
+                Self::pill(
+                    ("qf-type", t as usize),
+                    t.label().into(),
+                    quick.content_types.contains(&t),
+                    palette,
+                    move |cx| {
+                        common::update_store(cx, false, |s, _| {
+                            s.filters.quick.toggle_content_type(t)
+                        })
+                    },
+                )
+                .into_any_element()
+            })
+            .collect();
+        let statuses: Vec<gpui_kit::AnyElement> = (1u8..=5)
+            .map(|n| {
+                Self::pill(
+                    ("qf-status", n as usize),
+                    format!("{n}xx").into(),
+                    quick.statuses.contains(&n),
+                    palette,
+                    move |cx| {
+                        common::update_store(cx, false, |s, _| s.filters.quick.toggle_status(n))
+                    },
+                )
+                .into_any_element()
+            })
+            .collect();
+        let tls = Self::pill(
+            "qf-tls",
+            "TLS errors".into(),
+            quick.tls_errors_only,
+            palette,
+            set_quick(|q| q.tls_errors_only = !q.tls_errors_only),
+        )
+        .into_any_element();
+
+        let scroll = self.quick_scroll.clone();
+        let canvas_scroll = scroll.clone();
+        let chevron_entity = cx.entity().downgrade();
+        let canvas_entity = cx.entity().downgrade();
+        let offset = f32::from(scroll.offset().x);
+        let max = f32::from(scroll.max_offset().x);
+        let can_left = offset < -1.;
+        let can_right = offset > -(max - 1.) && max > 1.;
+        let chevron = |id: &'static str,
+                       glyph: IconName,
+                       enabled: bool,
+                       direction: f32,
+                       label: &'static str| {
+            let scroll = scroll.clone();
+            let entity = chevron_entity.clone();
+            div()
+                .id(id)
+                .flex_none()
+                .w(px(metrics::QUICK_FILTER_SCROLL_WIDTH))
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip_text(label)
+                .when(enabled, |el| {
+                    el.cursor_pointer().on_click(move |_, window, cx| {
+                        let width = f32::from(scroll.bounds().size.width);
+                        let target = quick_scroll_target(
+                            f32::from(scroll.offset().x),
+                            width,
+                            f32::from(scroll.max_offset().x),
+                            direction,
+                        );
+                        scroll.set_offset(point(px(target), scroll.offset().y));
+                        window.refresh();
+                        let _ = entity.update(cx, |_, cx| cx.notify());
+                    })
+                })
+                .child(icon(
+                    glyph,
+                    13.,
+                    if enabled {
+                        palette.text_secondary
+                    } else {
+                        palette.muted.opacity(0.4)
+                    },
+                ))
+        };
+
+        let saved_label: SharedString = matching
+            .as_ref()
+            .and_then(|id| views.iter().find(|v| &v.id == id))
+            .map(|v| v.name.clone())
+            .unwrap_or_else(|| "Saved filters…".into())
+            .into();
+        let menu_views = views.clone();
+        let saved = Button::new("saved-view-chooser")
+            .label(saved_label)
+            .ghost()
+            .small()
+            .dropdown_caret(true)
+            .cursor_pointer()
+            .max_w(px(metrics::SAVED_FILTER_MAX_WIDTH))
+            .text_size(px(11.))
+            .text_color(palette.text_secondary.to_hsla())
+            .dropdown_menu(move |mut menu, _, _| {
+                for view in &menu_views {
+                    let view = view.clone();
+                    let checked = matching.as_deref() == Some(view.id.as_str());
+                    menu = menu.item(
+                        PopupMenuItem::new(view.name.clone())
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                common::update_store(cx, true, |s, _| {
+                                    apply_saved_view(&mut s.filters, &view)
+                                });
+                            }),
+                    );
+                }
+                if !menu_views.is_empty() {
+                    menu = menu.separator();
+                }
+                menu.item(
+                    PopupMenuItem::new("Save or manage filters…")
+                        .on_click(|_, _, cx| common::open_tool(ToolId::SavedFilters, None, cx)),
+                )
+            });
+
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(44.))
+            .px(px(6.))
+            .gap(px(4.))
+            .border_b_1()
+            .border_color(palette.line_subtle.to_hsla())
+            .child(chevron(
+                "qf-left",
+                IconName::ChevronLeft,
+                can_left,
+                -1.,
+                "Scroll quick filters left",
+            ))
+            .child(
+                // The viewport is wrapped so a soft edge fade can hide a chip that is only
+                // partially scrolled into view (the half-clipped `O` next to the chevron).
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("quick-filter-viewport")
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.quick_scroll)
+                            // `All` is an outlined accent ring with a faint fill, not a solid selection pill.
+                            .child(
+                                Self::pill(
+                                    "qf-all",
+                                    "All".into(),
+                                    quick_all_pressed(&quick),
+                                    palette,
+                                    |cx| {
+                                        common::update_store(cx, false, |s, _| {
+                                            s.filters.quick = QuickFilters::default()
+                                        })
+                                    },
+                                )
+                                .when(
+                                    quick_all_pressed(&quick),
+                                    |el| {
+                                        el.border_1()
+                                            .border_color(palette.accent.to_hsla())
+                                            .bg(palette
+                                                .accent
+                                                .mix(Color::TRANSPARENT, 12.0)
+                                                .to_hsla())
+                                            .text_color(palette.accent.to_hsla())
+                                    },
+                                ),
+                            )
+                            .child(group(protocols))
+                            .child(group(types))
+                            .child(group(statuses))
+                            .child(group(vec![tls])),
+                    )
+                    // Fades paint after (above) the scrolling viewport.
+                    .when(can_left, |el| el.child(edge_fade(palette, true)))
+                    .when(can_right, |el| el.child(edge_fade(palette, false))),
+            )
+            .child(chevron(
+                "qf-right",
+                IconName::ChevronRight,
+                can_right,
+                1.,
+                "Scroll quick filters right",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_w(px(metrics::FILTER_END_MIN_WIDTH))
+                    .max_w(px(metrics::FILTER_END_MAX_WIDTH + 80.))
+                    .child(saved)
+                    .child(
+                        div()
+                            .id("columns-button")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .h(px(26.))
+                            .min_w(px(26.))
+                            .px(px(6.))
+                            .rounded(px(radii::BUTTON))
+                            .cursor_pointer()
+                            .text_color(palette.text_secondary.to_hsla())
+                            .when(self.hover.is_hovered("columns"), |el| {
+                                el.bg(palette.hover.to_hsla())
+                            })
+                            .hover(|s| s.bg(palette.hover.to_hsla()))
+                            .tooltip_text("Choose table columns")
+                            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                                // Pointer position feeds the stationary-cursor reflow guard.
+                                if this.hover.set_hovered(
+                                    "columns",
+                                    *hovered,
+                                    Some(window.mouse_position()),
+                                ) {
+                                    cx.notify();
+                                    if this.hover.collapsing_count() > 0 {
+                                        schedule_collapse_cleanup(cx, |this: &mut FilterBar| {
+                                            &mut this.hover
+                                        });
+                                    }
+                                }
+                            }))
+                            .on_click(|_, _, cx| super::traffic_table::open_column_menu(None, cx))
+                            .child(icon(IconName::Columns3, 14., palette.text_secondary))
+                            .children(self.hover.render_label(
+                                "columns",
+                                "Columns",
+                                5.0,
+                                11.0,
+                                FontWeight::MEDIUM,
+                            )),
+                    )
+                    .when(inspector_hidden, |el| {
+                        el.child(
+                            div()
+                                .id("show-inspector")
+                                .size(px(metrics::ICON_BUTTON))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(radii::BUTTON))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.hover.to_hsla()))
+                                .tooltip_text("Show inspector")
+                                .on_click(|_, _, cx| {
+                                    common::update_store(cx, true, |s, _| {
+                                        s.set_inspector_hidden(false)
+                                    })
+                                })
+                                .child(icon(
+                                    if inspector_position == InspectorPosition::Below {
+                                        IconName::PanelBottom
+                                    } else {
+                                        IconName::PanelRight
+                                    },
+                                    14.,
+                                    palette.text_secondary,
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                gpui_kit::canvas(
+                    move |_, _, cx| {
+                        let max_x = f32::from(canvas_scroll.max_offset().x);
+                        let _ = canvas_entity.update(cx, |this, cx| {
+                            if (max_x - this.last_quick_max_x).abs() > 0.5 {
+                                this.last_quick_max_x = max_x;
+                                cx.notify();
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+    }
+
+    fn scope_button(
+        id: SharedString,
+        scope: SearchScope,
+        accent: bool,
+        on_pick: impl Fn(SearchScope, &mut gpui_kit::App) + 'static,
+        palette: &StreamglassPalette,
+    ) -> impl IntoElement {
+        let on_pick = std::rc::Rc::new(on_pick);
+        Button::new(id)
+            .label(scope.label())
+            .ghost()
+            .small()
+            .dropdown_caret(true)
+            .cursor_pointer()
+            .when(accent, |b| {
+                b.text_color(palette.accent.to_hsla())
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .tooltip("Search content")
+            .dropdown_menu(move |mut menu, _, _| {
+                for option in SearchScope::ALL {
+                    let on_pick = on_pick.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(option.label())
+                            .checked(option == scope)
+                            .on_click(move |_, _, cx| on_pick(option, cx)),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn mode_button(
+        id: SharedString,
+        mode: MatchMode,
+        on_pick: impl Fn(MatchMode, &mut gpui_kit::App) + 'static,
+    ) -> impl IntoElement {
+        let on_pick = std::rc::Rc::new(on_pick);
+        Button::new(id)
+            .label(mode.label())
+            .ghost()
+            .small()
+            .dropdown_caret(true)
+            .cursor_pointer()
+            .tooltip("Match mode")
+            .dropdown_menu(move |mut menu, _, _| {
+                for option in MatchMode::ALL {
+                    let on_pick = on_pick.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(option.label())
+                            .checked(option == mode)
+                            .on_click(move |_, _, cx| on_pick(option, cx)),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn text_field(
+        &self,
+        input: &Entity<InputState>,
+        searching: bool,
+        show_clear: bool,
+        on_clear: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
+        clear_id: SharedString,
+        palette: &StreamglassPalette,
+    ) -> impl IntoElement {
+        div()
+            .flex_1()
+            .min_w_0()
+            .h(px(metrics::FILTER_CONTROL_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .rounded(px(radii::FILTER_CONDITION))
+            .border_1()
+            .border_color(palette.line.to_hsla())
+            .bg(palette.input.to_hsla())
+            .child(icon(
+                if searching {
+                    IconName::LoaderCircle
+                } else {
+                    IconName::Search
+                },
+                13.,
+                palette.muted,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(input).appearance(false).small()),
+            )
+            .when(show_clear, |el| {
+                el.child(
+                    div()
+                        .id(clear_id)
+                        .size(px(18.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(radii::BUTTON))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.hover.to_hsla()))
+                        .tooltip_text("Clear")
+                        .on_click(move |_, window, cx| on_clear(window, cx))
+                        .child(icon(IconName::X, 12., palette.text_secondary)),
+                )
+            })
+    }
+
+    fn icon_button(
+        id: &'static str,
+        glyph: IconName,
+        label: &'static str,
+        enabled: bool,
+        palette: &StreamglassPalette,
+        on_click: impl Fn(&mut Window, &mut gpui_kit::App) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .size(px(metrics::ICON_BUTTON))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded(px(radii::BUTTON))
+            .tooltip_text(label)
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(palette.hover.to_hsla()))
+                    .on_click(move |_, window, cx| on_click(window, cx))
+            })
+            .child(icon(
+                glyph,
+                14.,
+                if enabled {
+                    palette.text_secondary
+                } else {
+                    palette.muted.opacity(0.4)
+                },
+            ))
+    }
+
+    fn render_bar(
+        &self,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let (search, active) = {
+            let s = self.store.read(cx);
+            (s.filters.search.clone(), search_filter_active(s))
+        };
+        let entity = cx.entity().downgrade();
+        let tint = palette.filter_active_fill();
+        let accent_bar = || {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(3.))
+                .bg(palette.accent.to_hsla())
+        };
+
+        let main_row = {
+            let query = self.query.clone();
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(40.))
+                .px(px(10.))
+                .when(active, |el| el.bg(tint.to_hsla()).child(accent_bar()))
+                .child(Self::scope_button(
+                    "filter-scope".into(),
+                    search.scope,
+                    true,
+                    |scope, cx| {
+                        common::update_store(cx, false, |s, _| s.filters.search.scope = scope);
+                    },
+                    palette,
+                ))
+                .child(Self::mode_button(
+                    "filter-mode".into(),
+                    search.mode,
+                    |mode, cx| {
+                        common::update_store(cx, false, |s, _| s.filters.search.mode = mode);
+                    },
+                ))
+                .child(self.text_field(
+                    &self.query,
+                    search.searching,
+                    !search.text.is_empty(),
+                    move |window, cx| {
+                        query.update(cx, |i, cx| {
+                            i.set_value(String::new(), window, cx);
+                            i.focus(window, cx);
+                        });
+                        common::update_store(cx, false, |s, _| {
+                            s.filters.search.text.clear();
+                        });
+                    },
+                    "filter-clear".into(),
+                    palette,
+                ))
+                .child(Self::icon_button(
+                    "filter-add",
+                    IconName::Plus,
+                    "Add a condition",
+                    search.can_add_condition(),
+                    palette,
+                    {
+                        let entity = entity.clone();
+                        move |window, cx| {
+                            entity
+                                .update(cx, |this, cx| this.add_condition(window, cx))
+                                .ok();
+                        }
+                    },
+                ))
+                .child(Self::icon_button(
+                    "filter-close",
+                    IconName::X,
+                    "Clear and close (Esc)",
+                    true,
+                    palette,
+                    |_, cx| common::update_store(cx, false, |s, _| close_filter(s)),
+                ))
+        };
+
+        let extra_rows = search.conditions.iter().enumerate().filter_map(|(index, condition)| {
+            let input = self.conditions.get(index)?.clone();
+            let entity = entity.clone();
+            let joiner = condition.joiner;
+            Some(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(36.))
+                    .px(px(10.))
+                    .bg(tint.to_hsla())
+                    .child(accent_bar())
+                    .child(
+                        Button::new(SharedString::from(format!("cond-joiner-{index}")))
+                            .label(joiner.as_api().to_uppercase())
+                            .ghost()
+                            .small()
+                            .dropdown_caret(true)
+                            .cursor_pointer()
+                            .w(px(64.))
+                            .text_color(palette.accent.to_hsla())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .dropdown_menu(move |menu, _, _| {
+                                let pick = |j: Joiner| {
+                                    move |_: &gpui_kit::ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+                                        common::update_store(cx, false, |s, _| {
+                                            if let Some(c) = s.filters.search.conditions.get_mut(index) {
+                                                c.joiner = j;
+                                            }
+                                        })
+                                    }
+                                };
+                                menu.item(PopupMenuItem::new("AND").checked(joiner == Joiner::And).on_click(pick(Joiner::And)))
+                                    .item(PopupMenuItem::new("OR").checked(joiner == Joiner::Or).on_click(pick(Joiner::Or)))
+                            }),
+                    )
+                    .child(Self::scope_button(format!("cond-scope-{index}").into(), condition.scope, false, move |scope, cx| {
+                        common::update_store(cx, false, |s, _| {
+                            if let Some(c) = s.filters.search.conditions.get_mut(index) {
+                                c.scope = scope;
+                            }
+                        })
+                    }, palette))
+                    .child(Self::mode_button(format!("cond-mode-{index}").into(), condition.mode, move |mode, cx| {
+                        common::update_store(cx, false, |s, _| {
+                            if let Some(c) = s.filters.search.conditions.get_mut(index) {
+                                c.mode = mode;
+                            }
+                        })
+                    }))
+                    .child(self.text_field(
+                        &input,
+                        false,
+                        false,
+                        |_, _| {},
+                        format!("cond-clear-{index}").into(),
+                        palette,
+                    ))
+                    .child(
+                        div()
+                            .id(("cond-remove", index))
+                            .size(px(metrics::ICON_BUTTON))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(radii::BUTTON))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.hover.to_hsla()))
+                            .tooltip_text("Remove condition")
+                            .on_click(move |_, window, cx| {
+                                entity.update(cx, |this, cx| this.remove_condition(index, window, cx)).ok();
+                            })
+                            .child(icon(IconName::X, 13., palette.text_secondary)),
+                    ),
+            )
+        });
+
+        div()
+            .id("filter-bar")
+            .key_context(contexts::FILTER_BAR)
+            .on_action(cx.listener(|this, _: &DismissFilter, window, cx| this.dismiss(window, cx)))
+            .on_action(cx.listener(|this, _: &AddFilterCondition, window, cx| {
+                this.add_condition(window, cx)
+            }))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .border_b_1()
+            .border_color(palette.line.to_hsla())
+            .child(main_row)
+            .children(extra_rows)
+    }
+
+    fn render_summary(
+        &self,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let s = self.store.read(cx);
+        let warning = s
+            .filters
+            .search
+            .warning
+            .clone()
+            .or_else(|| s.filters.search.error.clone());
+        if !s.has_active_filters() && warning.is_none() {
+            return None;
+        }
+        let shown = s.filtered_count();
+        let total = s.snapshot.records.len();
+        let parts = s.filter_summary_parts();
+        let has_filters = s.has_active_filters();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .when(has_filters, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_h(px(26.))
+                            .px(px(12.))
+                            .text_size(px(11.))
+                            .text_color(palette.muted.to_hsla())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .child(SharedString::from("Showing"))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(palette.text.to_hsla())
+                                            .child(SharedString::from(shown.to_string())),
+                                    )
+                                    .child(SharedString::from(format!(
+                                        "of {total}{}",
+                                        parts.iter().map(|p| format!(" · {p}")).collect::<String>()
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .id("clear-all-filters")
+                                    .flex_none()
+                                    .cursor_pointer()
+                                    .text_color(palette.accent.to_hsla())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_click(|_, _, cx| {
+                                        common::update_store(cx, true, |s, _| s.clear_all_filters())
+                                    })
+                                    .child(SharedString::from("Clear all")),
+                            ),
+                    )
+                })
+                .when_some(warning, |el, warning| {
+                    el.child(
+                        div()
+                            .id("search-warning")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(12.))
+                            .py(px(4.))
+                            .text_size(px(11.))
+                            .text_color(palette.q_warn.to_hsla())
+                            .bg(palette.q_warn.mix(Color::TRANSPARENT, 8.0).to_hsla())
+                            .child(icon(IconName::TriangleAlert, 12., palette.q_warn))
+                            .child(SharedString::from(warning)),
+                    )
+                }),
+        )
+    }
+}
+
+/// 16px horizontal fade into the pane background over the quick-filter viewport edge.
+fn edge_fade(palette: &StreamglassPalette, left: bool) -> gpui_kit::Div {
+    let clear = palette.bg.opacity(0.0).to_hsla();
+    let solid = palette.bg.to_hsla();
+    let (from, to) = if left { (solid, clear) } else { (clear, solid) };
+    let edge = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(16.))
+        .bg(linear_gradient(
+            90.0,
+            linear_color_stop(from, 0.0),
+            linear_color_stop(to, 1.0),
+        ));
+    if left { edge.left_0() } else { edge.right_0() }
+}
+
+impl Render for FilterBar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let show_bar = {
+            let s = self.store.read(cx);
+            s.filters.search.open || search_filter_active(s)
+        };
+        // Keep the column-menu overlay flag honest when its trigger re-renders.
+        let _ = matches!(self.store.read(cx).overlay, ActiveOverlay::ColumnMenu);
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .children(self.render_domain_chip(&palette, cx))
+            .child(self.render_quick_filters(&palette, cx))
+            // Smooth reveal (reduced-motion safe) when the ⌘F bar opens.
+            .when(show_bar, |el| {
+                el.child(fade_slide_down(
+                    self.render_bar(&palette, cx),
+                    "filter-bar-reveal",
+                    6.,
+                    160,
+                ))
+            })
+            .children(self.render_summary(&palette, cx))
+            .child(crate::overlays::walkthrough::walkthrough_target(
+                crate::overlays::walkthrough::targets::FILTERS,
+            ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use streamglass_core::SearchCondition;
+
+    fn view(id: &str) -> SavedFilter {
+        SavedFilter {
+            id: id.into(),
+            name: format!("View {id}"),
+            filter: "token".into(),
+            scope: "request".into(),
+            mode: "not_contains".into(),
+            protocols: vec!["HTTPS".into(), "SSE".into()],
+            statuses: vec![5, 4],
+            device: "all".into(),
+            application: None,
+            library: "sse".into(),
+            conditions: Some(vec![SearchCondition {
+                joiner: "or".into(),
+                scope: "event".into(),
+                mode: "wildcard".into(),
+                filter: "ping*".into(),
+            }]),
+            content_types: Some(vec!["json".into()]),
+        }
+    }
+
+    #[test]
+    fn api_parsers_round_trip_and_default() {
+        for scope in SearchScope::ALL {
+            assert_eq!(scope_from_api(scope.as_api()), scope);
+        }
+        for mode in MatchMode::ALL {
+            assert_eq!(mode_from_api(mode.as_api()), mode);
+        }
+        assert_eq!(scope_from_api("bogus"), SearchScope::Url);
+        assert_eq!(joiner_from_api("OR"), Joiner::Or);
+        assert_eq!(joiner_from_api(""), Joiner::And);
+        assert_eq!(
+            library_from_api(library_as_api(Library::Pinned)),
+            Library::Pinned
+        );
+        assert_eq!(protocol_from_label("https"), Some(Protocol::Https));
+    }
+
+    #[test]
+    fn query_is_capped_at_1024_chars() {
+        let long = "é".repeat(2000);
+        assert_eq!(clamp_query(&long).chars().count(), MAX_QUERY_CHARS);
+        assert_eq!(clamp_query("abc"), "abc");
+    }
+
+    #[test]
+    fn applying_a_saved_view_sets_every_filter_and_then_matches() {
+        let mut filters = TrafficFilters::default();
+        filters.domain = Some(crate::state::DomainFilter {
+            host: "api.example.test".into(),
+            path: None,
+        });
+        let v = view("v1");
+        apply_saved_view(&mut filters, &v);
+        assert_eq!(filters.applied_view_id.as_deref(), Some("v1"));
+        assert_eq!(filters.search.text, "token");
+        assert_eq!(filters.search.scope, SearchScope::Request);
+        assert_eq!(filters.search.mode, MatchMode::NotContains);
+        assert_eq!(filters.search.conditions.len(), 1);
+        assert_eq!(filters.search.conditions[0].joiner, Joiner::Or);
+        assert_eq!(
+            filters.quick.protocols,
+            vec![Protocol::Https, Protocol::Sse]
+        );
+        assert_eq!(filters.quick.content_types, vec![ContentType::Json]);
+        assert_eq!(filters.library, Library::Sse);
+        assert!(filters.device.is_none());
+        assert!(
+            filters.domain.is_some(),
+            "domain is not part of a saved view"
+        );
+        assert!(view_matches(&v, &filters));
+        assert_eq!(
+            matching_view_id(&[view("other"), v.clone()], &filters).as_deref(),
+            Some("v1"),
+            "the applied view wins while it still matches"
+        );
+        filters.search.text = "changed".into();
+        assert!(!view_matches(&v, &filters));
+        assert_eq!(matching_view_id(&[v], &filters), None);
+    }
+
+    #[test]
+    fn applied_view_wins_among_identical_views() {
+        let mut filters = TrafficFilters::default();
+        let (a, b) = (view("a"), view("b"));
+        apply_saved_view(&mut filters, &b);
+        assert_eq!(matching_view_id(&[a, b], &filters).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn extra_conditions_are_capped_at_seven() {
+        let mut v = view("v");
+        v.conditions = Some(
+            (0..12)
+                .map(|i| SearchCondition {
+                    joiner: "and".into(),
+                    scope: "url".into(),
+                    mode: "contains".into(),
+                    filter: format!("x{i}"),
+                })
+                .collect(),
+        );
+        assert_eq!(conditions_from_view(&v).len(), MAX_EXTRA_CONDITIONS);
+        let mut search = crate::state::SearchState::default();
+        for _ in 0..MAX_EXTRA_CONDITIONS {
+            assert!(search.add_condition());
+        }
+        assert!(!search.can_add_condition() && !search.add_condition());
+    }
+
+    #[test]
+    fn quick_scroll_steps_and_clamps() {
+        assert_eq!(quick_scroll_target(0., 400., 600., 1.), -260.);
+        assert_eq!(quick_scroll_target(0., 100., 600., 1.), -160.);
+        assert_eq!(quick_scroll_target(-500., 400., 600., 1.), -600.);
+        assert_eq!(quick_scroll_target(-100., 400., 600., -1.), 0.);
+        assert!(quick_all_pressed(&QuickFilters::default()));
+        assert_eq!(summary_prefix(3, 9), "Showing 3 of 9");
+    }
+}
