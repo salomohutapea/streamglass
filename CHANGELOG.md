@@ -5,6 +5,7 @@
 ### Changed
 
 - Click a collapsed SSE event preview to expand it. Text is selectable in the expanded event.
+- The breakpoint window's request pane starts at 45% of the editor area instead of 300px.
 
 ### Fixed
 

@@ -54,12 +54,19 @@ use crate::theme::{
 /// Invisible settle before auto-closing, so a follow-up response/event gate stays in this window.
 pub const CLOSE_SETTLE: Duration = Duration::from_millis(350);
 const LIST_WIDTH: f32 = 260.0;
-/// Request context pane (starts compact at 300px so the editable response pane stays spacious).
-const REQUEST_PANE_DEFAULT: f32 = 300.0;
+/// Request context pane: starts at 45% of the editor area, so request and response split
+/// about 45:55 and the editable response pane stays the larger one.
+const REQUEST_PANE_DEFAULT_FRACTION: f32 = 0.45;
 const REQUEST_PANE_MIN: f32 = 220.0;
 const REQUEST_PANE_MAX_FRACTION: f32 = 0.55;
 
-/// Widest the request pane may grow: 65% of the editor area (the window minus the rail).
+/// Initial request pane width for a window `viewport_width` wide, within the drag limits.
+pub fn request_pane_default(viewport_width: f32) -> f32 {
+    ((viewport_width - LIST_WIDTH) * REQUEST_PANE_DEFAULT_FRACTION)
+        .clamp(REQUEST_PANE_MIN, request_pane_max(viewport_width))
+}
+
+/// Widest the request pane may grow: 55% of the editor area (the window minus the rail).
 pub fn request_pane_max(viewport_width: f32) -> f32 {
     ((viewport_width - LIST_WIDTH) * REQUEST_PANE_MAX_FRACTION).max(REQUEST_PANE_MIN)
 }
@@ -871,7 +878,7 @@ impl PausedWindow {
             expanded_events: HashSet::new(),
             request_split: SplitterState::new(
                 SplitterAxis::Vertical,
-                REQUEST_PANE_DEFAULT,
+                request_pane_default(f32::from(window.viewport_size().width)),
                 REQUEST_PANE_MIN,
                 request_pane_max(f32::from(window.viewport_size().width)),
             ),
@@ -2332,9 +2339,12 @@ mod tests {
         assert_eq!(request_pane_max(1260.0), 550.0);
         // Very narrow windows keep the minimum instead of a negative range.
         assert_eq!(request_pane_max(400.0), REQUEST_PANE_MIN);
+        // The request pane starts at 45% of the editor area, inside the limits.
+        assert_eq!(request_pane_default(1260.0), 450.0);
+        assert_eq!(request_pane_default(400.0), REQUEST_PANE_MIN);
         let mut split = SplitterState::new(
             SplitterAxis::Vertical,
-            REQUEST_PANE_DEFAULT,
+            300.0,
             REQUEST_PANE_MIN,
             request_pane_max(1260.0),
         );
