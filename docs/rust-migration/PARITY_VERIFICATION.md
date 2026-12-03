@@ -17,6 +17,8 @@ On 2026-12-03, the Rust and Electron implementations were verified from the same
 
 The GitHub Actions release workflows and the Linux and Windows CI jobs were checked as configuration. Device setup and operating-system proxy changes were covered by synthetic fixtures and command mocks.
 
+The logo update followed the verification run above. The Rust and Electron PNG and ICNS files matched byte for byte, and Rust formatting and icon-generator syntax checks passed.
+
 ## Original Rust worktree verification
 
 Date: 2026-12-03. Worktree: `/Users/salomohutapea/tvlk/streamglass-rust`, branch `feature/flight/rust-gpui-migration`, base `aa74145`, crate version `1.1.5`. Toolchain: rustc/cargo 1.100.0 (`rust-toolchain.toml`), `aarch64-apple-darwin`, macOS 27.2 host.
