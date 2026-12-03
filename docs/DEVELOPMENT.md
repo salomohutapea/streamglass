@@ -84,7 +84,7 @@ npm run build:release -- --signed
 
 Keep credentials outside the repository. Check the resulting signing/notarization status before distributing. Do not describe a default local build as signed for distribution or notarized.
 
-The app logo source is `frontend/src/assets/streamglass.svg`; prebuilt Electron and macOS icons are included under `electron/assets/`. `npm run build:icons` regenerates them on macOS using installed Chrome and `iconutil`. Ordinary app users do not need those tools.
+The app logo source is `frontend/src/assets/streamglass.svg`. On macOS, `npm run build:icons` uses Chrome and `iconutil` to regenerate matching icons in `assets/` for Rust and `electron/assets/` for Electron. The Rust toolbar and About window embed the PNG at compile time.
 
 ## Verification commands
 
