@@ -160,7 +160,8 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "  │   └── Resources/"
   echo "  │       ├── Streamglass.icns <- ${ICON_PATH} (present=$([[ -f "${ICON_PATH}" ]] && echo yes || echo no))"
   echo "  │       ├── LICENSE"
-  echo "  │       └── THIRD_PARTY_NOTICES.md"
+  echo "  │       ├── THIRD_PARTY_NOTICES.md"
+  echo "  │       └── Rust-Standard-Library-Copyright.html"
   echo "[dry-run] Entitlements file: ${ENTITLEMENTS_OUT}"
   echo "[dry-run] Info.plist contents:"
   printf '%s\n' "${INFO_PLIST_XML}"
@@ -192,6 +193,13 @@ if [[ ! -f "${ICON_PATH}" ]]; then
   exit 1
 fi
 
+RUST_SYSROOT="$(cd "${REPO_ROOT}" && rustc --print sysroot)"
+RUST_COPYRIGHT="${RUST_SYSROOT}/share/doc/rust/COPYRIGHT-library.html"
+if [[ ! -f "${RUST_COPYRIGHT}" ]]; then
+  echo "Missing Rust standard-library notices. Install rust-docs for the pinned toolchain." >&2
+  exit 1
+fi
+
 rm -rf "${APP_DIR}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 
@@ -199,6 +207,7 @@ cp "${BIN_PATH}" "${TARGET_BIN}"
 chmod 0755 "${TARGET_BIN}"
 cp "${ICON_PATH}" "${TARGET_ICON}"
 cp "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/THIRD_PARTY_NOTICES.md" "${RESOURCES_DIR}/"
+cp "${RUST_COPYRIGHT}" "${RESOURCES_DIR}/Rust-Standard-Library-Copyright.html"
 
 printf '%s\n' "${INFO_PLIST_XML}" > "${INFO_PLIST}"
 printf '%s\n' "${ENTITLEMENTS_XML}" > "${ENTITLEMENTS_OUT}"

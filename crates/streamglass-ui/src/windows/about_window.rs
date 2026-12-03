@@ -5,6 +5,7 @@
 //! from `UiBackendBridge::about_info`, falling back to this crate's version.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -44,6 +45,7 @@ pub const ABOUT_LINKS: [(&str, &str, &str, &str); 4] = [
 pub const TAGLINE: &str = "Inspect HTTP, HTTPS and SSE traffic.";
 /// Copyright footer text shown at the bottom of the About window.
 pub const COPYRIGHT: &str = "© 2026 Salomo Hutapea";
+const THIRD_PARTY_NOTICES: &str = include_str!("../../../../THIRD_PARTY_NOTICES.md");
 
 fn about_icon(index: usize) -> IconName {
     match index {
@@ -69,6 +71,8 @@ pub fn version_label(version: &str) -> String {
 pub struct AboutWindow {
     version: String,
     focus: FocusHandle,
+    show_licenses: bool,
+    notices_copied: bool,
 }
 
 impl AboutWindow {
@@ -90,7 +94,103 @@ impl AboutWindow {
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
             focus,
+            show_licenses: false,
+            notices_copied: false,
         }
+    }
+
+    fn licenses(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = ui::palette(cx);
+        let entries = THIRD_PARTY_NOTICES
+            .split_once("## Components\n")
+            .and_then(|(_, section)| section.split_once("\n## License texts and notices"))
+            .map_or("", |(table, _)| table)
+            .lines()
+            .filter_map(|line| {
+                let mut columns = line.strip_prefix("| ")?.split(" | ");
+                let name = columns.next()?;
+                let version = columns.next()?;
+                let license = columns.next()?;
+                let source = columns
+                    .next()?
+                    .strip_prefix("[Source](")?
+                    .strip_suffix(") |")?;
+                Some((name, version, license, source))
+            });
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .px(px(24.0))
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Button::new("about-back")
+                            .ghost()
+                            .label("Back")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_licenses = false;
+                                this.notices_copied = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("about-copy-notices")
+                            .ghost()
+                            .label(if self.notices_copied {
+                                "Copied"
+                            } else {
+                                "Copy notices"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                ui::copy_text(THIRD_PARTY_NOTICES, cx);
+                                this.notices_copied = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(ui::strong("Third-party licenses"))
+            .child(
+                div()
+                    .id("about-license-list")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .children(entries.enumerate().map(
+                        |(index, (name, version, license, source))| {
+                            div()
+                                .py(px(8.0))
+                                .border_b_1()
+                                .border_color(p.line.to_hsla())
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .child(ui::strong(format!("{name} {version}")))
+                                        .child(div().text_color(p.muted.to_hsla()).child(license)),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "about-license-source-{index}"
+                                    )))
+                                    .ghost()
+                                    .label("Source")
+                                    .on_click(move |_, _, cx| cx.open_url(source)),
+                                )
+                        },
+                    )),
+            )
     }
 }
 
@@ -153,6 +253,18 @@ impl Render for AboutWindow {
                     ),
             );
         }
+        links = links.child(
+            Button::new("about-third-party-licenses")
+                .ghost()
+                .label("Third-party licenses")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_licenses = true;
+                    cx.notify();
+                })),
+        );
+        let licenses = self
+            .show_licenses
+            .then(|| self.licenses(cx).into_any_element());
         // The window root hooks the drag state so a press that starts in the header keeps moving
         // the window after the pointer leaves it.
         components::window_drag_root(
@@ -178,41 +290,44 @@ impl Render for AboutWindow {
                     .border_b_0()
                     .bg(transparent_black()),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(6.0))
-                        .pt(px(10.0))
-                        .pb(px(20.0))
-                        .child(logo_tile())
-                        .child(
-                            div()
-                                .mt(px(10.0))
-                                .text_size(px(typography::ABOUT_TITLE))
-                                .font_weight(FontWeight(650.0))
-                                .child("Streamglass"),
-                        )
-                        .child(
-                            div()
-                                .min_h(px(15.0))
-                                .text_size(px(12.0))
-                                .text_color(p.muted.to_hsla())
-                                .child(SharedString::from(version_label(&self.version))),
-                        )
-                        .child(
-                            div()
-                                .mt(px(6.0))
-                                .max_w(px(220.0))
-                                .text_center()
-                                .text_size(px(12.0))
-                                .text_color(p.muted.to_hsla())
-                                .child(TAGLINE),
-                        ),
-                )
-                .child(links)
-                .child(div().flex_1())
+                .when_some(licenses, |d, licenses| d.child(licenses))
+                .when(!self.show_licenses, |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.0))
+                            .pt(px(10.0))
+                            .pb(px(20.0))
+                            .child(logo_tile())
+                            .child(
+                                div()
+                                    .mt(px(10.0))
+                                    .text_size(px(typography::ABOUT_TITLE))
+                                    .font_weight(FontWeight(650.0))
+                                    .child("Streamglass"),
+                            )
+                            .child(
+                                div()
+                                    .min_h(px(15.0))
+                                    .text_size(px(12.0))
+                                    .text_color(p.muted.to_hsla())
+                                    .child(SharedString::from(version_label(&self.version))),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.0))
+                                    .max_w(px(220.0))
+                                    .text_center()
+                                    .text_size(px(12.0))
+                                    .text_color(p.muted.to_hsla())
+                                    .child(TAGLINE),
+                            ),
+                    )
+                    .child(links)
+                    .child(div().flex_1())
+                })
                 .child(
                     div()
                         .px(px(24.0))

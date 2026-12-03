@@ -66,6 +66,16 @@ bash scripts/bundle-macos-rust.sh
 
 This produces `target/bundle/Streamglass.app` with an ad-hoc signature. The Rust workspace uses `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `assets/`. Its build and bundle commands do not require Electron, the web renderer, Node.js, or Python. Both apps share a bundle identifier and use the same default profile. Use the Rust app's `--data-dir` and distinct proxy and API ports when running them side by side.
 
+About → Third-party licenses lists the Apple Silicon release dependencies, their versions, license expressions, and exact source archives. The bundle contains the same [generated notices](../THIRD_PARTY_NOTICES.md) and the pinned Rust toolchain's standard-library copyright file. Install the toolchain's `rust-docs` component if the copyright file is unavailable.
+
+Before merging a Rust PR, regenerate the notices with Python 3:
+
+```sh
+python3 scripts/generate-rust-notices.py
+```
+
+The generator reads the locked Cargo graph for `streamglass-app` on Apple Silicon and collects license and attribution files from the resolved packages. For missing upstream notices, add the applicable license text and its source URL to `assets/rust-license-supplements.json`, then regenerate. Rust CI and the Rust release workflow check for stale output and dependencies whose notices still need review.
+
 ### Electron and Python
 
 ```sh

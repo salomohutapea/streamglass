@@ -34,11 +34,17 @@ jobs:
           else
             echo "release=true" >> "$GITHUB_OUTPUT"
           fi
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: steps.version.outputs.release == 'true'
+        with:
+          python-version: '3.12'
       - name: Build, sign and archive Streamglass.app
         if: steps.version.outputs.release == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          rustup component add rust-docs
+          python3 scripts/generate-rust-notices.py --check
           cargo build --locked --release -p streamglass-app
           bash scripts/bundle-macos-rust.sh --out-dir "$RUNNER_TEMP/streamglass-rust"
           cd "$RUNNER_TEMP/streamglass-rust"
