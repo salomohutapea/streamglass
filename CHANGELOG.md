@@ -22,6 +22,7 @@
 - The sorted column's header highlight lines up with its column, and Map Local response headers stay inside their box.
 - Interface zoom (⌘+, ⌘-, ⌘0 and Settings → Appearance) resizes the Rust app again. The level was saved but nothing applied it.
 - A long request URL at the top of the traffic table's context menu is clipped with an ellipsis instead of running past the menu.
+- Connect a device's footer shows a saved-proxy count with the targets in its tooltip, so the labels no longer push the Done button out of view.
 
 ## [1.1.5] - 2026-11-19
 

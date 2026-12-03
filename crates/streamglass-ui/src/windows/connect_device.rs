@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use crate::components::TooltipText as _;
 use crate::zoom::{fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -2423,10 +2424,13 @@ impl Render for ConnectDeviceWindow {
                 .child(
                     crate::components::WindowFooter::new(&p)
                         .leading(
+                            // The leading side may shrink so Done always stays visible.
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
+                                .min_w_0()
+                                .overflow_hidden()
                                 .child(
                                     Button::new("revert-all")
                                         .small()
@@ -2442,11 +2446,20 @@ impl Render for ConnectDeviceWindow {
                                             )
                                         })),
                                 )
-                                .children(
-                                    saved_targets.into_iter().take(3).map(|target| {
-                                        ui::muted(format!("Saved proxy: {target}"), &p)
-                                    }),
-                                ),
+                                // One short count instead of a label per saved target; the
+                                // tooltip lists them.
+                                .when_some(saved_proxies_summary(&saved_targets), |d, summary| {
+                                    d.child(
+                                        div()
+                                            .id("saved-proxies")
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .tooltip_text(saved_targets.join("\n"))
+                                            .child(ui::muted(summary, &p)),
+                                    )
+                                }),
                         )
                         // Secondary on purpose: the page's own CTAs (Enable capture, Turn on, Connect)
                         // carry the primary emphasis. Closing through the window being clicked in
@@ -2461,9 +2474,32 @@ impl Render for ConnectDeviceWindow {
     }
 }
 
+/// Footer summary of saved proxy targets: `1 saved proxy`, `3 saved proxies`, or nothing.
+fn saved_proxies_summary(targets: &[String]) -> Option<String> {
+    match targets.len() {
+        0 => None,
+        1 => Some("1 saved proxy".to_string()),
+        n => Some(format!("{n} saved proxies")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_proxy_summary_counts_targets() {
+        assert_eq!(saved_proxies_summary(&[]), None);
+        assert_eq!(
+            saved_proxies_summary(&["mac:Wi-Fi".into()]).as_deref(),
+            Some("1 saved proxy")
+        );
+        let three = ["a".to_string(), "b".into(), "c".into()];
+        assert_eq!(
+            saved_proxies_summary(&three).as_deref(),
+            Some("3 saved proxies")
+        );
+    }
 
     #[test]
     fn qr_matrix_has_finder_patterns() {
