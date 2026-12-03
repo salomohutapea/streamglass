@@ -350,8 +350,8 @@ details[open]:not(.menu)::details-content{block-size:auto}
 /* Column picker: separate each row so adjacent enabled items keep distinct rounded highlights. */
 .record-context-menu[aria-label="Table columns"]{display:flex;flex-direction:column;gap:2px}
 .record-context-menu[aria-label="Table columns"]>button{border-radius:5px;flex-shrink:0}
-/* Header cells own no left padding; the sort button carries it so hover fills edge to edge. */
-.traffic th[data-column]{padding-left:0}
+/* Header cells own no padding; the sort button carries it so active and hover fills align edge to edge. */
+.traffic th[data-column]{padding:0}
 .traffic th[data-column]>button{padding-left:10px}
 .traffic th[data-column]:first-child>button{padding-left:12px}
 .traffic th[data-column]>button:hover{background:var(--hover)}

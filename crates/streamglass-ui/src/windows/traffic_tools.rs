@@ -1265,7 +1265,11 @@ impl TrafficToolsPanel {
                     )
                     .child(ui::field(
                         "Response headers",
-                        Textarea::new(&i.headers).h(px(64.0)),
+                        div()
+                            .h(px(120.0))
+                            .flex_none()
+                            .overflow_hidden()
+                            .child(Textarea::new(&i.headers).h(px(120.0))),
                         &p,
                     ));
             }

@@ -9,6 +9,7 @@
 - Attribute simulator and emulator connections that close within milliseconds, such as requests answered by an immediate 502. The Rust engine reads socket owners through `libproc`, and proxy-generated replies wait briefly for a pending lookup.
 - Refuse requests addressed to the proxy's own listener with a 502 instead of forwarding them to itself until connections run out.
 - Stopping the proxy in the Rust app restores saved Mac system proxy settings again, and starting it resumes Mac monitoring.
+- The sorted column's header highlight lines up with its column, and Map Local response headers stay inside their box.
 
 ## [1.1.5] - 2026-11-19
 

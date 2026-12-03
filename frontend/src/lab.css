@@ -13,7 +13,7 @@
 .lab-layout .lab-tabs button{justify-content:flex-start;text-align:left;border:0;padding:8px;border-radius:5px;background:transparent;color:var(--text)}
 .lab-layout .lab-tabs button[aria-pressed=true]{background:var(--selection,#294562);color:var(--text)}
 .daily-tools{display:flex;flex-direction:column;gap:14px;min-width:0}
-.lab-body .traffic-tools,.traffic-tools-body{display:flex;flex-direction:column;gap:14px;min-width:0}
+.lab-body .traffic-tools,.traffic-tools-body{display:flex;flex-direction:column;gap:14px;min-width:0;flex-shrink:0}
 .lab-body .traffic-tools h3{margin:0}
 .lab-body .traffic-tools fieldset{display:flex;flex-direction:column;gap:12px;border:1px solid var(--line);border-radius:6px;padding:14px;min-width:0}
 .lab-body .traffic-tools label:has(> input[type=checkbox]){flex-direction:row;align-items:center}
@@ -75,6 +75,8 @@
 .traffic-tools .tt-rule-pattern{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px}
 .traffic-tools .tt-rule-summary{flex-shrink:0;max-width:30%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 6px;border:1px solid var(--line);border-radius:4px;color:var(--muted);font-size:10px}
 .traffic-tools .tt-rule-editor{margin:0 0 10px 24px}
+.traffic-tools .tt-rule-editor>details{flex-shrink:0;min-width:0}
+.traffic-tools .tt-rule-editor textarea{display:block;height:140px;min-height:110px;max-height:40vh;overflow:auto;resize:vertical;font:11px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace}
 .traffic-tools .tt-pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .traffic-tools .tt-file{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
 .traffic-tools .tt-empty{padding:14px 0}

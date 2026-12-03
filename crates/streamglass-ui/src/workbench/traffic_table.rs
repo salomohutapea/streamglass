@@ -876,7 +876,7 @@ impl TrafficTable {
                             .w(px(9.0))
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .justify_end()
                             .cursor_col_resize()
                             .tooltip_text("Drag to resize · ←/→ · double-click to reset")
                             .on_mouse_down(

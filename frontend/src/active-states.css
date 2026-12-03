@@ -164,6 +164,7 @@ tr.selected:has(td[data-method=CONNECT]) .path{color:var(--selection-muted)}
 .capture-picker-list button.selected .capture-picker-status.warn{color:var(--selection-post)}
 .capture-picker-list button.selected .capture-picker-status.error{color:var(--selection-danger)}
 .traffic th:is([aria-sort=ascending],[aria-sort=descending]){background:var(--selection);color:var(--selection-text);border-bottom-color:var(--selection-border)}
+.traffic th[data-column]:is([aria-sort=ascending],[aria-sort=descending])>button:hover{background:var(--selection-hover)}
 
 /* Traffic filtering and selected API rows intentionally keep the original quiet treatment. */
 .traffic tbody tr.selected,.traffic tbody tr.selected:hover{background:var(--traffic-selection);color:var(--text);box-shadow:inset 2px 0 var(--accent)}
@@ -214,9 +215,9 @@ input[type=checkbox]:checked{outline:1px solid var(--selection-border);outline-o
 :where(.traffic) tbody tr:hover{background:var(--row-hover)}
 :where(.traffic tbody) tr.row-spacer,:where(.traffic) tbody tr.row-spacer:hover{background:transparent}
 .traffic .table-scroll{background:var(--row-a)}
-/* Every column starts with the same inset, so text never touches the divider on its left. */
-.traffic th,.traffic td{padding-left:10px}
-.traffic th:first-child,.traffic td:first-child{padding-left:12px}
+/* Every column starts with the same inset, so text never touches the divider on its left; header buttons carry their own padding. */
+.traffic td{padding-left:10px}
+.traffic td:first-child{padding-left:12px}
 .traffic :is(th,td).traffic-filler{padding-left:0}
 .ssl-cell{color:var(--muted)}
 .ssl-cell svg{vertical-align:-2px}
