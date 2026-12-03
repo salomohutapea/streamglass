@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Rust releases also publish a drag-to-install DMG next to the ZIP.
+- Rust CI and the Rust release workflow fail on RustSec vulnerabilities (`cargo audit`).
+
 ### Changed
 
 - Click a collapsed SSE event preview to expand it. Text is selectable in the expanded event.

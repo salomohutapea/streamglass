@@ -38,19 +38,23 @@ jobs:
         if: steps.version.outputs.release == 'true'
         with:
           python-version: '3.12'
-      - name: Build, sign and archive Streamglass.app
+      - name: Build, sign and package Streamglass.app
         if: steps.version.outputs.release == 'true'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           rustup component add rust-docs
           python3 scripts/generate-rust-notices.py --check
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit --file Cargo.lock
           cargo build --locked --release -p streamglass-app
           bash scripts/bundle-macos-rust.sh --out-dir "$RUNNER_TEMP/streamglass-rust"
           cd "$RUNNER_TEMP/streamglass-rust"
           archive="Streamglass-${VERSION}-rust-arm64-mac.zip"
+          image="Streamglass-${VERSION}-rust-arm64-mac.dmg"
           ditto -c -k --keepParent Streamglass.app "$archive"
-          shasum -a 256 "$archive" > SHA256SUMS.txt
+          bash "$GITHUB_WORKSPACE/scripts/package-dmg-rust.sh" --app Streamglass.app --out "$image"
+          shasum -a 256 "$archive" "$image" > SHA256SUMS.txt
       - name: Publish Rust prerelease
         if: steps.version.outputs.release == 'true'
         env:
@@ -58,7 +62,10 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           cd "$RUNNER_TEMP/streamglass-rust"
-          gh release create "rust-v${VERSION}" "Streamglass-${VERSION}-rust-arm64-mac.zip" SHA256SUMS.txt \
+          gh release create "rust-v${VERSION}" \
+            "Streamglass-${VERSION}-rust-arm64-mac.zip" \
+            "Streamglass-${VERSION}-rust-arm64-mac.dmg" \
+            SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "Streamglass ${VERSION} (Rust)" --prerelease --latest=false \
-            --notes "Rust build for macOS Apple Silicon. The ZIP contains Streamglass.app with an ad-hoc signature. The app is not notarized."
+            --notes "Rust build for macOS Apple Silicon. The DMG and ZIP both contain Streamglass.app with an ad-hoc signature; open the DMG and drag the app to Applications. The app is not notarized."
