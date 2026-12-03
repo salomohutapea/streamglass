@@ -104,9 +104,9 @@ cargo build --locked --release -p streamglass-app
 bash scripts/bundle-macos-rust.sh
 ```
 
-The bundle is `target/bundle/Streamglass.app`. See the [development guide](docs/DEVELOPMENT.md#continuous-integration-and-releases) for the separate release channels.
+The bundle is `target/bundle/Streamglass.app`. Published releases contain this app; see the [development guide](docs/DEVELOPMENT.md#continuous-integration-and-releases).
 
-For the Electron and Python app:
+The Electron and Python app can still be built locally, but it is no longer released or tested in CI:
 
 ```sh
 npm run build:release

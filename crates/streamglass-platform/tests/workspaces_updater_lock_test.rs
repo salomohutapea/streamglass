@@ -284,13 +284,15 @@ fn updater_versions_compare_numerically_and_ignore_non_release_tags() {
 }
 
 #[test]
-fn updater_selects_the_highest_published_rust_version() {
+fn updater_selects_the_highest_published_version() {
     let release = |tag: &str, draft| GithubRelease {
         draft,
         tag_name: Some(tag.into()),
     };
     let releases = [
-        release("v9.0.0", false),
+        release("v9.0.0", true),
+        release("vv8.0.0", false),
+        release("v7.0.0-beta", false),
         release("rust-v3.0.0", true),
         release("rust-v2.0.0-beta", false),
         release("rust-vv2.0.0", false),
@@ -306,6 +308,19 @@ fn updater_selects_the_highest_published_rust_version() {
     );
     assert_eq!(parse_latest_release(&releases, "1.10.0"), None);
     assert_eq!(parse_latest_release(&releases, "nightly"), None);
+
+    let mixed = [
+        release("rust-v1.1.6", false),
+        release("v1.1.7", false),
+        release("v1.1.5", false),
+    ];
+    assert_eq!(
+        parse_latest_release(&mixed, "1.1.6"),
+        Some(UpdateInfo {
+            version: "1.1.7".into(),
+            url: format!("{RELEASES_PREFIX}tag/v1.1.7"),
+        })
+    );
 }
 
 struct MockFetcher {

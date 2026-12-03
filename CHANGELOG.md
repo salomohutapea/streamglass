@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [1.1.7] - 2026-12-03
+
+### Changed
+
+- Releases now ship the Rust app only. The release ZIP keeps the `Streamglass-X.Y.Z-arm64-mac.zip` name, so the install script installs the Rust app over an existing Electron copy in the same folder. Both apps use the same bundle identifier and data profile.
+- CI builds, lints and tests only the Rust workspace. The Electron and Python app is no longer tested or released by CI.
+- The Rust app's update check recognizes `vX.Y.Z` release tags as well as earlier `rust-vX.Y.Z` prerelease tags.
+- `npm run bump` reads the version from `Cargo.toml` and updates the Rust workspace, `package.json`, `package-lock.json` and `pyproject.toml` together.
+
 ## [1.1.6] - 2026-12-03
 
 ### Added
