@@ -1,0 +1,311 @@
+//! Read-only body viewer (port of `JsonViewer.tsx`): a gpui-component `Editor` over an
+//! `EditorState` that is always rendered `.readonly(true)`, with line numbers, folding, the
+//! editor's own Find (⌘F while focused), soft wrap, a Copy button and auto height up to 560px.
+//!
+//! The inspector never edits bodies: the editor rejects input, and nothing here writes back.
+//! A refetch of the same text keeps the reader's scroll position. Bodies of 256 KiB or more
+//! are formatted on the background executor ([`json_format::prepare_cached`]) so the UI
+//! thread never stalls; folding turns off above 2 MiB.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
+    Window, div, px,
+};
+
+use super::json_format::{self, PreparedJson};
+use super::ui;
+use crate::actions::FocusSearch;
+use crate::components::motion;
+use crate::theme::{ActiveStreamglassTheme, metrics, typography};
+
+/// Vertical padding inside the editor (8px top and bottom).
+const EDITOR_PADDING: f32 = 16.0;
+/// Smallest editor height (`Math.max(contentHeight, 36)`).
+const MIN_EDITOR_HEIGHT: f32 = 36.0;
+/// Monotonic counter so every `CodeViewer` instance gets distinct GPUI element IDs.
+static NEXT_VIEWER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Auto height for `lines` lines: `min(560, max(content, 36))`.
+#[must_use]
+pub fn editor_height(lines: usize) -> f32 {
+    (lines as f32 * typography::CODE_LINE_HEIGHT + EDITOR_PADDING)
+        .clamp(MIN_EDITOR_HEIGHT, metrics::CODE_VIEW_MAX_HEIGHT)
+}
+
+/// One read-only code pane.
+pub struct CodeViewer {
+    box_id: SharedString,
+    find_id: SharedString,
+    copy_id: SharedString,
+    actions_id: SharedString,
+    editor: Entity<EditorState>,
+    text: SharedString,
+    language: &'static str,
+    lines: usize,
+    aria_label: SharedString,
+    formatting: bool,
+    show_copy: bool,
+    hovered: bool,
+    _format_task: Option<Task<()>>,
+}
+
+impl CodeViewer {
+    /// Creates a read-only code viewer with unique element IDs.
+    #[must_use]
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let seq = NEXT_VIEWER_ID.fetch_add(1, Ordering::Relaxed);
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("plaintext")
+                .line_number(true)
+                .soft_wrap(true)
+                .folding(true)
+                .searchable(true)
+                .context_menu(true)
+        });
+        Self {
+            box_id: format!("code-viewer-box-{seq}").into(),
+            find_id: format!("find-body-{seq}").into(),
+            copy_id: format!("copy-body-{seq}").into(),
+            actions_id: format!("code-viewer-actions-{seq}").into(),
+            editor,
+            text: SharedString::default(),
+            language: "plaintext",
+            lines: 1,
+            aria_label: "Body text".into(),
+            formatting: false,
+            show_copy: true,
+            hovered: false,
+            _format_task: None,
+        }
+    }
+
+    /// Hide the Copy button (e.g. when a parent already offers one).
+    pub fn set_show_copy(&mut self, show: bool) {
+        self.show_copy = show;
+    }
+
+    /// The text currently shown.
+    #[must_use]
+    pub fn text(&self) -> &SharedString {
+        &self.text
+    }
+
+    /// Clear any displayed body and cancel any in-flight background formatting task.
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._format_task = None;
+        self.formatting = false;
+        if self.text.is_empty() && self.language == "plaintext" {
+            cx.notify();
+            return;
+        }
+        self.lines = 1;
+        self.language = "plaintext";
+        self.aria_label = "Body text".into();
+        self.text = SharedString::default();
+        self.editor.update(cx, |editor, cx| {
+            editor.set_highlighter("plaintext", cx);
+            editor.set_folding(true, window, cx);
+            editor.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Show a body: `None` is "No body", `unavailable` is the not-retained placeholder.
+    /// Large bodies are formatted off the UI thread; the previous text stays until ready.
+    pub fn show_body(
+        &mut self,
+        text: Option<&str>,
+        unavailable: bool,
+        content_type: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if unavailable || text.is_none() {
+            self._format_task = None;
+            self.formatting = false;
+            let document = json_format::viewer_document(text, unavailable, false);
+            self.apply(document, content_type, window, cx);
+            return;
+        }
+        let text = text.unwrap_or_default();
+        if !json_format::needs_background_format(text) {
+            self._format_task = None;
+            self.formatting = false;
+            let prepared = json_format::prepare_cached(text);
+            self.apply((*prepared).clone(), content_type, window, cx);
+            return;
+        }
+        self.formatting = true;
+        cx.notify();
+        let source: Arc<str> = Arc::from(text);
+        let content_type = content_type.map(str::to_string);
+        let background = cx.background_executor().clone();
+        self._format_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let prepared = background
+                .spawn(async move { json_format::prepare_cached(&source) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.formatting = false;
+                this.apply((*prepared).clone(), content_type.as_deref(), window, cx);
+            });
+        }));
+    }
+
+    /// Show an already prepared document.
+    pub fn show_document(
+        &mut self,
+        document: PreparedJson,
+        content_type: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self._format_task = None;
+        self.formatting = false;
+        self.apply(document, content_type, window, cx);
+    }
+
+    fn apply(
+        &mut self,
+        document: PreparedJson,
+        content_type: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let language = json_format::language_for(content_type, document.is_json);
+        self.aria_label = if document.is_json {
+            "JSON body text".into()
+        } else {
+            "Body text".into()
+        };
+        // A refetch of the same body must not reset the reader's scroll position.
+        if self.text.as_ref() == document.text && self.language == language {
+            cx.notify();
+            return;
+        }
+        let folding = document.text.len() <= json_format::FOLDING_LIMIT_BYTES;
+        self.lines = document.text.lines().count().max(1);
+        self.language = language;
+        self.text = document.text.into();
+        let text = self.text.clone();
+        self.editor.update(cx, |editor, cx| {
+            editor.set_highlighter(language, cx);
+            editor.set_folding(folding, window, cx);
+            editor.set_value(text, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Focus the read-only editor and open its find bar.
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            editor.focus(window, cx);
+            editor.open_search(false, cx);
+        });
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.text.to_string()));
+    }
+}
+
+impl Render for CodeViewer {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let height = editor_height(self.lines);
+        let editor = Editor::new(&self.editor)
+            .readonly(true)
+            .bordered(true)
+            .aria_label(self.aria_label.clone())
+            .h(px(height))
+            .text_size(px(typography::CODE));
+        let editor_box = div()
+            .id(self.box_id.clone())
+            .relative()
+            .w_full()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.hovered != *hovered {
+                    this.hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .child(editor)
+            .when(self.hovered && !self.text.is_empty(), |d| {
+                d.child(motion::fade_in(
+                    div()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(12.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .px(px(3.0))
+                        .py(px(2.0))
+                        .rounded(px(6.0))
+                        .border_1()
+                        .border_color(palette.line.to_hsla())
+                        .bg(palette.raised.opacity(0.94).to_hsla())
+                        .child(
+                            Button::new(self.find_id.clone())
+                                .icon(IconName::Search)
+                                .ghost()
+                                .small()
+                                .cursor_pointer()
+                                .tooltip("Find (⌘F)")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_search(window, cx)),
+                                ),
+                        )
+                        .when(self.show_copy, |d| {
+                            d.child(
+                                Button::new(self.copy_id.clone())
+                                    .icon(IconName::Copy)
+                                    .ghost()
+                                    .small()
+                                    .cursor_pointer()
+                                    .tooltip("Copy")
+                                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                            )
+                        }),
+                    self.actions_id.clone(),
+                    120,
+                ))
+            });
+        div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .font_family(ui::mono_font(cx))
+            .on_action(
+                cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)),
+            )
+            .when(self.formatting, |d| {
+                d.child(ui::muted("Formatting large body…", &palette).text_size(px(11.0)))
+            })
+            .child(editor_box)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_height_is_bounded() {
+        assert_eq!(editor_height(0), MIN_EDITOR_HEIGHT);
+        assert_eq!(editor_height(1), 36.0);
+        assert_eq!(editor_height(3), 76.0);
+        assert_eq!(editor_height(10_000), metrics::CODE_VIEW_MAX_HEIGHT);
+    }
+}

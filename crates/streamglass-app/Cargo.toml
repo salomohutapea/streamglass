@@ -1,0 +1,45 @@
+[package]
+name = "streamglass-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "streamglass_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "streamglass"
+path = "src/main.rs"
+
+[dependencies]
+streamglass-core.workspace = true
+streamglass-scripts.workspace = true
+streamglass-proxy.workspace = true
+streamglass-api.workspace = true
+streamglass-mcp.workspace = true
+streamglass-platform.workspace = true
+streamglass-ui.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+rand.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

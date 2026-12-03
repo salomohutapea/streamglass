@@ -9,4 +9,5 @@ Start with [the agent guide](docs/AGENT_GUIDE.md), then read [feature contracts]
 - Reuse engine validation and persistence for desktop and MCP operations; do not create separate rule engines.
 - Do not read or publish real captures, CA private keys, credentials, or application-data profiles as fixtures. Use synthetic data.
 - Follow inherited Git identity, signing, branch, and publication instructions. This file does not authorize commits or publication.
+- Before merging a Rust PR, run `python3 scripts/generate-rust-notices.py` and include any changes to `THIRD_PARTY_NOTICES.md`. Review newly listed dependencies and supply upstream license texts or notices when the published crate omits them. Rust CI checks that the generated file is current.
 - Report what changed, what was checked, and any checks not run. Update the relevant docs when behavior changes.

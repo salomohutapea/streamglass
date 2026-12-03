@@ -43,6 +43,9 @@ DEVICE_KINDS = {"ios-simulator": ("iosSimulator", "ios"), "android-emulator": ("
                 "android-device": ("androidDevice", "android")}
 DEVICE_ID = re.compile(r"(ios-simulator|android-emulator|android-device):[A-Za-z0-9._:@-]{1,200}\Z")
 NO_DEVICE = {"deviceId": None, "deviceName": None, "deviceKind": None}
+APPLICATION_LOOKUP_CONCURRENCY = 16
+APPLICATION_LOOKUP_BACKLOG = 64
+APPLICATION_LOOKUP_WAIT_SECONDS = 2
 
 
 def device_value(value):
@@ -281,6 +284,7 @@ class Service:
         self.tls_ok_devices = set()
         self.tls_established_clients = set()
         self.applications = {}
+        self.application_lookup_slots = asyncio.Semaphore(APPLICATION_LOOKUP_CONCURRENCY)
         self.sockets = set()
         self.master = None
         self.proxy_error = ""
@@ -705,7 +709,8 @@ class Service:
         if client.id in self.applications:
             return self.applications[client.id]
         url = os.environ.get("STREAMGLASS_SCRIPT_URL")
-        if not url or sum(entry["task"] is not None for entry in self.applications.values()) >= 16:
+        pending = sum(entry["task"] is not None for entry in self.applications.values())
+        if not url or pending >= APPLICATION_LOOKUP_CONCURRENCY + APPLICATION_LOOKUP_BACKLOG:
             return None
         if len(self.applications) >= MAX_RECORDS:
             oldest = next(iter(self.applications))
@@ -715,7 +720,9 @@ class Service:
         entry = {"records": set(), "value": {"application": None, "clientIsLocal": None, **NO_DEVICE},
                  "task": None, "disconnected": False}
         self.applications[client.id] = entry
-        entry["task"] = asyncio.create_task(self.resolve_application(client, entry, url))
+        entry["task"] = asyncio.create_task(
+            self.resolve_application(client, entry, url, self.settings["proxyPort"])
+        )
         return entry
 
     async def android_alias_route(self, client):
@@ -776,20 +783,25 @@ class Service:
         result["application"] = checked
         return result
 
-    async def resolve_application(self, client, entry, url):
+    async def resolve_application(self, client, entry, url, proxy_port):
         try:
-            # A separate connector keeps OS attribution off the script/forwarding path.
-            async with ClientSession(timeout=ClientTimeout(total=12)) as session:
-                async with session.post(url.rstrip("/") + "/application",
-                                        json={"clientHost": str(client.peername[0]), "clientPort": client.peername[1],
-                                              "proxyPort": self.settings["proxyPort"]},
-                                        headers={"Authorization": "Bearer " + self.token}) as response:
-                    if response.status == 200:
-                        try:
-                            await response.content.readexactly(384 * 1024 + 1)
-                        except asyncio.IncompleteReadError as exc:
-                            value = json.loads(exc.partial)
-                            entry["value"] = {**self.application_value(value), **device_value(value)}
+            async with asyncio.timeout(APPLICATION_LOOKUP_WAIT_SECONDS):
+                await self.application_lookup_slots.acquire()
+            try:
+                # A separate connector keeps OS attribution off the script/forwarding path.
+                async with ClientSession(timeout=ClientTimeout(total=12)) as session:
+                    async with session.post(url.rstrip("/") + "/application",
+                                            json={"clientHost": str(client.peername[0]), "clientPort": client.peername[1],
+                                                  "proxyPort": proxy_port},
+                                            headers={"Authorization": "Bearer " + self.token}) as response:
+                        if response.status == 200:
+                            try:
+                                await response.content.readexactly(384 * 1024 + 1)
+                            except asyncio.IncompleteReadError as exc:
+                                value = json.loads(exc.partial)
+                                entry["value"] = {**self.application_value(value), **device_value(value)}
+            finally:
+                self.application_lookup_slots.release()
             for record_id in entry["records"]:
                 if record := self.records.get(record_id):
                     record.update(entry["value"])

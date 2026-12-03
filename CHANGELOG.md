@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Retry simulator socket attribution after a shared scan misses a new connection, and queue short bursts of attribution work.
+- Keep one Applications entry for an iOS simulator app across reinstalls when its bundle identifier is available.
+
 ## [1.1.5] - 2026-11-19
 
 ### Added

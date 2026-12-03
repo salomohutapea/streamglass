@@ -106,20 +106,21 @@ export function parseApplicationSockets(output) {
 export function createApplicationResolver({ getFileIcon, proxyPort, executeCommand = execute, getNetworkInterfaces = networkInterfaces, platform = process.platform, now = Date.now, readFile = readTextFile, findAdb = async () => null, environment = process.env, home = homedir() } = {}) {
   const snapshots = new Map();
   const bundles = new Map();
+  const simulatorBundles = new Map();
   const devices = new Map();
   const run = async (file, args) => (await executeCommand(file, args, { timeout: file.endsWith('/lsof') ? 5000 : 2000, maxBuffer: 2 * 1024 * 1024, encoding: 'utf8' })).stdout.trim();
   const optional = async (file, args) => { try { return await run(file, args); } catch { return null; } };
   const remember = (cache, key, value, limit) => { cache.delete(key); cache.set(key, value); if (cache.size > limit) cache.delete(cache.keys().next().value); return value; };
   const isLocal = host => host && (host === '::1' || host.startsWith('127.') || Object.values(getNetworkInterfaces()).flat().some(item => item && hostAddress(item.address) === host));
-  async function snapshot(port, refresh = false) {
+  function snapshot(port, missed = null) {
     const previous = snapshots.get(port);
-    if (previous && (previous.pending || (!refresh && now() - previous.time < 200))) return previous.result;
+    if (previous && (missed ? previous !== missed : previous.pending || now() - previous.time < 200)) return previous;
     const entry = { time: now(), pending: true };
     entry.result = optional('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-FpcfnT'])
       .then(output => ({ sockets: output ? parseApplicationSockets(output) : [], processes: new Map() }))
       .finally(() => { entry.pending = false; entry.time = now(); });
     remember(snapshots, port, entry, 4);
-    return entry.result;
+    return entry;
   }
   async function bundleInfo(bundle) {
     const cached = bundles.get(bundle);
@@ -238,7 +239,18 @@ export function createApplicationResolver({ getFileIcon, proxyPort, executeComma
     const found = simulator ? simulatorDeviceDirectory(executable) ?? await simulatorAncestor(socket.pid) : null;
     const device = found ? await simulatorDevice(found) : simulator ? { id: 'ios-simulator:unknown', name: 'iOS Simulator', kind: 'iosSimulator', platform: 'ios' } : null;
     const bundle = executable.match(/^(.+?\.app)\//)?.[1];
-    if (bundle) return { application: { id: `app:${bundle}`, ...(await bundleInfo(bundle)), pid: socket.pid, kind: 'application', platform: simulator ? 'iosSimulator' : 'mac' }, device };
+    if (bundle) {
+      const info = await bundleInfo(bundle);
+      let id = `app:${bundle}`;
+      if (simulator && info.bundleId) {
+        id = `app:ios-simulator:${info.bundleId}`;
+        remember(simulatorBundles, id, bundle, 128);
+      } else if (simulator) {
+        // Retry a missing identifier on the next socket snapshot.
+        bundles.delete(bundle);
+      }
+      return { application: { id, ...info, pid: socket.pid, kind: 'application', platform: simulator ? 'iosSimulator' : 'mac' }, device };
+    }
     return { application: { id: `process:${executable}`, name: base, pid: socket.pid, kind: 'process' }, device };
   }
   async function lookup({ clientHost, clientPort, proxyPort: requestedPort = proxyPort } = {}) {
@@ -246,11 +258,15 @@ export function createApplicationResolver({ getFileIcon, proxyPort, executeComma
     if (platform !== 'darwin' || !host || !sourcePort || !port || !isLocal(host)) return null;
     try {
       const previous = snapshots.get(port);
-      const reused = previous && !previous.pending && now() - previous.time < 200;
-      let current = await snapshot(port);
+      const first = snapshot(port);
+      let current = await first.result;
       const match = sockets => sockets.filter(socket => socket.source.host === host && socket.source.port === sourcePort && socket.destination.port === port && isLocal(socket.destination.host));
       let matches = match(current.sockets);
-      if (!matches.length && reused) { current = await snapshot(port, true); matches = match(current.sockets); }
+      // A shared scan may have started before this connection appeared.
+      if (!matches.length && first === previous) {
+        current = await snapshot(port, first).result;
+        matches = match(current.sockets);
+      }
       const { processes } = current;
       const pids = new Set(matches.map(socket => socket.pid));
       if (pids.size !== 1) return null;
@@ -261,9 +277,9 @@ export function createApplicationResolver({ getFileIcon, proxyPort, executeComma
   }
   const unknown = { application: null, device: null };
   async function resolveIcon(id) {
-    if (platform !== 'darwin' || typeof id !== 'string' || id.length > 4096 || !id.startsWith('app:') || !id.endsWith('.app')) return null;
-    const bundle = id.slice(4);
-    if (!path.isAbsolute(bundle) || path.normalize(bundle) !== bundle || /[\r\n\0]/.test(bundle)) return null;
+    if (platform !== 'darwin' || typeof id !== 'string' || id.length > 4096 || !id.startsWith('app:')) return null;
+    const bundle = id.startsWith('app:ios-simulator:') ? simulatorBundles.get(id) : id.slice(4);
+    if (!bundle?.endsWith('.app') || !path.isAbsolute(bundle) || path.normalize(bundle) !== bundle || /[\r\n\0]/.test(bundle)) return null;
     const { icon } = await bundleInfo(bundle);
     return { id, ...(icon ? { icon } : {}) };
   }

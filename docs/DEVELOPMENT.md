@@ -2,7 +2,9 @@
 
 ## Prerequisites
 
-Use macOS with Node.js 22.12 or newer and Python 3.12 or newer. Source development needs both runtimes; the packaged app bundles its engine and does not require them. Xcode simulator tools and Android `adb` are needed only for their respective device helpers.
+For the Rust app, use macOS Apple Silicon with rustup and the toolchain pinned in `rust-toolchain.toml`. The backend and platform crates can be checked independently of GPUI. See [Rust and GPUI](#rust-and-gpui) for bundling.
+
+For the Electron app, use macOS with Node.js 22.12 or newer and Python 3.12 or newer. The packaged app bundles its engine. Xcode simulator tools and Android `adb` are needed only for their respective device helpers.
 
 From the repository root:
 
@@ -25,6 +27,8 @@ Profiles hold captures, credentials, certificate material, and saved network set
 
 ## Repository map
 
+- `crates/`: Rust proxy, management API, storage, scripts, MCP, platform integration, and GPUI desktop app.
+- `assets/`: Rust app bundle assets.
 - `frontend/src/`: React traffic inspector, detached editors, JSON viewers, device setup, and MCP settings.
 - `electron/`: Desktop lifecycle, menus, IPC, network/device helpers, application resolution, exports, scripting, and MCP.
 - `backend/`: Python management API, mitmproxy integration, rules, pending gates, captures, SSE, and large-body handling.
@@ -41,7 +45,9 @@ GitHub Actions workflows live in `.github/workflows/` and run app verification/r
 - **CI** (`ci.yml`) runs on every pull request and every push to `main`: typecheck, shell tests, engine tests, UI build, and desktop tests. Require the `Test` check in branch protection.
 - **Bump version** (`bump-version.yml`) is started manually from the Actions tab (patch, minor, major, or an exact `x.y.z`). It runs `npm run bump`, which updates `package.json`, the lockfile root, and `pyproject.toml`, then opens a pull request. With the default workflow token, GitHub holds that PR's CI run until someone clicks "Approve and run workflows" on the PR; add a `BUMP_PR_TOKEN` repository secret (a personal access token with `repo` scope) to skip the approval. You can also run `npm run bump -- patch` locally.
 - **Branch protection** on `main` requires a pull request, the `Test` check, and approval from a code owner (see `.github/CODEOWNERS`). A bump PR opened by the workflow is approved and merged by the owner. The repository has no other writers, so contributors work from forks (see the README). Administrators can still bypass the rules for their own changes.
-- **Release** (`release.yml`) runs when `package.json` changes on `main`. If the version differs from the previous commit and the `vX.Y.Z` tag does not exist, it builds an unsigned macOS release and publishes the DMG, ZIP, and `SHA256SUMS.txt` on the GitHub Releases page. It can also be started manually to publish the current version when its tag is missing.
+- **Release Electron** (`release.yml`) runs when `package.json` changes on `main`. If the version differs from the previous commit and the `vX.Y.Z` tag does not exist, it builds an unsigned macOS release and publishes the DMG, ZIP, and `SHA256SUMS.txt` on the GitHub Releases page. It can also be started manually to publish the current version when its tag is missing.
+- **Rust CI** (`ci-rust.yml`) checks formatting, runs Clippy across all targets and features, and runs the workspace test suite on macOS Apple Silicon. It also checks that the backend and platform crates compile on Linux and Windows independently of the desktop UI.
+- **Release Rust** (`release-rust.yml`) is dispatched manually on `main`. It reads the workspace version from `Cargo.toml`, then publishes `Streamglass-X.Y.Z-rust-arm64-mac.zip` and `SHA256SUMS.txt` under `rust-vX.Y.Z`. The Rust and Electron builds can share the same `X.Y.Z` because they use separate tags. Rust bundles check for newer `rust-vX.Y.Z` tags. The existing installer and Electron update notifications use the latest stable GitHub release.
 
 **Update notifications.** Packaged builds check the latest GitHub release at launch and every six hours, and show a banner when a newer version exists; "View release" opens the release page in the browser. This is a notification, not an automatic install: Electron's `autoUpdater` (Squirrel.Mac) only installs updates signed with the same Apple Developer ID, which unsigned builds do not have. Once releases are signed and notarized, replace the notifier in `electron/updater.mjs` with `autoUpdater` or `electron-updater`. Set `STREAMGLASS_DISABLE_UPDATE_CHECK=1` to turn the check off; development runs never check.
 
@@ -50,6 +56,27 @@ The release build is unsigned and not notarized; its checksum file is distribute
 The macOS packaging hook sets Electron fuses before either signature is applied. Packaged builds disable Run as Node, Node environment options and Node inspector arguments. They load the app from the integrity-checked ASAR. The hook applies an ad-hoc signature after the fuse changes. Electron-builder replaces it for Developer ID builds.
 
 ## Local releases
+
+### Rust and GPUI
+
+```sh
+cargo build --locked --release -p streamglass-app
+bash scripts/bundle-macos-rust.sh
+```
+
+This produces `target/bundle/Streamglass.app` with an ad-hoc signature. The Rust workspace uses `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, and `assets/`. Its build and bundle commands do not require Electron, the web renderer, Node.js, or Python. Both apps share a bundle identifier and use the same default profile. Use the Rust app's `--data-dir` and distinct proxy and API ports when running them side by side.
+
+About → Third-party licenses lists the Apple Silicon release dependencies, their versions, license expressions, and exact source archives. The bundle contains the same [generated notices](../THIRD_PARTY_NOTICES.md) and the pinned Rust toolchain's standard-library copyright file. Install the toolchain's `rust-docs` component if the copyright file is unavailable.
+
+Before merging a Rust PR, regenerate the notices with Python 3:
+
+```sh
+python3 scripts/generate-rust-notices.py
+```
+
+The generator reads the locked Cargo graph for `streamglass-app` on Apple Silicon and collects license and attribution files from the resolved packages. For missing upstream notices, add the applicable license text and its source URL to `assets/rust-license-supplements.json`, then regenerate. Rust CI and the Rust release workflow check for stale output and dependencies whose notices still need review.
+
+### Electron and Python
 
 ```sh
 npm run build:release
@@ -67,7 +94,7 @@ npm run build:release -- --signed
 
 Keep credentials outside the repository. Check the resulting signing/notarization status before distributing. Do not describe a default local build as signed for distribution or notarized.
 
-The app logo source is `frontend/src/assets/streamglass.svg`; prebuilt Electron and macOS icons are included under `electron/assets/`. `npm run build:icons` regenerates them on macOS using installed Chrome and `iconutil`. Ordinary app users do not need those tools.
+The app logo source is `frontend/src/assets/streamglass.svg`. On macOS, `npm run build:icons` uses Chrome and `iconutil` to regenerate matching icons in `assets/` for Rust and `electron/assets/` for Electron. The Rust toolbar and About window embed the PNG at compile time.
 
 ## Verification commands
 

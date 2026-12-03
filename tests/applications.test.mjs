@@ -14,8 +14,8 @@ function fixture({ output = sockets() + sockets(9, '127.0.0.1:8080', '127.0.0.1:
     executeCommand: async (file, args, options) => {
       calls.push([file, args, options]);
       if (file.includes(fail || 'never-fail')) throw new Error('Unavailable');
-      if (file.endsWith('lsof')) return { stdout: typeof output === 'function' ? output() : output };
-      if (file.endsWith('/ps')) return { stdout: args[3] === 'comm=' ? executable : ps[`${args[1]} ${args[3]}`] ?? '' };
+      if (file.endsWith('lsof')) return { stdout: typeof output === 'function' ? await output() : output };
+      if (file.endsWith('/ps')) return { stdout: args[3] === 'comm=' ? (typeof executable === 'function' ? executable() : executable) : ps[`${args[1]} ${args[3]}`] ?? '' };
       if (file === adb) { const key = args.join(' '); if (key in commands) return { stdout: commands[key] }; throw new Error('Unavailable'); }
       if (args[1] === 'Print :name' || args[1] === 'Print :runtime') return { stdout: plist[`${args[2]} ${args[1].slice(7)}`] ?? '' };
       if (file.endsWith('/osascript')) return { stdout: renderedIcon };
@@ -160,6 +160,64 @@ test('stored app icons resolve without a live process and reject non-bundle IDs'
 const UDID = '00000000-0000-4000-8000-000000000001';
 const DEVICE_DIR = `/Users/example/Library/Developer/CoreSimulator/Devices/${UDID}`;
 const simulatorPlist = { [`${DEVICE_DIR}/device.plist name`]: 'iPhone Example', [`${DEVICE_DIR}/device.plist runtime`]: 'com.apple.CoreSimulator.SimRuntime.iOS-18-0' };
+
+test('late simulator connections share a newer scan after an in-flight scan misses them', async () => {
+  let markStarted, releaseFirst;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  const firstScan = new Promise(resolve => { releaseFirst = resolve; });
+  let scans = 0;
+  const resolver = fixture({
+    executable: `${DEVICE_DIR}/SampleApp.app/SampleApp`,
+    output: async () => {
+      if (++scans === 1) {
+        markStarted();
+        return firstScan;
+      }
+      return sockets(42, '127.0.0.1:51235') + sockets(42, '127.0.0.1:51236');
+    },
+  });
+  const first = resolver.resolveClient(client);
+  await started;
+  const late = [51235, 51236].map(clientPort => resolver.resolveClient({ ...client, clientPort }));
+  releaseFirst(sockets());
+  for (const result of await Promise.all([first, ...late])) {
+    assert.equal(result.device?.id, `ios-simulator:${UDID}`);
+  }
+  assert.equal(scans, 2);
+});
+
+test('simulator app id and icon survive a reinstall with a new bundle path', async () => {
+  const bundle = uuid => `${DEVICE_DIR}/data/Containers/Bundle/Application/${uuid}/SampleApp.app`;
+  let current = bundle('UUID-1');
+  const resolver = fixture({ executable: () => `${current}/SampleApp`, iconFile: 'app.icns', renderedIcon: 'aWNvbg==' });
+  const first = await resolver.resolve(client);
+  resolver.advance();
+  current = bundle('UUID-2');
+  const second = await resolver.resolve(client);
+  assert.equal(first.id, 'app:ios-simulator:company.thebrowser.dia');
+  assert.equal(second.id, first.id);
+  assert.ok(resolver.calls.some(([command, args]) => command.endsWith('/PlistBuddy') && args[2].startsWith(bundle('UUID-2'))));
+  assert.deepEqual(await resolver.resolveIcon(second.id), { id: second.id, icon: 'data:image/png;base64,aWNvbg==' });
+});
+
+test('simulator apps without bundle identifiers keep path ids and retry identification', async () => {
+  const bundle = `${DEVICE_DIR}/SampleApp.app`;
+  const resolver = fixture({ executable: `${bundle}/SampleApp`, fail: '/PlistBuddy' });
+  assert.equal((await resolver.resolve(client)).id, `app:${bundle}`);
+  const reads = () => resolver.calls.filter(([command, args]) => command.endsWith('/PlistBuddy') && args[1] === 'Print :CFBundleIdentifier').length;
+  const before = reads();
+  resolver.advance();
+  await resolver.resolve(client);
+  assert.equal(reads(), before + 1);
+});
+
+test('unseen simulator app ids never resolve to filesystem paths', async () => {
+  const resolver = fixture({ iconFile: 'app.icns', renderedIcon: 'aWNvbg==' });
+  for (const id of ['app:ios-simulator:', 'app:ios-simulator:../x.app', 'app:ios-simulator:never.seen']) {
+    assert.equal(await resolver.resolveIcon(id), null);
+  }
+  assert.deepEqual(resolver.calls, []);
+});
 
 test('device helpers parse simulator folders, runtimes, AVD names and adb output', () => {
   assert.deepEqual(simulatorDeviceDirectory(`${DEVICE_DIR}/data/Containers/Bundle/Application/X/App.app/App`), { directory: DEVICE_DIR, udid: UDID.toUpperCase() });

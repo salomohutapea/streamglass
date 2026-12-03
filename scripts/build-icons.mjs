@@ -21,7 +21,10 @@ try {
   }
 } finally { await browser.close(); }
 execFileSync('/usr/bin/iconutil', ['-c', 'icns', iconset, '-o', path.join(output, 'Streamglass.icns')]);
-await mkdir(path.join(root, 'electron/assets'), { recursive: true });
-await copyFile(path.join(iconset, 'icon_512x512.png'), path.join(root, 'electron/assets/streamglass.png'));
-await copyFile(path.join(output, 'Streamglass.icns'), path.join(root, 'electron/assets/Streamglass.icns'));
+for (const directory of ['assets', 'electron/assets']) {
+  const assetDir = path.join(root, directory);
+  await mkdir(assetDir, { recursive: true });
+  await copyFile(path.join(iconset, 'icon_512x512.png'), path.join(assetDir, 'streamglass.png'));
+  await copyFile(path.join(output, 'Streamglass.icns'), path.join(assetDir, 'Streamglass.icns'));
+}
 console.log('Created build/icons/Streamglass.icns from the vector logo.');

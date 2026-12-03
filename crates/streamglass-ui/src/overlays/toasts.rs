@@ -1,0 +1,278 @@
+//! Toasts and the update banner (`style.css:176-179`, `Banner.tsx`, spec §3.J, §M.9).
+//!
+//! Toasts sit bottom-right (16px inset, max 340px, 9px radius) with an icon (trash for
+//! "…deleted", check for "Copied…", shield otherwise), the message, an optional action
+//! ("Undo" for deletes) and a dismiss ×. They last 5s and are held while hovered. A pending
+//! delete is committed to the engine only when its toast goes away.
+//!
+//! §M.9 fix: the update check runs from the main window's [`super::OverlayHost`] and the
+//! banner renders there (and in Tools), so an available update is actually shown.
+
+use std::time::Instant;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+};
+
+use super::OverlayHost;
+use crate::bridge::ToastIcon;
+use crate::components::motion;
+use crate::theme::motion as motion_theme;
+use crate::theme::{BannerTone, metrics, radii, typography};
+use crate::windows::ui;
+use crate::workbench::common;
+
+/// Whether an update check uses cached status or forces a fresh fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateCheckMode {
+    Cached,
+    Force,
+}
+
+/// Returns the fallback text glyph corresponding to `icon`.
+#[must_use]
+pub fn toast_glyph(icon: ToastIcon) -> &'static str {
+    match icon {
+        ToastIcon::Deleted => "🗑",
+        ToastIcon::Copied => "✓",
+        ToastIcon::Shield => "⛨",
+    }
+}
+
+/// Formats the release announcement shown in the update banner.
+#[must_use]
+pub fn update_banner_text(version: &str) -> String {
+    format!(
+        "Streamglass {} is available.",
+        version.trim_start_matches('v')
+    )
+}
+
+/// Ask the engine for update status off the main thread and store it.
+pub fn check_for_updates(mode: UpdateCheckMode, cx: &mut App) {
+    let bridge = crate::bridge(cx);
+    let force = mode == UpdateCheckMode::Force;
+    let task = cx
+        .background_executor()
+        .spawn(async move { bridge.update_status(force) });
+    cx.spawn(async move |cx| {
+        if let Ok(update) = task.await {
+            cx.update(|cx| {
+                let store = crate::store(cx);
+                store.update(cx, |s, cx| {
+                    s.update = update;
+                    cx.notify();
+                });
+            });
+        }
+    })
+    .detach();
+}
+
+/// The update banner, when an update is available and not dismissed.
+#[must_use]
+pub fn update_banner(id: &'static str, cx: &App) -> Option<AnyElement> {
+    let update = crate::store(cx).read(cx).visible_update().cloned()?;
+    let p = ui::palette(cx);
+    let (version, url) = (update.version.clone(), update.url.clone());
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .py(px(metrics::BANNER_PADDING.0))
+            .px(px(metrics::BANNER_PADDING.1))
+            .text_size(px(typography::BANNER))
+            .bg(p.banner_fill(BannerTone::Info).to_hsla())
+            .border_b_1()
+            .border_color(p.banner_border(BannerTone::Info).to_hsla())
+            .child(ui::icon(
+                IconName::ArrowUp,
+                14.0,
+                p.banner_tone(BannerTone::Info),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .child(SharedString::from(update_banner_text(&update.version))),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id}-download")))
+                    .px(px(12.0))
+                    .primary()
+                    .label("Download")
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id}-dismiss")))
+                    .ghost()
+                    .label("Dismiss")
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        let version = version.clone();
+                        let store = crate::store(cx);
+                        store.update(cx, |s, cx| {
+                            s.prefs.update_dismissed = Some(version);
+                            s.save_prefs();
+                            cx.notify();
+                        });
+                    }),
+            )
+            .into_any_element(),
+    )
+}
+
+impl OverlayHost {
+    pub(super) fn render_toasts(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = ui::palette(cx);
+        let toasts = crate::store(cx).read(cx).toasts.clone();
+        // Sit above the 26px status bar so its pills (network conditioning, …) stay visible.
+        let mut stack = div()
+            .absolute()
+            .right(px(metrics::TOAST_INSET))
+            .bottom(px(metrics::TOAST_INSET + metrics::FOOTER_HEIGHT))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .items_end();
+        for entry in toasts {
+            let (id, delete_tick) = (entry.id, entry.delete_tick);
+            let (glyph, tone) = match entry.toast.icon {
+                ToastIcon::Deleted => (IconName::Trash, p.danger),
+                ToastIcon::Copied => (IconName::Check, p.q_ok),
+                ToastIcon::Shield => (IconName::ShieldCheck, p.accent),
+            };
+            let toast = div()
+                .id(SharedString::from(format!("toast-{id}")))
+                .max_w(px(metrics::TOAST_MAX_WIDTH))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(12.0))
+                .py(px(11.0))
+                .rounded(px(radii::TOAST))
+                .border_1()
+                .border_color(p.line.to_hsla())
+                .bg(p.raised.to_hsla())
+                .shadow_md()
+                .occlude()
+                .on_hover(move |hovered, _, cx| {
+                    let hovered = *hovered;
+                    let store = crate::store(cx);
+                    store.update(cx, |s, _| {
+                        if let Some(t) = s.toasts.iter_mut().find(|t| t.id == id) {
+                            t.held = hovered;
+                            if !hovered {
+                                t.shown_at = Instant::now();
+                            }
+                        }
+                    });
+                })
+                .child(ui::icon(glyph, 15.0, tone))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(12.0))
+                        .child(SharedString::from(entry.toast.message.clone())),
+                )
+                .when_some(entry.toast.action.clone(), |d, action| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("toast-action-{id}")))
+                            .cursor_pointer()
+                            .px(px(4.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent.to_hsla())
+                            .child(SharedString::from(action))
+                            .on_click(move |_, _, cx| {
+                                let store = crate::store(cx);
+                                store.update(cx, |s, cx| {
+                                    if delete_tick.is_some() {
+                                        s.undo_delete();
+                                    } else {
+                                        s.dismiss_toast(id);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("toast-x-{id}")))
+                        .cursor_pointer()
+                        .p(px(2.0))
+                        .rounded(px(4.0))
+                        .text_color(p.muted.to_hsla())
+                        .hover(|s| s.bg(p.hover.to_hsla()).text_color(p.text.to_hsla()))
+                        .child(ui::icon(IconName::X, 13.0, p.muted))
+                        .on_click(move |_, _, cx| {
+                            let store = crate::store(cx);
+                            let commit = store.update(cx, |s, cx| {
+                                cx.notify();
+                                s.dismiss_toast(id)
+                            });
+                            if let Some(ids) = commit {
+                                common::commit_delete(ids, cx);
+                            }
+                        }),
+                );
+            // Reduced-motion-safe entrance (final frame only when the OS asks for less motion).
+            stack = stack.child(motion::fade_slide_up(
+                toast,
+                SharedString::from(format!("toast-in-{id}")),
+                8.0,
+                motion_theme::TOAST_IN_MS,
+            ));
+        }
+        stack.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::Toast;
+    use crate::state::AppStore;
+    use streamglass_platform::updater::UpdateInfo;
+
+    #[test]
+    fn glyphs_follow_the_toast_icon_rule() {
+        assert_eq!(toast_glyph(Toast::new("3 requests deleted").icon), "🗑");
+        assert_eq!(toast_glyph(Toast::new("Copied cURL").icon), "✓");
+        assert_eq!(toast_glyph(Toast::new("Saved").icon), "⛨");
+    }
+
+    #[test]
+    fn update_banner_is_reachable_until_dismissed() {
+        let mut store = AppStore::default();
+        store.update = Some(UpdateInfo {
+            version: "1.1.5".into(),
+            url: "https://example.invalid/r".into(),
+        });
+        assert!(store.visible_update().is_some());
+        assert_eq!(
+            update_banner_text("v1.1.5"),
+            "Streamglass 1.1.5 is available."
+        );
+        store.prefs.update_dismissed = Some("1.1.5".into());
+        assert!(store.visible_update().is_none());
+    }
+
+    #[test]
+    fn undo_restores_and_dismiss_commits() {
+        let mut store = AppStore::default();
+        store.request_delete(vec!["a".into()]);
+        assert!(store.undo_delete());
+        assert!(store.toasts.is_empty() && store.pending_delete.is_none());
+        store.request_delete(vec!["b".into()]);
+        let id = store.toasts.back().unwrap().id;
+        assert_eq!(store.dismiss_toast(id), Some(vec!["b".to_string()]));
+    }
+}
