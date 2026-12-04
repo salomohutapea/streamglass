@@ -903,6 +903,42 @@ impl<T: Clone> LruMap<T> {
     fn get(&self, key: &str) -> Option<Arc<Mutex<SharedSlot<T>>>> {
         self.entries.get(key).cloned()
     }
+
+    fn remove(&mut self, key: &str) {
+        self.order.retain(|k| k != key);
+        self.entries.remove(key);
+    }
+}
+
+struct StringLru {
+    order: VecDeque<String>,
+    entries: HashMap<String, String>,
+    limit: usize,
+}
+
+impl StringLru {
+    fn new(limit: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+            limit,
+        }
+    }
+
+    fn remember(&mut self, key: String, value: String) {
+        self.order.retain(|k| k != &key);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+        while self.entries.len() > self.limit {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        self.entries.get(key).cloned()
+    }
 }
 
 #[derive(Clone)]
@@ -918,6 +954,7 @@ pub struct ApplicationResolver {
     backend: Arc<dyn ProcessAttributionBackend>,
     snapshots: Mutex<LruMap<SnapshotEntry>>,
     bundles: Mutex<LruMap<BundleMetadata>>,
+    simulator_bundles: Mutex<StringLru>,
     devices: Mutex<LruMap<Option<DeviceIdentity>>>,
     /// Identities found by the native scan, keyed by owner PID and proxy port.
     identities: Mutex<LruMap<ClientIdentity>>,
@@ -958,6 +995,7 @@ impl ApplicationResolver {
             backend,
             snapshots: Mutex::new(LruMap::new(4)),
             bundles: Mutex::new(LruMap::new(128)),
+            simulator_bundles: Mutex::new(StringLru::new(128)),
             devices: Mutex::new(LruMap::new(64)),
             identities: Mutex::new(LruMap::new(64)),
             owner_hints: Mutex::new(VecDeque::new()),
@@ -1436,9 +1474,24 @@ impl ApplicationResolver {
         if let Some(caps) = BUNDLE_PATH_RE.captures(&executable) {
             let bundle = &caps[1];
             let info = self.bundle_info(bundle).await;
+            let id = match (simulator, info.bundle_id.as_deref()) {
+                (true, Some(bundle_id)) => {
+                    let stable_id = format!("app:ios-simulator:{bundle_id}");
+                    self.simulator_bundles
+                        .lock()
+                        .remember(stable_id.clone(), bundle.to_string());
+                    stable_id
+                }
+                (true, None) => {
+                    // Retry a missing identifier on the next socket snapshot.
+                    self.bundles.lock().remove(bundle);
+                    format!("app:{bundle}")
+                }
+                (false, _) => format!("app:{bundle}"),
+            };
             return ClientIdentity {
                 application: Some(ApplicationInfo {
-                    id: format!("app:{bundle}"),
+                    id,
                     name: info.name,
                     bundle_id: info.bundle_id,
                     icon: info.icon,
@@ -1630,20 +1683,24 @@ impl ApplicationResolver {
         self.resolve_client(input).await.application
     }
 
-    /// Resolve the icon for a previously recorded `app:/.../*.app` application ID.
+    /// Resolve the icon for a previously recorded `app:/.../*.app` or `app:ios-simulator:<bundle>`
+    /// application ID.
     pub async fn resolve_icon(&self, id: &str) -> Option<ResolvedIcon> {
         if !self.backend.capabilities().process_attribution
             || id.len() > 4096
             || !id.starts_with("app:")
-            || !id.ends_with(".app")
         {
             return None;
         }
-        let bundle = &id[4..];
-        if !is_clean_absolute_path(bundle) {
+        let bundle = if id.starts_with("app:ios-simulator:") {
+            self.simulator_bundles.lock().get(id)?
+        } else {
+            id[4..].to_string()
+        };
+        if !bundle.ends_with(".app") || !is_clean_absolute_path(&bundle) {
             return None;
         }
-        match tokio::time::timeout(self.cfg.resolve_timeout, self.bundle_info(bundle)).await {
+        match tokio::time::timeout(self.cfg.resolve_timeout, self.bundle_info(&bundle)).await {
             Ok(info) => Some(ResolvedIcon {
                 id: id.to_string(),
                 icon: info.icon,

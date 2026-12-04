@@ -8,7 +8,7 @@ Right-click a request and choose **Save to sidebar** to keep it in **Saved** in 
 
 Choose **Inspector below** or **Inspector on right** from the toolbar or View menu. Both layouts remain resizable and the placement and dimensions persist. The inspector remains read-only.
 
-Right-click a column heading, or use **Choose table columns**, to select ID, Method, Request, Time, Code, Duration, Protocol, Device, Application, Host, Path, and Events. **ID** is the request number, counting up from 1 as captures arrive. Deleting captures never renumbers the remaining rows; the next request continues from the highest number still in the table, and clearing every capture starts again at 1. Visible columns persist and their headings support sorting. At least one column remains visible.
+Right-click a column heading, or use **Choose table columns**, to select #, Method, Request, Time, Code, Duration, Protocol, Device, Application, Host, Path, and Events. **#** is the session request number, counting up from 1 as captures arrive. Deleting captures, clearing traffic, or reopening Streamglass resets numbering sequentially from 1 for any remaining captures so saved requests do not keep stale numbers from earlier sessions. Visible columns persist and their headings support sorting. At least one column remains visible.
 
 Quick filters select HTTP, HTTPS, SSE, or status families 1xx–5xx. Multiple choices within a group are ORed; protocol and status groups combine with AND, alongside search and device/application filters. Encrypted CONNECT records match HTTPS but not origin response status families. SSE can also match HTTPS. These filters change visibility, not capture.
 

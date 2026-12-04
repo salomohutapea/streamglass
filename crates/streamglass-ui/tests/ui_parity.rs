@@ -494,6 +494,7 @@ fn default_columns_and_widths_match_the_electron_defaults() {
     );
     assert_eq!(ColumnId::ALL.len(), 15);
     assert_eq!(ColumnId::parse("id"), Some(ColumnId::Id));
+    assert_eq!(ColumnId::Id.label(), "#");
     assert_eq!(
         ColumnId::DEFAULT_VISIBLE.map(|c| c.as_str()),
         ["method", "request", "time", "ssl", "device", "fields"]

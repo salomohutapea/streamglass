@@ -6,7 +6,7 @@
 
 - Releases also publish a drag-to-install DMG next to the ZIP.
 - CI and the release workflow fail on RustSec vulnerabilities (`cargo audit`).
-- Request sequence `ID` column in the traffic table, `{ID}_{timestamp}_{endpoint}_{kind}` single-capture export filenames, and multi-capture **Export all (.zip)** bundles.
+- Request sequence `#` column in the traffic table (resetting from 1 on reopen, Clear All, and deletion), `{seq}_{timestamp}_{endpoint}_{kind}` single-capture export filenames, and multi-capture **Export all (.zip)** bundles.
 - **Saved** sidebar library with drag-to-Pin and drag-to-Save from the traffic table, plus automatic Breakpoints window activation when a new gate arrives.
 - Full code editors in Replay, Create Mock, Share, Map Local, Block, and Journeys with shared Find/Replace, scroll chaining, and Monaco-compatible shortcuts.
 
@@ -34,6 +34,7 @@
 - Prevent inspector pane tabs from snapping back on store sync, anchor traffic table drag ghosts to the cursor, and scroll nested capture pickers before chaining to the outer Tools window.
 - Connect a device's footer shows a saved-proxy count with the targets in its tooltip, so the labels no longer push the Done button out of view.
 - `scripts/enable-mac-proxy.sh` checks the `streamglass` binary instead of the removed `streamglass-engine` binary.
+- Keep one Applications entry (`app:ios-simulator:<bundle_id>`) for an iOS Simulator app across reinstalls in the Rust attribution resolver when `CFBundleIdentifier` is available.
 
 ## [1.1.7] - 2026-12-03
 

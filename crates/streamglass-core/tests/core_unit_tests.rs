@@ -1652,7 +1652,7 @@ fn snapshot_config_caches_arcs_and_published_revision_tracks_changes() {
 }
 
 #[test]
-fn request_numbers_count_up_and_continue_from_the_latest_retained_capture() {
+fn request_numbers_reset_on_delete_clear_and_reopen() {
     let dir = TempDir::new("request-numbers");
     let seq = |state: &EngineState, id: &str| state.records.get(id).and_then(|rec| rec.seq);
     {
@@ -1674,36 +1674,51 @@ fn request_numbers_count_up_and_continue_from_the_latest_retained_capture() {
         state.save_record(update).expect("update");
         assert_eq!(seq(&state, "b"), Some(2));
 
-        // Deleting the newest capture continues from the highest remaining number.
+        // Deleting the newest capture keeps remaining numbers and continues from the next one.
         state.delete_records(Some("c"), None).expect("delete c");
         state
             .save_record(make_record("d", "https://example.test/d", 103.0, 0))
             .expect("save d");
-        assert_eq!(seq(&state, "d"), Some(3));
+        assert_eq!(
+            [seq(&state, "a"), seq(&state, "b"), seq(&state, "d")],
+            [Some(1), Some(2), Some(3)]
+        );
 
-        // Deleting an older capture leaves no reused number.
+        // Deleting an older capture renumbers the remaining captures sequentially from 1.
         state.delete_records(Some("a"), None).expect("delete a");
+        assert_eq!([seq(&state, "b"), seq(&state, "d")], [Some(1), Some(2)]);
         state
             .save_record(make_record("e", "https://example.test/e", 104.0, 0))
             .expect("save e");
-        assert_eq!(seq(&state, "e"), Some(4));
+        assert_eq!(seq(&state, "e"), Some(3));
+
+        // Save a capture with a higher stored number to verify reopen and Clear All reset it.
+        let mut saved = make_record("saved", "https://example.test/saved", 105.0, 0);
+        saved.saved = Some(true);
+        saved.seq = Some(123);
+        state.save_record(saved).expect("save saved");
     }
 
-    // Numbers are stored with the capture and the counter resumes after a restart.
+    // Reopening resets numbering sequentially from 1 rather than keeping stale stored numbers.
     let mut state = EngineState::open(&dir.path, 47821, None).expect("reopen state");
     assert_eq!(
         [seq(&state, "b"), seq(&state, "d"), seq(&state, "e")],
-        [Some(2), Some(3), Some(4)]
+        [Some(1), Some(2), Some(3)]
     );
-    state
-        .save_record(make_record("f", "https://example.test/f", 105.0, 0))
-        .expect("save f");
-    assert_eq!(seq(&state, "f"), Some(5));
+    assert_eq!(seq(&state, "saved"), Some(4));
 
-    // Clearing every capture starts again at 1.
+    // Clear all (keeping saved/pinned captures) resets the remaining saved capture to 1.
+    state.clear_unpinned_captures().expect("clear unpinned");
+    assert_eq!(seq(&state, "saved"), Some(1));
+    state
+        .save_record(make_record("f", "https://example.test/f", 106.0, 0))
+        .expect("save f");
+    assert_eq!(seq(&state, "f"), Some(2));
+
+    // Discarding every capture starts again at 1.
     state.discard_captures().expect("discard");
     state
-        .save_record(make_record("g", "https://example.test/g", 106.0, 0))
+        .save_record(make_record("g", "https://example.test/g", 107.0, 0))
         .expect("save g");
     assert_eq!(seq(&state, "g"), Some(1));
 }

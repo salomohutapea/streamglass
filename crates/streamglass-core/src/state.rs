@@ -459,32 +459,8 @@ impl EngineState {
         let loaded = storage.load_live_captures()?;
 
         let mut loaded_records = loaded.records;
-        let mut record_sizes = loaded.record_sizes;
-        let (next_record_seq, numbered) = assign_missing_seqs(&mut loaded_records);
-        // Store numbers given to captures from older versions so they stay the same next launch.
-        for rec in loaded_records
-            .iter()
-            .filter(|rec| numbered.contains(&rec.id))
-        {
-            let payload = rec.storage_payload_json()?;
-            let (event_start, event_bytes) =
-                loaded.event_rows.get(&rec.id).copied().unwrap_or((0, 0));
-            record_sizes.insert(rec.id.clone(), payload.len() + event_bytes);
-            storage.enqueue_record_write(
-                RecordWrite {
-                    id: rec.id.clone(),
-                    started_at: rec.started_at,
-                    payload,
-                    lazy_payload: None,
-                    payload_seq: None,
-                    rewrite: false,
-                    event_start,
-                    events: Vec::new(),
-                    new_record: false,
-                },
-                &[],
-            );
-        }
+        let record_sizes = loaded.record_sizes;
+        let next_record_seq = renumber_loaded_seqs(&mut loaded_records);
         let mut records = HashMap::with_capacity(loaded_records.len());
         let mut record_order = RecordOrder::with_capacity(loaded_records.len());
         for rec in loaded_records {
@@ -892,6 +868,40 @@ impl EngineState {
             + 1;
     }
 
+    /// Renumber retained captures sequentially from 1 (oldest first) and reset `next_record_seq`
+    /// to one past the last retained capture.
+    fn renumber_retained_seqs(&mut self) {
+        let mut order: Vec<(f64, u64, String)> = self
+            .records
+            .values()
+            .map(|rec| (rec.started_at, rec.seq.unwrap_or(u64::MAX), rec.id.clone()))
+            .collect();
+        order.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut next = 1u64;
+        for (_, _, id) in order {
+            if let Some(rec) = self.records.get_mut(&id) {
+                let desired = Some(next);
+                if rec.seq != desired {
+                    rec.seq = desired;
+                    *self.record_revs.entry(id.clone()).or_insert(0) += 1;
+                    if let Some(dirty) = &mut self.state_rows_dirty {
+                        dirty.insert(id.clone());
+                    }
+                    if self.snapshot_rows_cache.is_some() {
+                        self.snapshot_rows_dirty.insert(id);
+                    }
+                }
+                next += 1;
+            }
+        }
+        self.next_record_seq = next;
+    }
+
     fn forget_records_in_memory(&mut self, ids: &[String]) {
         if ids.is_empty() {
             return;
@@ -1091,18 +1101,30 @@ impl EngineState {
                 record.device_kind.clone_from(&previous.device_kind);
             }
         }
-        // Writers may save their own copy of a capture without its request number; keep the
-        // number it already has, or give a new capture the next one.
-        if record.seq.is_none() {
-            let seq = match self.records.get(&record_id).and_then(|prev| prev.seq) {
-                Some(seq) => seq,
-                None => self.take_next_record_seq(),
-            };
-            record.seq = Some(seq);
-            if !payload_stale {
-                // Spliced in front of the payload by the writer instead of moving the payload.
-                payload_seq = Some(seq);
+        // Writers may save their own copy of a capture without its request number (or with an
+        // outdated number from before a renumber); keep the engine's stored number, or give a new
+        // capture the next one.
+        match self.records.get(&record_id).and_then(|prev| prev.seq) {
+            Some(prev_seq) if record.seq != Some(prev_seq) => {
+                let was_none = record.seq.is_none();
+                record.seq = Some(prev_seq);
+                if was_none && !payload_stale {
+                    // Spliced in front of the payload by the writer instead of moving the payload.
+                    payload_seq = Some(prev_seq);
+                } else {
+                    payload_stale = true;
+                }
             }
+            Some(_) => {}
+            None if record.seq.is_none() => {
+                let seq = self.take_next_record_seq();
+                record.seq = Some(seq);
+                if !payload_stale {
+                    // Spliced in front of the payload by the writer instead of moving the payload.
+                    payload_seq = Some(seq);
+                }
+            }
+            None => {}
         }
         let (persisted_count, prev_event_bytes) =
             self.event_rows.get(&record_id).copied().unwrap_or((0, 0));
@@ -1470,6 +1492,7 @@ impl EngineState {
         if !ids.is_empty() {
             self.storage.delete_records(&ids)?;
             self.forget_records_in_memory(&ids);
+            self.renumber_retained_seqs();
         }
         // Captures still waiting for their first save are deleted by the same match.
         self.published.note_removed(id, device);
@@ -1517,6 +1540,7 @@ impl EngineState {
             .cloned()
             .collect();
         self.forget_records_in_memory(&unpinned);
+        self.renumber_retained_seqs();
         self.record_sizes
             .retain(|id, _| self.records.contains_key(id));
         self.event_rows
@@ -3242,20 +3266,28 @@ impl EngineState {
     }
 }
 
-/// Number loaded captures that predate request numbers, oldest first after the highest stored
-/// number. Returns the next number to assign and the ids that were numbered.
-fn assign_missing_seqs(records: &mut [CaptureRecord]) -> (u64, HashSet<String>) {
-    let mut next = records.iter().filter_map(|rec| rec.seq).max().unwrap_or(0) + 1;
-    let mut missing: Vec<&mut CaptureRecord> =
-        records.iter_mut().filter(|rec| rec.seq.is_none()).collect();
-    missing.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
-    let mut numbered = HashSet::with_capacity(missing.len());
-    for rec in missing {
-        rec.seq = Some(next);
-        numbered.insert(rec.id.clone());
+/// Number loaded captures sequentially from 1 (oldest first) on open, returning the next
+/// sequence number (`records.len() + 1`).
+fn renumber_loaded_seqs(records: &mut [CaptureRecord]) -> u64 {
+    let mut indices: Vec<usize> = (0..records.len()).collect();
+    indices.sort_by(|&a, &b| {
+        records[a]
+            .started_at
+            .total_cmp(&records[b].started_at)
+            .then_with(|| {
+                records[a]
+                    .seq
+                    .unwrap_or(u64::MAX)
+                    .cmp(&records[b].seq.unwrap_or(u64::MAX))
+            })
+            .then_with(|| records[a].id.cmp(&records[b].id))
+    });
+    let mut next = 1u64;
+    for idx in indices {
+        records[idx].seq = Some(next);
         next += 1;
     }
-    (next, numbered)
+    next
 }
 
 /// Length of the `"seq":N,` text that [`RecordWrite::stored_payload`] adds after the opening
