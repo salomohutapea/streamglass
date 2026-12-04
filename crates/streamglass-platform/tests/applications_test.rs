@@ -904,6 +904,50 @@ async fn simulator_apps_name_their_simulator_from_device_folder() {
 }
 
 #[tokio::test]
+async fn simulator_apps_keep_one_identity_across_reinstalls() {
+    let device_dir = format!("/Users/example/Library/Developer/CoreSimulator/Devices/{UDID}");
+    let first_exe = format!(
+        "{device_dir}/data/Containers/Bundle/Application/INSTALL-1/SampleApp.app/SampleApp"
+    );
+    let second_exe = format!(
+        "{device_dir}/data/Containers/Bundle/Application/INSTALL-2/SampleApp.app/SampleApp"
+    );
+
+    let first = AppFixture::new(AppFixtureOpts {
+        executable: first_exe,
+        ..Default::default()
+    });
+    let first_app = first.resolver.resolve(client()).await.unwrap();
+    assert_eq!(first_app.id, "app:ios-simulator:company.thebrowser.dia");
+    let icon = first.resolver.resolve_icon(&first_app.id).await;
+    assert_eq!(
+        icon.and_then(|r| r.icon),
+        Some("data:image/png;base64,aGVsbG8=".into())
+    );
+
+    let second = AppFixture::new(AppFixtureOpts {
+        executable: second_exe,
+        ..Default::default()
+    });
+    let second_app = second.resolver.resolve(client()).await.unwrap();
+    assert_eq!(second_app.id, first_app.id);
+
+    // Without a bundle identifier, simulator apps fall back to their bundle path.
+    let no_bundle_id = AppFixture::new(AppFixtureOpts {
+        executable: format!(
+            "{device_dir}/data/Containers/Bundle/Application/INSTALL-3/SampleApp.app/SampleApp"
+        ),
+        fail: "PlistBuddy".into(),
+        ..Default::default()
+    });
+    let fallback_app = no_bundle_id.resolver.resolve(client()).await.unwrap();
+    assert_eq!(
+        fallback_app.id,
+        format!("app:{device_dir}/data/Containers/Bundle/Application/INSTALL-3/SampleApp.app")
+    );
+}
+
+#[tokio::test]
 async fn simulator_runtime_processes_find_simulator_via_launchd_sim_parent() {
     let device_dir = format!("/Users/example/Library/Developer/CoreSimulator/Devices/{UDID}");
     let runtime = "/Library/Developer/CoreSimulator/Volumes/iOS_X/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 18.0.simruntime/Contents/Resources/RuntimeRoot/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.Networking.xpc/com.apple.WebKit.Networking";

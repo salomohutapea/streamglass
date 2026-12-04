@@ -200,7 +200,7 @@ impl ColumnId {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Id => "ID",
+            Self::Id => "#",
             Self::Method => "Method",
             Self::Request => "Request",
             Self::Time => "Time",

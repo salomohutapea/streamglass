@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     name: Test
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -41,19 +41,3 @@ jobs:
       # Fails on RustSec vulnerabilities. Unmaintained and yanked crates are reported as
       # warnings so they are visible without blocking merges.
       - run: cargo audit --file Cargo.lock
-
-  backend:
-    name: Rust backend (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Check backend crates without GPUI
-        run: >-
-          cargo check --locked --lib
-          -p streamglass-core -p streamglass-scripts -p streamglass-proxy
-          -p streamglass-api -p streamglass-mcp -p streamglass-platform

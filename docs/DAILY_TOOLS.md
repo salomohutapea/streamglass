@@ -2,7 +2,7 @@
 
 Open **Tools** in the toolbar, or use the native **File → Saved Capture Sessions** and **Tools** menus. On desktop it opens a separate, reusable window, so the traffic table keeps updating and remains interactive while editing settings. Its left-aligned navigation includes Map Local and Network Conditioner alongside daily workflows, test scenarios, comparison, codecs, and configuration workspaces. Drafts are preserved while switching sections. The Tools window does not inherit the main window's full-screen mode. Opening a request from Tools (a journey row, an assertion, a note, a replay or repeat result) shows it in its own inspector window; the main window keeps its selection, and opening the same request again brings that window forward. In a narrow window the section list becomes a scrolling row above the content.
 
-Opening a capture or applying a saved filter focuses the originating traffic window and keeps Tools open. Saving a filter uses that window's current filters. Browser-only use retains the inline dialog fallback.
+Opening a capture or applying a saved filter focuses the originating traffic window and keeps Tools open. Saving a filter uses that window's current filters.
 
 ## Saved capture sessions
 
@@ -91,4 +91,4 @@ One repeat job runs at a time. The result table compares status, duration, obser
 
 Rust workspace: `crates/streamglass-core/src/productivity.rs`, `custom_fields.rs`, `storage.rs`, `crates/streamglass-proxy/src/replay.rs`, `crates/streamglass-api/src/routes_sessions.rs`, `routes_tools.rs`, `crates/streamglass-ui/src/windows/daily_tools.rs`, `tools_window.rs`, and `crates/streamglass-app/src/bridge.rs`. MCP (`crates/streamglass-mcp/`) uses the same core engine state.
 
-Regression cases are in `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-api/tests/api_parity.rs`, `crates/streamglass-mcp/tests/mcp_all_75_tools.rs`, `crates/streamglass-ui/tests/ui_parity.rs`, and `crates/streamglass-app/tests/headless_e2e.rs`. (Legacy Electron/Python equivalents remain under `backend/productivity.py`, `backend/custom_fields.py`, `backend/capture_sessions.py`, `backend/repeat_replay.py`, `frontend/src/DailyTools.tsx`, `electron/export-session.mjs`, and `tests/daily-tools-desktop.test.mjs`.) Run checks only when authorized by the user.
+Regression cases are in `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-api/tests/api_parity.rs`, `crates/streamglass-mcp/tests/mcp_all_75_tools.rs`, `crates/streamglass-ui/tests/ui_parity.rs`, and `crates/streamglass-app/tests/headless_e2e.rs`. Run checks only when authorized by the user.

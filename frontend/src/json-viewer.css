@@ -1,4 +1,0 @@
-.json-viewer{min-width:0;max-width:100%;background:var(--input);border:1px solid var(--line);border-radius:5px;overflow:hidden;margin:0}
-.json-viewer .json-monaco{width:100%;min-height:36px}
-.json-viewer .monaco-editor{--vscode-focusBorder:transparent}
-.json-viewer:focus-within{border-color:var(--accent)}

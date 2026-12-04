@@ -9,11 +9,10 @@ Read this before implementing a feature. Source code is authoritative; verify th
 3. [Feature contracts](FEATURE_CONTRACTS.md): behavior that new features must preserve.
 4. [Development](DEVELOPMENT.md): isolated profiles, packaging, and authorized verification.
 5. [Workflows](WORKFLOWS.md), [devices](DEVICES.md), or [MCP](MCP.md) for the affected user-facing contract.
-6. [Rust migration status](rust-migration/MIGRATION_STATUS.md): crate layout, state-file compatibility, and parity notes.
 
 Do not implement roadmap items merely because they are listed. Confirm the current task's scope from the user's request.
 
-Before release or dependency work, read [the hardening result](HARDENING.md), [security review](SECURITY_REVIEW.md), and [third-party notices](../THIRD_PARTY_NOTICES.md). Run `python3 scripts/generate-rust-notices.py` after Rust dependency changes. For the legacy Python/Electron build, also read [compatibility-build recipe](DEPENDENCY_PATCH.md); its patched mitmproxy metadata is deliberate for the Python engine—do not replace it with the public dependency caps or bypass pip validation. Do not mistake existing pins or passing tests for security approval.
+Before release or dependency work, read [security](../SECURITY.md), [release qualification](RELEASE.md), and [third-party notices](../THIRD_PARTY_NOTICES.md). Run `python3 scripts/generate-rust-notices.py` after Rust dependency changes. Do not mistake existing pins or passing tests for security approval.
 
 ## Change map
 
@@ -43,13 +42,11 @@ Streamglass is a Rust Cargo workspace in `crates/` (8 crates, GPUI desktop UI + 
 | Independent Settings, Connect a device, Tools, About windows | `crates/streamglass-ui/src/window_manager.rs`, `windows/settings_window.rs`, `connect_device.rs`, `tools_window.rs`, `about_window.rs` | `crates/streamglass-ui/tests/ui_parity.rs` |
 | MCP tools, diagnostics, and notifications | `crates/streamglass-mcp/src/tools.rs`, `traffic_tools.rs`, `diagnostics.rs`, `server.rs`, `config.rs` | `crates/streamglass-mcp/tests/mcp_all_75_tools.rs`, `mcp_parity.rs` |
 | LAN device approval, destination guard, MCP approval prompts | `crates/streamglass-core/src/lan_guard.rs`, `crates/streamglass-mcp/src/approvals.rs`, `crates/streamglass-platform/src/setup_site.rs`, `crates/streamglass-ui/src/overlays/security_prompts.rs` | `crates/streamglass-core/tests/parity_suite.rs`, `crates/streamglass-platform/tests/setup_site_test.rs`, `crates/streamglass-mcp/tests/mcp_parity.rs` |
-| Removing the app and its data | `scripts/uninstall.sh` | `tests/uninstall.test.mjs` |
+| Removing the app and its data | `scripts/uninstall.sh` | `bash -n scripts/uninstall.sh` and manual review (modifies real Mac proxy/keychain state) |
 | Export selected/all retained data | `crates/streamglass-core/src/export.rs`, `crates/streamglass-api/src/routes_records.rs`, `crates/streamglass-app/src/bridge.rs`, `crates/streamglass-ui/src/inspector/mod.rs` | `crates/streamglass-api/tests/api_parity.rs`, `crates/streamglass-app/tests/headless_e2e.rs` |
 | App entry point, headless runtime, and Rust bundling | `crates/streamglass-app/src/main.rs`, `cli.rs`, `runtime.rs`, `scripts/bundle-macos-rust.sh`, `scripts/generate-rust-notices.py` | `crates/streamglass-app/tests/headless_e2e.rs`, `perf_parity.rs` |
 
-UI design references are [PRODUCT.md](../frontend/PRODUCT.md) and [DESIGN.md](../frontend/DESIGN.md), along with [03-ui-design-windows-spec.md](rust-migration/03-ui-design-windows-spec.md). Preserve the established interface, accessible labels, keyboard navigation, and resizable panes. Use text for Breakpoints and Scripts actions, as in the current product.
-
-> **Legacy Electron/Python codebase:** The previous Electron + React + Python/mitmproxy implementation still resides in `electron/`, `frontend/`, `backend/`, and `tests/` alongside `crates/`. If a task explicitly targets that legacy stack, check `electron/main.mjs`, `backend/api.py`, `backend/service.py`, `backend/engine.py`, and `frontend/src/App.tsx`.
+Preserve the established interface, accessible labels, keyboard navigation, and resizable panes. Use text for Breakpoints and Scripts actions, as in the current product.
 
 ## Useful symbols to locate
 

@@ -1,4 +1,4 @@
-<p align="center"><img src="frontend/src/assets/streamglass.svg" width="88" alt="Streamglass logo"></p>
+<p align="center"><img src="assets/streamglass.svg" width="88" alt="Streamglass logo"></p>
 
 # Streamglass
 
@@ -8,7 +8,7 @@ A macOS traffic workbench for HTTP, HTTPS, and server-sent events. See what an a
 
 <p align="center"><sub>Screenshot uses synthetic example data.</sub></p>
 
-Streamglass is a native macOS desktop app built in Rust (using GPUI for the desktop UI, an in-process Hyper/rustls HTTP(S) proxy engine, and an embedded QuickJS script sandbox). Rules and settings are stored on your Mac; captured traffic is kept only while the app runs and is deleted when you quit. The packaged app is self-contained; using it does not require Python, Node.js, or Xcode. (The legacy Electron, React, and Python/mitmproxy implementation remains in the repository during the transition.)
+Streamglass is a native macOS desktop app built in Rust (using GPUI for the desktop UI, an in-process Hyper/rustls HTTP(S) proxy engine, and an embedded QuickJS script sandbox). Rules and settings are stored on your Mac; captured traffic is kept only while the app runs and is deleted when you quit. The packaged app is self-contained; using it does not require Python, Node.js, or Xcode.
 
 ## How it works
 
@@ -95,19 +95,11 @@ Requires macOS Apple Silicon and the Rust toolchain pinned in [rust-toolchain.to
 cargo run -p streamglass-app -- --data-dir .streamglass-dev --proxy-port 18080 --mcp-port 48723
 ```
 
-Passing `--data-dir`, `--proxy-port`, and `--mcp-port` isolates the source run from an installed copy (without flags, the binary uses `~/Library/Application Support/Streamglass` and ports `9090` / `48722`). Add `--headless` to run without opening desktop windows.
-
-For the legacy Electron, React, and Python/mitmproxy app (requires macOS, Node.js 22.12 or newer, and Python 3.12 or newer):
-
-```sh
-npm run dev
-```
-
-The legacy launcher installs missing dependencies, prepares `.venv`, starts Vite and the Python engine, and opens Electron with `.streamglass-dev`. See the [development guide](docs/DEVELOPMENT.md) for details and troubleshooting.
+Passing `--data-dir`, `--proxy-port`, and `--mcp-port` isolates the source run from an installed copy (without flags, the binary uses `~/Library/Application Support/Streamglass` and ports `9090` / `48722`). Add `--headless` to run without opening desktop windows. See the [development guide](docs/DEVELOPMENT.md) for details and troubleshooting.
 
 ## Build a local release
 
-For the Rust and GPUI app on macOS Apple Silicon:
+For macOS Apple Silicon:
 
 ```sh
 cargo build --locked --release -p streamglass-app
@@ -115,14 +107,6 @@ bash scripts/bundle-macos-rust.sh
 ```
 
 The bundle is `target/bundle/Streamglass.app` (ad-hoc signed, unnotarized). Published releases contain this app; see the [development guide](docs/DEVELOPMENT.md#continuous-integration-and-releases).
-
-The legacy Electron and Python app can still be built locally, but it is no longer released or tested in CI:
-
-```sh
-npm run build:release
-```
-
-This builds the UI, freezes the Python engine, and packages a macOS app and installers. Local releases are unsigned and unnotarized. Signing and notarization require Apple credentials and an explicit signed release. See the [release instructions](docs/DEVELOPMENT.md#electron-and-python-legacy).
 
 ## Guides
 
@@ -138,17 +122,11 @@ Start with [workflows](docs/WORKFLOWS.md) for capture and breakpoints, [testing 
 | [Architecture](docs/ARCHITECTURE.md) | Runtime components, data flow, storage, and isolation |
 | [Development](docs/DEVELOPMENT.md) | Setup, commands, verification matrix, and troubleshooting |
 | [Release qualification](docs/RELEASE.md) | Candidate checklist and evidence record |
-| [Pre-1.0.0 hardening](docs/HARDENING.md) | Executed checks, improvements, and remaining release blockers |
 | [Agent guide](docs/AGENT_GUIDE.md) | Where to start, source ownership, and feature-to-test map |
 | [Feature contracts](docs/FEATURE_CONTRACTS.md) | Cross-layer changes, traffic invariants, persistence, and MCP parity |
 | [Feature roadmap](docs/ROADMAP.md) | Implemented workbench additions and follow-up ideas |
 | [Contributing](CONTRIBUTING.md) | Focused changes and useful verification |
 | [Security](SECURITY.md) | Captured secrets, local access, certificate handling, and reporting |
-| [Security review](docs/SECURITY_REVIEW.md) | Historical hardening evidence, defaults and approvals, dependency repairs and qualification limits |
-| [Dependency compatibility build](docs/DEPENDENCY_PATCH.md) | Legacy Python mitmproxy patch, provenance and maintenance |
-| [Architecture review](docs/ARCHITECTURE_REVIEW.md) | Historical SOLID assessment, extension seams, and design limits |
-| [Performance audit](docs/PERFORMANCE_AUDIT.md) | Historical Electron/Python hot paths and measurement plan |
-| [Rust migration status](docs/rust-migration/MIGRATION_STATUS.md) | Rust + GPUI workspace snapshot, migration log, and parity status |
 
 ## Current limits
 
@@ -168,8 +146,8 @@ Direct pull requests are not accepted from branches in this repository. Contribu
    git remote add upstream https://github.com/salomohutapea/streamglass.git
    ```
 3. Create a branch from the latest `main` (`git fetch upstream && git checkout -b my-change upstream/main`).
-4. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [development guide](docs/DEVELOPMENT.md) first. For Rust changes, use the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml); for legacy Electron/Python changes, run `npm run setup`. Use synthetic data only, never real captures or credentials.
-5. Check your work with the tests that cover what you changed (`cargo fmt`, `cargo clippy`, `cargo test`, and `python3 scripts/generate-rust-notices.py --check` for Rust; `npm run typecheck` and `npm test` for legacy Electron/Python — see the [test matrix](docs/DEVELOPMENT.md#test-matrix)).
+4. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the [development guide](docs/DEVELOPMENT.md) first, and use the Rust toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml). Use synthetic data only, never real captures or credentials.
+5. Check your work with the tests that cover what you changed (`cargo fmt`, `cargo clippy`, `cargo test`, and `python3 scripts/generate-rust-notices.py --check` — see the [test matrix](docs/DEVELOPMENT.md#test-matrix)).
 6. Push the branch to your fork and open a pull request against `main` here. Describe the problem, the resulting behavior, and which checks you ran.
 7. The required CI check (`Test`) must pass (a maintainer approves the first run for new contributors), and a code owner must approve the PR before it is merged.
 

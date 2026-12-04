@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assemble Streamglass.app for macOS from the compiled Rust `streamglass` binary
 # with Info.plist, Resources/Streamglass.icns, network client/server entitlements,
-# and ad-hoc signing parity with `scripts/adhoc-sign.cjs`.
+# and ad-hoc signing.
 
 set -euo pipefail
 
@@ -26,7 +26,7 @@ Options:
   --bin <path>             Path to compiled streamglass binary (default: target/release/streamglass).
   --out-dir <dir>          Output directory for Streamglass.app (default: target/bundle).
   --icon <path>            Path to .icns icon (default: assets/Streamglass.icns).
-  --identity <id>          Codesign identity (default: "-" for ad-hoc parity with adhoc-sign.cjs).
+  --identity <id>          Codesign identity (default: "-" for ad-hoc signing).
   --entitlements-out <p>   Path for generated entitlements plist (default: <out-dir>/Streamglass.entitlements).
   --version <ver>          Bundle version override (default: workspace version from Cargo.toml).
   -h, --help               Show this help message.
@@ -77,7 +77,7 @@ done
 
 if [[ -z "${VERSION}" ]]; then
   VERSION="$(awk -F'"' '/^version = "/ { print $2; exit }' "${REPO_ROOT}/Cargo.toml")"
-  VERSION="${VERSION:-1.1.7}"
+  VERSION="${VERSION:-2.0.0}"
 fi
 
 APP_DIR="${OUT_DIR}/Streamglass.app"
@@ -143,7 +143,7 @@ read -r -d '' ENTITLEMENTS_XML <<'EOF' || true
 EOF
 
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then
-  # Ad-hoc signature parity with scripts/adhoc-sign.cjs
+  # Ad-hoc signature
   SIGN_ARGS=(--force --deep --sign - --timestamp=none --entitlements "${ENTITLEMENTS_OUT}" "${APP_DIR}")
 else
   SIGN_ARGS=(--force --deep --sign "${SIGN_IDENTITY}" --options runtime --timestamp --entitlements "${ENTITLEMENTS_OUT}" "${APP_DIR}")

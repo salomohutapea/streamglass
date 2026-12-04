@@ -1,27 +1,40 @@
 # Changelog
 
-## [Unreleased]
+## [2.0.0] - 2026-12-04
 
 ### Added
 
 - Releases also publish a drag-to-install DMG next to the ZIP.
 - CI and the release workflow fail on RustSec vulnerabilities (`cargo audit`).
+- Request sequence `#` column in the traffic table (resetting from 1 on reopen, Clear All, and deletion), `{seq}_{timestamp}_{endpoint}_{kind}` single-capture export filenames, and multi-capture **Export all (.zip)** bundles.
+- **Saved** sidebar library with drag-to-Pin and drag-to-Save from the traffic table, plus automatic Breakpoints window activation when a new gate arrives.
+- Full code editors in Replay, Create Mock, Share, Map Local, Block, and Journeys with shared Find/Replace, scroll chaining, and Monaco-compatible shortcuts.
 
 ### Changed
 
+- Streamglass is now a pure Rust and GPUI repository. Removed the legacy Electron, React, and Python/mitmproxy codebase (`electron/`, `frontend/`, `backend/`, `tests/`, Node/Python manifests, legacy build scripts, and migration/historical audit docs). The pre-2.0.0 codebase is preserved in the private `streamglass-archived` repository.
+- Replaced `scripts/bump-version.mjs` with `scripts/bump-version.sh` and updated `.github/workflows/bump-version.yml` to bump only the Rust workspace files (`Cargo.toml`, `Cargo.lock`, `scripts/bundle-macos-rust.sh`).
+- Redesigned the inspector into a split Request / Response pane layout with a single-line `[METHOD] [STATUS] URL` bar, horizontally scrollable parameter tabs, sticky key-value table headers, grouped `Set-Cookie` attribute rows, syntax-colored `Raw` wire views, and full-height `Body` editors.
+- Optimized Rust proxy, SQLite storage, and SSE hot paths: write-behind coalesced SQLite persistence, lazy payload serialization, lock-free published config snapshots, streaming upload teeing, inline uncompressed SSE decoding, off-path SSE capture batching, cached upstream TLS connectors, and wake-driven UI snapshot updates.
 - Click a collapsed SSE event preview to expand it. Text is selectable in the expanded event.
 - The breakpoint window's request pane starts at 45% of the editor area instead of 300px.
+- Simplified the traffic row context menu with Export and Tools & Rules submenus while keeping Breakpoint and JavaScript rule actions top-level.
+- Display loopback devices (`127.0.0.1`, `::1`, `localhost`) as Mac and show non-admin macOS manual Wi-Fi proxy setup guidance when proxy permissions are unavailable.
 
 ### Fixed
 
 - Attribute simulator and emulator connections that close within milliseconds, such as requests answered by an immediate 502. The Rust engine reads socket owners through `libproc`, and proxy-generated replies wait briefly for a pending lookup.
 - Refuse requests addressed to the proxy's own listener with a 502 instead of forwarding them to itself until connections run out.
+- Drain bounded rejected request bodies on early `413` responses to prevent HTTP/1.1 TCP reset races.
 - Stopping the proxy in the Rust app restores saved Mac system proxy settings again, and starting it resumes Mac monitoring.
 - Mac capture resumes when the Rust app launches. Quitting restores the network's own proxy settings, and the app did not reapply them at the next launch, so Mac traffic stayed missing until capture was toggled.
 - The sorted column's header highlight lines up with its column, and Map Local response headers stay inside their box.
 - Interface zoom (⌘+, ⌘-, ⌘0 and Settings → Appearance) resizes the Rust app again. The level was saved but nothing applied it.
-- A long request URL at the top of the traffic table's context menu is clipped with an ellipsis instead of running past the menu.
+- A long request URL at the top of the traffic table's context menu is clipped with an ellipsis instead of running past the menu, and CONNECT encrypted hints wrap inside the menu.
+- Prevent inspector pane tabs from snapping back on store sync, anchor traffic table drag ghosts to the cursor, and scroll nested capture pickers before chaining to the outer Tools window.
 - Connect a device's footer shows a saved-proxy count with the targets in its tooltip, so the labels no longer push the Done button out of view.
+- `scripts/enable-mac-proxy.sh` checks the `streamglass` binary instead of the removed `streamglass-engine` binary.
+- Keep one Applications entry (`app:ios-simulator:<bundle_id>`) for an iOS Simulator app across reinstalls in the Rust attribution resolver when `CFBundleIdentifier` is available.
 
 ## [1.1.7] - 2026-12-03
 
