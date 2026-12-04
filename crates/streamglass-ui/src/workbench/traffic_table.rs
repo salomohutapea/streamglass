@@ -669,6 +669,8 @@ impl TrafficTable {
             }
             let replay_id = id.clone();
             let detach_id = id.clone();
+            let bp_id = id.clone();
+            let script_id = id.clone();
             let export_id = id.clone();
             let tools_id = id.clone();
             menu = menu
@@ -697,6 +699,33 @@ impl TrafficTable {
                             common::route(
                                 UtilityWindowRoute::DetachedInspector {
                                     record_id: detach_id.clone(),
+                                },
+                                cx,
+                            )
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Add breakpoint…")
+                        .icon(IconName::ListFilter)
+                        .disabled(!decrypted)
+                        .on_click(move |_, _, cx| {
+                            common::route(
+                                UtilityWindowRoute::Breakpoints {
+                                    record_id: Some(bp_id.clone()),
+                                },
+                                cx,
+                            )
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Create JavaScript rule…")
+                        .icon(IconName::CodeXml)
+                        .disabled(!decrypted)
+                        .on_click(move |_, _, cx| {
+                            common::route(
+                                UtilityWindowRoute::Scripts {
+                                    record_id: Some(script_id.clone()),
                                 },
                                 cx,
                             )
@@ -788,7 +817,7 @@ impl TrafficTable {
                 )
                 .submenu_with_icon(
                     Some(Icon::new(IconName::Toolbox)),
-                    "Tools & Rules",
+                    "Tools",
                     window,
                     cx,
                     move |sub, _, _| {
@@ -804,38 +833,12 @@ impl TrafficTable {
                                     common::open_tool(tool, Some(id.clone()), cx)
                                 })
                         };
-                        let route = |label: &'static str,
-                                     glyph: IconName,
-                                     route: UtilityWindowRoute,
-                                     needs_content: bool| {
-                            PopupMenuItem::new(label)
-                                .icon(glyph)
-                                .disabled(needs_content && !decrypted)
-                                .on_click(move |_, _, cx| common::route(route.clone(), cx))
-                        };
                         sub.item(tool(
                             "Save as mock…",
                             IconName::PackagePlus,
                             ToolId::CreateMock,
                             true,
                         ))
-                        .item(route(
-                            "Add breakpoint…",
-                            IconName::ListFilter,
-                            UtilityWindowRoute::Breakpoints {
-                                record_id: Some(tools_id.clone()),
-                            },
-                            true,
-                        ))
-                        .item(route(
-                            "Create JavaScript rule…",
-                            IconName::CodeXml,
-                            UtilityWindowRoute::Scripts {
-                                record_id: Some(tools_id.clone()),
-                            },
-                            true,
-                        ))
-                        .separator()
                         .item(tool(
                             "Note and highlight…",
                             IconName::StickyNote,
