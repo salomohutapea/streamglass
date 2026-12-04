@@ -15,9 +15,9 @@ use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Animation, AnimationExt as _, App, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, pulsating_between,
+    Action, Animation, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, pulsating_between,
 };
 
 use super::common::{self, TooltipText as _, icon};
@@ -86,7 +86,8 @@ pub struct Toolbar {
 }
 
 impl Toolbar {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::components::motion::track_window_activity(window, cx);
         let store = crate::store(cx);
         let subscription = cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
             if matches!(event, StoreEvent::Changed) {
@@ -367,20 +368,19 @@ impl Render for Toolbar {
                     .items_center()
                     .justify_center()
                     .when(playing, |el| {
-                        el.child(
+                        // Pulses only while the app is in the foreground; otherwise a static ring.
+                        el.child(crate::components::motion::pulse(
                             div()
                                 .absolute()
                                 .inset_0()
                                 .rounded_full()
-                                .bg(palette.recording_ring().to_hsla())
-                                .with_animation(
-                                    "tb-rec-ring",
-                                    Animation::new(Duration::from_millis(motion::SSE_PULSE_MS))
-                                        .repeat()
-                                        .with_easing(pulsating_between(0.25, 1.0)),
-                                    |ring, delta| ring.opacity(delta),
-                                ),
-                        )
+                                .bg(palette.recording_ring().to_hsla()),
+                            "tb-rec-ring",
+                            Animation::new(Duration::from_millis(motion::SSE_PULSE_MS))
+                                .with_easing(pulsating_between(0.25, 1.0)),
+                            0.6,
+                            |ring, delta| ring.opacity(delta),
+                        ))
                     })
                     .child(div().size(px(metrics::STATUS_DOT)).rounded_full().bg(dot.to_hsla())),
             )

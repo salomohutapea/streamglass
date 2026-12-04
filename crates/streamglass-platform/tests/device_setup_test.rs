@@ -166,6 +166,8 @@ fn format_props(extra: &HashMap<String, String>, api: Option<u32>) -> String {
 struct MockBridge {
     state: Arc<Mutex<Map<String, Value>>>,
     mac_enabled: Arc<AtomicBool>,
+    /// Mac proxy changes fail as a missing permission (standard account).
+    proxy_denied: Arc<AtomicBool>,
     lan_enabled: Arc<AtomicBool>,
     queue: Arc<tokio::sync::Mutex<()>>,
 }
@@ -191,6 +193,13 @@ impl DeviceHostBridge for MockBridge {
         _only_owned: bool,
         _network_only: bool,
     ) -> BoxFuture<'_, Result<(), PlatformError>> {
+        if action == "mac-enable-proxy" && self.proxy_denied.load(Ordering::SeqCst) {
+            return Box::pin(async {
+                Err(PlatformError::ProxyPermission(
+                    "This account cannot change system proxy settings.".into(),
+                ))
+            });
+        }
         self.mac_enabled
             .store(action == "mac-enable-proxy", Ordering::SeqCst);
         Box::pin(async { Ok(()) })
@@ -243,6 +252,7 @@ struct SetupFixture {
     booted: Arc<Mutex<String>>,
     fail_system_ca: Arc<AtomicBool>,
     mac_enabled: Arc<AtomicBool>,
+    proxy_denied: Arc<AtomicBool>,
     req: DeviceConnectRequest,
 }
 
@@ -405,9 +415,11 @@ impl SetupFixture {
             })
         };
 
+        let proxy_denied = Arc::new(AtomicBool::new(false));
         let bridge = Arc::new(MockBridge {
             state: Arc::clone(&state),
             mac_enabled: Arc::clone(&mac_enabled),
+            proxy_denied: Arc::clone(&proxy_denied),
             lan_enabled,
             queue: Arc::new(tokio::sync::Mutex::new(())),
         });
@@ -437,6 +449,7 @@ impl SetupFixture {
             booted,
             fail_system_ca,
             mac_enabled,
+            proxy_denied,
             req: DeviceConnectRequest {
                 platform: DevicePlatform::Android,
                 id: serial,
@@ -749,6 +762,31 @@ async fn simulator_connect_uses_keychain_and_existing_mac_proxy_path() {
     }));
     f.service.disconnect(req).await.unwrap();
     assert!(!f.mac_enabled.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn simulator_connect_without_proxy_permission_asks_for_manual_proxy() {
+    let f = SetupFixture::new(fixture_specs()[0].clone(), true, true, None, None);
+    f.sim.store(true, Ordering::SeqCst);
+    f.proxy_denied.store(true, Ordering::SeqCst);
+    let req = DeviceConnectRequest {
+        platform: DevicePlatform::IosSimulator,
+        id: "ABC-123".into(),
+        metro: None,
+    };
+    let res = f.service.connect(req.clone()).await.unwrap();
+    assert!(res.ok, "a missing permission is not a setup failure");
+    assert_eq!(res.connection.proxy.status, "manual");
+    assert_eq!(res.connection.cert.status, "ok");
+    assert!(
+        res.message
+            .contains("Set the Mac proxy to 127.0.0.1:9090 manually")
+    );
+    assert!(!res.message.contains("cannot change"));
+    assert!(!f.mac_enabled.load(Ordering::SeqCst));
+    // The setup is saved, so auto-connect does not keep retrying the proxy step.
+    assert!(f.state.lock().contains_key("ios-simulator:ABC-123"));
+    f.service.disconnect(req).await.unwrap();
 }
 
 #[tokio::test]

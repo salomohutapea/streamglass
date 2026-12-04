@@ -884,6 +884,8 @@ async fn startup_reports_administrator_requirement_without_authentication_dialog
     .unwrap();
     let err = f.service.restore_monitor(true).await.unwrap_err();
     assert!(err.to_string().contains("without permission"));
+    // The UI shows manual proxy steps for this instead of the error text.
+    assert!(f.service.list().await.unwrap().monitor_needs_manual_proxy);
     assert!(
         !f.runner
             .commands()
@@ -1050,9 +1052,11 @@ async fn failed_combined_proxy_preparation_keeps_original_snapshot_without_monit
         .await
         .unwrap();
     assert_eq!(res.partial, Some(true));
-    assert!(res.message.contains(
-        "simulator certificate installed. The system proxy was not changed: macOS requires administrator approval"
-    ));
+    assert!(
+        res.message
+            .contains("simulator certificate installed. Set the Mac proxy to 127.0.0.1:")
+    );
+    assert!(!res.message.contains("administrator approval"));
     let original = f.read_state_file();
     assert_eq!(
         original["mac:Wi-Fi"]["secureweb"],
@@ -1178,7 +1182,7 @@ async fn standard_account_combined_setup_completes_certs_and_reports_skipped_pro
         .unwrap();
     assert_eq!(res.partial, Some(true));
     assert!(res.message.contains(
-        "Mac user certificate trusted; simulator certificate installed. The system proxy was not changed: This account cannot change system proxy settings"
+        "Mac user certificate trusted; simulator certificate installed. Set the Mac proxy to 127.0.0.1:8080 manually"
     ));
     assert!(res.message.contains("127.0.0.1:8080"));
     assert!(

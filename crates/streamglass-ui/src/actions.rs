@@ -146,6 +146,21 @@ gpui_kit::actions!(
         PalettePrev,
         PaletteConfirm,
         PaletteDismiss,
+        // --- Code editor (Monaco-compatible shortcuts) ---
+        EditorFindNext,
+        EditorFindPrev,
+        EditorSelectNextOccurrence,
+        EditorSelectAllOccurrences,
+        EditorSelectLine,
+        EditorDeleteLine,
+        EditorMoveLineUp,
+        EditorMoveLineDown,
+        EditorDuplicateLineUp,
+        EditorDuplicateLineDown,
+        EditorToggleComment,
+        EditorInsertLineAbove,
+        EditorFold,
+        EditorUnfold,
     ]
 );
 
@@ -179,16 +194,19 @@ pub mod contexts {
     pub const TOUR: &str = "StreamglassTour";
     /// Command palette modal overlay.
     pub const COMMAND_PALETTE: &str = "StreamglassCommandPalette";
+    /// Any Streamglass code editor wrapper (read-only or editable).
+    pub const CODE_EDITOR: &str = "StreamglassCodeEditor";
 }
 
 /// Every key binding (GPUI keystroke syntax).
 #[must_use]
 pub fn key_bindings() -> Vec<KeyBinding> {
     use contexts::{
-        AUX_WINDOW, COLUMN_HEADER, COLUMN_RESIZER, COMMAND_PALETTE, FILTER_BAR, LIST_SEARCH,
-        LIST_SEARCH_HOST, PAUSED_WINDOW, SIDEBAR_FILTER, SPLITTER_HORIZONTAL, SPLITTER_VERTICAL,
-        TOUR, TRAFFIC_TABLE, WORKBENCH,
+        AUX_WINDOW, CODE_EDITOR, COLUMN_HEADER, COLUMN_RESIZER, COMMAND_PALETTE, FILTER_BAR,
+        LIST_SEARCH, LIST_SEARCH_HOST, PAUSED_WINDOW, SIDEBAR_FILTER, SPLITTER_HORIZONTAL,
+        SPLITTER_VERTICAL, TOUR, TRAFFIC_TABLE, WORKBENCH,
     };
+    use gpui_kit::component::input as editor_input;
 
     vec![
         // Application / native roles
@@ -265,6 +283,46 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", PalettePrev, Some(COMMAND_PALETTE)),
         KeyBinding::new("enter", PaletteConfirm, Some(COMMAND_PALETTE)),
         KeyBinding::new("escape", PaletteDismiss, Some(COMMAND_PALETTE)),
+        // Code editor (Monaco-compatible Find/Replace, navigation, and line editing)
+        KeyBinding::new("cmd-f", editor_input::Search, Some(CODE_EDITOR)),
+        KeyBinding::new("alt-cmd-f", editor_input::Replace, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-shift-h", editor_input::Replace, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-g", EditorFindNext, Some(CODE_EDITOR)),
+        KeyBinding::new("f3", EditorFindNext, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-shift-g", EditorFindPrev, Some(CODE_EDITOR)),
+        KeyBinding::new("shift-f3", EditorFindPrev, Some(CODE_EDITOR)),
+        KeyBinding::new("alt-cmd-enter", editor_input::ReplaceAll, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-shift-1", editor_input::ReplaceNext, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-d", EditorSelectNextOccurrence, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-shift-l", EditorSelectAllOccurrences, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-l", EditorSelectLine, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-shift-k", EditorDeleteLine, Some(CODE_EDITOR)),
+        KeyBinding::new("alt-up", EditorMoveLineUp, Some(CODE_EDITOR)),
+        KeyBinding::new("alt-down", EditorMoveLineDown, Some(CODE_EDITOR)),
+        KeyBinding::new("alt-shift-up", EditorDuplicateLineUp, Some(CODE_EDITOR)),
+        KeyBinding::new("alt-shift-down", EditorDuplicateLineDown, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-/", EditorToggleComment, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-shift-enter", EditorInsertLineAbove, Some(CODE_EDITOR)),
+        KeyBinding::new("cmd-y", editor_input::Redo, Some(CODE_EDITOR)),
+        KeyBinding::new("alt-cmd-[", EditorFold, Some(CODE_EDITOR)),
+        KeyBinding::new("alt-cmd-]", EditorUnfold, Some(CODE_EDITOR)),
+        // Search panel inside editors: keep Find Next/Prev and Replace shortcuts working
+        KeyBinding::new("alt-cmd-f", editor_input::Replace, Some("SearchPanel")),
+        KeyBinding::new("cmd-shift-h", editor_input::Replace, Some("SearchPanel")),
+        KeyBinding::new("cmd-g", EditorFindNext, Some("SearchPanel")),
+        KeyBinding::new("f3", EditorFindNext, Some("SearchPanel")),
+        KeyBinding::new("cmd-shift-g", EditorFindPrev, Some("SearchPanel")),
+        KeyBinding::new("shift-f3", EditorFindPrev, Some("SearchPanel")),
+        KeyBinding::new(
+            "alt-cmd-enter",
+            editor_input::ReplaceAll,
+            Some("SearchPanel"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-1",
+            editor_input::ReplaceNext,
+            Some("SearchPanel"),
+        ),
     ]
 }
 
@@ -543,6 +601,20 @@ mod tests {
             "shift-f10",
             "cmd-enter",
             "cmd-shift-f",
+            "alt-cmd-f",
+            "cmd-g",
+            "cmd-shift-g",
+            "f3",
+            "shift-f3",
+            "cmd-d",
+            "cmd-shift-l",
+            "cmd-l",
+            "alt-up",
+            "alt-down",
+            "alt-shift-up",
+            "alt-shift-down",
+            "alt-cmd-[",
+            "alt-cmd-]",
         ] {
             assert!(find(keys, false), "missing contextual binding {keys}");
         }

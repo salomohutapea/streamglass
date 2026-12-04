@@ -510,6 +510,7 @@ async fn plain_http_capture_and_block_map_local_map_remote_rewrite_precedence() 
                 event_delays_ms: None,
             },
         ];
+        st.changed(None);
     }
 
     let url_blocked = format!("http://127.0.0.1:{}/blocked", origin1.port());
@@ -571,6 +572,7 @@ async fn plain_http_capture_and_block_map_local_map_remote_rewrite_precedence() 
             body_find: Some("remapped".into()),
             body_replace: Some("rewritten-ok".into()),
         }];
+        st.changed(None);
     }
 
     let url_v1 = format!("http://127.0.0.1:{}/v1/items", origin1.port());
@@ -853,6 +855,7 @@ async fn streaming_gzipped_sse_incremental_edit_and_never_truncates() {
             folder_id: None,
             extra: Default::default(),
         }];
+        st.changed(None);
     }
     let proxy_addr = proxy.start().await.expect("start proxy");
 
@@ -986,6 +989,7 @@ async fn breakpoint_gate_resolve_edited_response_and_pause_restoration() {
             folder_id: None,
             extra: Default::default(),
         }];
+        st.changed(None);
     }
     let mut events_rx = proxy.subscribe();
     let proxy_addr = proxy.start().await.expect("start proxy");
@@ -1045,6 +1049,7 @@ async fn breakpoint_gate_resolve_edited_response_and_pause_restoration() {
             file_name: None,
             event_delays_ms: None,
         }];
+        st.changed(None);
     }
 
     let url2 = url.clone();

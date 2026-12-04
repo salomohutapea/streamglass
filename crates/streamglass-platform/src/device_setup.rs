@@ -1189,11 +1189,20 @@ impl DeviceSetupService {
                         detail: None,
                     }
                 };
-                self.host
+                // Without admin rights (or when the prompt is declined) the simulator stays set
+                // up with its certificate and the proxy step becomes "manual": the user sets the
+                // Mac proxy in System Settings. Saving the setup stops auto-connect retrying it.
+                let proxy_status = match self
+                    .host
                     .perform_mac_proxy_action("mac-enable-proxy", false, false)
-                    .await?;
+                    .await
+                {
+                    Ok(()) => "ok",
+                    Err(err) if err.is_proxy_permission() => "manual",
+                    Err(err) => return Err(err),
+                };
                 connection.proxy = ProxyStepStatus {
-                    status: "ok".to_string(),
+                    status: proxy_status.to_string(),
                     value: Some(format!("127.0.0.1:{proxy_port}")),
                 };
                 self.inner
@@ -1547,7 +1556,14 @@ impl DeviceSetupService {
                     guard.has_desired = true;
                 }
                 self.schedule();
-                let message = if connection.proxy.status == "pending" {
+                let message = if connection.proxy.status == "manual" {
+                    format!(
+                        "Simulator certificate installed. Set the Mac proxy to {} manually: \
+                         System Settings › Wi-Fi › Details › Proxies, then turn on Web proxy \
+                         (HTTP) and Secure web proxy (HTTPS).",
+                        connection.proxy.value.as_deref().unwrap_or("127.0.0.1")
+                    )
+                } else if connection.proxy.status == "pending" {
                     "Set the proxy for the current Wi-Fi network on the phone. \
                      The CA certificate is ready in Downloads."
                         .to_string()

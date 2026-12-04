@@ -1303,3 +1303,462 @@ fn phase_1b_engine_state_search_codecs_fields_assertions_and_fixtures() {
     assert!(!fixture.enabled, "new fixture must be disabled");
     assert_eq!(fixture.pattern, "https://api.example.test/v1");
 }
+
+#[test]
+fn snapshot_unchanged_rows_keep_arc_identity_and_changed_record_updates() {
+    use std::sync::Arc;
+
+    let dir = TempDir::new("snapshot-arc-identity");
+    let mut state = EngineState::open(&dir.path, 47821, None).expect("open state");
+
+    state
+        .save_record(make_record("r1", "https://example.test/1", 100.0, 0))
+        .unwrap();
+    state
+        .save_record(make_record("r2", "https://example.test/2", 200.0, 0))
+        .unwrap();
+    state
+        .save_record(make_record("r3", "https://example.test/3", 300.0, 0))
+        .unwrap();
+
+    let (rows1, icons1) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        rows1.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["r3", "r2", "r1"]
+    );
+
+    // Identical state reuses both outer list Arc and icons Arc.
+    let (rows2, icons2) = state.snapshot_rows_and_icons();
+    assert!(Arc::ptr_eq(&rows1, &rows2));
+    assert!(Arc::ptr_eq(&icons1, &icons2));
+
+    // Unrelated config change does not rebuild rows or break Arc identity.
+    state
+        .update_settings(
+            SettingsUpdate {
+                capture_paused: Some(true),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    let (rows3, icons3) = state.snapshot_rows_and_icons();
+    assert!(Arc::ptr_eq(&rows1, &rows3));
+    assert!(Arc::ptr_eq(&icons1, &icons3));
+
+    // Updating r2 yields a new Arc for r2 with new content, while r1 and r3 keep their Arcs.
+    let mut updated = state.records["r2"].clone();
+    updated.status_code = Some(503);
+    updated.pinned = Some(true);
+    state.save_record(updated).unwrap();
+
+    let (rows4, _) = state.snapshot_rows_and_icons();
+    assert!(!Arc::ptr_eq(&rows1, &rows4));
+    assert!(
+        Arc::ptr_eq(&rows1[0], &rows4[0]),
+        "r3 must keep Arc identity"
+    );
+    assert!(
+        !Arc::ptr_eq(&rows1[1], &rows4[1]),
+        "r2 must produce a new Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&rows1[2], &rows4[2]),
+        "r1 must keep Arc identity"
+    );
+    assert_eq!(rows4[1].status_code, Some(503));
+    assert!(rows4[1].pinned);
+    assert!(rows4[1].rev > rows1[1].rev);
+
+    // Pending gate pause/resolve updates only the gated record's Arc.
+    state.insert_pending_gate(
+        streamglass_core::PendingGate {
+            token: "tok-1".into(),
+            record_id: "r1".into(),
+            stage: "response".into(),
+            value: Value::Null,
+            url: None,
+            method: None,
+            matched_rules: Vec::new(),
+            paused_at: None,
+        },
+        Value::Null,
+    );
+    let (rows5, _) = state.snapshot_rows_and_icons();
+    assert!(
+        Arc::ptr_eq(&rows4[0], &rows5[0]),
+        "r3 keeps Arc on gate open"
+    );
+    assert!(
+        Arc::ptr_eq(&rows4[1], &rows5[1]),
+        "r2 keeps Arc on gate open"
+    );
+    assert!(
+        !Arc::ptr_eq(&rows4[2], &rows5[2]),
+        "r1 updates on gate open"
+    );
+    assert_eq!(rows5[2].state, "paused");
+
+    state.resolve_pending_gate("tok-1").unwrap();
+    let (rows6, _) = state.snapshot_rows_and_icons();
+    assert!(Arc::ptr_eq(&rows5[0], &rows6[0]));
+    assert!(Arc::ptr_eq(&rows5[1], &rows6[1]));
+    assert!(!Arc::ptr_eq(&rows5[2], &rows6[2]));
+    assert_eq!(rows6[2].state, "pending");
+}
+
+#[test]
+fn snapshot_ordering_after_insert_evict_and_started_at_ties() {
+    use std::sync::Arc;
+
+    let dir = TempDir::new("snapshot-ordering");
+    let mut state = EngineState::open(&dir.path, 47821, None).expect("open state");
+    state.set_retention_limits(RetentionLimits {
+        limited_records: 4,
+        limited_bytes: MAX_LIMITED_BYTES,
+        inspected_records: MAX_INSPECTED_RECORDS,
+    });
+
+    state
+        .save_record(make_record("oldest", "https://example.test/old", 100.0, 0))
+        .unwrap();
+    state
+        .save_record(make_record("tie-a", "https://example.test/ta", 200.0, 0))
+        .unwrap();
+    state
+        .save_record(make_record("tie-c", "https://example.test/tc", 200.0, 0))
+        .unwrap();
+    state
+        .save_record(make_record("tie-b", "https://example.test/tb", 200.0, 0))
+        .unwrap();
+
+    let (rows1, _) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        rows1.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["tie-c", "tie-b", "tie-a", "oldest"]
+    );
+
+    // Insert a newer record: exceeds limited_records=4 so "oldest" is evicted.
+    state
+        .save_record(make_record("newest", "https://example.test/new", 300.0, 0))
+        .unwrap();
+    let (rows2, _) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        rows2.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["newest", "tie-c", "tie-b", "tie-a"]
+    );
+    // Surviving unchanged tie rows keep their exact Arcs across insert + evict.
+    assert!(Arc::ptr_eq(&rows1[0], &rows2[1]));
+    assert!(Arc::ptr_eq(&rows1[1], &rows2[2]));
+    assert!(Arc::ptr_eq(&rows1[2], &rows2[3]));
+
+    // Changing started_at moves the record in the order while other rows keep their Arcs.
+    let mut moved = state.records["tie-a"].clone();
+    moved.started_at = 400.0;
+    state.save_record(moved).unwrap();
+    let (rows3, _) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        rows3.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["tie-a", "newest", "tie-c", "tie-b"]
+    );
+    assert!(Arc::ptr_eq(&rows2[0], &rows3[1]));
+    assert!(Arc::ptr_eq(&rows2[1], &rows3[2]));
+    assert!(Arc::ptr_eq(&rows2[2], &rows3[3]));
+
+    // Explicit delete preserves Arc identity for remaining rows.
+    state.delete_records(Some("tie-c"), None).unwrap();
+    let (rows4, _) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        rows4.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["tie-a", "newest", "tie-b"]
+    );
+    assert!(Arc::ptr_eq(&rows3[0], &rows4[0]));
+    assert!(Arc::ptr_eq(&rows3[1], &rows4[1]));
+    assert!(Arc::ptr_eq(&rows3[3], &rows4[2]));
+}
+
+#[test]
+fn snapshot_icons_update_incrementally_and_fall_back_on_removal() {
+    use std::sync::Arc;
+
+    let dir = TempDir::new("snapshot-icons");
+    let mut state = EngineState::open(&dir.path, 47821, None).expect("open state");
+
+    let with_app = |id: &str, started_at: f64, app_id: &str, icon: Option<&str>| {
+        let mut r = make_record(id, "https://example.test/", started_at, 0);
+        r.application = Some(ApplicationInfo {
+            id: Some(app_id.to_string()),
+            name: Some("App".to_string()),
+            kind: Some("application".to_string()),
+            icon: icon.map(str::to_string),
+            ..Default::default()
+        });
+        r
+    };
+
+    state
+        .save_record(with_app(
+            "old",
+            100.0,
+            "com.example.app",
+            Some("data:image/png;base64,OLD"),
+        ))
+        .unwrap();
+    let (rows1, icons1) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        icons1.get("com.example.app").map(String::as_str),
+        Some("data:image/png;base64,OLD")
+    );
+    assert!(
+        rows1[0]
+            .application
+            .as_ref()
+            .and_then(|a| a.icon.as_ref())
+            .is_none(),
+        "row application must omit inline icon"
+    );
+
+    // Newer record supersedes the app icon.
+    state
+        .save_record(with_app(
+            "new",
+            200.0,
+            "com.example.app",
+            Some("data:image/png;base64,NEW"),
+        ))
+        .unwrap();
+    let (_, icons2) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        icons2.get("com.example.app").map(String::as_str),
+        Some("data:image/png;base64,NEW")
+    );
+
+    // Older-than-newest record does not change the winning icon and keeps the icons Arc.
+    state
+        .save_record(with_app(
+            "mid",
+            150.0,
+            "com.example.app",
+            Some("data:image/png;base64,MID"),
+        ))
+        .unwrap();
+    let (_, icons3) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        icons3.get("com.example.app").map(String::as_str),
+        Some("data:image/png;base64,NEW")
+    );
+    assert!(Arc::ptr_eq(&icons2, &icons3));
+
+    // Removing "new" falls back to "mid", then removing "mid" falls back to "old", then empty.
+    state.delete_records(Some("new"), None).unwrap();
+    let (_, icons4) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        icons4.get("com.example.app").map(String::as_str),
+        Some("data:image/png;base64,MID")
+    );
+
+    state.delete_records(Some("mid"), None).unwrap();
+    let (_, icons5) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        icons5.get("com.example.app").map(String::as_str),
+        Some("data:image/png;base64,OLD")
+    );
+
+    state.delete_records(Some("old"), None).unwrap();
+    let (_, icons6) = state.snapshot_rows_and_icons();
+    assert!(!icons6.contains_key("com.example.app"));
+}
+
+#[test]
+fn snapshot_config_caches_arcs_and_published_revision_tracks_changes() {
+    use std::sync::Arc;
+
+    let dir = TempDir::new("snapshot-config-cache");
+    let mut state = EngineState::open(&dir.path, 47821, None).expect("open state");
+    let published = state.published();
+    assert_eq!(published.revision(), state.revision);
+
+    let cfg1 = state.snapshot_config();
+
+    // Record writes bump revision but leave all config Arcs shared.
+    state
+        .save_record(make_record("r1", "https://example.test/1", 100.0, 0))
+        .unwrap();
+    assert_eq!(published.revision(), state.revision);
+    let cfg2 = state.snapshot_config();
+    assert!(Arc::ptr_eq(&cfg1.settings, &cfg2.settings));
+    assert!(Arc::ptr_eq(&cfg1.rules, &cfg2.rules));
+    assert!(Arc::ptr_eq(&cfg1.folders, &cfg2.folders));
+    assert!(Arc::ptr_eq(&cfg1.traffic_tools, &cfg2.traffic_tools));
+    assert!(Arc::ptr_eq(&cfg1.scenarios, &cfg2.scenarios));
+    assert!(Arc::ptr_eq(&cfg1.saved_filters, &cfg2.saved_filters));
+
+    // Changing only scenarios replaces scenarios Arc and preserves the others.
+    let scenario = streamglass_core::ScenarioConfig {
+        id: "sc-1".into(),
+        name: "Slow".into(),
+        enabled: true,
+        pattern: "*example.test*".into(),
+        method: "*".into(),
+        action: "http-error-once".into(),
+        event_count: 1,
+        delay_ms: 0,
+        status_code: 503,
+    };
+    state.put_scenarios(vec![scenario]).unwrap();
+    let cfg3 = state.snapshot_config();
+    assert!(!Arc::ptr_eq(&cfg2.scenarios, &cfg3.scenarios));
+    assert_eq!(cfg3.scenarios.len(), 1);
+    assert!(Arc::ptr_eq(&cfg2.settings, &cfg3.settings));
+    assert!(Arc::ptr_eq(&cfg2.rules, &cfg3.rules));
+    assert!(Arc::ptr_eq(&cfg2.folders, &cfg3.folders));
+    assert!(Arc::ptr_eq(&cfg2.traffic_tools, &cfg3.traffic_tools));
+    assert!(Arc::ptr_eq(&cfg2.saved_filters, &cfg3.saved_filters));
+
+    // Creating a folder replaces folders Arc and preserves the others.
+    state
+        .create_folder(FolderMutation {
+            name: Some("Auth".into()),
+            kind: Some("breakpoints".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let cfg4 = state.snapshot_config();
+    assert!(!Arc::ptr_eq(&cfg3.folders, &cfg4.folders));
+    assert_eq!(cfg4.folders.len(), 1);
+    assert!(Arc::ptr_eq(&cfg3.settings, &cfg4.settings));
+    assert!(Arc::ptr_eq(&cfg3.scenarios, &cfg4.scenarios));
+    assert!(Arc::ptr_eq(&cfg3.traffic_tools, &cfg4.traffic_tools));
+    assert!(Arc::ptr_eq(&cfg3.saved_filters, &cfg4.saved_filters));
+
+    // Updating settings replaces settings Arc and preserves the others.
+    state
+        .update_settings(
+            SettingsUpdate {
+                capture_paused: Some(true),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    let cfg5 = state.snapshot_config();
+    assert!(!Arc::ptr_eq(&cfg4.settings, &cfg5.settings));
+    assert!(cfg5.settings.settings.capture_paused);
+    assert!(Arc::ptr_eq(&cfg4.rules, &cfg5.rules));
+    assert!(Arc::ptr_eq(&cfg4.folders, &cfg5.folders));
+    assert!(Arc::ptr_eq(&cfg4.scenarios, &cfg5.scenarios));
+    assert!(Arc::ptr_eq(&cfg4.traffic_tools, &cfg5.traffic_tools));
+    assert!(Arc::ptr_eq(&cfg4.saved_filters, &cfg5.saved_filters));
+}
+
+#[test]
+fn request_numbers_count_up_and_continue_from_the_latest_retained_capture() {
+    let dir = TempDir::new("request-numbers");
+    let seq = |state: &EngineState, id: &str| state.records.get(id).and_then(|rec| rec.seq);
+    {
+        let mut state = EngineState::open(&dir.path, 47821, None).expect("open state");
+        for (n, id) in ["a", "b", "c"].into_iter().enumerate() {
+            let url = format!("https://example.test/{id}");
+            state
+                .save_record(make_record(id, &url, 100.0 + n as f64, 0))
+                .expect("save");
+        }
+        assert_eq!(
+            [seq(&state, "a"), seq(&state, "b"), seq(&state, "c")],
+            [Some(1), Some(2), Some(3)]
+        );
+
+        // A writer saving its own copy without a number keeps the stored one.
+        let mut update = make_record("b", "https://example.test/b", 101.0, 0);
+        update.state = "complete".into();
+        state.save_record(update).expect("update");
+        assert_eq!(seq(&state, "b"), Some(2));
+
+        // Deleting the newest capture continues from the highest remaining number.
+        state.delete_records(Some("c"), None).expect("delete c");
+        state
+            .save_record(make_record("d", "https://example.test/d", 103.0, 0))
+            .expect("save d");
+        assert_eq!(seq(&state, "d"), Some(3));
+
+        // Deleting an older capture leaves no reused number.
+        state.delete_records(Some("a"), None).expect("delete a");
+        state
+            .save_record(make_record("e", "https://example.test/e", 104.0, 0))
+            .expect("save e");
+        assert_eq!(seq(&state, "e"), Some(4));
+    }
+
+    // Numbers are stored with the capture and the counter resumes after a restart.
+    let mut state = EngineState::open(&dir.path, 47821, None).expect("reopen state");
+    assert_eq!(
+        [seq(&state, "b"), seq(&state, "d"), seq(&state, "e")],
+        [Some(2), Some(3), Some(4)]
+    );
+    state
+        .save_record(make_record("f", "https://example.test/f", 105.0, 0))
+        .expect("save f");
+    assert_eq!(seq(&state, "f"), Some(5));
+
+    // Clearing every capture starts again at 1.
+    state.discard_captures().expect("discard");
+    state
+        .save_record(make_record("g", "https://example.test/g", 106.0, 0))
+        .expect("save g");
+    assert_eq!(seq(&state, "g"), Some(1));
+}
+
+#[test]
+fn snapshot_rows_track_random_saves_moves_deletes_and_window_evictions() {
+    use std::sync::Arc;
+
+    let mut state = EngineState::open_in_memory(47821).expect("open state");
+    state.set_retention_limits(RetentionLimits {
+        limited_records: 9,
+        limited_bytes: MAX_LIMITED_BYTES,
+        inspected_records: 5,
+    });
+    let mut x = 0xD1B5_4A32_D192_ED03u64;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut kept: Option<Arc<Vec<Arc<streamglass_core::StateRow>>>> = None;
+    for step in 0..300u32 {
+        // Several changes per window; most records are added and evicted before the snapshot.
+        for _ in 0..(next() % 12) {
+            let n = next() % 40;
+            let id = format!("s{n:02}");
+            let mut rec = make_record(
+                &id,
+                &format!("https://example.test/{id}"),
+                (next() % 25) as f64,
+                0,
+            );
+            if next() % 3 == 0 {
+                rec.ssl_inspected = Some(true);
+            }
+            state.save_record(rec).unwrap();
+            if next() % 7 == 0 {
+                state.delete_records(Some(&id), None).unwrap();
+            }
+        }
+        let (rows, _) = state.snapshot_rows_and_icons();
+        let mut expected: Vec<(f64, String)> = state
+            .records
+            .values()
+            .map(|r| (r.started_at, r.id.clone()))
+            .collect();
+        expected.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let got: Vec<(f64, String)> = rows.iter().map(|r| (r.started_at, r.id.clone())).collect();
+        assert_eq!(got, expected, "rows @{step}");
+        for row in rows.iter() {
+            let rec = &state.records[&row.id];
+            assert_eq!(row.url, rec.url, "row content @{step}");
+        }
+        kept = Some(rows);
+    }
+    assert!(kept.is_some());
+}

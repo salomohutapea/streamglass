@@ -12,13 +12,13 @@ use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div,
+    ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use streamglass_core::{
     BlockRule, HeaderOp, MapLocalRule, MapRemoteRule, NetworkConditioner, RewriteRule,
@@ -29,6 +29,7 @@ use super::tools_window::tool_empty;
 use super::ui;
 use crate::bridge::ToolId;
 use crate::components::TooltipText as _;
+use crate::components::editor_support;
 use crate::theme::metrics;
 
 /// Network Conditioner presets (`TrafficTools.tsx` `PRESETS`).
@@ -435,8 +436,8 @@ struct EditorInputs {
     header_value: Entity<InputState>,
     find: Entity<InputState>,
     replace: Entity<InputState>,
-    headers: Entity<TextareaState>,
-    body: Entity<TextareaState>,
+    headers: Entity<EditorState>,
+    body: Entity<EditorState>,
     delay: Entity<InputState>,
     download: Entity<InputState>,
     upload: Entity<InputState>,
@@ -457,11 +458,26 @@ pub struct TrafficToolsPanel {
     busy: bool,
     error: String,
     notice: String,
+    parent_scroll: Option<ScrollHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl TrafficToolsPanel {
     pub fn new(tool: ToolId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let code_editor =
+            |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .line_number(true)
+                        .searchable(true)
+                        .replaceable(true)
+                        .soft_wrap(true)
+                        .scroll_bounce(false)
+                        .scroll_beyond_last_line(Some(0))
+                        .context_menu(true)
+                        .placeholder(placeholder)
+                })
+            };
         let inputs = EditorInputs {
             name: ui::input(window, cx, "Name", ""),
             method: ui::input(window, cx, "*", ""),
@@ -476,16 +492,8 @@ impl TrafficToolsPanel {
             header_value: ui::input(window, cx, "Value", ""),
             find: ui::input(window, cx, "Find in body", ""),
             replace: ui::input(window, cx, "With", ""),
-            headers: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(3)
-                    .placeholder("Content-Type: application/json")
-            }),
-            body: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(4)
-                    .placeholder("Response text")
-            }),
+            headers: code_editor("Content-Type: application/json", window, cx),
+            body: code_editor("Response text", window, cx),
             delay: ui::input(window, cx, "0", ""),
             download: ui::input(window, cx, "0", ""),
             upload: ui::input(window, cx, "0", ""),
@@ -525,6 +533,7 @@ impl TrafficToolsPanel {
                     }
                 }),
             );
+            subs.push(editor_support::observe_editor_search(state, window, cx));
         }
         for state in [
             &inputs.delay,
@@ -558,10 +567,15 @@ impl TrafficToolsPanel {
             busy: false,
             error: String::new(),
             notice: String::new(),
+            parent_scroll: None,
             _subscriptions: subs,
         };
         this.reload(cx);
         this
+    }
+
+    pub fn set_parent_scroll(&mut self, scroll: ScrollHandle) {
+        self.parent_scroll = Some(scroll);
     }
 
     pub fn set_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
@@ -641,7 +655,7 @@ impl TrafficToolsPanel {
                    window: &mut Window,
                    cx: &mut Context<Self>| ui::set_input(s, v, window, cx);
         let set_area =
-            |s: &Entity<TextareaState>, v: String, window: &mut Window, cx: &mut Context<Self>| {
+            |s: &Entity<EditorState>, v: String, window: &mut Window, cx: &mut Context<Self>| {
                 s.update(cx, |s, cx| s.set_value(v, window, cx));
             };
         let (name, method, pattern, status) = match list {
@@ -1266,11 +1280,15 @@ impl TrafficToolsPanel {
                     )
                     .child(ui::field(
                         "Response headers",
-                        div()
-                            .h(px(120.0))
-                            .flex_none()
-                            .overflow_hidden()
-                            .child(Textarea::new(&i.headers).h(px(120.0))),
+                        div().h(px(140.0)).flex_none().overflow_hidden().child(
+                            editor_support::wrap_editor(
+                                &i.headers,
+                                Editor::new(&i.headers)
+                                    .h(px(140.0))
+                                    .aria_label("Response headers"),
+                                self.parent_scroll.clone(),
+                            ),
+                        ),
                         &p,
                     ));
             }
@@ -1438,7 +1456,15 @@ impl TrafficToolsPanel {
                         )))
                         .child(ui::field(
                             "Response text",
-                            Textarea::new(&i.body).h(px(72.0)),
+                            div().h(px(120.0)).flex_none().overflow_hidden().child(
+                                editor_support::wrap_editor(
+                                    &i.body,
+                                    Editor::new(&i.body)
+                                        .h(px(120.0))
+                                        .aria_label("Response text"),
+                                    self.parent_scroll.clone(),
+                                ),
+                            ),
                             &p,
                         ));
                 }

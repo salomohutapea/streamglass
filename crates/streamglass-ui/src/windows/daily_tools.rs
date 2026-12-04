@@ -17,7 +17,7 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use std::collections::HashMap;
@@ -32,6 +32,7 @@ use super::compare_diff::path_segments;
 use super::tools_window::tool_empty;
 use super::ui;
 use crate::bridge::ToolId;
+use crate::components::editor_support;
 use crate::state::{
     ContentType, Joiner, Library, MatchMode, Protocol, SearchScope, TrafficFilters,
 };
@@ -387,6 +388,7 @@ pub fn describe_filters(filters: &TrafficFilters) -> String {
     match filters.library {
         Library::Sse => parts.push("SSE only".into()),
         Library::Pinned => parts.push("pinned".into()),
+        Library::Saved => parts.push("saved".into()),
         Library::All => {}
     }
     if parts.is_empty() {
@@ -467,6 +469,7 @@ fn library_api(library: Library) -> &'static str {
         Library::All => "all",
         Library::Sse => "sse",
         Library::Pinned => "pinned",
+        Library::Saved => "saved",
     }
 }
 
@@ -575,6 +578,7 @@ pub fn apply_view(filters: &mut TrafficFilters, view: &SavedFilter) {
     filters.library = match view.library.as_str() {
         "sse" => Library::Sse,
         "pinned" => Library::Pinned,
+        "saved" => Library::Saved,
         _ => Library::All,
     };
 }
@@ -627,8 +631,8 @@ pub struct DailyToolsPanel {
     session_name: Entity<InputState>,
     browsing: Option<(String, Vec<Value>)>,
     // journeys
-    journey_paths: Entity<TextareaState>,
-    journey_headers: Entity<TextareaState>,
+    journey_paths: Entity<EditorState>,
+    journey_headers: Entity<EditorState>,
     journey_inventory: Entity<InputState>,
     journey_hydrated: bool,
     journey_value: Entity<InputState>,
@@ -674,6 +678,9 @@ pub struct DailyToolsPanel {
     // notes
     notes_query: Entity<InputState>,
     note_text: Entity<TextareaState>,
+    capture_picker_scroll: ScrollHandle,
+    path_picker_scroll: ScrollHandle,
+    parent_scroll: Option<ScrollHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -702,13 +709,25 @@ impl DailyToolsPanel {
             session_name: ui::input(window, cx, "Session name", ""),
             browsing: None,
             journey_paths: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(3)
+                EditorState::new(window, cx)
+                    .line_number(true)
+                    .searchable(true)
+                    .replaceable(true)
+                    .soft_wrap(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
+                    .context_menu(true)
                     .placeholder("$.context.searchId")
             }),
             journey_headers: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(2)
+                EditorState::new(window, cx)
+                    .line_number(true)
+                    .searchable(true)
+                    .replaceable(true)
+                    .soft_wrap(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
+                    .context_menu(true)
                     .placeholder("x-request-id")
             }),
             journey_inventory: ui::input(window, cx, "Inventory path (optional)", ""),
@@ -731,12 +750,21 @@ impl DailyToolsPanel {
             open_field: None,
             field_name: ui::input(window, cx, "Field name", ""),
             field_locations: Vec::new(),
-            field_script: cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language("javascript")
-                    .line_number(true)
-                    .default_value(FIELD_SCRIPT_TEMPLATE)
-            }),
+            field_script: {
+                let ed = cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language("javascript")
+                        .line_number(true)
+                        .searchable(true)
+                        .replaceable(true)
+                        .soft_wrap(true)
+                        .scroll_bounce(false)
+                        .scroll_beyond_last_line(Some(0))
+                        .context_menu(true)
+                        .default_value(FIELD_SCRIPT_TEMPLATE)
+                });
+                ed
+            },
             field_script_on: false,
             open_assertion: None,
             a_name: ui::input(window, cx, "Name", ""),
@@ -755,10 +783,25 @@ impl DailyToolsPanel {
             rename: ui::input(window, cx, "New name", ""),
             notes_query,
             note_text: cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("Note")),
+            capture_picker_scroll: ScrollHandle::new(),
+            path_picker_scroll: ScrollHandle::new(),
+            parent_scroll: None,
             _subscriptions: vec![rerender, pick_sub, store_sub],
         };
+        for editor in [
+            &this.journey_paths,
+            &this.journey_headers,
+            &this.field_script,
+        ] {
+            this._subscriptions
+                .push(editor_support::observe_editor_search(editor, window, cx));
+        }
         this.reload(window, cx);
         this
+    }
+
+    pub fn set_parent_scroll(&mut self, scroll: ScrollHandle) {
+        self.parent_scroll = Some(scroll);
     }
 
     pub fn set_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
@@ -966,7 +1009,9 @@ impl DailyToolsPanel {
             .flex_col()
             .gap(px(1.0))
             .max_h(px(190.0))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.capture_picker_scroll);
         if rows.is_empty() {
             list = list.child(tool_empty(IconName::Search, "No captures", &p));
         }
@@ -1048,7 +1093,10 @@ impl DailyToolsPanel {
                             })),
                     ),
             )
-            .child(list)
+            .child(ui::nested_scroll_box(
+                self.capture_picker_scroll.clone(),
+                list,
+            ))
             .into_any_element()
     }
 
@@ -1122,7 +1170,9 @@ impl DailyToolsPanel {
             .flex()
             .flex_col()
             .max_h(px(170.0))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.path_picker_scroll);
         if leaves.is_empty() {
             list = list.child(tool_empty(
                 IconName::Search,
@@ -1183,7 +1233,7 @@ impl DailyToolsPanel {
                     cx,
                 ),
             )
-            .child(list)
+            .child(ui::nested_scroll_box(self.path_picker_scroll.clone(), list))
             .into_any_element()
     }
 
@@ -1634,12 +1684,28 @@ impl DailyToolsPanel {
                 ui::card(&p)
                     .child(ui::field(
                         "Correlation JSONPaths (one per line)",
-                        Textarea::new(&self.journey_paths).h(px(64.0)),
+                        div().h(px(88.0)).flex_none().overflow_hidden().child(
+                            editor_support::wrap_editor(
+                                &self.journey_paths,
+                                Editor::new(&self.journey_paths)
+                                    .h(px(88.0))
+                                    .aria_label("Correlation JSONPaths"),
+                                self.parent_scroll.clone(),
+                            ),
+                        ),
                         &p,
                     ))
                     .child(ui::field(
                         "Correlation headers (one per line)",
-                        Textarea::new(&self.journey_headers).h(px(48.0)),
+                        div().h(px(72.0)).flex_none().overflow_hidden().child(
+                            editor_support::wrap_editor(
+                                &self.journey_headers,
+                                Editor::new(&self.journey_headers)
+                                    .h(px(72.0))
+                                    .aria_label("Correlation headers"),
+                                self.parent_scroll.clone(),
+                            ),
+                        ),
                         &p,
                     ))
                     .child(ui::field(
@@ -2329,7 +2395,11 @@ impl DailyToolsPanel {
                 },
             )))
             .when(self.field_script_on, |d| {
-                d.child(div().h(px(150.0)).child(Editor::new(&self.field_script).h(px(150.0))))
+                d.child(div().h(px(150.0)).child(editor_support::wrap_editor(
+                    &self.field_script,
+                    Editor::new(&self.field_script).h(px(150.0)),
+                    self.parent_scroll.clone(),
+                )))
                     .child(ui::muted(format!("{script_len} / {FIELD_SCRIPT_LIMIT} characters · onCustomField(values, context) runs in the script sandbox."), &p))
             })
             .when(over, |d| d.child(ui::error_text("The script is longer than 16384 characters.", &p)))
@@ -2418,7 +2488,7 @@ impl DailyToolsPanel {
             return ui::muted("Connecting to Streamglass…", &p).into_any_element();
         };
         let (mut pass, mut fail, mut pending, mut unknown) = (0, 0, 0, 0);
-        for row in &crate::store(cx).read(cx).snapshot.records {
+        for row in crate::store(cx).read(cx).snapshot.records.iter() {
             if let Some(s) = &row.assertion_summary {
                 pass += s.pass;
                 fail += s.fail;

@@ -144,9 +144,9 @@ pub struct BodyRepresentation {
 pub struct HttpMessage {
     #[serde(default)]
     pub headers: Vec<(String, String)>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_counted_text")]
     pub body: String,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_counted_text")]
     pub body_base64: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
@@ -164,7 +164,11 @@ pub struct HttpMessage {
     pub body_unavailable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_truncated: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_counted_opt_text"
+    )]
     pub body_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_bytes: Option<u64>,
@@ -679,6 +683,11 @@ fn default_request_kind() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct CaptureRecord {
     pub id: String,
+    /// Sequential request number shown in the traffic table's ID column (starts at 1). Assigned
+    /// by the engine when a capture is first saved; absent on records from older versions until
+    /// they are loaded again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     #[serde(default = "default_request_kind")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -749,6 +758,10 @@ pub struct CaptureRecord {
     pub annotation: Option<CaptureAnnotation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
+    /// In the sidebar's Saved list. Kept like a pinned capture: it is not evicted and survives
+    /// Clear and startup clearing; only deleting it (or removing it from Saved) removes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_sse: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -760,6 +773,15 @@ pub struct CaptureRecord {
 impl CaptureRecord {
     pub fn is_pinned(&self) -> bool {
         self.pinned.unwrap_or(false)
+    }
+
+    pub fn is_saved(&self) -> bool {
+        self.saved.unwrap_or(false)
+    }
+
+    /// Pinned or saved: exempt from eviction and from clearing unpinned captures.
+    pub fn is_kept(&self) -> bool {
+        self.is_pinned() || self.is_saved()
     }
 
     /// True if flagged SSE, has events, or response has `text/event-stream` (`service.py:78-81`).
@@ -863,6 +885,46 @@ impl CaptureRecord {
         Ok(out)
     }
 
+    /// Exact byte length of [`Self::storage_payload_json`], without building the JSON.
+    ///
+    /// The record is serialized into a sink that only counts. The three large text fields of
+    /// every message (`body`, `bodyBase64`, `bodyPreview`) are not copied through it: their
+    /// escaped length is measured by [`json_escaped_len`] and added, which is the length
+    /// `serde_json` writes for them.
+    pub fn storage_payload_len(&self) -> Result<usize, CoreError> {
+        struct Counter(usize);
+        impl std::io::Write for Counter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        struct Restore(bool, bool, usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OMIT_RECORD_EVENTS.with(|flag| flag.set(self.0));
+                COUNT_TEXT_ONLY.with(|flag| flag.set(self.1));
+                COUNTED_TEXT_EXTRA.with(|extra| extra.set(self.2));
+            }
+        }
+        let _restore = Restore(
+            OMIT_RECORD_EVENTS.with(|flag| flag.replace(true)),
+            COUNT_TEXT_ONLY.with(|flag| flag.replace(true)),
+            COUNTED_TEXT_EXTRA.with(|extra| extra.replace(0)),
+        );
+        let mut counter = Counter(0);
+        serde_json::to_writer(&mut counter, self)?;
+        let mut len = counter.0 + COUNTED_TEXT_EXTRA.with(Cell::get);
+        if self.events.is_empty() {
+            // `,"events":[]` replaces the closing brace's position, then `}` follows.
+            len += ",\"events\":[]".len();
+        }
+        Ok(len)
+    }
+
     /// Serialize to a JSON `Value` with `events` written as `[]`.
     pub(crate) fn to_value_without_events(&self) -> Result<Value, CoreError> {
         struct Restore(bool);
@@ -888,6 +950,79 @@ impl CaptureRecord {
 thread_local! {
     /// Set while [`CaptureRecord::storage_payload_json`] serializes, so `events` is `[]`.
     static OMIT_RECORD_EVENTS: Cell<bool> = const { Cell::new(false) };
+    /// Set while [`CaptureRecord::storage_payload_len`] counts: message text fields are measured
+    /// instead of written.
+    static COUNT_TEXT_ONLY: Cell<bool> = const { Cell::new(false) };
+    /// Escaped bytes of the text fields measured so far while `COUNT_TEXT_ONLY` is set.
+    static COUNTED_TEXT_EXTRA: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Extra bytes `serde_json` adds when escaping each byte value inside a JSON string.
+const JSON_ESCAPE_EXTRA: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        table[i] = match i {
+            8 | 9 | 10 | 12 | 13 => 1,
+            _ => 5,
+        };
+        i += 1;
+    }
+    table[b'"' as usize] = 1;
+    table[b'\\' as usize] = 1;
+    table
+};
+
+/// Bytes `serde_json` writes for `text` between its quotes: every byte, plus the extra bytes of
+/// escapes (`\"` and `\\` take two; control characters take two when they have a short escape
+/// and six otherwise).
+#[must_use]
+pub fn json_escaped_len(text: &str) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const CTRL: u64 = 0x2020_2020_2020_2020;
+    const QUOTE: u64 = 0x2222_2222_2222_2222;
+    const BACKSLASH: u64 = 0x5c5c_5c5c_5c5c_5c5c;
+
+    let bytes = text.as_bytes();
+    let mut extra = 0usize;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        let has_ctrl = word.wrapping_sub(CTRL) & !word & HI;
+        let q = word ^ QUOTE;
+        let has_quote = q.wrapping_sub(LO) & !q & HI;
+        let bs = word ^ BACKSLASH;
+        let has_bs = bs.wrapping_sub(LO) & !bs & HI;
+        if (has_ctrl | has_quote | has_bs) != 0 {
+            for &byte in chunk {
+                extra += usize::from(JSON_ESCAPE_EXTRA[usize::from(byte)]);
+            }
+        }
+    }
+    for &byte in chunks.remainder() {
+        extra += usize::from(JSON_ESCAPE_EXTRA[usize::from(byte)]);
+    }
+    bytes.len() + extra
+}
+
+fn serialize_counted_text<S: Serializer>(text: &String, serializer: S) -> Result<S::Ok, S::Error> {
+    if COUNT_TEXT_ONLY.with(Cell::get) {
+        COUNTED_TEXT_EXTRA.with(|extra| extra.set(extra.get() + json_escaped_len(text)));
+        serializer.serialize_str("")
+    } else {
+        serializer.serialize_str(text)
+    }
+}
+
+fn serialize_counted_opt_text<S: Serializer>(
+    text: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match text {
+        Some(text) => serialize_counted_text(text, serializer),
+        None => serializer.serialize_none(),
+    }
 }
 
 fn serialize_record_events<S: Serializer>(
@@ -2553,7 +2688,7 @@ impl ProductivityConfig {
             }
             if !is_valid_scope(&v.scope)
                 || !is_valid_mode(&v.mode)
-                || !matches!(v.library.as_str(), "all" | "sse" | "pinned")
+                || !matches!(v.library.as_str(), "all" | "sse" | "pinned" | "saved")
             {
                 return Err(CoreError::Validation("Invalid saved search".to_string()));
             }

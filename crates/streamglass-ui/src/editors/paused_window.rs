@@ -11,6 +11,7 @@
 //! body; SSE event type/id/retry/data with the read-only request context and prior events),
 //! footer **Drop connection** / **Continue ⌘↵**, or **Dismiss** for a disconnected gate.
 
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,8 +25,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, relative,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, div, relative,
 };
 use serde_json::Value;
 use streamglass_core::{
@@ -42,6 +43,7 @@ use super::widgets::{
 };
 use crate::actions::{self, contexts};
 use crate::bridge::{BridgeResult, SharedBridge, UiBackendBridge};
+use crate::components::editor_support;
 use crate::components::splitter::clamp_size;
 use crate::components::{
     Splitter, SplitterAxis, SplitterState, close_current_window, motion, window_drag_root,
@@ -352,18 +354,21 @@ pub struct EndedGate {
 }
 
 /// `endedGates`: seen gates that vanished without being resolved here and whose flow errored.
-pub fn ended_gates(
+pub fn ended_gates<R: Borrow<StateRow>>(
     seen: &HashMap<String, PendingGate>,
     live: &HashSet<&str>,
     resolved: &HashSet<String>,
-    records: &[StateRow],
+    records: &[R],
     now: i64,
 ) -> Vec<EndedGate> {
     let mut ended: Vec<EndedGate> = seen
         .values()
         .filter(|gate| !live.contains(gate.token.as_str()) && !resolved.contains(&gate.token))
         .filter_map(|gate| {
-            let record = records.iter().find(|row| row.id == gate.record_id)?;
+            let record = records
+                .iter()
+                .map(Borrow::borrow)
+                .find(|row| row.id == gate.record_id)?;
             (record.state == "error").then(|| EndedGate {
                 gate: gate.clone(),
                 reason: record
@@ -457,6 +462,25 @@ impl PausedModel {
     /// Take a fresh engine snapshot: detect gates cut off while paused, prune drafts of gates
     /// that are neither live nor shown as disconnected, and keep a valid selection.
     pub fn apply_snapshot(&mut self, pending: &[PendingGate], records: &[StateRow], now: i64) {
+        self.apply_snapshot_inner(pending, records, now);
+    }
+
+    /// [`Self::apply_snapshot`] for shared snapshot row slices.
+    pub fn apply_shared_snapshot(
+        &mut self,
+        pending: &[PendingGate],
+        records: &[std::sync::Arc<StateRow>],
+        now: i64,
+    ) {
+        self.apply_snapshot_inner(pending, records, now);
+    }
+
+    fn apply_snapshot_inner<R: Borrow<StateRow>>(
+        &mut self,
+        pending: &[PendingGate],
+        records: &[R],
+        now: i64,
+    ) {
         let live: HashSet<&str> = pending.iter().map(|gate| gate.token.as_str()).collect();
         let ended = ended_gates(&self.seen, &live, &self.resolved, records, now);
         self.lost.extend(ended);
@@ -476,6 +500,7 @@ impl PausedModel {
             .retain(|token, _| live.contains(token.as_str()) || lost.contains(token.as_str()));
         self.devices = records
             .iter()
+            .map(Borrow::borrow)
             .filter(|row| !row.device.is_empty())
             .map(|row| {
                 (
@@ -744,6 +769,7 @@ pub struct PausedWindow {
     expanded_events: HashSet<usize>,
     request_split: SplitterState,
     request_split_focus: FocusHandle,
+    edit_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     _ticker: Task<()>,
     context_loading: HashSet<String>,
@@ -764,7 +790,7 @@ impl PausedWindow {
         let mut model = PausedModel::new(None);
         {
             let snapshot = &store.read(cx).snapshot;
-            model.apply_snapshot(&snapshot.pending, &snapshot.records, now_ms());
+            model.apply_shared_snapshot(&snapshot.pending, &snapshot.records, now_ms());
         }
         let input =
             |window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx));
@@ -783,7 +809,11 @@ impl PausedWindow {
                     .line_number(true)
                     .folding(true)
                     .searchable(true)
+                    .replaceable(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
                     .soft_wrap(true)
+                    .context_menu(true)
             })
         };
         let (headers, body, decoded) = (
@@ -798,18 +828,27 @@ impl PausedWindow {
                 .line_number(true)
                 .folding(true)
                 .searchable(true)
+                .scroll_bounce(false)
+                .scroll_beyond_last_line(Some(0))
                 .soft_wrap(true)
                 .context_menu(true)
         });
 
-        let mut subscriptions = vec![cx.observe_in(&store, window, |this, store, window, cx| {
-            let (pending, records) = {
-                let snapshot = &store.read(cx).snapshot;
-                (snapshot.pending.clone(), snapshot.records.clone())
-            };
-            this.model.apply_snapshot(&pending, &records, now_ms());
-            this.after_change(window, cx);
-        })];
+        let mut subscriptions = vec![
+            cx.observe_in(&store, window, |this, store, window, cx| {
+                let (pending, records) = {
+                    let snapshot = &store.read(cx).snapshot;
+                    (snapshot.pending.clone(), snapshot.records.clone())
+                };
+                this.model
+                    .apply_shared_snapshot(&pending, &records, now_ms());
+                this.after_change(window, cx);
+            }),
+            editor_support::observe_editor_search(&headers, window, cx),
+            editor_support::observe_editor_search(&body, window, cx),
+            editor_support::observe_editor_search(&decoded, window, cx),
+            editor_support::observe_editor_search(&request_body, window, cx),
+        ];
         for (state, field) in [
             (&url, DraftField::Url),
             (&method, DraftField::Method),
@@ -884,6 +923,7 @@ impl PausedWindow {
                 request_pane_max(zoom::logical(window.viewport_size().width)),
             ),
             request_split_focus: cx.focus_handle(),
+            edit_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _ticker: ticker,
             context_loading: HashSet::new(),
@@ -1412,11 +1452,16 @@ impl PausedWindow {
                     )
                     .child(
                         div().flex_1().min_h(px(160.0)).child(
-                            Editor::new(&self.request_body)
-                                .readonly(true)
-                                .h(relative(1.0))
-                                .border_color(Hsla::from(palette.line_strong))
-                                .aria_label("Request body"),
+                            editor_support::wrap_editor(
+                                &self.request_body,
+                                Editor::new(&self.request_body)
+                                    .readonly(true)
+                                    .h(relative(1.0))
+                                    .border_color(Hsla::from(palette.line_strong))
+                                    .aria_label("Request body"),
+                                None,
+                            )
+                            .h_full(),
                         ),
                     )
                     .child(
@@ -1844,11 +1889,16 @@ impl PausedWindow {
                 .child(div().flex_none().child(label_text("Decoded response body")))
                 .child(
                     div().flex_1().min_h(px(220.0)).child(
-                        Editor::new(&self.decoded)
-                            .h(relative(1.0))
-                            .border_color(line_strong)
-                            .disabled(!editable || read_only)
-                            .aria_label("Decoded response body"),
+                        editor_support::wrap_editor(
+                            &self.decoded,
+                            Editor::new(&self.decoded)
+                                .h(relative(1.0))
+                                .border_color(line_strong)
+                                .disabled(!editable || read_only)
+                                .aria_label("Decoded response body"),
+                            Some(self.edit_scroll.clone()),
+                        )
+                        .h_full(),
                     ),
                 )
                 .into_any_element()
@@ -1881,11 +1931,16 @@ impl PausedWindow {
                 )
                 .child(
                     div().flex_1().min_h(px(220.0)).child(
-                        Editor::new(&self.body)
-                            .h(relative(1.0))
-                            .border_color(line_strong)
-                            .disabled(locked)
-                            .aria_label(body_label),
+                        editor_support::wrap_editor(
+                            &self.body,
+                            Editor::new(&self.body)
+                                .h(relative(1.0))
+                                .border_color(line_strong)
+                                .disabled(locked)
+                                .aria_label(body_label),
+                            Some(self.edit_scroll.clone()),
+                        )
+                        .h_full(),
                     ),
                 )
                 .when(unavailable, |col| {
@@ -1928,11 +1983,15 @@ impl PausedWindow {
                     col.child(
                         field(
                             "Headers (JSON pairs)",
-                            Editor::new(&self.headers)
-                                .h(px(150.0))
-                                .border_color(line_strong)
-                                .disabled(read_only)
-                                .aria_label("Headers (JSON pairs)"),
+                            editor_support::wrap_editor(
+                                &self.headers,
+                                Editor::new(&self.headers)
+                                    .h(px(150.0))
+                                    .border_color(line_strong)
+                                    .disabled(read_only)
+                                    .aria_label("Headers (JSON pairs)"),
+                                Some(self.edit_scroll.clone()),
+                            ),
                             palette,
                         )
                         .flex_none(),
@@ -1950,6 +2009,7 @@ impl PausedWindow {
             .gap(px(14.0))
             .p(px(14.0))
             .overflow_y_scroll()
+            .track_scroll(&self.edit_scroll)
             .when(stage == "event", |pane| {
                 pane.child(self.render_event_history(&gate.token, palette, cx))
             })

@@ -33,8 +33,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, relative,
+    MouseButton, MouseDownEvent, ParentElement as _, PathPromptOptions, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    relative,
 };
 use streamglass_core::{CaptureRecord, FolderMutation, Rule, RuleFolder};
 
@@ -47,6 +48,7 @@ use super::rule_tree::{
 use super::widgets::{banner, bordered_input, field, footer, mono_font, window_header_inline};
 use crate::actions::{self, contexts};
 use crate::bridge::{BridgeError, RuleKind, SharedBridge, UiBackendBridge};
+use crate::components::editor_support;
 use crate::components::splitter::clamp_size;
 use crate::components::{
     DialogFooter, DialogFrame, DialogHeader, Splitter, SplitterAxis, SplitterState, cancel_button,
@@ -904,6 +906,7 @@ pub struct RuleEditorWindow {
     /// Width of the detail pane in the split (anchored to the right edge).
     form_split: SplitterState,
     form_split_focus: FocusHandle,
+    form_scroll: ScrollHandle,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -950,7 +953,11 @@ impl RuleEditorWindow {
                 // the (resizable, sometimes narrow) pane instead of clipping them at the border.
                 .folding(false)
                 .searchable(true)
+                .replaceable(true)
+                .scroll_bounce(false)
+                .scroll_beyond_last_line(Some(0))
                 .soft_wrap(true)
+                .context_menu(true)
         });
         let tree = cx.new(|cx| RuleTree::new(window, cx));
 
@@ -1034,6 +1041,11 @@ impl RuleEditorWindow {
                 }
             },
         ));
+        subscriptions.push(editor_support::observe_editor_search(
+            &script_editor,
+            window,
+            cx,
+        ));
 
         if let Some(notice) = initial_notice {
             cx.defer_in(window, move |this, _window, cx| {
@@ -1066,6 +1078,7 @@ impl RuleEditorWindow {
             )
             .inverted(),
             form_split_focus: cx.focus_handle(),
+            form_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -1876,6 +1889,7 @@ impl RuleEditorWindow {
             .id("rule-form")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.form_scroll)
             .flex()
             .flex_col()
             .gap(px(16.0))
@@ -1973,10 +1987,15 @@ impl RuleEditorWindow {
                             .font_family(mono.clone())
                             .pr(px(6.0))
                             .child(
-                                Editor::new(&self.script_editor)
-                                    .h(relative(1.0))
-                                    .bordered(false)
-                                    .aria_label("JavaScript"),
+                                editor_support::wrap_editor(
+                                    &self.script_editor,
+                                    Editor::new(&self.script_editor)
+                                        .h(relative(1.0))
+                                        .bordered(false)
+                                        .aria_label("JavaScript"),
+                                    Some(self.form_scroll.clone()),
+                                )
+                                .h_full(),
                             ),
                     )
                     .when(length > SCRIPT_LIMIT, |d| {
@@ -2670,8 +2689,8 @@ mod tests {
 
     fn bridge_with(rules: Vec<Rule>, folders: Vec<RuleFolder>, revision: u64) -> MockBridge {
         MockBridge::new("/tmp/streamglass-editor-tests").with_snapshot(EngineSnapshot {
-            rules,
-            folders,
+            rules: std::sync::Arc::new(rules),
+            folders: std::sync::Arc::new(folders),
             rules_revision: revision,
             ..EngineSnapshot::default()
         })

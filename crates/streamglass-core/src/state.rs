@@ -4,9 +4,11 @@
 //! forwarded data), state/rules/traffic/productivity/content revisions, `etag`/`since` serialized
 //! row delta cache, compact detail views, `mcpTlsBaseline` CAS, and atomic workspace save/load.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use flate2::Crc;
@@ -21,17 +23,20 @@ use crate::custom_fields::CustomFieldEngine;
 use crate::lan_guard::{self, DEVICE_TTL_SECONDS, LanGuard};
 use crate::models::{
     self, ApplicationInfo, CaptureAnnotation, CaptureRecord, CodecProfile, CoreError,
-    CustomFieldScriptRunner, ENDED_STATES, INSPECTED_MIB_RANGE, LanPendingRequest, MAX_CAPTURE,
-    MAX_INSPECTED_RECORDS, MAX_LIMITED_BYTES, MAX_PINNED_BYTES, MAX_RECORDS, MAX_RULE_BUNDLE_FILES,
-    MAX_RULES, MapLocalRule, PendingGate, ProductivityConfig, RULE_BUNDLE_FORMAT,
-    RULE_BUNDLE_VERSION, RevisionConflict, Rule, RuleFolder, RuleImportSummary, ScenarioConfig,
-    ScenariosSection, SearchCondition, Settings, SettingsUpdate, SseEvent, SseStatus,
-    TlsFailureInfo, TrafficRulesConfig, TrafficToolsSummary, WorkspaceSnapshot,
+    CustomFieldScriptRunner, ENDED_STATES, HttpMessage, INSPECTED_MIB_RANGE, LanPendingRequest,
+    MAX_CAPTURE, MAX_INSPECTED_RECORDS, MAX_LIMITED_BYTES, MAX_PINNED_BYTES, MAX_RECORDS,
+    MAX_RULE_BUNDLE_FILES, MAX_RULES, MapLocalRule, PendingGate, ProductivityConfig,
+    RULE_BUNDLE_FORMAT, RULE_BUNDLE_VERSION, RevisionConflict, Rule, RuleFolder, RuleImportSummary,
+    SavedFilter, ScenarioConfig, ScenariosSection, SearchCondition, Settings, SettingsUpdate,
+    SseEvent, SseStatus, TlsFailureInfo, TrafficRulesConfig, TrafficToolsSummary,
+    WorkspaceSnapshot,
 };
 use crate::productivity::{self, RecordAnalysis, RecordFacts};
+use crate::published::PublishedConfig;
+use crate::record_order::RecordOrder;
 use crate::scenarios;
 use crate::search::{SearchCache, SearchMode, SearchResult, SearchScope};
-use crate::storage::{self, PersistedConfig, Storage};
+use crate::storage::{self, LazyPayload, PersistedConfig, RecordWrite, Storage};
 
 /// Thread-safe shared engine state handle used by proxy, API, MCP, and UI crates.
 pub type SharedEngineState = Arc<RwLock<EngineState>>;
@@ -54,11 +59,38 @@ impl Default for RetentionLimits {
     }
 }
 
+/// `started_at` ordered with [`f64::total_cmp`] so it can key an ordered set.
+#[derive(Debug, Clone, Copy)]
+struct StartedKey(f64);
+
+impl PartialEq for StartedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == Ordering::Equal
+    }
+}
+
+impl Eq for StartedKey {}
+
+impl PartialOrd for StartedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StartedKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Eviction order: oldest `started_at` first, ties broken by record id.
+type EvictKey = (StartedKey, String);
+
 #[derive(Debug, Clone)]
 struct RetentionGroup {
-    ids: HashMap<String, Option<(f64, String)>>,
+    ids: HashMap<String, Option<EvictKey>>,
     size: usize,
-    evictable: Vec<(f64, String)>,
+    evictable: BTreeSet<EvictKey>,
 }
 
 impl RetentionGroup {
@@ -66,31 +98,7 @@ impl RetentionGroup {
         Self {
             ids: HashMap::new(),
             size: 0,
-            evictable: Vec::new(),
-        }
-    }
-
-    fn insert_order(&mut self, order: (f64, String)) {
-        let pos = self
-            .evictable
-            .binary_search_by(|probe| {
-                probe
-                    .0
-                    .total_cmp(&order.0)
-                    .then_with(|| probe.1.cmp(&order.1))
-            })
-            .unwrap_or_else(|e| e);
-        self.evictable.insert(pos, order);
-    }
-
-    fn remove_order(&mut self, order: &(f64, String)) {
-        if let Ok(pos) = self.evictable.binary_search_by(|probe| {
-            probe
-                .0
-                .total_cmp(&order.0)
-                .then_with(|| probe.1.cmp(&order.1))
-        }) {
-            self.evictable.remove(pos);
+            evictable: BTreeSet::new(),
         }
     }
 }
@@ -111,12 +119,68 @@ struct StateRowsCache {
     icons: (String, u64),
 }
 
+/// Settings plus runtime proxy status (`/api/state` `settings`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsSnapshot {
+    #[serde(flatten)]
+    pub settings: Settings,
+    pub proxy_running: bool,
+    #[serde(default)]
+    pub proxy_error: String,
+}
+
+/// Cached shared configuration slices for desktop snapshots; unchanged sections reuse their `Arc`.
+#[derive(Debug, Clone)]
+pub struct SnapshotConfig {
+    pub settings: Arc<SettingsSnapshot>,
+    pub rules: Arc<Vec<Rule>>,
+    pub folders: Arc<Vec<RuleFolder>>,
+    pub traffic_tools: Arc<TrafficToolsSummary>,
+    pub scenarios: Arc<Vec<ScenarioConfig>>,
+    pub saved_filters: Arc<Vec<SavedFilter>>,
+}
+
+#[derive(Debug, Clone)]
+struct SnapshotConfigCache {
+    config_revision: u64,
+    settings_revision: u64,
+    rules_revision: u64,
+    folders_revision: u64,
+    traffic_tools_revision: u64,
+    scenarios_revision: u64,
+    productivity_revision: u64,
+    parts: SnapshotConfig,
+}
+
+#[derive(Debug, Clone)]
+struct CachedSnapshotRow {
+    row: Arc<StateRow>,
+    started_key: StartedKey,
+    icon_app_id: Option<String>,
+    /// Index in `ordered_rows`; shared with the matching [`OrderSlot`] so a reorder can set it
+    /// while walking `order_set` without hashing every id.
+    pos: Arc<AtomicUsize>,
+}
+
+/// Value of `SnapshotRowsCache::order_set`: the row and its position slot, reachable in order.
+#[derive(Debug, Clone)]
+struct OrderSlot {
+    row: Arc<StateRow>,
+    pos: Arc<AtomicUsize>,
+}
+
 #[derive(Debug, Clone)]
 struct SnapshotRowsCache {
     revision: u64,
-    rows: HashMap<String, StateRow>,
-    ordered_rows: Vec<StateRow>,
-    app_icons: HashMap<String, String>,
+    rows: HashMap<String, CachedSnapshotRow>,
+    /// Ascending `(StartedKey(started_at), id)`; reversed iteration is newest-first.
+    order_set: BTreeMap<(StartedKey, String), OrderSlot>,
+    ordered_rows: Arc<Vec<Arc<StateRow>>>,
+    /// Per `app_id`, records contributing a non-empty icon ordered by `(StartedKey, id)`.
+    /// The last entry is the newest record and wins the icon for that `app_id`.
+    app_icon_sources: HashMap<String, BTreeSet<(StartedKey, String)>>,
+    app_icons: Arc<HashMap<String, String>>,
 }
 
 /// Counts of assertion outcomes displayed per capture row.
@@ -167,6 +231,9 @@ pub struct SettingsUpdateOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct StateRow {
     pub id: String,
+    /// Sequential request number (`CaptureRecord::seq`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     pub url: String,
     pub method: String,
     pub status_code: Option<u16>,
@@ -186,6 +253,9 @@ pub struct StateRow {
     pub application: Option<ApplicationInfo>,
     pub client_is_local: Option<bool>,
     pub pinned: bool,
+    /// In the sidebar's Saved list (`CaptureRecord::saved`).
+    #[serde(default)]
+    pub saved: bool,
     pub annotation: Option<CaptureAnnotation>,
     pub tls_failure: Option<TlsFailureInfo>,
     pub device_id: Option<String>,
@@ -238,18 +308,73 @@ struct StateSummaryPayload<'a> {
     productivity: ProductivitySummary,
 }
 
+/// A capture record normalized and serialized by [`EngineState::prepare_record`], ready for
+/// [`EngineState::save_prepared`].
+#[derive(Debug)]
+pub struct PreparedRecord {
+    record: CaptureRecord,
+    /// The record's `storage_payload_json()`, serialized or counted.
+    payload: PreparedPayload,
+    /// `events` holds the JSON of `record.events[events_from..]`.
+    events_from: usize,
+    events: Vec<String>,
+}
+
+/// The storage payload of a [`PreparedRecord`].
+#[derive(Debug)]
+enum PreparedPayload {
+    /// The serialized JSON.
+    Eager(String),
+    /// Only its exact length is known; the writer thread serializes `snapshot`.
+    Counted {
+        len: usize,
+        snapshot: Box<CaptureRecord>,
+    },
+}
+
+impl PreparedPayload {
+    fn len(&self) -> usize {
+        match self {
+            Self::Eager(json) => json.len(),
+            Self::Counted { len, .. } => *len,
+        }
+    }
+}
+
+/// Bodies and previews of at least this many bytes are counted instead of serialized while a
+/// record is prepared; the writer thread serializes them later. Smaller records are cheaper to
+/// serialize than to copy.
+const COUNTED_PAYLOAD_MIN_TEXT: usize = 8 * 1024;
+
+fn message_text_bytes(message: Option<&HttpMessage>) -> usize {
+    message.map_or(0, |m| {
+        m.body.len() + m.body_base64.len() + m.body_preview.as_ref().map_or(0, String::len)
+    })
+}
+
+impl PreparedRecord {
+    /// The normalized record that will be saved.
+    #[must_use]
+    pub fn record(&self) -> &CaptureRecord {
+        &self.record
+    }
+}
+
 /// Authoritative in-memory streamglass engine state and caches.
 pub struct EngineState {
     pub storage: Storage,
     pub management_port: u16,
     pub settings: Settings,
+    pub settings_revision: u64,
     pub lan_guard: LanGuard,
     pub rules: Vec<Rule>,
     pub rules_revision: u64,
     pub folders: Vec<RuleFolder>,
+    pub folders_revision: u64,
     pub traffic_tools: TrafficRulesConfig,
     pub traffic_tools_revision: u64,
     pub scenarios: Vec<ScenarioConfig>,
+    pub scenarios_revision: u64,
     pub scenario_used: HashSet<String>,
     pub codecs: Vec<CodecProfile>,
     /// Session-only AES keys; never persisted to SQLite or exported in workspaces.
@@ -263,7 +388,7 @@ pub struct EngineState {
     pub instance: String,
     pub records: HashMap<String, CaptureRecord>,
     /// Insertion order of `records` (preserved for `/api/search` ordering).
-    pub record_order: Vec<String>,
+    pub record_order: RecordOrder,
     pub record_sizes: HashMap<String, usize>,
     pub event_rows: HashMap<String, (usize, usize)>,
     pub record_revs: HashMap<String, u64>,
@@ -281,13 +406,21 @@ pub struct EngineState {
     pub proxy_error: String,
     pub replay_running: bool,
     pub capture_epoch: u64,
+    /// Next sequential request number for the ID column: one past the highest retained `seq`.
+    next_record_seq: u64,
+    /// Lock-free copy of the pause switch and rule lists for the proxy's per-request reads.
+    published: Arc<PublishedConfig>,
     pending_closed_lan_connections: Vec<String>,
     retention_limits: RetentionLimits,
     retention: Option<RetentionIndex>,
     state_rows_cache: Option<StateRowsCache>,
     state_rows_dirty: Option<HashSet<String>>,
     snapshot_rows_cache: Option<SnapshotRowsCache>,
-    snapshot_rows_dirty: Option<HashSet<String>>,
+    snapshot_rows_dirty: HashSet<String>,
+    snapshot_rows_removed: HashSet<String>,
+    snapshot_rows_check_fields: bool,
+    config_revision: u64,
+    snapshot_config_cache: Option<SnapshotConfigCache>,
 }
 
 impl EngineState {
@@ -325,14 +458,50 @@ impl EngineState {
         let cfg = storage.load_config(default_proxy_port)?;
         let loaded = storage.load_live_captures()?;
 
-        let mut records = HashMap::with_capacity(loaded.records.len());
-        let mut record_order = Vec::with_capacity(loaded.records.len());
-        for rec in loaded.records {
+        let mut loaded_records = loaded.records;
+        let mut record_sizes = loaded.record_sizes;
+        let (next_record_seq, numbered) = assign_missing_seqs(&mut loaded_records);
+        // Store numbers given to captures from older versions so they stay the same next launch.
+        for rec in loaded_records
+            .iter()
+            .filter(|rec| numbered.contains(&rec.id))
+        {
+            let payload = rec.storage_payload_json()?;
+            let (event_start, event_bytes) =
+                loaded.event_rows.get(&rec.id).copied().unwrap_or((0, 0));
+            record_sizes.insert(rec.id.clone(), payload.len() + event_bytes);
+            storage.enqueue_record_write(
+                RecordWrite {
+                    id: rec.id.clone(),
+                    started_at: rec.started_at,
+                    payload,
+                    lazy_payload: None,
+                    payload_seq: None,
+                    rewrite: false,
+                    event_start,
+                    events: Vec::new(),
+                    new_record: false,
+                },
+                &[],
+            );
+        }
+        let mut records = HashMap::with_capacity(loaded_records.len());
+        let mut record_order = RecordOrder::with_capacity(loaded_records.len());
+        for rec in loaded_records {
             record_order.push(rec.id.clone());
             records.insert(rec.id.clone(), rec);
         }
 
         let instance = Uuid::new_v4().simple().to_string()[..8].to_string();
+        let published = PublishedConfig::new(
+            cfg.settings.capture_paused,
+            cfg.settings.proxy_enabled,
+            0,
+            &cfg.rules,
+            &cfg.traffic_tools,
+            &cfg.scenarios,
+            storage.backpressure(),
+        );
 
         let mut field_engine = CustomFieldEngine::new();
         if !cfg.productivity.fields.is_empty() {
@@ -347,13 +516,16 @@ impl EngineState {
             storage,
             management_port,
             settings: cfg.settings,
+            settings_revision: 0,
             lan_guard: LanGuard::new(),
             rules: cfg.rules,
             rules_revision: cfg.rules_revision,
             folders: cfg.folders,
+            folders_revision: 0,
             traffic_tools: cfg.traffic_tools,
             traffic_tools_revision: cfg.traffic_tools_revision,
             scenarios: cfg.scenarios,
+            scenarios_revision: 0,
             scenario_used: HashSet::new(),
             codecs: cfg.codecs,
             codec_keys: HashMap::new(),
@@ -364,7 +536,7 @@ impl EngineState {
             instance,
             records,
             record_order,
-            record_sizes: loaded.record_sizes,
+            record_sizes,
             event_rows: loaded.event_rows,
             record_revs: HashMap::new(),
             json_event_cache: HashMap::new(),
@@ -380,13 +552,19 @@ impl EngineState {
             proxy_error: String::new(),
             replay_running: false,
             capture_epoch: 0,
+            next_record_seq,
+            published,
             pending_closed_lan_connections: Vec::new(),
             retention_limits: RetentionLimits::default(),
             retention: None,
             state_rows_cache: None,
             state_rows_dirty: None,
             snapshot_rows_cache: None,
-            snapshot_rows_dirty: None,
+            snapshot_rows_dirty: HashSet::new(),
+            snapshot_rows_removed: HashSet::new(),
+            snapshot_rows_check_fields: false,
+            config_revision: 0,
+            snapshot_config_cache: None,
         })
     }
 
@@ -436,6 +614,7 @@ impl EngineState {
         next_traffic_tools: Option<TrafficRulesConfig>,
     ) -> Result<(), CoreError> {
         let rules_changed = next_rules.as_ref().is_some_and(|r| r != &self.rules);
+        let folders_changed = next_folders.as_ref().is_some_and(|f| f != &self.folders);
         let tools_changed = next_traffic_tools
             .as_ref()
             .is_some_and(|t| t != &self.traffic_tools);
@@ -474,6 +653,9 @@ impl EngineState {
             self.traffic_tools = t;
         }
         self.rules_revision = rules_revision;
+        if folders_changed {
+            self.folders_revision += 1;
+        }
         self.traffic_tools_revision = traffic_tools_revision;
         self.changed(None);
         Ok(())
@@ -484,27 +666,64 @@ impl EngineState {
         self.persist_with(None, None, None, None)
     }
 
+    /// Lock-free handle to the pause switch and the rule, tool and scenario snapshots.
+    ///
+    /// The handle stays valid for the life of this state and is kept current by
+    /// [`Self::changed`] (with `None`) and [`Self::update_settings`]. Code that assigns
+    /// `rules`, `traffic_tools`, `scenarios` or `settings` directly must call
+    /// `changed(None)` afterwards so readers of the handle see the edit.
+    #[must_use]
+    pub fn published(&self) -> Arc<PublishedConfig> {
+        Arc::clone(&self.published)
+    }
+
+    /// Republish `settings.proxy_enabled` after assigning it directly (without `changed`).
+    pub fn publish_proxy_enabled(&self) {
+        self.published
+            .publish_proxy_enabled(self.settings.proxy_enabled);
+    }
+
+    /// Mark a single record dirty in the incremental desktop snapshot cache.
+    fn mark_snapshot_row_dirty(&mut self, record_id: &str) {
+        if self.snapshot_rows_cache.is_some() {
+            self.snapshot_rows_removed.remove(record_id);
+            self.snapshot_rows_dirty.insert(record_id.to_string());
+        }
+    }
+
+    /// Mark settings dirty for snapshot caching after an in-place settings mutation
+    /// (such as LAN device expiry pruning).
+    pub fn mark_settings_changed(&mut self) {
+        self.settings_revision += 1;
+        self.config_revision += 1;
+    }
+
     /// Mark state dirty and advance `revision` (`service.py:570-577`).
     pub fn changed(&mut self, record_id: Option<&str>) {
         match record_id {
             None => {
                 self.state_rows_dirty = None;
-                self.snapshot_rows_dirty = None;
+                self.config_revision += 1;
+                self.published
+                    .publish_pause(self.settings.capture_paused, self.capture_epoch);
+                self.published
+                    .publish_proxy_enabled(self.settings.proxy_enabled);
+                self.published
+                    .publish_config(&self.rules, &self.traffic_tools, &self.scenarios);
             }
             Some(id) => {
                 if self.records.contains_key(id) {
                     if let Some(dirty) = &mut self.state_rows_dirty {
                         dirty.insert(id.to_string());
                     }
-                    if let Some(dirty) = &mut self.snapshot_rows_dirty {
-                        dirty.insert(id.to_string());
-                    }
+                    self.mark_snapshot_row_dirty(id);
                 }
                 self.content_revision += 1;
             }
         }
         self.dirty = true;
         self.revision += 1;
+        self.published.publish_revision(self.revision);
     }
 
     // -----------------------------------------------------------------------
@@ -575,23 +794,17 @@ impl EngineState {
                 } else {
                     &mut limited
                 };
-                let order = if rec.is_pinned() {
+                let order = if rec.is_kept() {
                     None
                 } else {
-                    Some((rec.started_at, id.clone()))
+                    Some((StartedKey(rec.started_at), id.clone()))
                 };
                 group.ids.insert(id.clone(), order.clone());
                 group.size += self.record_sizes.get(id).copied().unwrap_or(0);
                 if let Some(ord) = order {
-                    group.evictable.push(ord);
+                    group.evictable.insert(ord);
                 }
             }
-            limited
-                .evictable
-                .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            inspected
-                .evictable
-                .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             self.retention = Some(RetentionIndex {
                 key: self.settings.tls_domains.clone(),
                 patterns,
@@ -616,18 +829,25 @@ impl EngineState {
             if let Some(order_opt) = group.ids.remove(record_id) {
                 group.size = group.size.saturating_sub(size);
                 if let Some(ord) = order_opt {
-                    group.remove_order(&ord);
+                    group.evictable.remove(&ord);
                 }
                 return;
             }
         }
     }
 
+    /// Drop `ids` from `record_order`, keeping the order of the rest.
+    fn remove_from_record_order(&mut self, ids: &[String]) {
+        for id in ids {
+            self.record_order.remove(id);
+        }
+    }
+
     fn forget_record_in_memory(&mut self, record_id: &str) {
         self.remove_from_retention(record_id);
         self.json_event_cache.remove(record_id);
-        self.records.remove(record_id);
-        self.record_order.retain(|id| id != record_id);
+        let removed_seq = self.records.remove(record_id).and_then(|rec| rec.seq);
+        self.record_order.remove(record_id);
         self.record_sizes.remove(record_id);
         self.event_rows.remove(record_id);
         self.field_row_cache.remove(record_id);
@@ -638,9 +858,38 @@ impl EngineState {
         if let Some(dirty) = &mut self.state_rows_dirty {
             dirty.remove(record_id);
         }
-        if let Some(dirty) = &mut self.snapshot_rows_dirty {
-            dirty.remove(record_id);
+        if let Some(cache) = &self.snapshot_rows_cache {
+            self.snapshot_rows_dirty.remove(record_id);
+            // A record the cache never held (added and evicted within one window) has nothing
+            // to remove from it.
+            if cache.rows.contains_key(record_id) {
+                self.snapshot_rows_removed.insert(record_id.to_string());
+            }
         }
+        self.refresh_next_seq_after_removal(removed_seq.into_iter());
+    }
+
+    /// Next request number for a new capture: one past the highest retained number.
+    fn take_next_record_seq(&mut self) -> u64 {
+        let seq = self.next_record_seq.max(1);
+        self.next_record_seq = seq + 1;
+        seq
+    }
+
+    /// After records leave memory, continue numbering from the latest retained request so
+    /// deleting the newest captures does not leave a gap before the next one.
+    fn refresh_next_seq_after_removal(&mut self, mut removed: impl Iterator<Item = u64>) {
+        let top = self.next_record_seq.saturating_sub(1);
+        if top == 0 || !removed.any(|seq| seq >= top) {
+            return;
+        }
+        self.next_record_seq = self
+            .records
+            .values()
+            .filter_map(|rec| rec.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
     }
 
     fn forget_records_in_memory(&mut self, ids: &[String]) {
@@ -656,23 +905,23 @@ impl EngineState {
             for id in &id_set {
                 let size = self.record_sizes.get(*id).copied().unwrap_or(0);
                 for group in [&mut ret.limited, &mut ret.inspected] {
-                    if group.ids.remove(*id).is_some() {
+                    if let Some(order) = group.ids.remove(*id) {
                         group.size = group.size.saturating_sub(size);
+                        if let Some(order) = order {
+                            group.evictable.remove(&order);
+                        }
                         break;
                     }
                 }
             }
-            ret.limited
-                .evictable
-                .retain(|(_, id)| !id_set.contains(id.as_str()));
-            ret.inspected
-                .evictable
-                .retain(|(_, id)| !id_set.contains(id.as_str()));
         }
-        self.record_order.retain(|id| !id_set.contains(id.as_str()));
+        self.remove_from_record_order(ids);
+        let mut removed_seqs = Vec::new();
         for id in ids {
             self.json_event_cache.remove(id);
-            self.records.remove(id);
+            if let Some(seq) = self.records.remove(id).and_then(|rec| rec.seq) {
+                removed_seqs.push(seq);
+            }
             self.record_sizes.remove(id);
             self.event_rows.remove(id);
             self.field_row_cache.remove(id);
@@ -683,10 +932,14 @@ impl EngineState {
             if let Some(dirty) = &mut self.state_rows_dirty {
                 dirty.remove(id);
             }
-            if let Some(dirty) = &mut self.snapshot_rows_dirty {
-                dirty.remove(id);
+            if let Some(cache) = &self.snapshot_rows_cache {
+                self.snapshot_rows_dirty.remove(id);
+                if cache.rows.contains_key(id) {
+                    self.snapshot_rows_removed.insert(id.clone());
+                }
             }
         }
+        self.refresh_next_seq_after_removal(removed_seqs.into_iter());
     }
 
     // -----------------------------------------------------------------------
@@ -694,8 +947,11 @@ impl EngineState {
     // -----------------------------------------------------------------------
 
     /// Save or update a capture record, enforcing size, pin budget, retention eviction,
-    /// and atomic SQLite persistence (`service.py:322-379`).
-    /// If persistence fails, in-memory state is left unmodified.
+    /// and persistence (`service.py:322-379`).
+    ///
+    /// Memory is updated before returning; the SQLite write is queued for the background
+    /// writer (see [`Storage::flush`]). Equivalent to [`Self::prepare_record`] followed by
+    /// [`Self::save_prepared`].
     pub fn save_record(&mut self, record: CaptureRecord) -> Result<(), CoreError> {
         self.try_save_record(record).map_err(|(err, _)| err)
     }
@@ -705,8 +961,41 @@ impl EngineState {
     /// without cloning it first.
     pub fn try_save_record(
         &mut self,
-        mut record: CaptureRecord,
+        record: CaptureRecord,
     ) -> Result<(), (CoreError, Box<CaptureRecord>)> {
+        let persisted_events = self
+            .event_rows
+            .get(&record.id)
+            .map_or(0, |(count, _)| *count);
+        let prepared = Self::prepare_record_inner(record, persisted_events)?;
+        self.save_prepared(prepared)
+    }
+
+    /// Normalize `record` and serialize its storage payload and SSE events without touching
+    /// engine state, so the work can happen before the engine lock is taken. Save the result
+    /// with [`Self::save_prepared`].
+    ///
+    /// All events are serialized; use [`Self::prepare_record_from`] when the record already has
+    /// stored events.
+    pub fn prepare_record(record: CaptureRecord) -> Result<PreparedRecord, CoreError> {
+        Self::prepare_record_from(record, 0)
+    }
+
+    /// [`Self::prepare_record`] that only serializes `record.events[persisted_events..]`, for a
+    /// record whose first `persisted_events` events are already stored (an SSE event append).
+    /// A wrong hint is harmless: [`Self::save_prepared`] serializes any events it is missing
+    /// under the lock and drops any it did not need.
+    pub fn prepare_record_from(
+        record: CaptureRecord,
+        persisted_events: usize,
+    ) -> Result<PreparedRecord, CoreError> {
+        Self::prepare_record_inner(record, persisted_events).map_err(|(err, _)| err)
+    }
+
+    fn prepare_record_inner(
+        mut record: CaptureRecord,
+        persisted_events: usize,
+    ) -> Result<PreparedRecord, (CoreError, Box<CaptureRecord>)> {
         if let Some(req) = &record.request
             && (req.size.is_some() || req.encoded_size.is_some())
         {
@@ -726,41 +1015,123 @@ impl EngineState {
         }
         SseStatus::finish_diagnostics(&mut record);
 
+        let events_from = if record.events.len() < persisted_events {
+            0
+        } else {
+            persisted_events
+        };
+        let serialized = (|| -> Result<(PreparedPayload, Vec<String>), CoreError> {
+            let mut events = Vec::with_capacity(record.events.len() - events_from);
+            for ev in &record.events[events_from..] {
+                events.push(serde_json::to_string(ev)?);
+            }
+            let text = message_text_bytes(record.request.as_ref())
+                + message_text_bytes(record.response.as_ref());
+            let payload = if text >= COUNTED_PAYLOAD_MIN_TEXT {
+                let len = record.storage_payload_len()?;
+                // The writer only needs to know whether `events` is empty (it is written as `[]`).
+                let held = std::mem::take(&mut record.events);
+                let mut snapshot = record.clone();
+                record.events = held;
+                if !record.events.is_empty() {
+                    snapshot.events = vec![SseEvent::default()];
+                }
+                PreparedPayload::Counted {
+                    len,
+                    snapshot: Box::new(snapshot),
+                }
+            } else {
+                PreparedPayload::Eager(record.storage_payload_json()?)
+            };
+            Ok((payload, events))
+        })();
+        match serialized {
+            Ok((payload, events)) => Ok(PreparedRecord {
+                record,
+                payload,
+                events_from,
+                events,
+            }),
+            Err(err) => Err((err, Box::new(record))),
+        }
+    }
+
+    /// Save a record serialized by [`Self::prepare_record`]; semantics match
+    /// [`Self::try_save_record`]. Hands the record back when nothing was saved.
+    pub fn save_prepared(
+        &mut self,
+        prepared: PreparedRecord,
+    ) -> Result<(), (CoreError, Box<CaptureRecord>)> {
+        let PreparedRecord {
+            mut record,
+            mut payload,
+            events_from,
+            mut events,
+        } = prepared;
         let record_id = record.id.clone();
+        let mut payload_seq: Option<u64> = None;
         // A response can finish using a record snapshot taken before socket attribution
         // resolved. Keep the stored identity for the same trusted local capture.
+        let mut payload_stale = false;
         if let Some(previous) = self.records.get(&record_id)
             && previous.device == record.device
             && previous.client_is_local == Some(true)
             && record.client_is_local != Some(false)
         {
+            payload_stale |= record.client_is_local != Some(true);
             record.client_is_local = Some(true);
             if record.application.is_none() {
+                payload_stale |= previous.application.is_some();
                 record.application.clone_from(&previous.application);
             }
             if record.device_id.is_none() && previous.device_id.is_some() {
+                payload_stale = true;
                 record.device_id.clone_from(&previous.device_id);
                 record.device_name.clone_from(&previous.device_name);
                 record.device_kind.clone_from(&previous.device_kind);
             }
         }
+        // Writers may save their own copy of a capture without its request number; keep the
+        // number it already has, or give a new capture the next one.
+        if record.seq.is_none() {
+            let seq = match self.records.get(&record_id).and_then(|prev| prev.seq) {
+                Some(seq) => seq,
+                None => self.take_next_record_seq(),
+            };
+            record.seq = Some(seq);
+            if !payload_stale {
+                // Spliced in front of the payload by the writer instead of moving the payload.
+                payload_seq = Some(seq);
+            }
+        }
         let (persisted_count, prev_event_bytes) =
             self.event_rows.get(&record_id).copied().unwrap_or((0, 0));
 
-        // Estimate payload_size for pin limit & eviction planning before mutating memory.
+        // The prepared events cover `events_from..`; make them cover what is not stored yet.
         let rewrite = record.events.len() < persisted_count;
         let start_idx = if rewrite { 0 } else { persisted_count };
-        let estimate = (|| -> Result<usize, CoreError> {
-            let mut new_event_bytes = if rewrite { 0 } else { prev_event_bytes };
-            for ev in &record.events[start_idx..] {
-                new_event_bytes += serde_json::to_string(ev)?.len();
+        let reconciled = (|| -> Result<(), CoreError> {
+            if payload_stale {
+                payload = PreparedPayload::Eager(record.storage_payload_json()?);
             }
-            Ok(record.storage_payload_json()?.len() + new_event_bytes)
+            if events_from < start_idx {
+                events.drain(..start_idx - events_from);
+            } else if events_from > start_idx {
+                let mut missing = Vec::with_capacity(events_from - start_idx + events.len());
+                for ev in &record.events[start_idx..events_from] {
+                    missing.push(serde_json::to_string(ev)?);
+                }
+                missing.append(&mut events);
+                events = missing;
+            }
+            Ok(())
         })();
-        let payload_size = match estimate {
-            Ok(size) => size,
-            Err(err) => return Err((err, Box::new(record))),
-        };
+        if let Err(err) = reconciled {
+            return Err((err, Box::new(record)));
+        }
+        let new_event_bytes = if rewrite { 0 } else { prev_event_bytes }
+            + events.iter().map(String::len).sum::<usize>();
+        let payload_size = payload.len() + payload_seq.map_or(0, seq_prefix_len) + new_event_bytes;
         if payload_size > MAX_CAPTURE {
             return Err((
                 CoreError::Validation("Capture exceeds 32 MiB storage limit".to_string()),
@@ -768,11 +1139,12 @@ impl EngineState {
             ));
         }
 
-        if record.is_pinned() {
+        // Saved captures share the pinned budget: both are kept outside retention.
+        if record.is_kept() {
             let mut pinned_count = 1usize;
             let mut pinned_bytes = payload_size;
             for (id, existing) in &self.records {
-                if id != &record_id && existing.is_pinned() {
+                if id != &record_id && existing.is_kept() {
                     pinned_count += 1;
                     pinned_bytes += self.record_sizes.get(id).copied().unwrap_or(0);
                 }
@@ -792,23 +1164,25 @@ impl EngineState {
         let inspected_max_bytes = (self.settings.inspected_storage_mib as usize) * 1024 * 1024;
         let prev_size = self.record_sizes.get(&record_id).copied().unwrap_or(0);
 
-        let (group_name, evict_ids) = {
-            let is_inspected = {
-                let ret = self.ensure_retention_index();
-                Self::is_tls_allowlisted(&record, &ret.patterns)
+        self.ensure_retention_index();
+        let (is_inspected, evict_ids) = {
+            let Some(ret) = self.retention.as_ref() else {
+                return Err((
+                    CoreError::Internal("retention index unavailable".to_string()),
+                    Box::new(record),
+                ));
             };
-            let ret = self.ensure_retention_index();
-            let group_name = if is_inspected { "inspected" } else { "limited" };
+            let is_inspected = Self::is_tls_allowlisted(&record, &ret.patterns);
             let group = if is_inspected {
                 &ret.inspected
             } else {
                 &ret.limited
             };
 
-            let new_order = if record.is_pinned() {
+            let new_order = if record.is_kept() {
                 None
             } else {
-                Some((record.started_at, record_id.clone()))
+                Some((StartedKey(record.started_at), record_id.clone()))
             };
 
             let (max_records, max_bytes) = if is_inspected {
@@ -817,9 +1191,9 @@ impl EngineState {
                 (limits.limited_records, limits.limited_bytes)
             };
 
-            // Count and size after this save don't depend on eviction order, so the evictable
-            // list is only copied and simulated when this save actually pushes the group over a
-            // limit. Updating an existing capture (every SSE event) stays O(1) in retained records.
+            // Count and size after this save don't depend on eviction order, so victims are only
+            // planned when this save actually pushes the group over a limit. Updating an
+            // existing capture (every SSE event) stays O(1) in retained records.
             let (projected_count, projected_size) = match group.ids.get(&record_id) {
                 Some(_) => (
                     group.ids.len(),
@@ -831,96 +1205,116 @@ impl EngineState {
                 None => (group.ids.len() + 1, group.size.saturating_add(payload_size)),
             };
             if projected_count <= max_records && projected_size <= max_bytes {
-                (group_name, Vec::new())
+                (is_inspected, Vec::new())
             } else {
                 let mut sim_count = group.ids.len();
                 let mut sim_size = group.size;
-                let mut sim_evictable = group.evictable.clone();
+                // The evictable set as it would look after this save: `skip` leaves it and
+                // `insert` joins it. Victims are picked by walking the set, not by cloning it.
+                let mut skip: Option<&EvictKey> = None;
+                let mut insert: Option<&EvictKey> = None;
 
                 if let Some(existing_order) = group.ids.get(&record_id) {
-                    if existing_order == &new_order {
-                        sim_size = sim_size
-                            .saturating_add(payload_size)
-                            .saturating_sub(prev_size);
-                    } else {
-                        if let Some(old_ord) = existing_order
-                            && let Ok(pos) = sim_evictable.binary_search_by(|p| {
-                                p.0.total_cmp(&old_ord.0).then_with(|| p.1.cmp(&old_ord.1))
-                            })
-                        {
-                            sim_evictable.remove(pos);
-                        }
-                        sim_size = sim_size
-                            .saturating_add(payload_size)
-                            .saturating_sub(prev_size);
-                        if let Some(ord) = &new_order {
-                            let pos = sim_evictable
-                                .binary_search_by(|p| {
-                                    p.0.total_cmp(&ord.0).then_with(|| p.1.cmp(&ord.1))
-                                })
-                                .unwrap_or_else(|e| e);
-                            sim_evictable.insert(pos, ord.clone());
-                        }
+                    if existing_order != &new_order {
+                        skip = existing_order.as_ref();
+                        insert = new_order.as_ref();
                     }
+                    sim_size = sim_size
+                        .saturating_add(payload_size)
+                        .saturating_sub(prev_size);
                 } else {
                     // Might have belonged to the other group previously
                     sim_count += 1;
                     sim_size = sim_size.saturating_add(payload_size);
-                    if let Some(ord) = &new_order {
-                        let pos = sim_evictable
-                            .binary_search_by(|p| {
-                                p.0.total_cmp(&ord.0).then_with(|| p.1.cmp(&ord.1))
-                            })
-                            .unwrap_or_else(|e| e);
-                        sim_evictable.insert(pos, ord.clone());
-                    }
+                    insert = new_order.as_ref();
                 }
 
+                let mut existing = group
+                    .evictable
+                    .iter()
+                    .filter(|key| Some(*key) != skip)
+                    .peekable();
                 let mut evict_ids = Vec::new();
-                while !sim_evictable.is_empty() && (sim_count > max_records || sim_size > max_bytes)
-                {
-                    let (_, victim_id) = sim_evictable.remove(0);
-                    let victim_size = if victim_id == record_id {
+                while sim_count > max_records || sim_size > max_bytes {
+                    let victim = match (existing.peek(), insert) {
+                        (Some(&next), Some(new)) if new < next => insert.take(),
+                        (Some(_), _) => existing.next(),
+                        (None, _) => insert.take(),
+                    };
+                    let Some((_, victim_id)) = victim else {
+                        break;
+                    };
+                    let victim_size = if victim_id == &record_id {
                         payload_size
                     } else {
-                        self.record_sizes.get(&victim_id).copied().unwrap_or(0)
+                        self.record_sizes.get(victim_id).copied().unwrap_or(0)
                     };
                     sim_count = sim_count.saturating_sub(1);
                     sim_size = sim_size.saturating_sub(victim_size);
-                    evict_ids.push(victim_id);
+                    evict_ids.push(victim_id.clone());
                 }
-                (group_name, evict_ids)
+                (is_inspected, evict_ids)
             }
         };
 
-        // Perform atomic SQLite write + eviction before updating memory
-        let (written_size, written_events, written_event_bytes) = match self
-            .storage
-            .save_record_and_evict(&record, persisted_count, prev_event_bytes, &evict_ids)
-        {
-            Ok(written) => written,
-            Err(err) => return Err((err, Box::new(record))),
+        let (payload, lazy_payload, payload_seq) = match payload {
+            PreparedPayload::Eager(json) => (json, None, payload_seq),
+            PreparedPayload::Counted { len, mut snapshot } => {
+                let len = if let Some(seq) = payload_seq {
+                    snapshot.seq = Some(seq);
+                    len + seq_prefix_len(seq)
+                } else {
+                    len
+                };
+                (
+                    String::new(),
+                    Some(LazyPayload {
+                        record: snapshot,
+                        len,
+                    }),
+                    None,
+                )
+            }
         };
+        // Queue the SQLite write + eviction; the writer commits it in a background batch.
+        self.storage.enqueue_record_write(
+            RecordWrite {
+                id: record_id.clone(),
+                started_at: record.started_at,
+                payload,
+                lazy_payload,
+                payload_seq,
+                rewrite,
+                event_start: start_idx,
+                events,
+                // Not retained and no stored event rows: nothing of it is in SQLite yet.
+                new_record: !self.records.contains_key(&record_id)
+                    && !self.event_rows.contains_key(&record_id),
+            },
+            &evict_ids,
+        );
+        let written_size = payload_size;
+        let written_events = record.events.len();
+        let written_event_bytes = new_event_bytes;
 
-        // Commit succeeded -> apply exact retention + memory updates
-        let new_order = if record.is_pinned() {
+        // Apply exact retention + memory updates
+        let new_order = if record.is_kept() {
             None
         } else {
-            Some((record.started_at, record_id.clone()))
+            Some((StartedKey(record.started_at), record_id.clone()))
         };
-        let same_group_same_order = {
-            let ret = self.ensure_retention_index();
-            let group = if group_name == "inspected" {
+        let same_group_same_order = self.retention.as_ref().is_some_and(|ret| {
+            let group = if is_inspected {
                 &ret.inspected
             } else {
                 &ret.limited
             };
             group.ids.get(&record_id) == Some(&new_order)
-        };
+        });
 
         if same_group_same_order {
             let ret = self.ensure_retention_index();
-            let group = if group_name == "inspected" {
+            let group = if is_inspected {
                 &mut ret.inspected
             } else {
                 &mut ret.limited
@@ -932,7 +1326,7 @@ impl EngineState {
         } else {
             self.remove_from_retention(&record_id);
             let ret = self.ensure_retention_index();
-            let group = if group_name == "inspected" {
+            let group = if is_inspected {
                 &mut ret.inspected
             } else {
                 &mut ret.limited
@@ -940,7 +1334,7 @@ impl EngineState {
             group.ids.insert(record_id.clone(), new_order.clone());
             group.size = group.size.saturating_add(written_size);
             if let Some(ord) = new_order {
-                group.insert_order(ord);
+                group.evictable.insert(ord);
             }
         }
 
@@ -1009,7 +1403,7 @@ impl EngineState {
         if victims.is_empty() {
             return Ok(false);
         }
-        self.storage.delete_records(&victims)?;
+        self.storage.enqueue_delete_records(&victims);
         self.forget_records_in_memory(&victims);
         self.changed(None);
         Ok(true)
@@ -1023,6 +1417,16 @@ impl EngineState {
         updated.pinned = Some(pinned);
         self.save_record(updated)?;
         Ok(pinned)
+    }
+
+    /// Add a retained capture to, or remove it from, the sidebar's Saved list.
+    pub fn set_saved(&mut self, id: &str, saved: bool) -> Result<bool, CoreError> {
+        let Some(mut updated) = self.records.get(id).cloned() else {
+            return Err(CoreError::NotFound("Not Found".to_string()));
+        };
+        updated.saved = Some(saved);
+        self.save_record(updated)?;
+        Ok(saved)
     }
 
     /// Annotate a retained capture (`PATCH /api/records/{id}/annotation`,
@@ -1066,9 +1470,9 @@ impl EngineState {
         if !ids.is_empty() {
             self.storage.delete_records(&ids)?;
             self.forget_records_in_memory(&ids);
-            self.snapshot_rows_cache = None;
-            self.snapshot_rows_dirty = None;
         }
+        // Captures still waiting for their first save are deleted by the same match.
+        self.published.note_removed(id, device);
         self.changed(None);
         Ok(ids.len())
     }
@@ -1076,7 +1480,9 @@ impl EngineState {
     /// Delete every retained live capture (`service.py:457-474`); config & archives stay intact.
     pub fn discard_captures(&mut self) -> Result<(), CoreError> {
         self.storage.discard_captures()?;
+        self.published.note_all_removed();
         self.records.clear();
+        self.next_record_seq = 1;
         self.record_order.clear();
         self.record_sizes.clear();
         self.event_rows.clear();
@@ -1091,7 +1497,9 @@ impl EngineState {
         self.state_rows_cache = None;
         self.state_rows_dirty = None;
         self.snapshot_rows_cache = None;
-        self.snapshot_rows_dirty = None;
+        self.snapshot_rows_dirty.clear();
+        self.snapshot_rows_removed.clear();
+        self.snapshot_rows_check_fields = false;
         self.content_revision += 1;
         self.changed(None);
         Ok(())
@@ -1100,10 +1508,12 @@ impl EngineState {
     /// Clear unpinned live captures on startup while preserving pinned records & named archives.
     pub fn clear_unpinned_captures(&mut self) -> Result<usize, CoreError> {
         let deleted = self.storage.clear_unpinned_captures()?;
+        // A capture that has not been saved yet is not pinned.
+        self.published.note_all_removed();
         let unpinned: Vec<String> = self
             .record_order
             .iter()
-            .filter(|id| !self.records.get(*id).is_some_and(CaptureRecord::is_pinned))
+            .filter(|id| !self.records.get(*id).is_some_and(CaptureRecord::is_kept))
             .cloned()
             .collect();
         self.forget_records_in_memory(&unpinned);
@@ -1114,8 +1524,6 @@ impl EngineState {
         self.retention = None;
         self.state_rows_cache = None;
         self.state_rows_dirty = None;
-        self.snapshot_rows_cache = None;
-        self.snapshot_rows_dirty = None;
         self.search_cache.clear();
         self.content_revision += 1;
         self.changed(None);
@@ -1234,6 +1642,7 @@ impl EngineState {
                 .cloned();
             rows.push(StateRow {
                 id: r.id.clone(),
+                seq: r.seq,
                 url: r.url.clone(),
                 method: r.method.clone(),
                 status_code: r.status_code,
@@ -1253,6 +1662,7 @@ impl EngineState {
                 application: app_row,
                 client_is_local: r.client_is_local,
                 pinned: r.is_pinned(),
+                saved: r.is_saved(),
                 annotation: r.annotation.clone(),
                 tls_failure: r.tls_failure.clone(),
                 device_id: r.device_id.clone(),
@@ -1282,77 +1692,376 @@ impl EngineState {
             .collect()
     }
 
-    /// Build `(ordered_rows, app_icons)` for desktop UI snapshots, reusing unchanged `StateRow`s.
-    pub fn snapshot_rows_and_icons(&mut self) -> (Vec<StateRow>, HashMap<String, String>) {
-        if let Some(cache) = &self.snapshot_rows_cache
-            && cache.revision == self.revision
+    /// Build `(ordered_rows, app_icons)` for desktop UI snapshots, caching `Arc<StateRow>` per
+    /// record and updating order and icons incrementally so unchanged rows keep their `Arc`.
+    pub fn snapshot_rows_and_icons(
+        &mut self,
+    ) -> (Arc<Vec<Arc<StateRow>>>, Arc<HashMap<String, String>>) {
+        if let Some(cache) = &mut self.snapshot_rows_cache
+            && self.snapshot_rows_dirty.is_empty()
+            && self.snapshot_rows_removed.is_empty()
+            && !self.snapshot_rows_check_fields
         {
-            return (cache.ordered_rows.clone(), cache.app_icons.clone());
+            cache.revision = self.revision;
+            return (
+                Arc::clone(&cache.ordered_rows),
+                Arc::clone(&cache.app_icons),
+            );
         }
 
-        let mut previous_rows = self
-            .snapshot_rows_cache
-            .take()
-            .map(|c| c.rows)
-            .unwrap_or_default();
+        let Some(mut cache) = self.snapshot_rows_cache.take() else {
+            self.snapshot_rows_dirty.clear();
+            self.snapshot_rows_removed.clear();
+            self.snapshot_rows_check_fields = false;
 
-        let mut ordered: Vec<(&String, f64)> = self
-            .records
-            .iter()
-            .map(|(id, rec)| (id, rec.started_at))
-            .collect();
-        ordered.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(a.0)));
-        let order: Vec<String> = ordered.into_iter().map(|(id, _)| id.clone()).collect();
+            let mut order_set: BTreeSet<(StartedKey, String)> = BTreeSet::new();
+            for (id, rec) in &self.records {
+                order_set.insert((StartedKey(rec.started_at), id.clone()));
+            }
+            let order: Vec<String> = order_set.iter().rev().map(|(_, id)| id.clone()).collect();
+            let (built_rows, _) = self.build_state_rows_for(&order);
 
-        let selected: Vec<String> = order
-            .iter()
-            .filter(|id| {
-                self.snapshot_rows_dirty.is_none()
-                    || self
-                        .snapshot_rows_dirty
-                        .as_ref()
-                        .is_some_and(|dirty| dirty.contains(*id))
-                    || !previous_rows.contains_key(*id)
-            })
-            .cloned()
-            .collect();
+            let mut rows = HashMap::with_capacity(built_rows.len());
+            let mut order_map: BTreeMap<(StartedKey, String), OrderSlot> = BTreeMap::new();
+            let mut ordered_rows = Vec::with_capacity(built_rows.len());
+            let mut app_icon_sources: HashMap<String, BTreeSet<(StartedKey, String)>> =
+                HashMap::new();
+            let mut app_icons = HashMap::new();
+            for (pos, row) in built_rows.into_iter().enumerate() {
+                let id = row.id.clone();
+                let started_key = StartedKey(row.started_at);
+                let icon_app_id = self.records.get(&id).and_then(|rec| {
+                    let app = rec.application.as_ref()?;
+                    let app_id = app.id.as_ref()?;
+                    let icon = app.icon.as_deref()?;
+                    if icon.is_empty() {
+                        return None;
+                    }
+                    app_icon_sources
+                        .entry(app_id.clone())
+                        .or_default()
+                        .insert((started_key, id.clone()));
+                    app_icons
+                        .entry(app_id.clone())
+                        .or_insert_with(|| icon.to_string());
+                    Some(app_id.clone())
+                });
+                let arc_row = Arc::new(row);
+                let pos = Arc::new(AtomicUsize::new(pos));
+                ordered_rows.push(Arc::clone(&arc_row));
+                order_map.insert(
+                    (started_key, id.clone()),
+                    OrderSlot {
+                        row: Arc::clone(&arc_row),
+                        pos: Arc::clone(&pos),
+                    },
+                );
+                rows.insert(
+                    id,
+                    CachedSnapshotRow {
+                        row: arc_row,
+                        started_key,
+                        icon_app_id,
+                        pos,
+                    },
+                );
+            }
 
-        let (changed_rows, _) = self.build_state_rows_for(&selected);
-        let mut rows = HashMap::with_capacity(order.len());
-        for row in changed_rows {
-            rows.insert(row.id.clone(), row);
+            let ordered_rows = Arc::new(ordered_rows);
+            let app_icons = Arc::new(app_icons);
+            self.snapshot_rows_cache = Some(SnapshotRowsCache {
+                revision: self.revision,
+                rows,
+                order_set: order_map,
+                ordered_rows: Arc::clone(&ordered_rows),
+                app_icon_sources,
+                app_icons: Arc::clone(&app_icons),
+            });
+            return (ordered_rows, app_icons);
+        };
+
+        let removed = std::mem::take(&mut self.snapshot_rows_removed);
+        let mut dirty = std::mem::take(&mut self.snapshot_rows_dirty);
+        let check_fields = std::mem::take(&mut self.snapshot_rows_check_fields);
+
+        if check_fields {
+            for (id, cached) in &cache.rows {
+                let expected = self
+                    .field_row_cache
+                    .get(id)
+                    .filter(|v| !v.is_empty())
+                    .map(Vec::as_slice);
+                if cached.row.fields.as_deref() != expected {
+                    dirty.insert(id.clone());
+                }
+            }
         }
 
-        let mut ordered_rows = Vec::with_capacity(order.len());
-        let mut app_icons = HashMap::new();
-        for id in &order {
-            if !rows.contains_key(id)
-                && let Some(prev) = previous_rows.remove(id)
-            {
-                rows.insert(id.clone(), prev);
+        let mut order_changed = false;
+        let mut affected_icon_apps: HashSet<String> = HashSet::new();
+
+        for id in removed {
+            if self.records.contains_key(&id) {
+                dirty.insert(id);
+                continue;
             }
-            if let Some(row) = rows.get(id) {
-                ordered_rows.push(row.clone());
-            }
-            if let Some(app) = self.records.get(id).and_then(|r| r.application.as_ref())
-                && let (Some(app_id), Some(icon)) = (&app.id, &app.icon)
-                && !icon.is_empty()
-            {
-                app_icons
-                    .entry(app_id.clone())
-                    .or_insert_with(|| icon.clone());
+            if let Some(old) = cache.rows.remove(&id) {
+                order_changed = true;
+                cache.order_set.remove(&(old.started_key, id.clone()));
+                if let Some(old_app_id) = old.icon_app_id {
+                    if let Some(set) = cache.app_icon_sources.get_mut(&old_app_id) {
+                        set.remove(&(old.started_key, id));
+                    }
+                    affected_icon_apps.insert(old_app_id);
+                }
             }
         }
 
-        self.snapshot_rows_cache = Some(SnapshotRowsCache {
-            revision: self.revision,
-            rows,
-            ordered_rows: ordered_rows.clone(),
-            app_icons: app_icons.clone(),
-        });
-        self.snapshot_rows_dirty = Some(HashSet::new());
+        let mut to_build: Vec<String> = Vec::with_capacity(dirty.len());
+        for id in dirty {
+            if !self.records.contains_key(&id) {
+                if let Some(old) = cache.rows.remove(&id) {
+                    order_changed = true;
+                    cache.order_set.remove(&(old.started_key, id.clone()));
+                    if let Some(old_app_id) = old.icon_app_id {
+                        if let Some(set) = cache.app_icon_sources.get_mut(&old_app_id) {
+                            set.remove(&(old.started_key, id));
+                        }
+                        affected_icon_apps.insert(old_app_id);
+                    }
+                }
+                continue;
+            }
+            to_build.push(id);
+        }
 
+        let mut in_place_updates: Vec<(usize, Arc<StateRow>)> = Vec::new();
+        if !to_build.is_empty() {
+            let (built_rows, _) = self.build_state_rows_for(&to_build);
+            for row in built_rows {
+                let id = row.id.clone();
+                let new_started_key = StartedKey(row.started_at);
+                let new_icon_app_id = self.records.get(&id).and_then(|rec| {
+                    let app = rec.application.as_ref()?;
+                    let app_id = app.id.as_ref()?;
+                    let icon = app.icon.as_deref()?;
+                    (!icon.is_empty()).then(|| app_id.clone())
+                });
+
+                if let Some(old) = cache.rows.get_mut(&id) {
+                    if old.started_key != new_started_key {
+                        order_changed = true;
+                        let slot = cache.order_set.remove(&(old.started_key, id.clone()));
+                        cache.order_set.insert(
+                            (new_started_key, id.clone()),
+                            slot.unwrap_or_else(|| OrderSlot {
+                                row: Arc::clone(&old.row),
+                                pos: Arc::clone(&old.pos),
+                            }),
+                        );
+                    }
+                    if old.icon_app_id != new_icon_app_id || old.started_key != new_started_key {
+                        if let Some(old_app_id) = &old.icon_app_id {
+                            if let Some(set) = cache.app_icon_sources.get_mut(old_app_id) {
+                                set.remove(&(old.started_key, id.clone()));
+                            }
+                            affected_icon_apps.insert(old_app_id.clone());
+                        }
+                        if let Some(new_app_id) = &new_icon_app_id {
+                            cache
+                                .app_icon_sources
+                                .entry(new_app_id.clone())
+                                .or_default()
+                                .insert((new_started_key, id.clone()));
+                            affected_icon_apps.insert(new_app_id.clone());
+                        }
+                    } else if let Some(app_id) = &new_icon_app_id {
+                        affected_icon_apps.insert(app_id.clone());
+                    }
+
+                    old.started_key = new_started_key;
+                    old.icon_app_id = new_icon_app_id;
+                    if old.row.as_ref() != &row {
+                        let arc_row = Arc::new(row);
+                        old.row = Arc::clone(&arc_row);
+                        if let Some(slot) = cache.order_set.get_mut(&(new_started_key, id.clone()))
+                        {
+                            slot.row = Arc::clone(&arc_row);
+                        }
+                        if !order_changed {
+                            in_place_updates.push((old.pos.load(AtomicOrdering::Relaxed), arc_row));
+                        }
+                    }
+                } else {
+                    order_changed = true;
+                    if let Some(new_app_id) = &new_icon_app_id {
+                        cache
+                            .app_icon_sources
+                            .entry(new_app_id.clone())
+                            .or_default()
+                            .insert((new_started_key, id.clone()));
+                        affected_icon_apps.insert(new_app_id.clone());
+                    }
+                    let arc_row = Arc::new(row);
+                    let pos = Arc::new(AtomicUsize::new(0));
+                    cache.order_set.insert(
+                        (new_started_key, id.clone()),
+                        OrderSlot {
+                            row: Arc::clone(&arc_row),
+                            pos: Arc::clone(&pos),
+                        },
+                    );
+                    cache.rows.insert(
+                        id,
+                        CachedSnapshotRow {
+                            row: arc_row,
+                            started_key: new_started_key,
+                            icon_app_id: new_icon_app_id,
+                            pos,
+                        },
+                    );
+                }
+            }
+        }
+
+        if order_changed {
+            let mut new_ordered = Vec::with_capacity(cache.order_set.len());
+            for (ix, (_, slot)) in cache.order_set.iter().rev().enumerate() {
+                slot.pos.store(ix, AtomicOrdering::Relaxed);
+                new_ordered.push(Arc::clone(&slot.row));
+            }
+            cache.ordered_rows = Arc::new(new_ordered);
+        } else if !in_place_updates.is_empty() {
+            let ordered = Arc::make_mut(&mut cache.ordered_rows);
+            for (pos, row) in in_place_updates {
+                if let Some(slot) = ordered.get_mut(pos) {
+                    *slot = row;
+                }
+            }
+        }
+
+        for app_id in affected_icon_apps {
+            let top_id = cache
+                .app_icon_sources
+                .get(&app_id)
+                .and_then(|set| set.last())
+                .map(|(_, id)| id.as_str());
+            match top_id {
+                None => {
+                    cache.app_icon_sources.remove(&app_id);
+                    if cache.app_icons.contains_key(&app_id) {
+                        Arc::make_mut(&mut cache.app_icons).remove(&app_id);
+                    }
+                }
+                Some(top_id) => {
+                    let top_icon = self
+                        .records
+                        .get(top_id)
+                        .and_then(|r| r.application.as_ref())
+                        .and_then(|a| a.icon.as_deref())
+                        .filter(|s| !s.is_empty());
+                    match top_icon {
+                        Some(icon) => {
+                            if cache.app_icons.get(&app_id).map(String::as_str) != Some(icon) {
+                                Arc::make_mut(&mut cache.app_icons)
+                                    .insert(app_id, icon.to_string());
+                            }
+                        }
+                        None => {
+                            if cache.app_icons.contains_key(&app_id) {
+                                Arc::make_mut(&mut cache.app_icons).remove(&app_id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        cache.revision = self.revision;
+        let ordered_rows = Arc::clone(&cache.ordered_rows);
+        let app_icons = Arc::clone(&cache.app_icons);
+        self.snapshot_rows_cache = Some(cache);
         (ordered_rows, app_icons)
+    }
+
+    /// Build or reuse cached `Arc` slices for heavy configuration fields in desktop snapshots.
+    pub fn snapshot_config(&mut self) -> SnapshotConfig {
+        if let Some(cache) = &self.snapshot_config_cache
+            && cache.config_revision == self.config_revision
+        {
+            return cache.parts.clone();
+        }
+
+        let next = if let Some(mut cache) = self.snapshot_config_cache.take() {
+            if cache.settings_revision != self.settings_revision
+                || cache.parts.settings.settings != self.settings
+                || cache.parts.settings.proxy_running != self.proxy_running
+                || cache.parts.settings.proxy_error != self.proxy_error
+            {
+                cache.parts.settings = Arc::new(SettingsSnapshot {
+                    settings: self.settings.clone(),
+                    proxy_running: self.proxy_running,
+                    proxy_error: self.proxy_error.clone(),
+                });
+                cache.settings_revision = self.settings_revision;
+            }
+            if cache.rules_revision != self.rules_revision
+                || cache.parts.rules.as_slice() != self.rules.as_slice()
+            {
+                cache.parts.rules = Arc::new(self.rules.clone());
+                cache.rules_revision = self.rules_revision;
+            }
+            if cache.folders_revision != self.folders_revision
+                || cache.parts.folders.as_slice() != self.folders.as_slice()
+            {
+                cache.parts.folders = Arc::new(self.folders.clone());
+                cache.folders_revision = self.folders_revision;
+            }
+            if cache.traffic_tools_revision != self.traffic_tools_revision {
+                cache.parts.traffic_tools = Arc::new(self.traffic_tools.summary());
+                cache.traffic_tools_revision = self.traffic_tools_revision;
+            }
+            if cache.scenarios_revision != self.scenarios_revision
+                || cache.parts.scenarios.as_slice() != self.scenarios.as_slice()
+            {
+                cache.parts.scenarios = Arc::new(self.scenarios.clone());
+                cache.scenarios_revision = self.scenarios_revision;
+            }
+            if cache.productivity_revision != self.productivity_revision
+                || cache.parts.saved_filters.as_slice() != self.productivity.views.as_slice()
+            {
+                cache.parts.saved_filters = Arc::new(self.productivity.views.clone());
+                cache.productivity_revision = self.productivity_revision;
+            }
+            cache.config_revision = self.config_revision;
+            cache
+        } else {
+            SnapshotConfigCache {
+                config_revision: self.config_revision,
+                settings_revision: self.settings_revision,
+                rules_revision: self.rules_revision,
+                folders_revision: self.folders_revision,
+                traffic_tools_revision: self.traffic_tools_revision,
+                scenarios_revision: self.scenarios_revision,
+                productivity_revision: self.productivity_revision,
+                parts: SnapshotConfig {
+                    settings: Arc::new(SettingsSnapshot {
+                        settings: self.settings.clone(),
+                        proxy_running: self.proxy_running,
+                        proxy_error: self.proxy_error.clone(),
+                    }),
+                    rules: Arc::new(self.rules.clone()),
+                    folders: Arc::new(self.folders.clone()),
+                    traffic_tools: Arc::new(self.traffic_tools.summary()),
+                    scenarios: Arc::new(self.scenarios.clone()),
+                    saved_filters: Arc::new(self.productivity.views.clone()),
+                },
+            }
+        };
+
+        let parts = next.parts.clone();
+        self.snapshot_config_cache = Some(next);
+        parts
     }
 
     /// Produce `(etag, json_body)` for `GET /api/state?since=...` (`service.py:526-568`).
@@ -1660,6 +2369,12 @@ impl EngineState {
         }
 
         self.settings = next.clone();
+        self.settings_revision += 1;
+        // Pause and resume take effect for lock-free readers at this point, not at `changed`.
+        self.published
+            .publish_pause(self.settings.capture_paused, self.capture_epoch);
+        self.published
+            .publish_proxy_enabled(self.settings.proxy_enabled);
         let evict_res = if next.inspected_storage_mib < previous.inspected_storage_mib {
             self.evict_group("inspected").map(|_| ())
         } else {
@@ -2093,10 +2808,16 @@ impl EngineState {
         let prev_snapshot = self.workspace_snapshot();
         let prev_used = self.scenario_used.clone();
         let prev_prod_rev = self.productivity_revision;
+        let prev_settings_rev = self.settings_revision;
+        let prev_folders_rev = self.folders_revision;
+        let prev_scenarios_rev = self.scenarios_revision;
 
         self.settings.tls_domains = snapshot.tls_domains.clone();
+        self.settings_revision += 1;
         self.folders = snapshot.folders.clone();
+        self.folders_revision += 1;
         self.scenarios = snapshot.scenarios.rules.clone();
+        self.scenarios_revision += 1;
         self.scenario_used.clear();
         self.codecs = snapshot.codecs.clone();
         self.productivity = snapshot.productivity.clone();
@@ -2111,10 +2832,13 @@ impl EngineState {
             Some(snapshot.traffic_tools.clone()),
         ) {
             self.settings.tls_domains = prev_snapshot.tls_domains;
+            self.settings_revision = prev_settings_rev;
             self.rules = prev_snapshot.rules;
             self.folders = prev_snapshot.folders;
+            self.folders_revision = prev_folders_rev;
             self.traffic_tools = prev_snapshot.traffic_tools;
             self.scenarios = prev_snapshot.scenarios.rules;
+            self.scenarios_revision = prev_scenarios_rev;
             self.scenario_used = prev_used;
             self.codecs = prev_snapshot.codecs;
             self.productivity = prev_snapshot.productivity;
@@ -2138,6 +2862,7 @@ impl EngineState {
             self.scenario_used = prev_used;
             return Err(err);
         }
+        self.scenarios_revision += 1;
         Ok(())
     }
 
@@ -2183,8 +2908,9 @@ impl EngineState {
     pub fn invalidate_fields(&mut self) {
         self.field_row_cache.clear();
         self.state_rows_dirty = None;
-        self.snapshot_rows_dirty = None;
-        self.snapshot_rows_cache = None;
+        if self.snapshot_rows_cache.is_some() {
+            self.snapshot_rows_check_fields = true;
+        }
         let has_fields = !self.productivity.fields.is_empty();
         let ids: Vec<String> = self
             .records
@@ -2205,9 +2931,8 @@ impl EngineState {
             &mut self.field_row_cache,
             budget,
         );
-        if changed {
-            self.snapshot_rows_dirty = None;
-            self.snapshot_rows_cache = None;
+        if changed && self.snapshot_rows_cache.is_some() {
+            self.snapshot_rows_check_fields = true;
         }
         changed
     }
@@ -2225,9 +2950,8 @@ impl EngineState {
             &mut self.field_row_cache,
             runner,
         );
-        if changed {
-            self.snapshot_rows_dirty = None;
-            self.snapshot_rows_cache = None;
+        if changed && self.snapshot_rows_cache.is_some() {
+            self.snapshot_rows_check_fields = true;
         }
         changed
     }
@@ -2248,8 +2972,7 @@ impl EngineState {
                 .evaluate_full(&record, rev, &self.productivity.fields, runner);
         if let Some(vals) = row_update {
             self.field_row_cache.insert(id.to_string(), vals);
-            self.snapshot_rows_cache = None;
-            self.snapshot_rows_dirty = None;
+            self.mark_snapshot_row_dirty(id);
             if notify {
                 self.changed(None);
             }
@@ -2394,6 +3117,20 @@ impl EngineState {
             }
         }
         if next != self.assertion_summaries {
+            if self.snapshot_rows_cache.is_some() {
+                for (id, counts) in &next {
+                    if self.assertion_summaries.get(id) != Some(counts) {
+                        self.snapshot_rows_removed.remove(id);
+                        self.snapshot_rows_dirty.insert(id.clone());
+                    }
+                }
+                for id in self.assertion_summaries.keys() {
+                    if !next.contains_key(id) {
+                        self.snapshot_rows_removed.remove(id);
+                        self.snapshot_rows_dirty.insert(id.clone());
+                    }
+                }
+            }
             self.assertion_summaries = next;
             self.changed(None);
             true
@@ -2423,8 +3160,10 @@ impl EngineState {
     /// Insert a new pending breakpoint gate and mark its capture record `"paused"`.
     pub fn insert_pending_gate(&mut self, gate: PendingGate, original: Value) {
         let token = gate.token.clone();
-        if let Some(rec) = self.records.get_mut(&gate.record_id) {
+        let record_id = gate.record_id.clone();
+        if let Some(rec) = self.records.get_mut(&record_id) {
             rec.state = "paused".to_string();
+            self.mark_snapshot_row_dirty(&record_id);
         }
         self.pending.insert(
             token.clone(),
@@ -2468,6 +3207,7 @@ impl EngineState {
             } else {
                 "pending".to_string()
             };
+            self.mark_snapshot_row_dirty(&removed.gate.record_id);
         }
         self.changed(None);
         Ok(removed)
@@ -2490,6 +3230,7 @@ impl EngineState {
                     } else {
                         "pending".to_string()
                     };
+                    self.mark_snapshot_row_dirty(&entry.gate.record_id);
                 }
                 released.push((token, entry.original));
             }
@@ -2499,6 +3240,28 @@ impl EngineState {
         }
         released
     }
+}
+
+/// Number loaded captures that predate request numbers, oldest first after the highest stored
+/// number. Returns the next number to assign and the ids that were numbered.
+fn assign_missing_seqs(records: &mut [CaptureRecord]) -> (u64, HashSet<String>) {
+    let mut next = records.iter().filter_map(|rec| rec.seq).max().unwrap_or(0) + 1;
+    let mut missing: Vec<&mut CaptureRecord> =
+        records.iter_mut().filter(|rec| rec.seq.is_none()).collect();
+    missing.sort_by(|a, b| a.started_at.total_cmp(&b.started_at));
+    let mut numbered = HashSet::with_capacity(missing.len());
+    for rec in missing {
+        rec.seq = Some(next);
+        numbered.insert(rec.id.clone());
+        next += 1;
+    }
+    (next, numbered)
+}
+
+/// Length of the `"seq":N,` text that [`RecordWrite::stored_payload`] adds after the opening
+/// brace of a payload.
+fn seq_prefix_len(seq: u64) -> usize {
+    storage::seq_prefix(seq).len()
 }
 
 /// Extract `netloc` (authority without path/query/fragment) matching Python

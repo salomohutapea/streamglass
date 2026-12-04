@@ -94,8 +94,10 @@ pub struct WorkbenchRoot {
     overlay_host: Option<AnyView>,
     split_focus: [FocusHandle; 3],
     live_split: Option<LiveSplit>,
-    _ticker: Task<()>,
+    /// Toast-expiry ticker; alive only while toasts are showing.
+    toast_ticker: Option<Task<()>>,
     _subscription: Subscription,
+    _toast_observer: Subscription,
 }
 
 impl WorkbenchRoot {
@@ -111,13 +113,10 @@ impl WorkbenchRoot {
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         let filter_bar = cx.new(|cx| FilterBar::new(window, cx));
         let table = cx.new(|cx| TrafficTable::new(window, cx));
-        let ticker = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(TOAST_TICK).await;
-                if this.update(cx, |_, cx| common::tick_toasts(cx)).is_err() {
-                    break;
-                }
-            }
+        // Toast pushes notify the store; start the expiry ticker on demand instead of waking
+        // four times a second forever.
+        let toast_observer = cx.observe(&store, |this: &mut Self, _, cx| {
+            this.ensure_toast_ticker(cx);
         });
         let focus = cx.focus_handle();
         table.update(cx, |t, cx| t.focus(window, cx));
@@ -132,9 +131,34 @@ impl WorkbenchRoot {
             overlay_host: None,
             split_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             live_split: None,
-            _ticker: ticker,
+            toast_ticker: None,
             _subscription: subscription,
+            _toast_observer: toast_observer,
         }
+    }
+
+    /// Start the 250 ms toast-expiry ticker if toasts are showing and it is not running. It stops
+    /// itself once the toast list is empty.
+    fn ensure_toast_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.toast_ticker.is_some() || self.store.read(cx).toasts.is_empty() {
+            return;
+        }
+        self.toast_ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TOAST_TICK).await;
+                let keep = this.update(cx, |this, cx| {
+                    common::tick_toasts(cx);
+                    let keep = !this.store.read(cx).toasts.is_empty();
+                    if !keep {
+                        this.toast_ticker = None;
+                    }
+                    keep
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Phase 3.3: mount the read-only inspector view into the split pane.

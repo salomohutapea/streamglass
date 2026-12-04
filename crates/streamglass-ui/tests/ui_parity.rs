@@ -86,11 +86,11 @@ fn scratch_dir(tag: &str) -> PathBuf {
 fn store_with_rows(rows: &[(&str, &str, &str, f64)]) -> AppStore {
     let mut store = AppStore::default();
     let mut snapshot = EngineSnapshot::default();
-    snapshot.settings.proxy_running = true;
-    snapshot.records = rows
-        .iter()
-        .map(|(id, method, url, at)| synthetic_row(id, method, url, *at))
-        .collect();
+    std::sync::Arc::make_mut(&mut snapshot.settings).proxy_running = true;
+    snapshot.records = streamglass_ui::shared_rows(
+        rows.iter()
+            .map(|(id, method, url, at)| synthetic_row(id, method, url, *at)),
+    );
     store.apply_snapshot(snapshot);
     store
 }
@@ -172,8 +172,8 @@ fn row_labels(rows: &[streamglass_ui::editors::RuleRow]) -> Vec<String> {
 fn mock_with_rules(rules: Vec<Rule>, folders: Vec<RuleFolder>, revision: u64) -> MockBridge {
     MockBridge::new(std::env::temp_dir().join("streamglass-ui-parity-rules")).with_snapshot(
         EngineSnapshot {
-            rules,
-            folders,
+            rules: std::sync::Arc::new(rules),
+            folders: std::sync::Arc::new(folders),
             rules_revision: revision,
             ..EngineSnapshot::default()
         },
@@ -492,7 +492,8 @@ fn default_columns_and_widths_match_the_electron_defaults() {
         names,
         ["method", "request", "time", "ssl", "device", "fields"]
     );
-    assert_eq!(ColumnId::ALL.len(), 14);
+    assert_eq!(ColumnId::ALL.len(), 15);
+    assert_eq!(ColumnId::parse("id"), Some(ColumnId::Id));
     assert_eq!(
         ColumnId::DEFAULT_VISIBLE.map(|c| c.as_str()),
         ["method", "request", "time", "ssl", "device", "fields"]
@@ -776,8 +777,10 @@ fn selection_follows_record_ids_across_snapshots() {
 
     // A new row arrives at the top: positions shift, IDs do not.
     let mut next = store.snapshot.clone();
-    next.records
-        .insert(0, synthetic_row("z", "GET", "https://x.test/z", 4.0));
+    std::sync::Arc::make_mut(&mut next.records).insert(
+        0,
+        std::sync::Arc::new(synthetic_row("z", "GET", "https://x.test/z", 4.0)),
+    );
     store.apply_snapshot(next);
     assert_eq!(store.selection.focused_id.as_deref(), Some("c"));
     assert_eq!(store.selection.selected_ids.len(), 2);
@@ -786,7 +789,7 @@ fn selection_follows_record_ids_across_snapshots() {
 
     // A record vanishing from the engine is pruned from the selection.
     let mut pruned = store.snapshot.clone();
-    pruned.records.retain(|r| r.id != "c");
+    std::sync::Arc::make_mut(&mut pruned.records).retain(|r| r.id != "c");
     store.apply_snapshot(pruned);
     assert_eq!(store.selection.focused_id, None);
     assert!(!store.selection.selected_ids.contains("c"));
@@ -1087,7 +1090,7 @@ fn paused_close_guard_blocks_only_while_traffic_is_held() {
 }
 
 #[test]
-fn gate_arrivals_open_the_breakpoints_window_without_stealing_focus() {
+fn gate_arrivals_open_and_focus_the_breakpoints_window() {
     let mut store = AppStore::default();
     let held = request_gate("tok-1", 10);
     store.apply_event(UiEvent::PendingGatesChanged(vec![held.clone()]));
@@ -1101,7 +1104,7 @@ fn gate_arrivals_open_the_breakpoints_window_without_stealing_focus() {
     );
     assert_eq!(
         store.windows.decide(&routes[0]),
-        WindowOpenDecision::OpenNew { focus: false }
+        WindowOpenDecision::OpenNew { focus: true }
     );
 
     // Already announced gates do not reopen; a resolved-then-new gate does.
@@ -1116,7 +1119,9 @@ fn gate_arrivals_open_the_breakpoints_window_without_stealing_focus() {
 
     // Pausing capture bypasses rules: nothing auto-opens.
     let mut paused = AppStore::default();
-    paused.snapshot.settings.settings.capture_paused = true;
+    std::sync::Arc::make_mut(&mut paused.snapshot.settings)
+        .settings
+        .capture_paused = true;
     paused.apply_event(UiEvent::PendingGatesChanged(vec![request_gate(
         "tok-2", 20,
     )]));
@@ -1841,7 +1846,8 @@ fn eighteen_preference_keys_round_trip_with_renderer_defaults() {
         object.contains_key(prefs::KEY_UI_ZOOM),
         "uiZoom replaces Electron's ui-zoom.json"
     );
-    assert_eq!(object.len(), 19, "18 localStorage keys + uiZoom");
+    assert!(object.contains_key(prefs::KEY_ID_COLUMN));
+    assert_eq!(object.len(), 20, "18 localStorage keys + uiZoom + idColumn");
     assert_eq!(UiPreferences::from_json_value(&value), defaults);
 }
 
@@ -2050,7 +2056,9 @@ fn menu_state_is_derived_from_the_store_without_traffic_content() {
         !MenuState::from_store(&store, MenuWindowRole::Main).active(),
         "modals disable the menu"
     );
-    store.snapshot.settings.settings.capture_paused = true;
+    std::sync::Arc::make_mut(&mut store.snapshot.settings)
+        .settings
+        .capture_paused = true;
     assert_eq!(
         MenuState::from_store(&store, MenuWindowRole::Main).capture_label(),
         "Resume Capture and Rules"
@@ -2184,7 +2192,7 @@ fn window_registry_enforces_singletons_and_the_eight_window_cap() {
     );
     assert!(registry.is_open(WindowKind::Tools));
 
-    // Automatic breakpoint arrivals never steal focus and are silently dropped at the cap.
+    // Automatic breakpoint arrivals take focus but are silently dropped at the cap.
     let automatic = UtilityWindowRoute::Paused {
         token: Some("t".into()),
         automatic: true,
@@ -2200,15 +2208,15 @@ fn window_registry_enforces_singletons_and_the_eight_window_cap() {
     assert_eq!(registry.unregister(102), Some(WindowKey::About));
     assert_eq!(
         registry.decide(&automatic),
-        WindowOpenDecision::OpenNew { focus: false },
-        "focus: false"
+        WindowOpenDecision::OpenNew { focus: true },
+        "breakpoint arrivals focus the window"
     );
     registry.register(WindowKey::Paused, 7);
     assert_eq!(
         registry.decide(&automatic),
         WindowOpenDecision::Existing {
             handle: 7,
-            focus: false
+            focus: true
         }
     );
     assert_eq!(
@@ -2309,10 +2317,10 @@ fn shortcuts_and_key_bindings_are_complete_and_parse() {
 // ===========================================================================
 
 #[test]
-fn bridge_exposes_exactly_74_operations_including_keyed_codec_hooks() {
-    assert_eq!(BRIDGE_OPERATIONS.len(), 74);
+fn bridge_exposes_exactly_76_operations_including_keyed_codec_hooks() {
+    assert_eq!(BRIDGE_OPERATIONS.len(), 76);
     let unique: HashSet<_> = BRIDGE_OPERATIONS.iter().collect();
-    assert_eq!(unique.len(), 74);
+    assert_eq!(unique.len(), 76);
     for op in [
         "set_codec_key",
         "decode_record",
@@ -2323,6 +2331,8 @@ fn bridge_exposes_exactly_74_operations_including_keyed_codec_hooks() {
         "approve_lan",
         "rules_import",
         "devices_reboot_simulator",
+        "set_record_saved",
+        "export_bundle",
     ] {
         assert!(BRIDGE_OPERATIONS.contains(&op), "{op}");
     }
@@ -2727,14 +2737,24 @@ fn mock_bridge_export_include_metadata_and_rules_import() {
     let req_default = bridge
         .export_record("rec-export".into(), ExportKind::Request)
         .unwrap();
-    assert_eq!(req_default.suggested_name, "rec-export-request.json");
+    // No request number on this synthetic record, so the name starts with the short id.
+    assert!(req_default.suggested_name.starts_with("rec-expo_"));
+    assert!(
+        req_default
+            .suggested_name
+            .ends_with("_v1-items_request.json")
+    );
     let req_val: Value = serde_json::from_slice(&req_default.bytes).unwrap();
     assert_eq!(req_val, json!({ "ok": true }));
 
     let res_default = bridge
         .export_record("rec-export".into(), ExportKind::Response)
         .unwrap();
-    assert_eq!(res_default.suggested_name, "rec-export-response.txt");
+    assert!(
+        res_default
+            .suggested_name
+            .ends_with("_v1-items_response.txt")
+    );
     assert_eq!(String::from_utf8(res_default.bytes).unwrap(), "plain body");
 
     bridge

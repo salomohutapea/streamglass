@@ -17,10 +17,10 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Div, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div,
-    fill, point, pulsating_between, size,
+    Animation, AnyElement, App, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, fill, point,
+    pulsating_between, size,
 };
 use serde_json::{Value, json};
 use streamglass_core::{SettingsUpdate, StateRow};
@@ -36,7 +36,7 @@ use streamglass_platform::devices::DeviceListResponse;
 use super::ui;
 use crate::actions::{CloseAuxWindow, contexts};
 use crate::bridge::{
-    BridgeResult, SettingsSection, SetupPage, UiBackendBridge, UtilityWindowRoute,
+    BridgeError, BridgeResult, SettingsSection, SetupPage, UiBackendBridge, UtilityWindowRoute,
 };
 use crate::menu::MenuWindowRole;
 use crate::theme::{Color, StreamglassPalette, typography};
@@ -172,8 +172,8 @@ fn started_ms(row: &StateRow) -> f64 {
 }
 
 /// Never infer a particular emulator from shared loopback traffic or an ambiguous adb id.
-pub fn device_evidence(
-    rows: &[StateRow],
+pub fn device_evidence<R: std::borrow::Borrow<StateRow>>(
+    rows: &[R],
     ids: &[String],
     addresses: &[String],
     platform: &str,
@@ -181,6 +181,7 @@ pub fn device_evidence(
 ) -> Evidence {
     let matching: Vec<&StateRow> = rows
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .filter(|r| since_ms <= 0.0 || started_ms(r) >= since_ms)
         .filter(|r| {
             if !ids.is_empty() || !addresses.is_empty() {
@@ -289,6 +290,44 @@ pub fn step_tone(status: &str) -> StepTone {
     }
 }
 
+/// System Settings pane for setting the Mac proxy by hand: Wi-Fi when the active service is
+/// Wi-Fi (Details… › Proxies lives there), otherwise Network.
+pub fn manual_proxy_settings(service_name: Option<&str>) -> (&'static str, &'static str) {
+    let wifi = service_name.is_none_or(|name| {
+        let name = name.to_ascii_lowercase();
+        name.contains("wi-fi") || name.contains("wifi") || name.contains("airport")
+    });
+    if wifi {
+        (
+            "Open Wi-Fi settings",
+            "x-apple.systempreferences:com.apple.wifi-settings-extension",
+        )
+    } else {
+        (
+            "Open Network settings",
+            "x-apple.systempreferences:com.apple.Network-Settings.extension",
+        )
+    }
+}
+
+/// The first sentence of `text`, with its full stop.
+fn first_sentence(text: &str) -> String {
+    match text.find(". ") {
+        Some(end) => text[..=end].to_string(),
+        None => text.to_string(),
+    }
+}
+
+/// Whether a device-service reply means "the Mac proxy has to be set by hand": the simulator was
+/// prepared without changing the proxy (`partial`), or its proxy step is `manual`.
+pub fn reply_needs_manual_proxy(value: &Value) -> bool {
+    value.get("partial").and_then(Value::as_bool) == Some(true)
+        || value
+            .pointer("/connection/proxy/status")
+            .and_then(Value::as_str)
+            == Some("manual")
+}
+
 fn android_connection(device: &AndroidDevice) -> Option<DeviceConnection> {
     device
         .connection
@@ -326,6 +365,7 @@ pub fn empty_listing() -> DeviceListResponse {
         monitor_enabled: false,
         monitor_override: None,
         monitor_error: String::new(),
+        monitor_needs_manual_proxy: false,
     }
 }
 
@@ -499,6 +539,10 @@ pub struct ConnectDeviceWindow {
     show_mac_help: bool,
     show_options: bool,
     show_help: bool,
+    /// Show the "set the proxy manually" panel (Mac and iOS Simulator pages).
+    show_manual_proxy: bool,
+    /// The panel opened because this account may not change the proxy (wording only).
+    manual_proxy_denied: bool,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -509,6 +553,7 @@ impl ConnectDeviceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::components::motion::track_window_activity(window, cx);
         let store = crate::store(cx);
         let store_sub = cx.observe(&store, |this: &mut Self, store, cx| {
             if let Some(inv) = store.read(cx).device_inventory.clone() {
@@ -542,6 +587,8 @@ impl ConnectDeviceWindow {
             show_mac_help: false,
             show_options: false,
             show_help: false,
+            show_manual_proxy: false,
+            manual_proxy_denied: false,
             focus,
             _subscriptions: vec![store_sub, release],
         };
@@ -562,6 +609,8 @@ impl ConnectDeviceWindow {
         self.page = page;
         self.notice.clear();
         self.error.clear();
+        self.show_manual_proxy = false;
+        self.manual_proxy_denied = false;
         cx.notify();
     }
 
@@ -606,10 +655,15 @@ impl ConnectDeviceWindow {
         self.error.clear();
         self.notice.clear();
         cx.notify();
-        ui::spawn_bridge(cx, op, |this: &mut Self, result, cx| {
+        ui::spawn_bridge_typed(cx, op, |this: &mut Self, result, cx| {
             this.busy = None;
             match result {
                 Ok(value) => {
+                    let manual = reply_needs_manual_proxy(&value);
+                    if manual {
+                        this.show_manual_proxy = true;
+                        this.manual_proxy_denied = true;
+                    }
                     if let Some(inv) = value
                         .get("inventory")
                         .cloned()
@@ -631,6 +685,9 @@ impl ConnectDeviceWindow {
                     {
                         if value.get("ok").and_then(Value::as_bool) == Some(false) {
                             this.error = message.to_string();
+                        } else if manual {
+                            // The panel carries the proxy steps; keep only what was done.
+                            this.notice = first_sentence(message);
                         } else {
                             this.notice = message.to_string();
                         }
@@ -639,7 +696,14 @@ impl ConnectDeviceWindow {
                         this.pairing_qr = Some(qr.to_string());
                     }
                 }
-                Err(e) => this.error = e,
+                // Device actions report a missing permission (no admin rights, or the macOS
+                // prompt was declined) as `Denied`. That is not an error for the user: offer the
+                // manual proxy steps instead of a red banner.
+                Err(BridgeError::Denied(_)) => {
+                    this.show_manual_proxy = true;
+                    this.manual_proxy_denied = true;
+                }
+                Err(e) => this.error = e.to_string(),
             }
             this.refresh_listing(cx);
         });
@@ -813,6 +877,114 @@ impl ConnectDeviceWindow {
 
     // --- This Mac ----------------------------------------------------------------
 
+    /// Manual Mac proxy steps with a button that opens System Settings. Shown instead of an error
+    /// when this account may not change the proxy, or on request from the Mac page.
+    fn render_manual_proxy(&self, denied: bool, cx: &mut Context<Self>) -> AnyElement {
+        let p = ui::palette(cx);
+        let port = crate::store(cx)
+            .read(cx)
+            .snapshot
+            .settings
+            .settings
+            .proxy_port;
+        let endpoint = format!("127.0.0.1:{port}");
+        let service = self.listing.as_ref().and_then(|l| {
+            let id = self.network.as_ref().or(l.active_network_id.as_ref())?;
+            l.network_services
+                .iter()
+                .find(|s| &s.id == id)
+                .map(|s| s.name.clone())
+        });
+        let (open_label, open_url) = manual_proxy_settings(service.as_deref());
+        let lead = if denied {
+            "This Mac account can’t change the proxy automatically, so set it yourself."
+        } else {
+            "Set the Mac proxy yourself if Streamglass can’t change it for you."
+        };
+        let steps = [
+            "Open Wi-Fi settings, then click Details… next to the network you’re using (for a wired connection, open Network and choose the service).".to_string(),
+            "Choose Proxies.".to_string(),
+            format!("Turn on Web proxy (HTTP) and Secure web proxy (HTTPS). For both, set the server to 127.0.0.1 and the port to {port}."),
+            "Click OK. If these settings are locked, ask Tech Support to set the proxy.".to_string(),
+        ];
+        let mut list = div().flex().flex_col().gap(px(4.0));
+        for (index, step) in steps.into_iter().enumerate() {
+            list = list.child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(SharedString::from(format!("{}.", index + 1))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(SharedString::from(step)),
+                    ),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(p.line.to_hsla())
+            .bg(p.selection.to_hsla())
+            .text_size(px(11.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(ui::icon(IconName::Info, 13.0, p.accent))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Set the proxy manually"),
+                    ),
+            )
+            .child(div().text_color(p.text_secondary.to_hsla()).child(lead))
+            .child(list.text_color(p.text_secondary.to_hsla()))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("manual-proxy-open")
+                            .primary()
+                            .small()
+                            .label(open_label)
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| cx.open_url(open_url)),
+                    )
+                    .child(Self::copy_button(
+                        "manual-proxy-ip",
+                        "Copy IP",
+                        "127.0.0.1".into(),
+                    ))
+                    .child(Self::copy_button(
+                        "manual-proxy-port",
+                        "Copy port",
+                        port.to_string(),
+                    ))
+                    .child(Self::copy_button(
+                        "manual-proxy-ipport",
+                        "Copy IP:port",
+                        endpoint,
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn render_mac(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let (proxy_running, port, rows_since) = {
@@ -832,8 +1004,11 @@ impl ConnectDeviceWindow {
         };
         let listing = self.listing.clone();
         let monitor = listing.as_ref().is_some_and(|l| l.monitor_enabled);
+        // A permission failure from the background monitor shows the manual proxy panel (see
+        // `render`) instead of an error.
         let monitor_error = listing
             .as_ref()
+            .filter(|l| !l.monitor_needs_manual_proxy)
             .map(|l| l.monitor_error.clone())
             .unwrap_or_default();
         let cert = listing.as_ref().and_then(|l| l.mac_certificate.clone());
@@ -922,7 +1097,21 @@ impl ConnectDeviceWindow {
             .bg(p.selection.to_hsla())
             .text_size(px(11.0))
             .child(div().pt(px(1.0)).flex_none().child(ui::icon(IconName::Info, 13.0, p.accent)))
-            .child(div().flex_1().min_w(px(0.0)).child("Mac capture may need administrator access. Ask Tech Support to enable it if you don’t have access."));
+            .child(div().flex_1().min_w(px(0.0)).child("Mac capture may need administrator access. Ask Tech Support to enable it if you don’t have access."))
+            .when(!self.show_manual_proxy, |d| {
+                d.child(
+                    Button::new("mac-manual-proxy")
+                        .small()
+                        .ghost()
+                        .flex_none()
+                        .label("Set up manually")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_manual_proxy = true;
+                            cx.notify();
+                        })),
+                )
+            });
 
         // Traffic: status on the right, hint under the title while waiting.
         let (traffic, traffic_hint) = if rows_since > 0 {
@@ -1099,6 +1288,8 @@ impl ConnectDeviceWindow {
             "For HTTPS bodies, trust the certificate and add the domain to the TLS allowlist. Then reload.",
             "With a VPN, choose the active service in Network.",
             "Disable capture restores saved proxy settings. Use macOS System Settings to manage a proxy set elsewhere.",
+            "Set the proxy manually: System Settings › Network › Wi-Fi › Details › Proxies. Turn on Web proxy (HTTP) and Secure web proxy (HTTPS) with the proxy address below, then click OK.",
+            "Still no traffic after changing networks: turn Wi-Fi off and on, or forget the network and join it again, then enable capture again.",
         ];
         let help_body = self.show_mac_help.then(|| {
             let mut body = div()
@@ -1879,19 +2070,14 @@ impl ConnectDeviceWindow {
                                 .gap(px(6.0))
                                 .text_size(px(11.0))
                                 .text_color(p.muted.to_hsla())
-                                .child(
-                                    div()
-                                        .size(px(7.0))
-                                        .rounded_full()
-                                        .bg(p.q_ok.to_hsla())
-                                        .with_animation(
-                                            "dev-watch-dot",
-                                            Animation::new(Duration::from_millis(1500))
-                                                .repeat()
-                                                .with_easing(pulsating_between(0.25, 1.0)),
-                                            |el, d| el.opacity(d),
-                                        ),
-                                )
+                                .child(crate::components::motion::pulse(
+                                    div().size(px(7.0)).rounded_full().bg(p.q_ok.to_hsla()),
+                                    "dev-watch-dot",
+                                    Animation::new(Duration::from_millis(1500))
+                                        .with_easing(pulsating_between(0.25, 1.0)),
+                                    0.7,
+                                    |el, d| el.opacity(d),
+                                ))
                                 .child(SharedString::from(watching)),
                         ),
                 )
@@ -1915,10 +2101,18 @@ impl ConnectDeviceWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = ui::palette(cx);
-        let connected = connection.as_ref().is_some_and(|c| c.proxy.status == "ok");
-        let partial = connection
+        // `manual`: the simulator is set up but the Mac proxy must be set by hand (no admin
+        // rights). It counts as connected so Revert stays available, and tints like partial.
+        let manual_proxy = connection
             .as_ref()
-            .is_some_and(|c| c.proxy.status == "ok" && c.cert.status != "ok");
+            .is_some_and(|c| c.proxy.status == "manual");
+        let connected = connection
+            .as_ref()
+            .is_some_and(|c| c.proxy.status == "ok" || manual_proxy);
+        let partial = manual_proxy
+            || connection
+                .as_ref()
+                .is_some_and(|c| c.proxy.status == "ok" && c.cert.status != "ok");
         let failed = connection.as_ref().is_some_and(|c| {
             [&c.proxy.status, &c.cert.status, &c.metro.status]
                 .iter()
@@ -2267,19 +2461,25 @@ impl ConnectDeviceWindow {
                 cx.notify();
             }));
         let help_body = self.show_help.then(|| {
-            let tips: [&str; 4] = [
+            let server = inv.lan.address.clone().unwrap_or_else(|| "this Mac’s Wi-Fi IP address".into());
+            let tips: [String; 6] = [
                 if metro {
-                    "React Native app shows a white screen: check the Metro row for the bundle request, then the app’s JS errors. A Metro status check alone isn’t enough."
+                    "React Native app shows a white screen: check the Metro row for the bundle request, then the app’s JS errors. A Metro status check alone isn’t enough.".into()
                 } else {
-                    "Building a React Native app? Start Metro; its row appears automatically."
+                    "Building a React Native app? Start Metro; its row appears automatically.".into()
                 },
-                "HTTPS rows without bodies: the certificate isn’t trusted by the app, or the app pins certificates. Add the domain to the TLS allowlist and reconnect.",
-                "Device lost internet: press Revert. For a manual Wi-Fi proxy, set Proxy back to Off on the device.",
-                "Traffic checks need capture to be running; paused capture can hide them.",
+                "HTTPS rows without bodies: the certificate isn’t trusted by the app, or the app pins certificates. Add the domain to the TLS allowlist and reconnect.".into(),
+                "Still no traffic from a phone: forget the Wi-Fi network on the phone, join it again (the same network as this Mac), then set the proxy again. This clears a stale or cached proxy.".into(),
+                format!(
+                    "Set the proxy manually: iPhone, Settings › Wi-Fi › ⓘ › Configure Proxy › Manual. Android, Settings › Wi-Fi › the network › Edit › Advanced › Proxy › Manual (names vary by phone). Use server {server} and port {port}, save, then make a new request.",
+                    port = inv.lan.proxy_port
+                ),
+                "Device lost internet: press Revert. For a manual Wi-Fi proxy, set Proxy back to Off on the device.".into(),
+                "Traffic checks need capture to be running; paused capture can hide them.".into(),
             ];
             let mut body = div().flex().flex_col().gap(px(4.0)).px(px(12.0)).pb(px(12.0)).text_color(p.text_secondary.to_hsla());
             for tip in tips {
-                body = body.child(div().flex().gap(px(6.0)).child(div().flex_none().child("•")).child(div().flex_1().min_w(px(0.0)).child(tip)));
+                body = body.child(div().flex().gap(px(6.0)).child(div().flex_none().child("•")).child(div().flex_1().min_w(px(0.0)).child(SharedString::from(tip))));
             }
             body = body.child(div().flex().pt(px(4.0)).child(Button::new("opt-tls").small().label("TLS allowlist").cursor_pointer().on_click(|_, _, cx| Self::open_tls_settings(cx))));
             disclosure_body("ds-help-body", body)
@@ -2387,6 +2587,14 @@ impl Render for ConnectDeviceWindow {
             .as_ref()
             .map(|l| l.saved_proxy_targets.clone())
             .unwrap_or_default();
+        let monitor_denied = self.page == SetupPage::Mac
+            && self
+                .listing
+                .as_ref()
+                .is_some_and(|l| l.monitor_needs_manual_proxy);
+        let manual_proxy = (matches!(self.page, SetupPage::Mac | SetupPage::IosSimulator)
+            && (self.show_manual_proxy || monitor_denied))
+            .then(|| self.render_manual_proxy(self.manual_proxy_denied || monitor_denied, cx));
         let busy = self.busy.is_some();
         crate::components::window_drag_root(
             div()
@@ -2419,6 +2627,7 @@ impl Render for ConnectDeviceWindow {
                         .when(!self.notice.is_empty(), |d| {
                             d.child(ui::notice_text(self.notice.clone(), &p))
                         })
+                        .children(manual_proxy)
                         .child(body),
                 )
                 .child(
@@ -2557,6 +2766,37 @@ mod tests {
         assert_eq!(step_tone("ok"), StepTone::Ok);
         assert_eq!(step_tone("error"), StepTone::Warn);
         assert_eq!(step_tone("pending"), StepTone::Idle);
+        assert_eq!(step_tone("manual"), StepTone::Idle);
+    }
+
+    #[test]
+    fn manual_proxy_opens_the_matching_settings_pane() {
+        assert_eq!(
+            manual_proxy_settings(Some("Wi-Fi")).0,
+            "Open Wi-Fi settings"
+        );
+        assert_eq!(manual_proxy_settings(None).0, "Open Wi-Fi settings");
+        let (label, url) = manual_proxy_settings(Some("USB 10/100/1000 LAN"));
+        assert_eq!(label, "Open Network settings");
+        assert!(url.starts_with("x-apple.systempreferences:"));
+    }
+
+    #[test]
+    fn permission_replies_ask_for_manual_proxy_instead_of_an_error() {
+        assert!(reply_needs_manual_proxy(
+            &json!({ "partial": true, "message": "x" })
+        ));
+        assert!(reply_needs_manual_proxy(
+            &json!({ "ok": true, "connection": { "proxy": { "status": "manual" } } })
+        ));
+        assert!(!reply_needs_manual_proxy(
+            &json!({ "ok": true, "connection": { "proxy": { "status": "ok" } } })
+        ));
+        assert_eq!(
+            first_sentence("Simulator certificate installed. Set the Mac proxy manually."),
+            "Simulator certificate installed."
+        );
+        assert_eq!(first_sentence("Done"), "Done");
     }
 
     #[test]

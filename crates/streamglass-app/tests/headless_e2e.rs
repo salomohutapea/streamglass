@@ -433,9 +433,15 @@ fn real_engine_bridge_in_process_e2e() {
     let exported_default = bridge
         .export_record(record_id.clone(), ExportKind::Response)
         .expect("export response default");
-    assert_eq!(
-        exported_default.suggested_name,
-        format!("{record_id}-response.json")
+    // `{ID}_{timestamp}_{endpoint}_response.json`, numbered rather than named after the UUID.
+    let name = &exported_default.suggested_name;
+    assert!(name.ends_with("_items_response.json"), "{name}");
+    assert!(!name.starts_with(&record_id), "{name}");
+    assert!(
+        name.split('_')
+            .next()
+            .is_some_and(|id| id.parse::<u64>().is_ok()),
+        "{name}"
     );
     let exported_body_only: Value =
         serde_json::from_slice(&exported_default.bytes).expect("parse default response export");

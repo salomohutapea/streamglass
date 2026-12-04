@@ -11,6 +11,8 @@ pub mod lan_guard;
 pub mod large_body;
 pub mod models;
 pub mod productivity;
+pub mod published;
+pub mod record_order;
 pub mod rules;
 pub mod scenarios;
 pub mod search;
@@ -20,6 +22,7 @@ pub mod state;
 pub mod storage;
 pub mod timings;
 pub mod version;
+pub mod zip;
 
 // Key public re-exports for downstream crates (`streamglass-proxy`, `streamglass-api`,
 // `streamglass-mcp`, `streamglass-scripts`, `streamglass-platform`, `streamglass-ui`).
@@ -34,7 +37,10 @@ pub use custom_fields::{
     FieldLocationSummary, MAX_EVENTS as CUSTOM_FIELD_MAX_EVENTS, MAX_FULL_TEXT, MAX_TEXT,
     MAX_VALUES, render_value, summarize_value,
 };
-pub use export::{ExportedRecord, export_record_data, parse_json_text, parsed_or_raw};
+pub use export::{
+    ExportedBundle, ExportedRecord, export_filename, export_record_bundle, export_record_data,
+    normalized_endpoint, parse_json_text, parsed_or_raw,
+};
 pub use lan_guard::{
     DEV_SERVER_PORTS, DEVICE_REFUSED, DEVICE_TTL_SECONDS, LanClientCheckResult, LanDecisionResult,
     LanGuard, LanPruneResult, REQUEST_TTL_SECONDS, destination_allowed, fnmatch_case,
@@ -72,6 +78,8 @@ pub use productivity::{
     apply_saved_filter, classify_content_type, compute_facts, evaluate_assertions,
     extract_documents, group_journeys, parse_json_path, select_json_path, select_tokens,
 };
+pub use published::{ConfigSnapshot, PublishedConfig};
+pub use record_order::{RecordIds, RecordOrder};
 pub use rules::{
     FlowRuleContext, RequestStageInput, RequestStageOutcome, RuleGateHandler, RuleRequest,
     RuleResponse, UrlParts, apply_header_ops, apply_message_to_request, apply_message_to_response,
@@ -80,6 +88,7 @@ pub use rules::{
     format_url_parts, map_local_response, map_remote, matches_pattern_method, matching_user_rules,
     needs_request_buffer, network_for, parse_url_parts, process_user_rules, remap_path,
     restore_flow_on_pause, rewrite_request, rewrite_response_body, rewrite_response_headers,
+    user_rules_match,
 };
 pub use scenarios::{
     ScenarioEventDecision, ScenarioHttpError, ValidatedReplayRequest, make_fixture,
@@ -103,13 +112,14 @@ pub use sse::{
     serialize_sse_event, serialize_sse_fields,
 };
 pub use state::{
-    AssertionSummaryCounts, EngineState, FolderMutation, LivePendingGate, RetentionLimits,
-    SettingsUpdateOutcome, SharedEngineState, StateRow,
+    AssertionSummaryCounts, EngineState, FolderMutation, LivePendingGate, PreparedRecord,
+    RetentionLimits, SettingsSnapshot, SettingsUpdateOutcome, SharedEngineState, SnapshotConfig,
+    StateRow,
 };
 pub use storage::{
-    LoadedCaptures, MAX_ARCHIVE_RECORD_BYTES, MAX_ARCHIVE_WIRE_BYTES, MAX_SESSION_BYTES,
-    MAX_SESSIONS, MAX_STORAGE_BYTES, PersistedConfig, Storage, validate_archive_record,
-    validate_session_name,
+    LazyPayload, LoadedCaptures, MAX_ARCHIVE_RECORD_BYTES, MAX_ARCHIVE_WIRE_BYTES,
+    MAX_SESSION_BYTES, MAX_SESSIONS, MAX_STORAGE_BYTES, PersistedConfig, RecordWrite, Storage,
+    WriteBackpressure, validate_archive_record, validate_session_name,
 };
 pub use timings::{
     DEFAULT_GAP_LIMIT, PauseAccumulator, RunningGapStats, TimingInput, compute_timings, gap_stats,

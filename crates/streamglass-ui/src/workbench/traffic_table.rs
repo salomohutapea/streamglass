@@ -13,12 +13,13 @@
 //! - Row context menu (right-click, ⇧F10) and the bulk bar (≥2 rows: Pin, Export, Delete with
 //!   undo, Clear selection).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -263,13 +264,39 @@ struct ResizeDrag {
 struct ReorderDrag(ColumnId);
 
 /// Floating drag preview (a header label, or nothing for resizers).
-struct DragGhost(Option<SharedString>);
+struct DragGhost {
+    label: Option<SharedString>,
+    /// Offset from the dragged element's top-left corner to the cursor when the drag started.
+    /// GPUI renders the drag view at `mouse_position - cursor_offset`, so offsetting the pill by
+    /// `cursor_offset` keeps it anchored right beside the cursor even on full-width table rows.
+    cursor_offset: Point<Pixels>,
+}
+
+impl DragGhost {
+    fn labeled(label: SharedString, cursor_offset: Point<Pixels>) -> Self {
+        Self {
+            label: Some(label),
+            cursor_offset,
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            label: None,
+            cursor_offset: Point::default(),
+        }
+    }
+}
 
 impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
-        match &self.0 {
+        match &self.label {
             Some(label) => div()
+                .relative()
+                .left(self.cursor_offset.x + fixed_px(12.))
+                .top(self.cursor_offset.y - fixed_px(12.))
+                .whitespace_nowrap()
                 .px(px(8.))
                 .py(px(3.))
                 .rounded(px(radii::BADGE))
@@ -298,9 +325,9 @@ pub struct TrafficTable {
     scroll: UniformListScrollHandle,
     /// Horizontal scroll of the column area (drives the overlay scrollbar thumb).
     hscroll: ScrollHandle,
-    rows: Rc<Vec<StateRow>>,
+    rows: Rc<Vec<Rc<StateRow>>>,
     bounds: Option<Bounds<Pixels>>,
-    flash: HashSet<String>,
+    flash: FlashSet,
     flash_task: Option<Task<()>>,
     header_focus: HashMap<ColumnId, FocusHandle>,
     resizer_focus: HashMap<ColumnId, FocusHandle>,
@@ -335,7 +362,7 @@ impl TrafficTable {
             hscroll: ScrollHandle::new(),
             rows: Rc::new(Vec::new()),
             bounds: None,
-            flash: HashSet::new(),
+            flash: FlashSet::default(),
             flash_task: None,
             header_focus: HashMap::new(),
             resizer_focus: HashMap::new(),
@@ -365,18 +392,13 @@ impl TrafficTable {
             let s = self.store.read(cx);
             (s.incoming_ids.clone(), s.overlay.clone())
         };
-        let fresh: HashSet<String> = incoming.difference(&self.flash).cloned().collect();
-        if !fresh.is_empty() {
-            self.flash.extend(fresh);
-            self.flash_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(motion::ROW_FLASH_MS))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.flash.clear();
-                    cx.notify();
-                });
-            }));
+        let now = Instant::now();
+        let mut added = false;
+        for id in incoming {
+            added |= self.flash.add(id, now);
+        }
+        if added {
+            self.start_flash_expiry(cx);
         }
         match overlay {
             ActiveOverlay::ColumnMenu if self.column_menu.is_none() => {
@@ -387,6 +409,31 @@ impl TrafficTable {
             ActiveOverlay::ColumnMenu => {}
             _ => self.column_menu = None,
         }
+    }
+
+    /// Run one timer task that drops each highlight once it has been shown for the full flash
+    /// time. Under sustained traffic new rows keep arriving, so the task must not be restarted
+    /// (and the earlier highlights left to pile up) on every snapshot.
+    fn start_flash_expiry(&mut self, cx: &mut Context<Self>) {
+        if self.flash_task.is_some() {
+            return;
+        }
+        self.flash_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let wait = this
+                    .update(cx, |this, _| this.flash.next_expiry(Instant::now()))
+                    .ok()
+                    .flatten();
+                let Some(wait) = wait else { break };
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.flash.prune(Instant::now()) {
+                        cx.notify();
+                    }
+                });
+            }
+            let _ = this.update(cx, |this, _| this.flash_task = None);
+        }));
     }
 
     fn default_menu_origin(&self, window: &Window) -> Point<Pixels> {
@@ -425,7 +472,7 @@ impl TrafficTable {
     }
 
     fn row(&self, id: &str) -> Option<&StateRow> {
-        self.rows.iter().find(|r| r.id == id)
+        self.rows.iter().find(|r| r.id == id).map(|r| &**r)
     }
 
     // --- commands ---------------------------------------------------------------------
@@ -561,42 +608,22 @@ impl TrafficTable {
             .filter_map(|id| self.row(id))
             .cloned()
             .collect();
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let id = row.id.clone();
             let host = row
                 .host
                 .clone()
                 .or_else(|| parse_url(&row.url).map(|u| u.hostname))
                 .unwrap_or_default();
-            let export = |label: &'static str, glyph: IconName, kind: ExportKind| {
-                let id = id.clone();
-                PopupMenuItem::new(label)
-                    .icon(glyph)
-                    .disabled(!decrypted)
-                    .on_click(move |_, _, cx| common::export_record(id.clone(), kind, cx))
-            };
-            let tool = |label: &'static str, glyph: IconName, tool: ToolId, needs_content: bool| {
-                let id = id.clone();
-                PopupMenuItem::new(label)
-                    .icon(glyph)
-                    .disabled(needs_content && !decrypted)
-                    .on_click(move |_, _, cx| common::open_tool(tool, Some(id.clone()), cx))
-            };
-            let route = |label: &'static str,
-                         glyph: IconName,
-                         route: UtilityWindowRoute,
-                         needs_content: bool| {
-                PopupMenuItem::new(label)
-                    .icon(glyph)
-                    .disabled(needs_content && !decrypted)
-                    .on_click(move |_, _, cx| common::route(route.clone(), cx))
-            };
             let curl_rows: Vec<StateRow> = curl_rows.clone();
             let pin_ids = targets.clone();
+            let save_ids = targets.clone();
+            let bundle_ids = targets.clone();
             let delete_ids = targets.clone();
             let many = targets.len() > 1;
-            // A plain menu label does not wrap or clip, so a long URL ran past the menu. Show it
-            // on one line, clipped with an ellipsis inside the menu's text column.
+            // A plain menu label does not wrap or clip, so long URLs or hints ran past the menu.
+            // Keep the request line clipped with an ellipsis and wrap the encrypted notice inside
+            // the menu's text column.
             let request_line = SharedString::from(format!("{} {}", row.method, row.url));
             let mut menu = menu
                 .min_w(px(metrics::CONTEXT_MENU_WIDTH))
@@ -614,8 +641,38 @@ impl TrafficTable {
                     .disabled(true),
                 );
             if !decrypted {
-                menu = menu.label("Encrypted. Allowlist this host to inspect it.");
+                let hint_color = ActiveStreamglassTheme::palette(cx).muted.to_hsla();
+                let host = host.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::element(move |_, _| {
+                            div()
+                                .min_w_0()
+                                .max_w(px(metrics::CONTEXT_MENU_WIDTH - CONTEXT_MENU_TEXT_INSET))
+                                .whitespace_normal()
+                                .text_size(px(typography::COLUMN_HEADING))
+                                .text_color(hint_color)
+                                .child("Encrypted. Allowlist this host to inspect it.")
+                        })
+                        .disabled(true),
+                    )
+                    .item(
+                        PopupMenuItem::new(if inspected {
+                            "SSL inspection enabled"
+                        } else {
+                            "Enable SSL inspection…"
+                        })
+                        .icon(IconName::ShieldCheck)
+                        .disabled(busy || inspected || host.is_empty())
+                        .on_click(move |_, _, cx| common::enable_tls_inspection(host.clone(), cx)),
+                    );
             }
+            let replay_id = id.clone();
+            let detach_id = id.clone();
+            let bp_id = id.clone();
+            let script_id = id.clone();
+            let export_id = id.clone();
+            let tools_id = id.clone();
             menu = menu
                 .item(
                     PopupMenuItem::new(if many {
@@ -627,22 +684,67 @@ impl TrafficTable {
                     .disabled(!decrypted)
                     .on_click(move |_, _, cx| copy_curl_rows(curl_rows.clone(), cx)),
                 )
-                .item(export("Export cURL", IconName::Terminal, ExportKind::Curl))
-                .item(export(
-                    "Export request",
-                    IconName::ArrowUpFromLine,
-                    ExportKind::Request,
-                ))
-                .item(export(
-                    "Export response",
-                    IconName::ArrowDownToLine,
-                    ExportKind::Response,
-                ))
-                .item(export(
-                    "Export SSE stream",
-                    IconName::Radio,
-                    ExportKind::SseEvents,
-                ))
+                .item(
+                    PopupMenuItem::new("Edit and resend…")
+                        .icon(IconName::Send)
+                        .disabled(!decrypted)
+                        .on_click(move |_, _, cx| {
+                            common::open_tool(ToolId::Replay, Some(replay_id.clone()), cx)
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Open in new window")
+                        .icon(IconName::ExternalLink)
+                        .on_click(move |_, _, cx| {
+                            common::route(
+                                UtilityWindowRoute::DetachedInspector {
+                                    record_id: detach_id.clone(),
+                                },
+                                cx,
+                            )
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Add breakpoint…")
+                        .icon(IconName::ListFilter)
+                        .disabled(!decrypted)
+                        .on_click(move |_, _, cx| {
+                            common::route(
+                                UtilityWindowRoute::Breakpoints {
+                                    record_id: Some(bp_id.clone()),
+                                },
+                                cx,
+                            )
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Create JavaScript rule…")
+                        .icon(IconName::CodeXml)
+                        .disabled(!decrypted)
+                        .on_click(move |_, _, cx| {
+                            common::route(
+                                UtilityWindowRoute::Scripts {
+                                    record_id: Some(script_id.clone()),
+                                },
+                                cx,
+                            )
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(if row.saved {
+                        "Remove from Saved"
+                    } else {
+                        "Save to sidebar"
+                    })
+                    .icon(if row.saved {
+                        IconName::BookmarkMinus
+                    } else {
+                        IconName::BookmarkPlus
+                    })
+                    .on_click(move |_, _, cx| common::set_saved(save_ids.clone(), !row.saved, cx)),
+                )
                 .item(
                     PopupMenuItem::new(if row.pinned {
                         "Unpin request"
@@ -657,79 +759,106 @@ impl TrafficTable {
                     .on_click(move |_, _, cx| common::set_pinned(pin_ids.clone(), !row.pinned, cx)),
                 )
                 .separator()
-                .item(route(
-                    "Open in new window",
-                    IconName::ExternalLink,
-                    UtilityWindowRoute::DetachedInspector {
-                        record_id: id.clone(),
+                .submenu_with_icon(
+                    Some(Icon::new(IconName::ArrowDownToLine)),
+                    "Export",
+                    window,
+                    cx,
+                    move |sub, _, _| {
+                        let export = |label: &'static str, glyph: IconName, kind: ExportKind| {
+                            let id = export_id.clone();
+                            PopupMenuItem::new(label)
+                                .icon(glyph)
+                                .disabled(!decrypted)
+                                .on_click(move |_, _, cx| {
+                                    common::export_record(id.clone(), kind, cx)
+                                })
+                        };
+                        let share_id = export_id.clone();
+                        let bundle_ids = bundle_ids.clone();
+                        sub.item(export("Export cURL", IconName::Terminal, ExportKind::Curl))
+                            .item(export(
+                                "Export request",
+                                IconName::ArrowUpFromLine,
+                                ExportKind::Request,
+                            ))
+                            .item(export(
+                                "Export response",
+                                IconName::ArrowDownToLine,
+                                ExportKind::Response,
+                            ))
+                            .item(export(
+                                "Export SSE stream",
+                                IconName::Radio,
+                                ExportKind::SseEvents,
+                            ))
+                            .item(
+                                PopupMenuItem::new(if many {
+                                    "Export all (.zip, selected)"
+                                } else {
+                                    "Export all (.zip)"
+                                })
+                                .icon(IconName::FileArchive)
+                                .disabled(!decrypted)
+                                .on_click(move |_, _, cx| {
+                                    common::export_bundle(bundle_ids.clone(), cx)
+                                }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Redacted export…")
+                                    .icon(IconName::Share2)
+                                    .disabled(!decrypted)
+                                    .on_click(move |_, _, cx| {
+                                        common::open_tool(ToolId::Share, Some(share_id.clone()), cx)
+                                    }),
+                            )
                     },
-                    false,
-                ))
-                .item(tool(
-                    "Note and highlight…",
-                    IconName::StickyNote,
-                    ToolId::Notes,
-                    false,
-                ))
-                .item(tool(
-                    "Add custom field…",
-                    IconName::Tags,
-                    ToolId::CustomFields,
-                    true,
-                ))
-                .item(tool(
-                    "Compare captures…",
-                    IconName::GitCompare,
-                    ToolId::Compare,
-                    false,
-                ))
-                .item(tool(
-                    "Edit and resend…",
-                    IconName::Send,
-                    ToolId::Replay,
-                    true,
-                ))
-                .item(tool(
-                    "Save as mock…",
-                    IconName::PackagePlus,
-                    ToolId::CreateMock,
-                    true,
-                ))
-                .item(tool(
-                    "Redacted export…",
-                    IconName::Share2,
-                    ToolId::Share,
-                    true,
-                ))
-                .item(route(
-                    "Add breakpoint…",
-                    IconName::ListFilter,
-                    UtilityWindowRoute::Breakpoints {
-                        record_id: Some(id.clone()),
+                )
+                .submenu_with_icon(
+                    Some(Icon::new(IconName::Toolbox)),
+                    "Tools",
+                    window,
+                    cx,
+                    move |sub, _, _| {
+                        let tool = |label: &'static str,
+                                    glyph: IconName,
+                                    tool: ToolId,
+                                    needs_content: bool| {
+                            let id = tools_id.clone();
+                            PopupMenuItem::new(label)
+                                .icon(glyph)
+                                .disabled(needs_content && !decrypted)
+                                .on_click(move |_, _, cx| {
+                                    common::open_tool(tool, Some(id.clone()), cx)
+                                })
+                        };
+                        sub.item(tool(
+                            "Save as mock…",
+                            IconName::PackagePlus,
+                            ToolId::CreateMock,
+                            true,
+                        ))
+                        .item(tool(
+                            "Note and highlight…",
+                            IconName::StickyNote,
+                            ToolId::Notes,
+                            false,
+                        ))
+                        .item(tool(
+                            "Add custom field…",
+                            IconName::Tags,
+                            ToolId::CustomFields,
+                            true,
+                        ))
+                        .item(tool(
+                            "Compare captures…",
+                            IconName::GitCompare,
+                            ToolId::Compare,
+                            false,
+                        ))
                     },
-                    true,
-                ))
-                .item(route(
-                    "Create JavaScript rule…",
-                    IconName::CodeXml,
-                    UtilityWindowRoute::Scripts {
-                        record_id: Some(id.clone()),
-                    },
-                    true,
-                ));
-            if !decrypted {
-                let host = host.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(if inspected {
-                        "SSL inspection enabled"
-                    } else {
-                        "Enable SSL inspection…"
-                    })
-                    .icon(IconName::ShieldCheck)
-                    .disabled(busy || inspected || host.is_empty())
-                    .on_click(move |_, _, cx| common::enable_tls_inspection(host.clone(), cx)),
                 );
-            }
             menu.separator().item(
                 PopupMenuItem::new(if many {
                     format!("Delete {} requests", delete_ids.len())
@@ -824,8 +953,8 @@ impl TrafficTable {
                             cx.notify();
                         }),
                     )
-                    .on_drag(ReorderDrag(id), move |_, _, _, cx| {
-                        cx.new(|_| DragGhost(Some(id.label().into())))
+                    .on_drag(ReorderDrag(id), move |_, cursor_offset, _, cx| {
+                        cx.new(|_| DragGhost::labeled(id.label().into(), cursor_offset))
                     })
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<ReorderDrag>, _, cx| {
@@ -920,7 +1049,7 @@ impl TrafficTable {
                                     column: id,
                                     start_width: width,
                                 },
-                                |_, _, _, cx| cx.new(|_| DragGhost(None)),
+                                |_, _, _, cx| cx.new(|_| DragGhost::empty()),
                             )
                             .child(
                                 div()
@@ -1054,6 +1183,12 @@ impl TrafficTable {
         let pinned = row.pinned;
         let pin_id = row.id.clone();
         let delete_id = row.id.clone();
+        let drag_ids = common::drag_capture_ids(&row.id, selection, &self.rows);
+        let drag_label = common::drag_capture_label(row, drag_ids.len());
+        let drag_payload = common::DraggedCaptures {
+            ids: drag_ids,
+            label: drag_label,
+        };
         div()
             .id(SharedString::from(format!("row-{id}")))
             .group("traffic-row")
@@ -1066,6 +1201,9 @@ impl TrafficTable {
             .bg(background.to_hsla())
             .when(!selected && highlight.is_none(), |el| {
                 el.hover(|s| s.bg(palette.row_hover.to_hsla()))
+            })
+            .on_drag(drag_payload, |drag, cursor_offset, _, cx| {
+                cx.new(|_| DragGhost::labeled(drag.label.clone(), cursor_offset))
             })
             // `tr.selected{box-shadow:inset 2px 0 var(--accent)}`: square row + 2px accent bar.
             .when(selected, |el| {
@@ -1531,6 +1669,15 @@ fn render_cell(
                 )
                 .into_any_element()
         }
+        ColumnId::Id => div()
+            .font_family(mono.clone())
+            .text_size(px(typography::CELL_TIME))
+            .text_color(muted.to_hsla())
+            .child(SharedString::from(
+                row.seq
+                    .map_or_else(|| "—".to_string(), |seq| seq.to_string()),
+            ))
+            .into_any_element(),
         ColumnId::Time => div()
             .font_family(mono.clone())
             .text_size(px(typography::CELL_TIME))
@@ -1616,25 +1763,20 @@ fn sse_dot(id: &str, tone: SseDotTone, palette: &StreamglassPalette) -> AnyEleme
     match tone {
         SseDotTone::Live => base
             .child(div().absolute().inset_0().rounded_full().bg(color))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_full()
-                    .bg(color)
-                    .with_animation(
-                        SharedString::from(format!("sse-{id}")),
-                        Animation::new(Duration::from_millis(motion::SSE_PULSE_MS)).repeat(),
-                        |el, delta| {
-                            let grow = px(7.0 * 0.715 * delta);
-                            el.opacity(1.0 - delta)
-                                .top(-grow)
-                                .left(-grow)
-                                .right(-grow)
-                                .bottom(-grow)
-                        },
-                    ),
-            )
+            .child(crate::components::motion::pulse(
+                div().absolute().inset_0().rounded_full().bg(color),
+                SharedString::from(format!("sse-{id}")),
+                Animation::new(Duration::from_millis(motion::SSE_PULSE_MS)),
+                0.0,
+                |el, delta| {
+                    let grow = px(7.0 * 0.715 * delta);
+                    el.opacity(1.0 - delta)
+                        .top(-grow)
+                        .left(-grow)
+                        .right(-grow)
+                        .bottom(-grow)
+                },
+            ))
             .into_any_element(),
         SseDotTone::Pending | SseDotTone::Done => base
             .rounded_full()
@@ -1923,10 +2065,114 @@ impl Render for TrafficTable {
     }
 }
 
+/// Most highlights kept at once, whatever the traffic rate.
+const FLASH_MAX: usize = 2048;
+
+/// Rows highlighted as new, each for [`motion::ROW_FLASH_MS`] from the moment it was added.
+#[derive(Default)]
+struct FlashSet {
+    order: VecDeque<(Instant, String)>,
+    ids: HashSet<String>,
+}
+
+impl FlashSet {
+    fn flash_for() -> Duration {
+        Duration::from_millis(motion::ROW_FLASH_MS)
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// Highlight `id`; false when it already is. The oldest entry makes room past the cap.
+    fn add(&mut self, id: String, now: Instant) -> bool {
+        if !self.ids.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back((now, id));
+        while self.order.len() > FLASH_MAX {
+            if let Some((_, old)) = self.order.pop_front() {
+                self.ids.remove(&old);
+            }
+        }
+        true
+    }
+
+    /// Drop highlights that have run their full time; true when any was dropped.
+    fn prune(&mut self, now: Instant) -> bool {
+        let mut dropped = false;
+        while let Some((at, _)) = self.order.front() {
+            if now.saturating_duration_since(*at) < Self::flash_for() {
+                break;
+            }
+            if let Some((_, id)) = self.order.pop_front() {
+                self.ids.remove(&id);
+            }
+            dropped = true;
+        }
+        dropped
+    }
+
+    /// How long until the oldest highlight expires; `None` when there are none.
+    fn next_expiry(&self, now: Instant) -> Option<Duration> {
+        let (at, _) = self.order.front()?;
+        let elapsed = now.saturating_duration_since(*at);
+        Some(
+            Self::flash_for()
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(1)),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bridge::synthetic_row;
+
+    #[test]
+    fn flash_set_expires_each_highlight_on_schedule_and_stays_bounded() {
+        let t0 = Instant::now();
+        let mut flash = FlashSet::default();
+        assert!(flash.next_expiry(t0).is_none());
+        assert!(flash.add("a".into(), t0));
+        assert!(!flash.add("a".into(), t0), "an id flashes once");
+        let later = t0 + Duration::from_millis(300);
+        assert!(flash.add("b".into(), later));
+        assert_eq!(flash.next_expiry(later), Some(Duration::from_millis(200)));
+        // Not yet expired.
+        assert!(!flash.prune(t0 + Duration::from_millis(499)));
+        assert!(flash.contains("a") && flash.contains("b"));
+        // `a` expires on its own schedule even though `b` arrived later.
+        assert!(flash.prune(t0 + Duration::from_millis(500)));
+        assert!(!flash.contains("a") && flash.contains("b"));
+        assert!(flash.prune(t0 + Duration::from_millis(800)));
+        assert_eq!(flash.len(), 0);
+        assert!(flash.next_expiry(t0).is_none());
+
+        // Sustained traffic: a new row every 100 ms for a minute never accumulates.
+        let mut flash = FlashSet::default();
+        let mut peak = 0;
+        for n in 0..600u64 {
+            let now = t0 + Duration::from_millis(n * 100);
+            flash.prune(now);
+            flash.add(format!("r{n}"), now);
+            peak = peak.max(flash.len());
+        }
+        assert!(peak <= 6, "peak {peak}");
+        // A burst past the cap is trimmed oldest first.
+        let mut flash = FlashSet::default();
+        for n in 0..(FLASH_MAX + 50) {
+            flash.add(format!("b{n}"), t0);
+        }
+        assert_eq!(flash.len(), FLASH_MAX);
+        assert!(!flash.contains("b0") && flash.contains(&format!("b{}", FLASH_MAX + 49)));
+    }
 
     #[test]
     fn curl_quotes_and_omits_default_get() {

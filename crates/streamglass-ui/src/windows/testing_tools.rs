@@ -12,15 +12,13 @@ use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState,
-};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use serde_json::{Map, Value, json};
 use streamglass_core::{CaptureRecord, CodecProfile, MapLocalRule, ScenarioConfig};
@@ -32,6 +30,7 @@ use super::tools_window::tool_empty;
 use super::ui;
 use crate::bridge::{ExportKind, ToolId};
 use crate::components::TooltipText as _;
+use crate::components::editor_support;
 
 /// Captures one batch replay may send (`MAX_REPLAY`).
 pub const MAX_REPLAY: usize = 20;
@@ -587,8 +586,8 @@ pub struct TestingToolsPanel {
     draft: Option<ReplayDraft>,
     r_method: Entity<InputState>,
     r_url: Entity<InputState>,
-    r_headers: Entity<TextareaState>,
-    r_body: Entity<TextareaState>,
+    r_headers: Entity<EditorState>,
+    r_body: Entity<EditorState>,
     base64_mode: bool,
     headers_open: bool,
     pick_errors: bool,
@@ -598,12 +597,14 @@ pub struct TestingToolsPanel {
     mock_name: Entity<InputState>,
     mock_saved: bool,
     mock_preview: Option<MockPreview>,
+    mock_preview_editor: Entity<EditorState>,
     // share
     share_id: Option<String>,
     share_fields: Vec<String>,
     share_checked: Vec<String>,
     new_field: Entity<InputState>,
     share_record: Option<Value>,
+    share_preview_editor: Entity<EditorState>,
     // scenarios
     scenarios: Vec<ScenarioConfig>,
     scenarios_baseline: Vec<ScenarioConfig>,
@@ -626,6 +627,8 @@ pub struct TestingToolsPanel {
     c_decode: Entity<EditorState>,
     c_encode: Entity<EditorState>,
     c_key: Entity<InputState>,
+    picker_scroll: ScrollHandle,
+    parent_scroll: Option<ScrollHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -638,23 +641,49 @@ impl TestingToolsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let textarea = |rows: usize,
-                        placeholder: &'static str,
-                        window: &mut Window,
-                        cx: &mut Context<Self>| {
+        let code_editor = |language: Option<&'static str>,
+                           placeholder: &'static str,
+                           window: &mut Window,
+                           cx: &mut Context<Self>| {
             cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(rows)
-                    .placeholder(placeholder)
+                let mut state = EditorState::new(window, cx)
+                    .line_number(true)
+                    .searchable(true)
+                    .replaceable(true)
+                    .soft_wrap(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
+                    .context_menu(true)
+                    .placeholder(placeholder);
+                if let Some(lang) = language {
+                    state = state.language(lang);
+                }
+                state
             })
         };
+        let readonly_editor =
+            |language: Option<&'static str>, window: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| {
+                    let mut state = EditorState::new(window, cx)
+                        .line_number(true)
+                        .searchable(true)
+                        .soft_wrap(true)
+                        .scroll_bounce(false)
+                        .scroll_beyond_last_line(Some(0))
+                        .context_menu(true);
+                    if let Some(lang) = language {
+                        state = state.language(lang);
+                    }
+                    state
+                })
+            };
         let js = |window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| {
-                EditorState::new(window, cx)
-                    .language("javascript")
-                    .line_number(true)
-                    .placeholder("(body, headers, context) => text")
-            })
+            code_editor(
+                Some("javascript"),
+                "(body, headers, context) => text",
+                window,
+                cx,
+            )
         };
         let query = ui::input(window, cx, "Search captures", "");
         let sc_name = ui::input(window, cx, "Name", "");
@@ -665,11 +694,15 @@ impl TestingToolsPanel {
         let mut subs = vec![
             cx.subscribe(&query, |_: &mut Self, _, _: &InputEvent, cx| cx.notify()),
             cx.observe(&crate::store(cx), |_: &mut Self, _, cx| cx.notify()),
-            cx.subscribe(&new_field, |this: &mut Self, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.add_share_field(cx);
-                }
-            }),
+            cx.subscribe_in(
+                &new_field,
+                window,
+                |this: &mut Self, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.add_share_field(window, cx);
+                    }
+                },
+            ),
         ];
         for state in [&sc_name, &sc_pattern, &sc_method, &sc_number] {
             subs.push(
@@ -680,7 +713,7 @@ impl TestingToolsPanel {
                 }),
             );
         }
-        let scenarios = crate::store(cx).read(cx).snapshot.scenarios.clone();
+        let scenarios = (*crate::store(cx).read(cx).snapshot.scenarios).clone();
         let mut this = Self {
             tool,
             busy: false,
@@ -691,8 +724,8 @@ impl TestingToolsPanel {
             draft: None,
             r_method: ui::input(window, cx, "GET", ""),
             r_url: ui::input(window, cx, "https://api.example.com/path", ""),
-            r_headers: textarea(5, "Content-Type: application/json", window, cx),
-            r_body: textarea(8, "Request body", window, cx),
+            r_headers: code_editor(None, "Content-Type: application/json", window, cx),
+            r_body: code_editor(Some("json"), "Request body", window, cx),
             base64_mode: false,
             headers_open: false,
             pick_errors: false,
@@ -701,6 +734,7 @@ impl TestingToolsPanel {
             mock_name: ui::input(window, cx, "Mock name", ""),
             mock_saved: false,
             mock_preview: None,
+            mock_preview_editor: readonly_editor(Some("json"), window, cx),
             share_id: None,
             share_fields: DEFAULT_REDACT_FIELDS
                 .iter()
@@ -712,6 +746,7 @@ impl TestingToolsPanel {
                 .collect(),
             new_field,
             share_record: None,
+            share_preview_editor: readonly_editor(Some("json"), window, cx),
             scenarios_baseline: scenarios.clone(),
             scenarios,
             open_scenario: None,
@@ -738,13 +773,30 @@ impl TestingToolsPanel {
                     .placeholder("Session key (empty clears)")
                     .masked(true)
             }),
+            picker_scroll: ScrollHandle::new(),
+            parent_scroll: None,
             _subscriptions: subs,
         };
+        for editor in [
+            &this.r_headers,
+            &this.r_body,
+            &this.mock_preview_editor,
+            &this.share_preview_editor,
+            &this.c_decode,
+            &this.c_encode,
+        ] {
+            this._subscriptions
+                .push(editor_support::observe_editor_search(editor, window, cx));
+        }
         if let Some(id) = selected {
             this.use_record(id, window, cx);
         }
         this.set_tool(tool, cx);
         this
+    }
+
+    pub fn set_parent_scroll(&mut self, scroll: ScrollHandle) {
+        self.parent_scroll = Some(scroll);
     }
 
     pub fn set_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
@@ -769,7 +821,7 @@ impl TestingToolsPanel {
                 },
             ),
             ToolId::Scenarios if !self.scenarios_dirty() => {
-                self.scenarios = crate::store(cx).read(cx).snapshot.scenarios.clone();
+                self.scenarios = (*crate::store(cx).read(cx).snapshot.scenarios).clone();
                 self.scenarios_baseline = self.scenarios.clone();
             }
             _ => {}
@@ -783,9 +835,9 @@ impl TestingToolsPanel {
         self.load_replay_draft(window, cx);
         self.mock_id = Some(id.clone());
         self.mock_saved = false;
-        self.load_mock_preview(cx);
+        self.load_mock_preview(window, cx);
         self.share_id = Some(id);
-        self.load_share(cx);
+        self.load_share(window, cx);
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -848,8 +900,11 @@ impl TestingToolsPanel {
                     .text
                     .clone()
                     .unwrap_or_else(|| draft.body_base64.clone());
-                self.r_body
-                    .update(cx, |s, cx| s.set_value(body, window, cx));
+                self.r_body.update(cx, |s, cx| {
+                    let lang = if self.base64_mode { "text" } else { "json" };
+                    s.set_highlighter(lang, cx);
+                    s.set_value(body, window, cx);
+                });
                 self.draft = Some(draft);
             }
             Err(e) => {
@@ -859,12 +914,29 @@ impl TestingToolsPanel {
         }
     }
 
-    fn load_mock_preview(&mut self, cx: &mut Context<Self>) {
+    fn load_mock_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.mock_preview = self
             .mock_id
             .as_deref()
             .and_then(|id| Self::detail(id, cx).ok())
             .map(|record| mock_preview(&record));
+        let text = self
+            .mock_preview
+            .as_ref()
+            .map(|p| {
+                if p.body.is_empty() {
+                    "(empty body)".to_string()
+                } else {
+                    p.body.clone()
+                }
+            })
+            .unwrap_or_default();
+        let is_json = text.trim_start().starts_with('{') || text.trim_start().starts_with('[');
+        self.mock_preview_editor.update(cx, |ed, cx| {
+            ed.set_highlighter(if is_json { "json" } else { "text" }, cx);
+            ed.set_folding(is_json, window, cx);
+            ed.set_value(text, window, cx);
+        });
     }
 
     /// A capture was chosen in a picker (row click or "Use selected").
@@ -882,11 +954,11 @@ impl TestingToolsPanel {
             Pick::Mock => {
                 self.mock_id = Some(id);
                 self.mock_saved = false;
-                self.load_mock_preview(cx);
+                self.load_mock_preview(window, cx);
             }
             Pick::Share => {
                 self.share_id = Some(id);
-                self.load_share(cx);
+                self.load_share(window, cx);
             }
         }
         cx.notify();
@@ -904,8 +976,10 @@ impl TestingToolsPanel {
         };
         match next {
             Ok(text) => {
-                self.r_body
-                    .update(cx, |s, cx| s.set_value(text, window, cx));
+                self.r_body.update(cx, |s, cx| {
+                    s.set_highlighter(if base64 { "text" } else { "json" }, cx);
+                    s.set_value(text, window, cx);
+                });
                 self.base64_mode = base64;
                 self.error.clear();
             }
@@ -1020,7 +1094,7 @@ impl TestingToolsPanel {
 
     // --- share ----------------------------------------------------------------
 
-    fn load_share(&mut self, cx: &mut Context<Self>) {
+    fn load_share(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.share_record = match self.share_id.as_deref().map(|id| Self::detail(id, cx)) {
             Some(Ok(record)) => serde_json::to_value(record).ok(),
             Some(Err(e)) => {
@@ -1029,10 +1103,25 @@ impl TestingToolsPanel {
             }
             None => None,
         };
+        self.sync_share_preview(window, cx);
         cx.notify();
     }
 
-    fn add_share_field(&mut self, cx: &mut Context<Self>) {
+    fn sync_share_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pretty = self
+            .share_record
+            .as_ref()
+            .map(|r| redact_capture(r, &self.share_checked))
+            .and_then(|v| serde_json::to_string_pretty(&v).ok())
+            .unwrap_or_default();
+        self.share_preview_editor.update(cx, |ed, cx| {
+            ed.set_highlighter("json", cx);
+            ed.set_folding(true, window, cx);
+            ed.set_value(pretty, window, cx);
+        });
+    }
+
+    fn add_share_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = ui::value_of(&self.new_field, cx).trim().to_lowercase();
         if name.is_empty() {
             return;
@@ -1043,6 +1132,7 @@ impl TestingToolsPanel {
         if !self.share_checked.contains(&name) {
             self.share_checked.push(name);
         }
+        self.sync_share_preview(window, cx);
         cx.notify();
     }
 
@@ -1141,7 +1231,7 @@ impl TestingToolsPanel {
                     this.renaming = None;
                     this.notice = notice.into();
                     if notice.starts_with("Workspace loaded") {
-                        this.scenarios = crate::store(cx).read(cx).snapshot.scenarios.clone();
+                        this.scenarios = (*crate::store(cx).read(cx).snapshot.scenarios).clone();
                         this.scenarios_baseline = this.scenarios.clone();
                     }
                 }
@@ -1253,6 +1343,8 @@ impl TestingToolsPanel {
             .id(SharedString::from(format!("pick-{pick:?}")))
             .max_h(px(170.0))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.picker_scroll)
             .flex()
             .flex_col()
             .rounded(px(6.0))
@@ -1361,7 +1453,7 @@ impl TestingToolsPanel {
                 .flex_col()
                 .gap(px(4.0))
                 .child(controls)
-                .child(list),
+                .child(ui::nested_scroll_box(self.picker_scroll.clone(), list)),
             &p,
         )
         .into_any_element()
@@ -1478,7 +1570,19 @@ impl TestingToolsPanel {
                                 this.headers_open = !this.headers_open;
                                 cx.notify();
                             })))
-                            .when(self.headers_open, |d| d.child(div().h(px(100.0)).flex_none().overflow_hidden().child(Textarea::new(&self.r_headers).h(px(100.0))))),
+                            .when(self.headers_open, |d| {
+                                d.child(
+                                    div().h(px(120.0)).flex_none().overflow_hidden().child(
+                                        editor_support::wrap_editor(
+                                            &self.r_headers,
+                                            Editor::new(&self.r_headers)
+                                                .h(px(120.0))
+                                                .aria_label("Request headers"),
+                                            self.parent_scroll.clone(),
+                                        ),
+                                    ),
+                                )
+                            }),
                     )
                     .child(ui::field(
                         "Body format",
@@ -1489,7 +1593,19 @@ impl TestingToolsPanel {
                             .child(Button::new("body-b64").label("Base64 / binary").small().selected(self.base64_mode).cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.toggle_body_mode(true, window, cx)))),
                         &p,
                     ))
-                    .child(ui::field("Request body", div().h(px(140.0)).flex_none().overflow_hidden().child(Textarea::new(&self.r_body).h(px(140.0))), &p))
+                    .child(ui::field(
+                        "Request body",
+                        div().h(px(180.0)).flex_none().overflow_hidden().child(
+                            editor_support::wrap_editor(
+                                &self.r_body,
+                                Editor::new(&self.r_body)
+                                    .h(px(180.0))
+                                    .aria_label("Request body"),
+                                self.parent_scroll.clone(),
+                            ),
+                        ),
+                        &p,
+                    ))
                     .child(
                         div().flex().flex_none().gap(px(8.0)).child(
                             Button::new("replay-send")
@@ -1558,7 +1674,7 @@ impl TestingToolsPanel {
 
     /// `Response preview`: status, header count, duration and the formatted body of the capture
     /// that will become the mock.
-    fn render_mock_preview(&self, p: &crate::theme::StreamglassPalette, cx: &App) -> AnyElement {
+    fn render_mock_preview(&self, p: &crate::theme::StreamglassPalette, _cx: &App) -> AnyElement {
         let Some(preview) = self
             .mock_preview
             .as_ref()
@@ -1571,7 +1687,6 @@ impl TestingToolsPanel {
             )
             .into_any_element();
         };
-        let lines = preview.body.lines().count();
         ui::card(p)
             .child(
                 div()
@@ -1582,35 +1697,16 @@ impl TestingToolsPanel {
             )
             .child(ui::muted(mock_preview_summary(preview), p))
             .child(
-                div()
-                    .id("mock-preview-body")
-                    .flex()
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .gap(px(8.0))
-                    .p(px(8.0))
-                    .rounded(px(5.0))
-                    .bg(p.raised.to_hsla())
-                    .font_family(ui::mono(cx))
-                    .text_size(px(11.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_color(p.muted.to_hsla())
-                            .child(SharedString::from(line_gutter(lines))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(SharedString::from(if preview.body.is_empty() {
-                                "(empty body)".to_string()
-                            } else {
-                                preview.body.clone()
-                            })),
+                div().h(px(220.0)).flex_none().overflow_hidden().child(
+                    editor_support::wrap_editor(
+                        &self.mock_preview_editor,
+                        Editor::new(&self.mock_preview_editor)
+                            .readonly(true)
+                            .h(px(220.0))
+                            .aria_label("Mock response preview"),
+                        self.parent_scroll.clone(),
                     ),
+                ),
             )
             .into_any_element()
     }
@@ -1702,11 +1798,12 @@ impl TestingToolsPanel {
                         .label(SharedString::from(name.clone()))
                         .checked(checked)
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        .on_click(cx.listener(move |this, on: &bool, window, cx| {
                             this.share_checked.retain(|f| *f != name);
                             if *on {
                                 this.share_checked.push(name.clone());
                             }
+                            this.sync_share_preview(window, cx);
                             cx.notify();
                         })),
                 ),
@@ -1745,7 +1842,9 @@ impl TestingToolsPanel {
                         Button::new("redact-add")
                             .label("Add")
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.add_share_field(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_share_field(window, cx)),
+                            ),
                     ),
             );
         div()
@@ -1771,41 +1870,23 @@ impl TestingToolsPanel {
                             .collect()
                     })
                     .unwrap_or_default();
-                let bytes = text.clone().into_bytes();
+                let bytes = text.into_bytes();
                 let name = format!(
                     "streamglass-redacted-{}.json",
                     self.share_id.clone().unwrap_or_default()
                 );
-                let gutter = line_gutter(text.lines().count());
                 d.children(warnings.into_iter().map(|w| ui::callout(w, p.q_warn, &p)))
                     .child(
-                        div()
-                            .id("share-preview")
-                            .flex()
-                            .gap(px(10.0))
-                            .max_h(px(320.0))
-                            .overflow_y_scroll()
-                            .p(px(8.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.line.to_hsla())
-                            .bg(p.panel.to_hsla())
-                            .font_family(ui::mono(cx))
-                            .text_size(px(11.0))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .text_color(p.muted.to_hsla())
-                                    .child(SharedString::from(gutter)),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(SharedString::from(text)),
+                        div().h(px(300.0)).flex_none().overflow_hidden().child(
+                            editor_support::wrap_editor(
+                                &self.share_preview_editor,
+                                Editor::new(&self.share_preview_editor)
+                                    .readonly(true)
+                                    .h(px(300.0))
+                                    .aria_label("Redacted capture preview"),
+                                self.parent_scroll.clone(),
                             ),
+                        ),
                     )
                     .child(
                         div().child(
@@ -2276,8 +2357,8 @@ impl TestingToolsPanel {
             })))
             .when(codec.kind == "custom-js", |d| {
                 d.child(ui::muted("(body, headers, context) => text · sandboxed, no files or network · source is exported, keep secrets out", &p))
-                    .child(ui::field("Decode function", div().h(px(130.0)).child(Editor::new(&self.c_decode).h(px(130.0))), &p))
-                    .child(ui::field("Encode function", div().h(px(130.0)).child(Editor::new(&self.c_encode).h(px(130.0))), &p))
+                    .child(ui::field("Decode function", div().h(px(130.0)).child(editor_support::wrap_editor(&self.c_decode, Editor::new(&self.c_decode).h(px(130.0)), self.parent_scroll.clone())), &p))
+                    .child(ui::field("Encode function", div().h(px(130.0)).child(editor_support::wrap_editor(&self.c_encode, Editor::new(&self.c_encode).h(px(130.0)), self.parent_scroll.clone())), &p))
             })
             .when(codec.kind.starts_with("aes-"), |d| {
                 d.child(ui::muted("AES profiles read base64(IV + ciphertext), optionally gzip. CBC/CTR cannot verify a key or plaintext.", &p))

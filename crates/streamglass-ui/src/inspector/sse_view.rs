@@ -14,9 +14,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, pulsating_between,
+    Animation, AnyElement, AppContext as _, Context, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, pulsating_between,
 };
 use streamglass_core::{CaptureRecord, SseEvent, SseStatus, StateRow};
 
@@ -206,14 +206,13 @@ fn status_dot(tone: Tone, palette: &StreamglassPalette) -> AnyElement {
         .rounded_full()
         .bg(tone.color(palette).to_hsla());
     if matches!(tone, Tone::Live | Tone::Pending) {
-        dot.with_animation(
+        crate::components::motion::pulse(
+            dot,
             "sse-live-pulse",
-            Animation::new(Duration::from_millis(1600))
-                .repeat()
-                .with_easing(pulsating_between(0.35, 1.0)),
+            Animation::new(Duration::from_millis(1600)).with_easing(pulsating_between(0.35, 1.0)),
+            0.7,
             |dot, delta| dot.opacity(delta),
         )
-        .into_any_element()
     } else {
         dot.into_any_element()
     }

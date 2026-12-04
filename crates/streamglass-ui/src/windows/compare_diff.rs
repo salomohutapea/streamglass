@@ -21,14 +21,15 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div,
 };
 use serde_json::Value;
 
 use super::daily_tools::disclosure;
 use super::tools_window::tool_empty;
 use super::ui;
+use crate::components::editor_support;
 
 /// Changes kept in the "Changed paths" list.
 pub const MAX_LISTED_CHANGES: usize = 500;
@@ -827,6 +828,9 @@ pub struct ComparePanel {
     /// Capture list visibility; `None` = open until both sides are chosen (Electron's compact
     /// `Choose capture` / `Pick A and B` toggle).
     list_open: Option<bool>,
+    capture_list_scroll: ScrollHandle,
+    parent_scroll: Option<ScrollHandle>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl ComparePanel {
@@ -836,11 +840,21 @@ impl ComparePanel {
                 EditorState::new(window, cx)
                     .language("json")
                     .line_number(true)
+                    .searchable(true)
+                    .replaceable(true)
+                    .soft_wrap(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
+                    .context_menu(true)
                     .placeholder("Paste JSON…")
             })
         };
         let left_custom = editor(window, cx);
         let right_custom = editor(window, cx);
+        let subscriptions = vec![
+            editor_support::observe_editor_search(&left_custom, window, cx),
+            editor_support::observe_editor_search(&right_custom, window, cx),
+        ];
         let diff = cx.new(|cx| {
             DiffState::new(Vec::<DiffFile>::new(), cx)
                 .with_mode(DiffMode::Split)
@@ -870,7 +884,14 @@ impl ComparePanel {
             error: String::new(),
             picking_right: false,
             list_open: None,
+            capture_list_scroll: ScrollHandle::new(),
+            parent_scroll: None,
+            _subscriptions: subscriptions,
         }
+    }
+
+    pub fn set_parent_scroll(&mut self, scroll: ScrollHandle) {
+        self.parent_scroll = Some(scroll);
     }
 
     /// Route a capture into the panel (inspector ▸ "Compare captures…", Sessions ▸ compare).
@@ -1049,7 +1070,11 @@ impl ComparePanel {
                     ),
             )
             .when(custom, |d| {
-                d.child(div().h(px(140.0)).child(Editor::new(&editor).h(px(140.0))))
+                d.child(div().h(px(140.0)).child(editor_support::wrap_editor(
+                    &editor,
+                    Editor::new(&editor).h(px(140.0)),
+                    self.parent_scroll.clone(),
+                )))
             })
     }
 
@@ -1082,6 +1107,8 @@ impl ComparePanel {
             .id("compare-capture-list")
             .max_h(px(180.0))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.capture_list_scroll)
             .flex()
             .flex_col()
             .rounded(px(6.0))
@@ -1147,7 +1174,7 @@ impl ComparePanel {
                     )),
             );
         }
-        list
+        ui::nested_scroll_box(self.capture_list_scroll.clone(), list)
     }
 }
 

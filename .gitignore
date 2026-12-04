@@ -23,3 +23,6 @@ __pycache__/
 
 # Local security assessments; keep out of the public repository.
 /streamglass-security-assessment-*.md
+
+# Local benchmark results; keep out of the public repository.
+/benchmark-results/

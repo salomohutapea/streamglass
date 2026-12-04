@@ -2,20 +2,23 @@
 //! Map Local SSE timed replay, and ordered async write-behind persistence.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt::{self, Formatter};
-use std::future;
+use std::future::{self, Future};
 use std::io;
 use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::stream;
+use futures_util::{Stream, stream};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{Empty, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use parking_lot::Mutex;
+use streamglass_core::published::{SSE_FLAG_HAS_EVENT_RULES, SSE_FLAG_NETWORK_ENABLED};
 use streamglass_core::{
     CaptureRecord, CoreError, EngineState, FlowRuleContext, HttpMessage, MAX_CAPTURE,
     ParsedSseEvent, PauseAccumulator, RuleRequest, RuleResponse, RunningGapStats, ScriptExecutor,
@@ -24,7 +27,7 @@ use streamglass_core::{
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::SharedProxyState;
 use crate::events::ProxyEvent;
@@ -34,6 +37,8 @@ use crate::gates::{GateManager, PausedSseQueue};
 pub type ProxyBoxBody = BoxBody<Bytes, io::Error>;
 
 const THROTTLE_STEP_BYTES: usize = 16 * 1024;
+const WRITE_BATCH_COALESCE_WINDOW: Duration = Duration::from_millis(20);
+const WRITE_BATCH_MAX_COMMANDS: usize = 512;
 const SSE_STORAGE_LIMIT_WARNING: &str =
     "SSE capture reached its storage limit; later events continue forwarding without retention.";
 const SSE_OVERSIZED_WARNING: &str =
@@ -67,16 +72,33 @@ pub fn full_box_body(bytes: Bytes) -> ProxyBoxBody {
 }
 
 /// Bounded decoder worker for one SSE stream.
-pub struct IncrementalSseDecoder {
-    input: mpsc::Sender<sse::SseDecodeInput>,
-    output: mpsc::Receiver<sse::SseDecodeOutput>,
+/// Uncompressed (`identity`) streams run inline with zero OS threads or channels.
+pub enum IncrementalSseDecoder {
+    Identity,
+    Compressed {
+        input: mpsc::Sender<sse::SseDecodeInput>,
+        output: mpsc::Receiver<sse::SseDecodeOutput>,
+    },
 }
 
 impl IncrementalSseDecoder {
-    /// Start the decoder with bounded input and output queues.
+    /// Start the decoder with bounded input and output queues for compressed encodings,
+    /// or return `Self::Identity` with no worker thread for uncompressed streams.
     pub fn from_content_encoding(encoding: Option<&str>) -> Result<Self, CoreError> {
-        let (input, output) = sse::bounded_sse_decoder(encoding)?;
-        Ok(Self { input, output })
+        let coding = encoding.unwrap_or("identity").trim().to_ascii_lowercase();
+        match coding.as_str() {
+            "" | "identity" => Ok(Self::Identity),
+            _ => {
+                let (input, output) = sse::bounded_sse_decoder(encoding)?;
+                Ok(Self::Compressed { input, output })
+            }
+        }
+    }
+
+    /// Return `true` when the stream uses identity (uncompressed) encoding.
+    #[must_use]
+    pub fn is_identity(&self) -> bool {
+        matches!(self, Self::Identity)
     }
 }
 
@@ -86,6 +108,52 @@ pub fn empty_box_body() -> ProxyBoxBody {
     use http_body_util::BodyExt as _;
 
     Empty::new().map_err(|never| match never {}).boxed()
+}
+
+/// Parser and diagnostic state maintained per fast-path SSE stream on [`RecordWriteQueue`].
+#[derive(Debug, Clone)]
+pub struct SseParserState {
+    pub parser: Option<SseParser>,
+    pub sequence: u64,
+    pub retained_bytes: usize,
+    pub capture_warning: Option<String>,
+    pub gap_stats: RunningGapStats,
+    pub diagnostics: SseDiagnostics,
+}
+
+impl SseParserState {
+    /// Initialize fresh parser and diagnostic state for an SSE stream whose headers arrived at
+    /// `headers_at_s`.
+    #[must_use]
+    pub fn new(headers_at_s: f64) -> Self {
+        Self {
+            parser: Some(SseParser::new()),
+            sequence: 0,
+            retained_bytes: 0,
+            capture_warning: None,
+            gap_stats: RunningGapStats::default(),
+            diagnostics: SseDiagnostics {
+                headers_at: Some(headers_at_s),
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// Parameters for finalizing a fast-path SSE capture record whose events were parsed on
+/// [`RecordWriteQueue`].
+pub struct FinalizeSseRawParams {
+    pub record_id: String,
+    pub headers_at_s: f64,
+    pub state: String,
+    pub status_code: Option<u16>,
+    pub error: Option<String>,
+    pub interruption_reason: Option<String>,
+    pub response: Option<HttpMessage>,
+    pub timings: Option<TimingBreakdown>,
+    pub end_reason: String,
+    pub passthrough: bool,
+    pub ended_at: f64,
 }
 
 /// Parameters for finalizing an SSE capture record on [`RecordWriteQueue`].
@@ -110,6 +178,19 @@ enum WriteCmd {
         diagnostics: SseDiagnostics,
         capture_warning: Option<String>,
     },
+    SseRawChunk {
+        record_id: Arc<str>,
+        headers_at_s: f64,
+        data: Bytes,
+        received_s: f64,
+        timing_deferred: bool,
+    },
+    TakeSseParserState {
+        record_id: String,
+        headers_at_s: f64,
+        reply: oneshot::Sender<SseParserState>,
+    },
+    FinalizeSseRaw(FinalizeSseRawParams),
     FinalizeSse(FinalizeSseParams),
     CancelPending {
         record_id: String,
@@ -117,6 +198,13 @@ enum WriteCmd {
     },
     ForgetRecord(String),
     Flush(oneshot::Sender<()>),
+}
+
+fn is_urgent_cmd(cmd: &WriteCmd) -> bool {
+    matches!(
+        cmd,
+        WriteCmd::Flush(_) | WriteCmd::TakeSseParserState { .. }
+    )
 }
 
 /// Ordered async write-behind persistence queue so capture-only SQLite writes
@@ -137,24 +225,67 @@ impl RecordWriteQueue {
     #[must_use]
     pub fn spawn(state: SharedProxyState, events_tx: broadcast::Sender<ProxyEvent>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<WriteCmd>();
+        let published = state.lock().published();
         tokio::spawn(async move {
+            let mut raw_streams: HashMap<String, SseParserState> = HashMap::new();
             while let Some(cmd) = rx.recv().await {
+                let mut hit_flush = is_urgent_cmd(&cmd);
                 let mut batch = vec![cmd];
-                while let Ok(next) = rx.try_recv() {
-                    let is_flush = matches!(next, WriteCmd::Flush(_));
-                    batch.push(next);
-                    if is_flush || batch.len() >= 128 {
-                        break;
+                if !hit_flush {
+                    drain_ready_commands(&mut rx, &mut batch, &mut hit_flush);
+                }
+                if !hit_flush && batch.len() < WRITE_BATCH_MAX_COMMANDS {
+                    let deadline = tokio::time::Instant::now() + WRITE_BATCH_COALESCE_WINDOW;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            maybe_cmd = rx.recv() => {
+                                match maybe_cmd {
+                                    Some(next) => {
+                                        hit_flush = is_urgent_cmd(&next);
+                                        batch.push(next);
+                                        if hit_flush || batch.len() >= WRITE_BATCH_MAX_COMMANDS {
+                                            break;
+                                        }
+                                        drain_ready_commands(&mut rx, &mut batch, &mut hit_flush);
+                                        if hit_flush || batch.len() >= WRITE_BATCH_MAX_COMMANDS {
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                            _ = tokio::time::sleep_until(deadline) => break,
+                        }
                     }
+                }
+
+                if batch.iter().all(|c| matches!(c, WriteCmd::Flush(_))) {
+                    for c in batch {
+                        if let WriteCmd::Flush(done) = c {
+                            let _ = done.send(());
+                        }
+                    }
+                    continue;
                 }
 
                 let state_clone = Arc::clone(&state);
                 let events_clone = events_tx.clone();
-                let flush_senders = task::spawn_blocking(move || {
-                    apply_write_batch_owned(&state_clone, &events_clone, batch)
+                let published = Arc::clone(&published);
+                let (returned_raw_streams, flush_senders) = task::spawn_blocking(move || {
+                    // Wait out a backed-up disk here, not while holding the engine lock.
+                    published.wait_for_write_capacity();
+                    let flush_senders = apply_write_batch_owned(
+                        &state_clone,
+                        &events_clone,
+                        &mut raw_streams,
+                        batch,
+                    );
+                    (raw_streams, flush_senders)
                 })
                 .await
                 .unwrap_or_default();
+                raw_streams = returned_raw_streams;
 
                 for done in flush_senders {
                     let _ = done.send(());
@@ -185,6 +316,47 @@ impl RecordWriteQueue {
             diagnostics,
             capture_warning,
         });
+    }
+
+    /// Enqueue a raw wire chunk from a fast-path identity SSE stream to be parsed and coalesced
+    /// on the write-behind worker thread.
+    pub fn enqueue_sse_raw_chunk(
+        &self,
+        record_id: Arc<str>,
+        headers_at_s: f64,
+        data: Bytes,
+        received_s: f64,
+        timing_deferred: bool,
+    ) {
+        let _ = self.tx.send(WriteCmd::SseRawChunk {
+            record_id,
+            headers_at_s,
+            data,
+            received_s,
+            timing_deferred,
+        });
+    }
+
+    /// Flush all prior raw chunks for `record_id` and return its exact [`SseParserState`] so the
+    /// stream can seamlessly transition from fast mode into the slow rule-processing loop.
+    #[must_use]
+    pub fn take_sse_parser_state(
+        &self,
+        record_id: String,
+        headers_at_s: f64,
+    ) -> oneshot::Receiver<SseParserState> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.tx.send(WriteCmd::TakeSseParserState {
+            record_id,
+            headers_at_s,
+            reply,
+        });
+        rx
+    }
+
+    /// Enqueue finalization metadata for a fast-path SSE record parsed on this queue.
+    pub fn finalize_sse_raw(&self, params: FinalizeSseRawParams) {
+        let _ = self.tx.send(WriteCmd::FinalizeSseRaw(params));
     }
 
     /// Enqueue finalization metadata for a completed or errored SSE record.
@@ -231,70 +403,228 @@ impl RecordWriteQueue {
         let _ = self.tx.send(WriteCmd::ForgetRecord(record_id));
     }
 
+    /// Enqueue a flush barrier and return the receiver signaled once all prior writes commit.
+    #[must_use]
+    pub fn flush_receiver(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(WriteCmd::Flush(tx));
+        rx
+    }
+
     /// Wait until all previously enqueued writes have been committed.
     pub async fn flush(&self) {
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(WriteCmd::Flush(tx)).is_ok() {
-            let _ = rx.await;
+        let _ = self.flush_receiver().await;
+    }
+}
+
+fn drain_ready_commands(
+    rx: &mut mpsc::UnboundedReceiver<WriteCmd>,
+    batch: &mut Vec<WriteCmd>,
+    hit_flush: &mut bool,
+) {
+    while batch.len() < WRITE_BATCH_MAX_COMMANDS {
+        match rx.try_recv() {
+            Ok(next) => {
+                *hit_flush = is_urgent_cmd(&next);
+                batch.push(next);
+                if *hit_flush || batch.len() >= WRITE_BATCH_MAX_COMMANDS {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
 }
 
-/// Clean single-pass batch executor that moves commands without extra clones.
-fn apply_write_batch_owned(
-    state: &SharedProxyState,
-    events_tx: &broadcast::Sender<ProxyEvent>,
-    batch: Vec<WriteCmd>,
-) -> Vec<oneshot::Sender<()>> {
-    let mut flush_senders = Vec::new();
-    let mut iter = batch.into_iter().peekable();
+struct CoalescedAppend {
+    record_id: String,
+    events: Vec<SseEvent>,
+    event_count: u64,
+    diagnostics: SseDiagnostics,
+    capture_warning: Option<String>,
+}
 
-    while let Some(cmd) = iter.next() {
+enum BatchedOp {
+    SaveRecord(CaptureRecord),
+    AppendSse(CoalescedAppend),
+    ReplySseParserState {
+        record_id: String,
+        state: SseParserState,
+        reply: oneshot::Sender<SseParserState>,
+    },
+    FinalizeSse(FinalizeSseParams),
+    CancelPending {
+        record_id: String,
+        reason: String,
+    },
+    ForgetRecord(String),
+}
+
+#[derive(Default)]
+struct BatchNotifications {
+    record_states: Vec<(String, String)>,
+    record_indices: HashMap<String, usize>,
+    sse_events: Vec<(String, u64)>,
+    sse_indices: HashMap<String, usize>,
+    state_revision: Option<u64>,
+}
+
+impl BatchNotifications {
+    fn record_updated(&mut self, id: String, state: String, revision: u64) {
+        self.state_revision = Some(revision);
+        if let Some(&idx) = self.record_indices.get(&id) {
+            self.record_states[idx].1 = state;
+        } else {
+            let idx = self.record_states.len();
+            self.record_indices.insert(id.clone(), idx);
+            self.record_states.push((id, state));
+        }
+    }
+
+    fn sse_appended(&mut self, record_id: String, sequence: u64) {
+        if let Some(&idx) = self.sse_indices.get(&record_id) {
+            self.sse_events[idx].1 = sequence;
+        } else {
+            let idx = self.sse_events.len();
+            self.sse_indices.insert(record_id.clone(), idx);
+            self.sse_events.push((record_id, sequence));
+        }
+    }
+
+    fn record_forgotten(&mut self, id: &str, revision: u64) {
+        self.state_revision = Some(revision);
+        if let Some(idx) = self.record_indices.remove(id) {
+            self.record_states[idx].0.clear();
+        }
+        if let Some(idx) = self.sse_indices.remove(id) {
+            self.sse_events[idx].0.clear();
+        }
+    }
+
+    fn emit(self, events_tx: &broadcast::Sender<ProxyEvent>) {
+        for (id, state) in self.record_states {
+            if !id.is_empty() {
+                let _ = events_tx.send(ProxyEvent::RecordUpdated { id, state });
+            }
+        }
+        for (record_id, sequence) in self.sse_events {
+            if !record_id.is_empty() {
+                let _ = events_tx.send(ProxyEvent::SseEvent {
+                    record_id,
+                    sequence,
+                });
+            }
+        }
+        if let Some(revision) = self.state_revision {
+            let _ = events_tx.send(ProxyEvent::StateChanged { revision });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_raw_chunk_into_stream(
+    stream: &mut SseParserState,
+    chunk: &[u8],
+    end: bool,
+    received_s: f64,
+    timing_deferred: bool,
+    record_id: &str,
+    ops: &mut Vec<BatchedOp>,
+    active_append: &mut HashMap<String, usize>,
+) {
+    let Some(parser) = stream.parser.as_mut() else {
+        return;
+    };
+    let (parsed_events, hit_oversized) = match parser.feed(chunk, end) {
+        Ok(evs) => (evs, false),
+        Err(too_large) => {
+            stream.parser = None;
+            stream.capture_warning = Some(SSE_OVERSIZED_WARNING.to_string());
+            (too_large.events, true)
+        }
+    };
+
+    let mut new_events: Vec<SseEvent> = Vec::new();
+    let mut dispatched_any = false;
+    for item in parsed_events {
+        if !item.dispatch {
+            continue;
+        }
+        dispatched_any = true;
+        stream.sequence += 1;
+        let prev_at = stream
+            .diagnostics
+            .last_event_at
+            .or(stream.diagnostics.headers_at);
+        let gap_ms = prev_at.map(|p| ((received_s - p) * 1000.0).max(0.0));
+        if let Some(g) = gap_ms {
+            stream.diagnostics.gap_stats = Some(stream.gap_stats.add(g));
+        }
+        stream.diagnostics.first_event_at.get_or_insert(received_s);
+        stream.diagnostics.last_event_at = Some(received_s);
+        stream.diagnostics.event_count = stream.sequence;
+        stream.diagnostics.event_bytes =
+            Some(stream.diagnostics.event_bytes.unwrap_or(0) + item.raw_bytes.len() as u64);
+        stream.retained_bytes += item.raw_bytes.len();
+        if stream.capture_warning.is_none() {
+            if stream.retained_bytes > MAX_CAPTURE / 2 {
+                stream.capture_warning = Some(SSE_STORAGE_LIMIT_WARNING.to_string());
+            } else {
+                new_events.push(item.to_sse_event(
+                    stream.sequence,
+                    Some(received_s),
+                    gap_ms,
+                    Some(true),
+                    Some(received_s),
+                    Some(timing_deferred),
+                ));
+            }
+        }
+    }
+
+    if !dispatched_any && !hit_oversized {
+        return;
+    }
+
+    if let Some(&idx) = active_append.get(record_id)
+        && let BatchedOp::AppendSse(coalesced) = &mut ops[idx]
+    {
+        if coalesced.capture_warning.is_none() && !new_events.is_empty() {
+            coalesced.events.extend(new_events);
+        }
+        coalesced.event_count = stream.sequence;
+        coalesced.diagnostics = stream.diagnostics.clone();
+        if let Some(warn) = &stream.capture_warning {
+            coalesced.capture_warning = Some(warn.clone());
+        }
+        return;
+    }
+
+    let idx = ops.len();
+    ops.push(BatchedOp::AppendSse(CoalescedAppend {
+        record_id: record_id.to_string(),
+        events: new_events,
+        event_count: stream.sequence,
+        diagnostics: stream.diagnostics.clone(),
+        capture_warning: stream.capture_warning.clone(),
+    }));
+    active_append.insert(record_id.to_string(), idx);
+}
+
+/// Coalesce `AppendSseEvent` and `SseRawChunk` commands per record across the entire batch while
+/// splitting groups at per-record barrier commands (`SaveRecord`, `TakeSseParserState`,
+/// `FinalizeSse`, `FinalizeSseRaw`, `CancelPending`, `ForgetRecord`).
+fn coalesce_batch(
+    batch: Vec<WriteCmd>,
+    raw_streams: &mut HashMap<String, SseParserState>,
+) -> (Vec<BatchedOp>, Vec<oneshot::Sender<()>>) {
+    let mut flush_senders = Vec::new();
+    let mut ops = Vec::with_capacity(batch.len());
+    let mut active_append: HashMap<String, usize> = HashMap::new();
+
+    for cmd in batch {
         match cmd {
             WriteCmd::Flush(tx) => flush_senders.push(tx),
-            WriteCmd::ForgetRecord(id) => {
-                let mut guard = state.lock();
-                let _ = guard.delete_records(Some(&id), None);
-                let rev = guard.revision;
-                drop(guard);
-                let _ = events_tx.send(ProxyEvent::StateChanged { revision: rev });
-            }
-            WriteCmd::CancelPending { record_id, reason } => {
-                let mut guard = state.lock();
-                if let Some(mut rec) = guard.records.get(&record_id).cloned()
-                    && rec.state == "pending"
-                {
-                    rec.state = "error".to_string();
-                    if rec.error.is_none() {
-                        rec.error = Some(reason);
-                    }
-                    if guard.save_record(rec).is_ok() {
-                        let rev = guard.revision;
-                        drop(guard);
-                        let _ = events_tx.send(ProxyEvent::RecordUpdated {
-                            id: record_id,
-                            state: "error".to_string(),
-                        });
-                        let _ = events_tx.send(ProxyEvent::StateChanged { revision: rev });
-                    }
-                }
-            }
-            WriteCmd::SaveRecord(rec) => {
-                let id = rec.id.clone();
-                let rec_state = rec.state.clone();
-                let mut guard = state.lock();
-                if let Err(err) = guard.save_record(rec) {
-                    tracing::warn!(record_id = %id, error = %err, "Write-behind save_record failed");
-                } else {
-                    let rev = guard.revision;
-                    drop(guard);
-                    let _ = events_tx.send(ProxyEvent::RecordUpdated {
-                        id,
-                        state: rec_state,
-                    });
-                    let _ = events_tx.send(ProxyEvent::StateChanged { revision: rev });
-                }
-            }
             WriteCmd::AppendSseEvent {
                 record_id,
                 event,
@@ -302,67 +632,259 @@ fn apply_write_batch_owned(
                 diagnostics,
                 capture_warning,
             } => {
-                let mut merged_events = Vec::new();
-                if let Some(ev) = event {
-                    merged_events.push(ev);
-                }
-                let mut final_count = event_count;
-                let mut final_diag = diagnostics;
-                let mut final_warn = capture_warning;
-
-                while let Some(WriteCmd::AppendSseEvent {
-                    record_id: next_id, ..
-                }) = iter.peek()
+                if let Some(&idx) = active_append.get(&record_id)
+                    && let BatchedOp::AppendSse(coalesced) = &mut ops[idx]
                 {
-                    if next_id != &record_id {
-                        break;
-                    }
-                    if let Some(WriteCmd::AppendSseEvent {
-                        event: next_ev,
-                        event_count: next_cnt,
-                        diagnostics: next_diag,
-                        capture_warning: next_warn,
-                        ..
-                    }) = iter.next()
+                    if coalesced.capture_warning.is_none()
+                        && capture_warning.is_none()
+                        && let Some(ev) = event
                     {
-                        if let Some(ev) = next_ev {
-                            merged_events.push(ev);
+                        coalesced.events.push(ev);
+                    }
+                    coalesced.event_count = event_count;
+                    coalesced.diagnostics = diagnostics;
+                    if capture_warning.is_some() {
+                        coalesced.capture_warning = capture_warning;
+                    }
+                    continue;
+                }
+
+                let idx = ops.len();
+                let mut events = Vec::new();
+                if capture_warning.is_none()
+                    && let Some(ev) = event
+                {
+                    events.push(ev);
+                }
+                ops.push(BatchedOp::AppendSse(CoalescedAppend {
+                    record_id: record_id.clone(),
+                    events,
+                    event_count,
+                    diagnostics,
+                    capture_warning,
+                }));
+                active_append.insert(record_id, idx);
+            }
+            WriteCmd::SseRawChunk {
+                record_id,
+                headers_at_s,
+                data,
+                received_s,
+                timing_deferred,
+            } => {
+                let stream = if let Some(existing) = raw_streams.get_mut(record_id.as_ref()) {
+                    existing
+                } else {
+                    raw_streams
+                        .entry(record_id.to_string())
+                        .or_insert_with(|| SseParserState::new(headers_at_s))
+                };
+                feed_raw_chunk_into_stream(
+                    stream,
+                    &data,
+                    false,
+                    received_s,
+                    timing_deferred,
+                    record_id.as_ref(),
+                    &mut ops,
+                    &mut active_append,
+                );
+            }
+            WriteCmd::TakeSseParserState {
+                record_id,
+                headers_at_s,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    continue;
+                }
+                let state = raw_streams
+                    .remove(&record_id)
+                    .unwrap_or_else(|| SseParserState::new(headers_at_s));
+                active_append.remove(&record_id);
+                ops.push(BatchedOp::ReplySseParserState {
+                    record_id,
+                    state,
+                    reply,
+                });
+            }
+            WriteCmd::FinalizeSseRaw(params) => {
+                let mut stream = raw_streams
+                    .remove(&params.record_id)
+                    .unwrap_or_else(|| SseParserState::new(params.headers_at_s));
+                if !params.passthrough && params.state == "complete" {
+                    feed_raw_chunk_into_stream(
+                        &mut stream,
+                        &[],
+                        true,
+                        params.ended_at,
+                        false,
+                        &params.record_id,
+                        &mut ops,
+                        &mut active_append,
+                    );
+                }
+                stream.diagnostics.end_reason = Some(params.end_reason);
+                active_append.remove(&params.record_id);
+                ops.push(BatchedOp::FinalizeSse(FinalizeSseParams {
+                    record_id: params.record_id,
+                    state: params.state,
+                    status_code: params.status_code,
+                    error: params.error,
+                    interruption_reason: params.interruption_reason,
+                    response: params.response,
+                    timings: params.timings,
+                    diagnostics: Some(stream.diagnostics),
+                    ended_at: params.ended_at,
+                }));
+            }
+            WriteCmd::SaveRecord(rec) => {
+                active_append.remove(&rec.id);
+                ops.push(BatchedOp::SaveRecord(rec));
+            }
+            WriteCmd::FinalizeSse(params) => {
+                raw_streams.remove(&params.record_id);
+                active_append.remove(&params.record_id);
+                ops.push(BatchedOp::FinalizeSse(params));
+            }
+            WriteCmd::CancelPending { record_id, reason } => {
+                raw_streams.remove(&record_id);
+                active_append.remove(&record_id);
+                ops.push(BatchedOp::CancelPending { record_id, reason });
+            }
+            WriteCmd::ForgetRecord(id) => {
+                raw_streams.remove(&id);
+                active_append.remove(&id);
+                ops.push(BatchedOp::ForgetRecord(id));
+            }
+        }
+    }
+
+    (ops, flush_senders)
+}
+
+/// Move `stored.events` out of the map entry before cloning metadata so updates
+/// never clone retained SSE events. Callers must restore via [`restore_record_events`]
+/// if saving fails.
+fn take_record_without_cloning_events(
+    guard: &mut EngineState,
+    record_id: &str,
+    should_update: impl FnOnce(&CaptureRecord) -> bool,
+) -> Option<(CaptureRecord, usize)> {
+    let stored = guard.records.get_mut(record_id)?;
+    if !should_update(stored) {
+        return None;
+    }
+    let events = mem::take(&mut stored.events);
+    let prev_len = events.len();
+    let mut rec = stored.clone();
+    rec.events = events;
+    Some((rec, prev_len))
+}
+
+fn restore_record_events(
+    guard: &mut EngineState,
+    record_id: &str,
+    mut events: Vec<SseEvent>,
+    prev_len: usize,
+) {
+    if let Some(stored) = guard.records.get_mut(record_id) {
+        events.truncate(prev_len);
+        stored.events = events;
+    }
+}
+
+/// Clean single-pass batch executor that coalesces per record across the batch
+/// and emits at most one `RecordUpdated` and one `SseEvent` per record plus one `StateChanged`.
+fn apply_write_batch_owned(
+    state: &SharedProxyState,
+    events_tx: &broadcast::Sender<ProxyEvent>,
+    raw_streams: &mut HashMap<String, SseParserState>,
+    batch: Vec<WriteCmd>,
+) -> Vec<oneshot::Sender<()>> {
+    let (ops, flush_senders) = coalesce_batch(batch, raw_streams);
+    let mut notifications = BatchNotifications::default();
+
+    for op in ops {
+        match op {
+            BatchedOp::ForgetRecord(id) => {
+                let mut guard = state.lock();
+                let _ = guard.delete_records(Some(&id), None);
+                let rev = guard.revision;
+                drop(guard);
+                notifications.record_forgotten(&id, rev);
+            }
+            BatchedOp::CancelPending { record_id, reason } => {
+                let mut guard = state.lock();
+                if let Some((mut rec, prev_len)) =
+                    take_record_without_cloning_events(&mut guard, &record_id, |s| {
+                        s.state == "pending"
+                    })
+                {
+                    rec.state = "error".to_string();
+                    if rec.error.is_none() {
+                        rec.error = Some(reason);
+                    }
+                    match guard.try_save_record(rec) {
+                        Ok(()) => {
+                            let rev = guard.revision;
+                            drop(guard);
+                            notifications.record_updated(record_id, "error".to_string(), rev);
                         }
-                        final_count = next_cnt;
-                        final_diag = next_diag;
-                        if next_warn.is_some() {
-                            final_warn = next_warn;
+                        Err((_, rec)) => {
+                            restore_record_events(&mut guard, &record_id, rec.events, prev_len);
                         }
                     }
                 }
-
+            }
+            BatchedOp::SaveRecord(rec) => {
+                let id = rec.id.clone();
+                let rec_state = rec.state.clone();
+                match EngineState::prepare_record(rec) {
+                    Ok(prepared) => {
+                        let mut guard = state.lock();
+                        if let Err((err, _)) = guard.save_prepared(prepared) {
+                            tracing::warn!(
+                                record_id = %id,
+                                error = %err,
+                                "Write-behind save_record failed"
+                            );
+                        } else {
+                            let rev = guard.revision;
+                            drop(guard);
+                            notifications.record_updated(id, rec_state, rev);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            record_id = %id,
+                            error = %err,
+                            "Write-behind prepare_record failed"
+                        );
+                    }
+                }
+            }
+            BatchedOp::AppendSse(CoalescedAppend {
+                record_id,
+                events: merged_events,
+                event_count: final_count,
+                diagnostics: final_diag,
+                capture_warning: final_warn,
+            }) => {
                 let mut guard = state.lock();
-                // Move the stored events into the updated record instead of cloning them, so an
-                // append costs the same on the 5,000th event as on the first. The state lock is
-                // held throughout, and the events are put back if nothing could be saved.
-                let taken = guard.records.get_mut(&record_id).map(|stored| {
-                    let events = mem::take(&mut stored.events);
-                    let mut rec = stored.clone();
-                    rec.events = events;
-                    rec
-                });
-                if let Some(mut rec) = taken {
-                    let prev_len = rec.events.len();
+                if let Some((mut rec, prev_len)) =
+                    take_record_without_cloning_events(&mut guard, &record_id, |_| true)
+                {
+                    let prev_event_count = rec.event_count;
                     rec.event_count = final_count;
                     rec.sse_diagnostics = Some(final_diag);
-                    if let Some(warn) = final_warn {
-                        rec.capture_warning = Some(warn);
-                    }
                     if rec.capture_warning.is_none() && !merged_events.is_empty() {
                         rec.events.extend(merged_events);
                     }
+                    if let Some(warn) = final_warn {
+                        rec.capture_warning = Some(warn);
+                    }
                     let rec_state = rec.state.clone();
-                    let restore = |guard: &mut EngineState, mut events: Vec<SseEvent>| {
-                        if let Some(stored) = guard.records.get_mut(&record_id) {
-                            events.truncate(prev_len);
-                            stored.events = events;
-                        }
-                    };
                     let saved = match guard.try_save_record(rec) {
                         Ok(()) => true,
                         Err((CoreError::Validation(_), mut rec)) if rec.events.len() > prev_len => {
@@ -371,28 +893,38 @@ fn apply_write_batch_owned(
                             match guard.try_save_record(*rec) {
                                 Ok(()) => true,
                                 Err((_, rec)) => {
-                                    restore(&mut guard, rec.events);
+                                    restore_record_events(
+                                        &mut guard, &record_id, rec.events, prev_len,
+                                    );
                                     false
                                 }
                             }
                         }
                         Err((_, rec)) => {
-                            restore(&mut guard, rec.events);
+                            restore_record_events(&mut guard, &record_id, rec.events, prev_len);
                             false
                         }
                     };
                     if saved {
                         let rev = guard.revision;
                         drop(guard);
-                        let _ = events_tx.send(ProxyEvent::RecordUpdated {
-                            id: record_id,
-                            state: rec_state,
-                        });
-                        let _ = events_tx.send(ProxyEvent::StateChanged { revision: rev });
+                        if final_count > prev_event_count {
+                            notifications.sse_appended(record_id.clone(), final_count);
+                        }
+                        notifications.record_updated(record_id, rec_state, rev);
                     }
                 }
             }
-            WriteCmd::FinalizeSse(FinalizeSseParams {
+            BatchedOp::ReplySseParserState {
+                record_id,
+                state: parser_state,
+                reply,
+            } => {
+                if let Err(returned_state) = reply.send(parser_state) {
+                    raw_streams.insert(record_id, returned_state);
+                }
+            }
+            BatchedOp::FinalizeSse(FinalizeSseParams {
                 record_id,
                 state: new_state,
                 status_code,
@@ -404,10 +936,11 @@ fn apply_write_batch_owned(
                 ended_at,
             }) => {
                 let mut guard = state.lock();
-                if let Some(mut rec) = guard.records.get(&record_id).cloned() {
-                    if rec.state == "interrupted" {
-                        continue;
-                    }
+                if let Some((mut rec, prev_len)) =
+                    take_record_without_cloning_events(&mut guard, &record_id, |s| {
+                        s.state != "interrupted"
+                    })
+                {
                     rec.state = new_state.clone();
                     if let Some(code) = status_code {
                         rec.status_code = Some(code);
@@ -431,19 +964,22 @@ fn apply_write_batch_owned(
                         rec.ended_at = Some(ended_at);
                         rec.duration_ms = Some(((ended_at - rec.started_at) * 1000.0).max(0.0));
                     }
-                    if guard.save_record(rec).is_ok() {
-                        let rev = guard.revision;
-                        drop(guard);
-                        let _ = events_tx.send(ProxyEvent::RecordUpdated {
-                            id: record_id,
-                            state: new_state,
-                        });
-                        let _ = events_tx.send(ProxyEvent::StateChanged { revision: rev });
+                    match guard.try_save_record(rec) {
+                        Ok(()) => {
+                            let rev = guard.revision;
+                            drop(guard);
+                            notifications.record_updated(record_id, new_state, rev);
+                        }
+                        Err((_, rec)) => {
+                            restore_record_events(&mut guard, &record_id, rec.events, prev_len);
+                        }
                     }
                 }
             }
         }
     }
+
+    notifications.emit(events_tx);
     flush_senders
 }
 
@@ -553,7 +1089,510 @@ pub struct SseStreamContext {
     pub flow_hold: Option<Arc<dyn Any + Send + Sync>>,
 }
 
-/// Spawn the incremental compressed SSE stream forwarder & capture processor.
+struct FastSseState {
+    upstream_body: Incoming,
+    cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
+    stream_ctx: SseStreamContext,
+    timing_input: TimingInput,
+    record_id: Arc<str>,
+    req_host: String,
+}
+
+enum SseMode {
+    Fast(Box<FastSseState>),
+    FastThrottle {
+        fast: Box<FastSseState>,
+        bytes: Bytes,
+        offset: usize,
+        download_kbps: u64,
+        delay: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
+    },
+    TransitioningToSlow {
+        fast: Box<FastSseState>,
+        pending_chunk: Bytes,
+        reply_rx: oneshot::Receiver<SseParserState>,
+    },
+    FlushingEof {
+        flush_rx: oneshot::Receiver<()>,
+        _flow_hold: Option<Arc<dyn Any + Send + Sync>>,
+    },
+    Slow {
+        rx: mpsc::Receiver<Result<Frame<Bytes>, io::Error>>,
+    },
+    Done,
+}
+
+struct SseForwardInner {
+    mode: SseMode,
+}
+
+impl SseForwardInner {
+    fn finalize_fast_cancelled(&mut self, fast: Box<FastSseState>) {
+        let FastSseState {
+            upstream_body,
+            cancel_fut: _,
+            mut stream_ctx,
+            mut timing_input,
+            record_id: _,
+            req_host: _,
+        } = *fast;
+        drop(upstream_body);
+        stream_ctx
+            .gates
+            .cancel_record(&stream_ctx.ctx.flow_id, "Client disconnected");
+        let ended_at = storage::now_epoch_secs();
+        let timings = build_sse_timings(&stream_ctx.ctx, &mut timing_input, None, ended_at);
+        stream_ctx
+            .write_queue
+            .finalize_sse_raw(FinalizeSseRawParams {
+                record_id: stream_ctx.ctx.flow_id,
+                headers_at_s: stream_ctx.headers_at_s,
+                state: "error".to_string(),
+                status_code: Some(stream_ctx.resp.status_code),
+                error: Some("Client disconnected".to_string()),
+                interruption_reason: None,
+                response: Some(stream_ctx.resp.to_http_message()),
+                timings,
+                end_reason: SseStatus::ClientClosed.as_str().to_string(),
+                passthrough: stream_ctx.ctx.passthrough,
+                ended_at,
+            });
+        let flush_rx = stream_ctx.write_queue.flush_receiver();
+        self.mode = SseMode::FlushingEof {
+            flush_rx,
+            _flow_hold: stream_ctx.flow_hold.take(),
+        };
+    }
+
+    fn finalize_fast_drop(fast: Box<FastSseState>) {
+        let FastSseState {
+            upstream_body,
+            cancel_fut: _,
+            stream_ctx,
+            mut timing_input,
+            record_id: _,
+            req_host: _,
+        } = *fast;
+        drop(upstream_body);
+        stream_ctx
+            .gates
+            .cancel_record(&stream_ctx.ctx.flow_id, "Client disconnected");
+        let ended_at = storage::now_epoch_secs();
+        let timings = build_sse_timings(&stream_ctx.ctx, &mut timing_input, None, ended_at);
+        stream_ctx
+            .write_queue
+            .finalize_sse_raw(FinalizeSseRawParams {
+                record_id: stream_ctx.ctx.flow_id,
+                headers_at_s: stream_ctx.headers_at_s,
+                state: "error".to_string(),
+                status_code: Some(stream_ctx.resp.status_code),
+                error: Some("Client disconnected".to_string()),
+                interruption_reason: None,
+                response: Some(stream_ctx.resp.to_http_message()),
+                timings,
+                end_reason: SseStatus::ClientClosed.as_str().to_string(),
+                passthrough: stream_ctx.ctx.passthrough,
+                ended_at,
+            });
+    }
+
+    fn on_drop(&mut self) {
+        match mem::replace(&mut self.mode, SseMode::Done) {
+            SseMode::Fast(fast) | SseMode::FastThrottle { fast, .. } => {
+                Self::finalize_fast_drop(fast);
+            }
+            SseMode::TransitioningToSlow { fast, reply_rx, .. } => {
+                drop(reply_rx);
+                Self::finalize_fast_drop(fast);
+            }
+            SseMode::FlushingEof { .. } | SseMode::Slow { .. } | SseMode::Done => {}
+        }
+    }
+
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        use hyper::body::Body as _;
+
+        loop {
+            match &mut self.mode {
+                SseMode::Fast(fast) => {
+                    if fast.cancel_fut.as_mut().poll(cx).is_ready() {
+                        let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                            SseMode::Fast(f) => f,
+                            _ => unreachable!(),
+                        };
+                        self.finalize_fast_cancelled(fast);
+                        continue;
+                    }
+
+                    match Pin::new(&mut fast.upstream_body).poll_frame(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(None) => {
+                            let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                                SseMode::Fast(f) => f,
+                                _ => unreachable!(),
+                            };
+                            let FastSseState {
+                                upstream_body,
+                                cancel_fut: _,
+                                mut stream_ctx,
+                                mut timing_input,
+                                record_id: _,
+                                req_host: _,
+                            } = *fast;
+                            drop(upstream_body);
+                            let ended_at = storage::now_epoch_secs();
+                            let timings = build_sse_timings(
+                                &stream_ctx.ctx,
+                                &mut timing_input,
+                                None,
+                                ended_at,
+                            );
+                            stream_ctx
+                                .write_queue
+                                .finalize_sse_raw(FinalizeSseRawParams {
+                                    record_id: stream_ctx.ctx.flow_id,
+                                    headers_at_s: stream_ctx.headers_at_s,
+                                    state: "complete".to_string(),
+                                    status_code: Some(stream_ctx.resp.status_code),
+                                    error: None,
+                                    interruption_reason: None,
+                                    response: Some(stream_ctx.resp.to_http_message()),
+                                    timings,
+                                    end_reason: SseStatus::ServerClosed.as_str().to_string(),
+                                    passthrough: stream_ctx.ctx.passthrough,
+                                    ended_at,
+                                });
+                            let flush_rx = stream_ctx.write_queue.flush_receiver();
+                            self.mode = SseMode::FlushingEof {
+                                flush_rx,
+                                _flow_hold: stream_ctx.flow_hold.take(),
+                            };
+                            continue;
+                        }
+                        Poll::Ready(Some(Err(err))) => {
+                            let err_msg = err.to_string();
+                            let end_reason =
+                                SseStatus::classify_end(Some(&err_msg)).as_str().to_string();
+                            let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                                SseMode::Fast(f) => f,
+                                _ => unreachable!(),
+                            };
+                            let FastSseState {
+                                upstream_body,
+                                cancel_fut: _,
+                                stream_ctx,
+                                mut timing_input,
+                                record_id: _,
+                                req_host: _,
+                            } = *fast;
+                            drop(upstream_body);
+                            let ended_at = storage::now_epoch_secs();
+                            let timings = build_sse_timings(
+                                &stream_ctx.ctx,
+                                &mut timing_input,
+                                None,
+                                ended_at,
+                            );
+                            stream_ctx
+                                .write_queue
+                                .finalize_sse_raw(FinalizeSseRawParams {
+                                    record_id: stream_ctx.ctx.flow_id,
+                                    headers_at_s: stream_ctx.headers_at_s,
+                                    state: "error".to_string(),
+                                    status_code: Some(stream_ctx.resp.status_code),
+                                    error: Some(err_msg.clone()),
+                                    interruption_reason: None,
+                                    response: Some(stream_ctx.resp.to_http_message()),
+                                    timings,
+                                    end_reason,
+                                    passthrough: stream_ctx.ctx.passthrough,
+                                    ended_at,
+                                });
+                            return Poll::Ready(Some(Err(io::Error::other(err_msg))));
+                        }
+                        Poll::Ready(Some(Ok(frame))) => {
+                            let Ok(data) = frame.into_data() else {
+                                continue;
+                            };
+                            if data.is_empty() {
+                                continue;
+                            }
+
+                            let (paused_now, epoch_now) =
+                                fast.stream_ctx.gates.current_pause_and_epoch();
+                            if paused_now || epoch_now != fast.stream_ctx.start_epoch {
+                                fast.stream_ctx.ctx.passthrough = true;
+                            }
+                            if fast.stream_ctx.ctx.bypass_rules(paused_now) {
+                                return Poll::Ready(Some(Ok(Frame::data(data))));
+                            }
+
+                            let flags = fast.stream_ctx.gates.published().sse_fast_flags();
+                            if flags == 0 {
+                                let received_s = storage::now_epoch_secs();
+                                fast.stream_ctx.write_queue.enqueue_sse_raw_chunk(
+                                    Arc::clone(&fast.record_id),
+                                    fast.stream_ctx.headers_at_s,
+                                    data.clone(),
+                                    received_s,
+                                    false,
+                                );
+                                return Poll::Ready(Some(Ok(Frame::data(data))));
+                            }
+
+                            let snap = fast.stream_ctx.gates.published().snapshot();
+                            if flags & SSE_FLAG_HAS_EVENT_RULES != 0
+                                && rules::user_rules_match(
+                                    &snap.rules,
+                                    paused_now,
+                                    &fast.stream_ctx.ctx,
+                                    "event",
+                                    &fast.stream_ctx.req.method,
+                                    &fast.stream_ctx.req.url,
+                                )
+                            {
+                                let reply_rx = fast.stream_ctx.write_queue.take_sse_parser_state(
+                                    fast.stream_ctx.ctx.flow_id.clone(),
+                                    fast.stream_ctx.headers_at_s,
+                                );
+                                let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                                    SseMode::Fast(f) => f,
+                                    _ => unreachable!(),
+                                };
+                                self.mode = SseMode::TransitioningToSlow {
+                                    fast,
+                                    pending_chunk: data,
+                                    reply_rx,
+                                };
+                                continue;
+                            }
+
+                            let download_kbps = if flags & SSE_FLAG_NETWORK_ENABLED != 0 {
+                                rules::network_for(
+                                    &snap.traffic_tools.network,
+                                    paused_now,
+                                    &fast.stream_ctx.ctx,
+                                    &fast.req_host,
+                                )
+                                .map(|n| n.download_kbps)
+                                .unwrap_or(0)
+                            } else {
+                                0
+                            };
+
+                            let received_s = storage::now_epoch_secs();
+                            if download_kbps == 0 {
+                                fast.stream_ctx.write_queue.enqueue_sse_raw_chunk(
+                                    Arc::clone(&fast.record_id),
+                                    fast.stream_ctx.headers_at_s,
+                                    data.clone(),
+                                    received_s,
+                                    false,
+                                );
+                                return Poll::Ready(Some(Ok(Frame::data(data))));
+                            }
+
+                            fast.stream_ctx.write_queue.enqueue_sse_raw_chunk(
+                                Arc::clone(&fast.record_id),
+                                fast.stream_ctx.headers_at_s,
+                                data.clone(),
+                                received_s,
+                                true,
+                            );
+                            let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                                SseMode::Fast(f) => f,
+                                _ => unreachable!(),
+                            };
+                            self.mode = SseMode::FastThrottle {
+                                fast,
+                                bytes: data,
+                                offset: 0,
+                                download_kbps,
+                                delay: None,
+                            };
+                            continue;
+                        }
+                    }
+                }
+                SseMode::FastThrottle {
+                    fast,
+                    bytes,
+                    offset,
+                    download_kbps,
+                    delay,
+                } => {
+                    if *offset >= bytes.len() {
+                        let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                            SseMode::FastThrottle { fast, .. } => fast,
+                            _ => unreachable!(),
+                        };
+                        self.mode = SseMode::Fast(fast);
+                        continue;
+                    }
+                    if delay.is_none() {
+                        let end = (*offset + THROTTLE_STEP_BYTES).min(bytes.len());
+                        let chunk_len = end - *offset;
+                        let secs = (chunk_len as f64 * 8.0) / (*download_kbps as f64 * 1000.0);
+                        let dur = Duration::from_secs_f64(secs);
+                        let mut pause_rx = fast.stream_ctx.gates.subscribe_pause();
+                        let start_epoch = fast.stream_ctx.start_epoch;
+                        let conn_cancel = fast.stream_ctx.conn_cancel.clone();
+                        *delay = Some(Box::pin(async move {
+                            cancellable_delay(dur, &mut pause_rx, start_epoch, &conn_cancel).await
+                        }));
+                    }
+                    let delay_fut = delay.as_mut().expect("delay initialized");
+                    match delay_fut.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(completed) => {
+                            *delay = None;
+                            if !completed {
+                                if fast.stream_ctx.conn_cancel.is_cancelled() {
+                                    let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                                        SseMode::FastThrottle { fast, .. } => fast,
+                                        _ => unreachable!(),
+                                    };
+                                    self.finalize_fast_cancelled(fast);
+                                    continue;
+                                }
+                                fast.stream_ctx.ctx.passthrough = true;
+                                let remaining = bytes.slice(*offset..);
+                                let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                                    SseMode::FastThrottle { fast, .. } => fast,
+                                    _ => unreachable!(),
+                                };
+                                self.mode = SseMode::Fast(fast);
+                                return Poll::Ready(Some(Ok(Frame::data(remaining))));
+                            }
+                            if fast.stream_ctx.conn_cancel.is_cancelled() {
+                                let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                                    SseMode::FastThrottle { fast, .. } => fast,
+                                    _ => unreachable!(),
+                                };
+                                self.finalize_fast_cancelled(fast);
+                                continue;
+                            }
+                            let end = (*offset + THROTTLE_STEP_BYTES).min(bytes.len());
+                            let slice = bytes.slice(*offset..end);
+                            *offset = end;
+                            if *offset >= bytes.len() {
+                                let fast = match mem::replace(&mut self.mode, SseMode::Done) {
+                                    SseMode::FastThrottle { fast, .. } => fast,
+                                    _ => unreachable!(),
+                                };
+                                self.mode = SseMode::Fast(fast);
+                            }
+                            return Poll::Ready(Some(Ok(Frame::data(slice))));
+                        }
+                    }
+                }
+                SseMode::TransitioningToSlow {
+                    fast,
+                    pending_chunk: _,
+                    reply_rx,
+                } => {
+                    if fast.cancel_fut.as_mut().poll(cx).is_ready() {
+                        let (fast, reply_rx) = match mem::replace(&mut self.mode, SseMode::Done) {
+                            SseMode::TransitioningToSlow { fast, reply_rx, .. } => (fast, reply_rx),
+                            _ => unreachable!(),
+                        };
+                        drop(reply_rx);
+                        self.finalize_fast_cancelled(fast);
+                        continue;
+                    }
+                    match Pin::new(reply_rx).poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(res) => {
+                            let (fast, pending_chunk) =
+                                match mem::replace(&mut self.mode, SseMode::Done) {
+                                    SseMode::TransitioningToSlow {
+                                        fast,
+                                        pending_chunk,
+                                        ..
+                                    } => (fast, pending_chunk),
+                                    _ => unreachable!(),
+                                };
+                            let initial_state = res.unwrap_or_else(|_| {
+                                SseParserState::new(fast.stream_ctx.headers_at_s)
+                            });
+                            let (out_tx, out_rx) =
+                                mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
+                            let FastSseState {
+                                mut upstream_body,
+                                cancel_fut: _,
+                                stream_ctx,
+                                timing_input,
+                                record_id: _,
+                                req_host,
+                            } = *fast;
+                            tokio::spawn(async move {
+                                let mut decoder = IncrementalSseDecoder::Identity;
+                                run_sse_stream_loop_with_state(
+                                    &mut upstream_body,
+                                    &mut decoder,
+                                    stream_ctx,
+                                    timing_input,
+                                    &out_tx,
+                                    req_host,
+                                    Some((initial_state, pending_chunk)),
+                                )
+                                .await;
+                            });
+                            self.mode = SseMode::Slow { rx: out_rx };
+                            continue;
+                        }
+                    }
+                }
+                SseMode::FlushingEof { flush_rx, .. } => match Pin::new(flush_rx).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(_) => {
+                        self.mode = SseMode::Done;
+                        return Poll::Ready(None);
+                    }
+                },
+                SseMode::Slow { rx } => match rx.poll_recv(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+                    Poll::Ready(None) => {
+                        self.mode = SseMode::Done;
+                        return Poll::Ready(None);
+                    }
+                },
+                SseMode::Done => return Poll::Ready(None),
+            }
+        }
+    }
+}
+
+struct SseForwardStream {
+    inner: Mutex<SseForwardInner>,
+}
+
+impl SseForwardStream {
+    fn new(mode: SseMode) -> Self {
+        Self {
+            inner: Mutex::new(SseForwardInner { mode }),
+        }
+    }
+}
+
+impl Stream for SseForwardStream {
+    type Item = Result<Frame<Bytes>, io::Error>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().inner.get_mut().poll_next(cx)
+    }
+}
+
+impl Drop for SseForwardStream {
+    fn drop(&mut self) {
+        self.inner.get_mut().on_drop();
+    }
+}
+
+/// Spawn the incremental SSE stream forwarder & capture processor.
+/// Uncompressed streams with no active scenario or matching `"event"` user rules forward frames
+/// directly inside the downstream hyper task with zero extra task hops.
 #[must_use]
 pub fn spawn_sse_forwarding_stream(
     mut upstream_body: Incoming,
@@ -561,20 +1600,59 @@ pub fn spawn_sse_forwarding_stream(
     stream_ctx: SseStreamContext,
     timing_input: TimingInput,
 ) -> ProxyBoxBody {
-    let (out_tx, out_rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
+    let can_fast_path = if decoder.is_identity() && stream_ctx.ctx.scenario.is_none() {
+        let flags = stream_ctx.gates.published().sse_fast_flags();
+        if flags & SSE_FLAG_HAS_EVENT_RULES == 0 {
+            true
+        } else {
+            let (paused, _) = stream_ctx.gates.current_pause_and_epoch();
+            let snap = stream_ctx.gates.published().snapshot();
+            !rules::user_rules_match(
+                &snap.rules,
+                paused,
+                &stream_ctx.ctx,
+                "event",
+                &stream_ctx.req.method,
+                &stream_ctx.req.url,
+            )
+        }
+    } else {
+        false
+    };
 
+    if can_fast_path {
+        let record_id: Arc<str> = Arc::from(stream_ctx.ctx.flow_id.as_str());
+        let req_host = stream_ctx.req.host();
+        let cancel_fut = Box::pin(stream_ctx.conn_cancel.clone().cancelled_owned());
+        let stream = SseForwardStream::new(SseMode::Fast(Box::new(FastSseState {
+            upstream_body,
+            cancel_fut,
+            stream_ctx,
+            timing_input,
+            record_id,
+            req_host,
+        })));
+        return BoxBody::new(StreamBody::new(stream));
+    }
+
+    let (out_tx, out_rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(64);
+    let req_host = stream_ctx.req.host();
     tokio::spawn(async move {
-        run_sse_stream_loop(
+        run_sse_stream_loop_with_state(
             &mut upstream_body,
             &mut decoder,
             stream_ctx,
             timing_input,
             &out_tx,
+            req_host,
+            None,
         )
         .await;
     });
 
-    receiver_to_box_body(out_rx)
+    BoxBody::new(StreamBody::new(SseForwardStream::new(SseMode::Slow {
+        rx: out_rx,
+    })))
 }
 
 /// Spawn Map Local SSE replay with optional `eventDelaysMs` + `delay-events` scenario timing.
@@ -587,10 +1665,10 @@ pub fn spawn_map_local_sse_stream(
 
     tokio::spawn(async move {
         let SseStreamContext {
-            state,
+            state: _,
             gates,
             write_queue,
-            events_tx,
+            events_tx: _,
             mut ctx,
             req,
             resp,
@@ -600,6 +1678,7 @@ pub fn spawn_map_local_sse_stream(
             flow_hold,
         } = stream_ctx;
         let _flow_hold = flow_hold;
+        let req_host = req.host();
         let mut pause_rx = gates.subscribe_pause();
         let mut parser = SseParser::new();
         let mut sequence = 0u64;
@@ -655,10 +1734,14 @@ pub fn spawn_map_local_sse_stream(
             diag.event_count = sequence;
             diag.event_bytes = Some(diag.event_bytes.unwrap_or(0) + item.raw_bytes.len() as u64);
 
+            let is_context_event = item
+                .event
+                .as_deref()
+                .is_some_and(|e| e.eq_ignore_ascii_case("context"));
             let shared = SseEventShared {
-                state: &state,
                 gates: &gates,
                 req: &req,
+                req_host: &req_host,
                 resp: &resp,
                 pauses: &pauses,
                 start_epoch,
@@ -666,7 +1749,7 @@ pub fn spawn_map_local_sse_stream(
                 out_tx: &out_tx,
             };
             let outcome = process_single_sse_event(
-                &item,
+                item,
                 SseEventTiming {
                     sequence,
                     received_s,
@@ -688,12 +1771,7 @@ pub fn spawn_map_local_sse_stream(
                 } => {
                     let scenario_delay = match ctx.scenario.as_ref() {
                         Some(sc)
-                            if !bypassed
-                                && sc.action == "delay-events"
-                                && !item
-                                    .event
-                                    .as_deref()
-                                    .is_some_and(|e| e.eq_ignore_ascii_case("context")) =>
+                            if !bypassed && sc.action == "delay-events" && !is_context_event =>
                         {
                             sc.delay_ms
                         }
@@ -737,14 +1815,10 @@ pub fn spawn_map_local_sse_stream(
                             diag.clone(),
                             capture_warning.clone(),
                         );
-                        let _ = events_tx.send(ProxyEvent::SseEvent {
-                            record_id: ctx.flow_id.clone(),
-                            sequence,
-                        });
                     }
 
                     if forward {
-                        let download_kbps = download_rate(&state, &ctx, &req);
+                        let download_kbps = download_rate(&gates, &ctx, &req_host);
                         if !send_throttled_bytes(
                             &out_tx,
                             Bytes::from(wire_bytes),
@@ -816,7 +1890,7 @@ pub fn spawn_map_local_sse_stream(
             );
             if !aborted && !raw_tail.is_empty() {
                 let (p_now, _) = gates.current_pause_and_epoch();
-                let download_kbps = download_rate(&state, &ctx, &req);
+                let download_kbps = download_rate(&gates, &ctx, &req_host);
                 if !send_throttled_bytes(
                     &out_tx,
                     Bytes::from(raw_tail),
@@ -858,18 +1932,29 @@ pub fn spawn_map_local_sse_stream(
     receiver_to_box_body(out_rx)
 }
 
-async fn run_sse_stream_loop(
+fn trim_already_forwarded(bytes: Vec<u8>, already_forwarded: &mut usize) -> Bytes {
+    if *already_forwarded == 0 {
+        return Bytes::from(bytes);
+    }
+    let skip = (*already_forwarded).min(bytes.len());
+    *already_forwarded -= skip;
+    Bytes::from(bytes).slice(skip..)
+}
+
+async fn run_sse_stream_loop_with_state(
     upstream_body: &mut Incoming,
     decoder: &mut IncrementalSseDecoder,
     stream_ctx: SseStreamContext,
     mut timing_input: TimingInput,
     out_tx: &mpsc::Sender<Result<Frame<Bytes>, io::Error>>,
+    req_host: String,
+    initial_transition: Option<(SseParserState, Bytes)>,
 ) {
     let SseStreamContext {
-        state,
+        state: _,
         gates,
         write_queue,
-        events_tx,
+        events_tx: _,
         mut ctx,
         req,
         resp,
@@ -880,17 +1965,45 @@ async fn run_sse_stream_loop(
     } = stream_ctx;
     let _flow_hold = flow_hold;
     let mut pause_rx = gates.subscribe_pause();
-    let mut parser: Option<SseParser> = Some(SseParser::new());
+    let (
+        mut parser,
+        mut sequence,
+        mut retained_bytes,
+        mut capture_warning,
+        mut gap_stats,
+        mut diag,
+        mut pending_first_chunk,
+        mut already_forwarded,
+    ) = match initial_transition {
+        Some((st, pending_chunk)) => {
+            let buffered = st.parser.as_ref().map_or(0, SseParser::buffered_len);
+            (
+                st.parser,
+                st.sequence,
+                st.retained_bytes,
+                st.capture_warning,
+                st.gap_stats,
+                st.diagnostics,
+                Some(pending_chunk),
+                buffered,
+            )
+        }
+        None => (
+            Some(SseParser::new()),
+            0u64,
+            0usize,
+            None,
+            RunningGapStats::default(),
+            SseDiagnostics {
+                headers_at: Some(headers_at_s),
+                ..Default::default()
+            },
+            None,
+            0usize,
+        ),
+    };
     let mut paused_queue: PausedSseQueue<Bytes> = PausedSseQueue::new();
     let mut upstream_eof = false;
-    let mut sequence = 0u64;
-    let mut retained_bytes = 0usize;
-    let mut capture_warning: Option<String> = None;
-    let mut gap_stats = RunningGapStats::default();
-    let mut diag = SseDiagnostics {
-        headers_at: Some(headers_at_s),
-        ..Default::default()
-    };
     let pauses = Arc::new(Mutex::new(PauseAccumulator::default()));
 
     loop {
@@ -913,7 +2026,9 @@ async fn run_sse_stream_loop(
             return;
         }
 
-        let (chunk_opt, is_end) = if let Some(queued) = paused_queue.pop() {
+        let (chunk_opt, is_end) = if let Some(first) = pending_first_chunk.take() {
+            (Some(first), false)
+        } else if let Some(queued) = paused_queue.pop() {
             (Some(queued), false)
         } else if upstream_eof {
             (Some(Bytes::new()), true)
@@ -964,10 +2079,13 @@ async fn run_sse_stream_loop(
                         let (p, e) = *pause_rx.borrow();
                         if (p || e != start_epoch) && let Some(mut p_obj) = parser.take() {
                             ctx.passthrough = true;
-                            let buffered = p_obj.drain_buffered_raw();
+                            let buffered = trim_already_forwarded(
+                                p_obj.drain_buffered_raw(),
+                                &mut already_forwarded,
+                            );
                             if !buffered.is_empty()
                                 && out_tx
-                                    .send(Ok(Frame::data(Bytes::from(buffered))))
+                                    .send(Ok(Frame::data(buffered)))
                                     .await
                                     .is_err()
                             {
@@ -1017,25 +2135,21 @@ async fn run_sse_stream_loop(
         if ctx.bypass_rules(paused_now)
             && let Some(mut p) = parser.take()
         {
-            let buffered = p.drain_buffered_raw();
-            if !buffered.is_empty()
-                && out_tx
-                    .send(Ok(Frame::data(Bytes::from(buffered))))
-                    .await
-                    .is_err()
-            {
+            let buffered = trim_already_forwarded(p.drain_buffered_raw(), &mut already_forwarded);
+            if !buffered.is_empty() && out_tx.send(Ok(Frame::data(buffered))).await.is_err() {
                 return;
             }
         }
 
-        if decoder
-            .input
-            .send(sse::SseDecodeInput {
-                data: data.to_vec(),
-                end: is_end,
-            })
-            .await
-            .is_err()
+        let mut identity_pending = matches!(decoder, IncrementalSseDecoder::Identity);
+        if let IncrementalSseDecoder::Compressed { input, .. } = decoder
+            && input
+                .send(sse::SseDecodeInput {
+                    data: data.to_vec(),
+                    end: is_end,
+                })
+                .await
+                .is_err()
         {
             inner_decoder_error(
                 &write_queue,
@@ -1052,38 +2166,47 @@ async fn run_sse_stream_loop(
         }
 
         loop {
-            let (step, step_end) = match decoder.output.recv().await {
-                Some(sse::SseDecodeOutput::Chunk(step)) => (step, false),
-                Some(sse::SseDecodeOutput::InputComplete) if is_end => (Vec::new(), true),
-                Some(sse::SseDecodeOutput::InputComplete) => break,
-                Some(sse::SseDecodeOutput::Error(msg)) => {
-                    inner_decoder_error(
-                        &write_queue,
-                        &ctx,
-                        &resp,
-                        &mut timing_input,
-                        &pauses,
-                        &mut diag,
-                        out_tx,
-                        msg,
-                    )
-                    .await;
-                    return;
+            let (step, step_end): (Bytes, bool) = match decoder {
+                IncrementalSseDecoder::Identity => {
+                    if !identity_pending {
+                        break;
+                    }
+                    identity_pending = false;
+                    (data.clone(), is_end)
                 }
-                None => {
-                    inner_decoder_error(
-                        &write_queue,
-                        &ctx,
-                        &resp,
-                        &mut timing_input,
-                        &pauses,
-                        &mut diag,
-                        out_tx,
-                        "SSE decoder stopped".to_string(),
-                    )
-                    .await;
-                    return;
-                }
+                IncrementalSseDecoder::Compressed { output, .. } => match output.recv().await {
+                    Some(sse::SseDecodeOutput::Chunk(step)) => (Bytes::from(step), false),
+                    Some(sse::SseDecodeOutput::InputComplete) if is_end => (Bytes::new(), true),
+                    Some(sse::SseDecodeOutput::InputComplete) => break,
+                    Some(sse::SseDecodeOutput::Error(msg)) => {
+                        inner_decoder_error(
+                            &write_queue,
+                            &ctx,
+                            &resp,
+                            &mut timing_input,
+                            &pauses,
+                            &mut diag,
+                            out_tx,
+                            msg,
+                        )
+                        .await;
+                        return;
+                    }
+                    None => {
+                        inner_decoder_error(
+                            &write_queue,
+                            &ctx,
+                            &resp,
+                            &mut timing_input,
+                            &pauses,
+                            &mut diag,
+                            out_tx,
+                            "SSE decoder stopped".to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                },
             };
 
             let (paused_step, epoch_step) = gates.current_pause_and_epoch();
@@ -1093,23 +2216,19 @@ async fn run_sse_stream_loop(
             if ctx.bypass_rules(paused_step)
                 && let Some(mut p) = parser.take()
             {
-                let buffered = p.drain_buffered_raw();
-                if !buffered.is_empty()
-                    && out_tx
-                        .send(Ok(Frame::data(Bytes::from(buffered))))
-                        .await
-                        .is_err()
-                {
+                let buffered =
+                    trim_already_forwarded(p.drain_buffered_raw(), &mut already_forwarded);
+                if !buffered.is_empty() && out_tx.send(Ok(Frame::data(buffered))).await.is_err() {
                     return;
                 }
             }
 
             let Some(p) = parser.as_mut() else {
                 if !step.is_empty() {
-                    let download_kbps = download_rate(&state, &ctx, &req);
+                    let download_kbps = download_rate(&gates, &ctx, &req_host);
                     if !send_throttled_bytes(
                         out_tx,
-                        Bytes::from(step),
+                        step,
                         download_kbps,
                         bypass_flag(ctx.bypass_rules(paused_step)),
                         &mut pause_rx,
@@ -1130,18 +2249,18 @@ async fn run_sse_stream_loop(
             let (parsed_events, oversized_tail) = match p.feed(&step, step_end) {
                 Ok(evs) => (evs, None),
                 Err(too_large) => {
-                    let has_event_rules = {
-                        let guard = state.lock();
-                        !rules::matching_user_rules(
-                            &guard.rules,
-                            paused_step,
-                            &ctx,
-                            "event",
-                            &req.method,
-                            &req.url,
-                        )
-                        .is_empty()
-                    };
+                    let has_event_rules =
+                        gates.published().sse_fast_flags() & SSE_FLAG_HAS_EVENT_RULES != 0 && {
+                            let rules_snap = gates.published().snapshot();
+                            rules::user_rules_match(
+                                &rules_snap.rules,
+                                paused_step,
+                                &ctx,
+                                "event",
+                                &req.method,
+                                &req.url,
+                            )
+                        };
                     if has_event_rules {
                         let msg = concat!(
                             "SSE event exceeds 8 MiB event-editing limit; ",
@@ -1173,12 +2292,13 @@ async fn run_sse_stream_loop(
 
             for item in parsed_events {
                 if !item.dispatch {
-                    if !item.raw_bytes.is_empty() {
+                    let to_send = trim_already_forwarded(item.raw_bytes, &mut already_forwarded);
+                    if !to_send.is_empty() {
                         let (p_now, _) = gates.current_pause_and_epoch();
-                        let download_kbps = download_rate(&state, &ctx, &req);
+                        let download_kbps = download_rate(&gates, &ctx, &req_host);
                         if !send_throttled_bytes(
                             out_tx,
-                            Bytes::from(item.raw_bytes),
+                            to_send,
                             download_kbps,
                             bypass_flag(ctx.bypass_rules(p_now)),
                             &mut pause_rx,
@@ -1206,10 +2326,61 @@ async fn run_sse_stream_loop(
                 diag.event_bytes =
                     Some(diag.event_bytes.unwrap_or(0) + item.raw_bytes.len() as u64);
 
+                if already_forwarded > 0 {
+                    let (p_now, _) = gates.current_pause_and_epoch();
+                    let bypassed = ctx.bypass_rules(p_now);
+                    let download_kbps = download_rate(&gates, &ctx, &req_host);
+                    let deferred = ctx.fixture_delays.as_ref().is_some_and(|d| !d.is_empty())
+                        || download_kbps > 0;
+                    if !bypassed {
+                        retained_bytes += item.raw_bytes.len();
+                        let ev_to_store = if capture_warning.is_none() {
+                            if retained_bytes > MAX_CAPTURE / 2 {
+                                capture_warning = Some(SSE_STORAGE_LIMIT_WARNING.to_string());
+                                None
+                            } else {
+                                Some(item.to_sse_event(
+                                    sequence,
+                                    Some(received_s),
+                                    gap_ms,
+                                    Some(true),
+                                    Some(storage::now_epoch_secs()),
+                                    Some(deferred),
+                                ))
+                            }
+                        } else {
+                            None
+                        };
+                        write_queue.append_sse_event(
+                            ctx.flow_id.clone(),
+                            ev_to_store,
+                            sequence,
+                            diag.clone(),
+                            capture_warning.clone(),
+                        );
+                    }
+                    let tail = trim_already_forwarded(item.raw_bytes, &mut already_forwarded);
+                    if !tail.is_empty()
+                        && !send_throttled_bytes(
+                            out_tx,
+                            tail,
+                            download_kbps,
+                            bypass_flag(bypassed),
+                            &mut pause_rx,
+                            start_epoch,
+                            &conn_cancel,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    continue;
+                }
+
                 let shared = SseEventShared {
-                    state: &state,
                     gates: &gates,
                     req: &req,
+                    req_host: &req_host,
                     resp: &resp,
                     pauses: &pauses,
                     start_epoch,
@@ -1217,7 +2388,7 @@ async fn run_sse_stream_loop(
                     out_tx,
                 };
                 let outcome = process_single_sse_event(
-                    &item,
+                    item,
                     SseEventTiming {
                         sequence,
                         received_s,
@@ -1256,14 +2427,10 @@ async fn run_sse_stream_loop(
                                 diag.clone(),
                                 capture_warning.clone(),
                             );
-                            let _ = events_tx.send(ProxyEvent::SseEvent {
-                                record_id: ctx.flow_id.clone(),
-                                sequence,
-                            });
                         }
 
                         if forward {
-                            let download_kbps = download_rate(&state, &ctx, &req);
+                            let download_kbps = download_rate(&gates, &ctx, &req_host);
                             if !send_throttled_bytes(
                                 out_tx,
                                 Bytes::from(wire_bytes),
@@ -1329,12 +2496,13 @@ async fn run_sse_stream_loop(
                     diag.clone(),
                     capture_warning.clone(),
                 );
-                if !raw_tail.is_empty() {
+                let tail = trim_already_forwarded(raw_tail, &mut already_forwarded);
+                if !tail.is_empty() {
                     let (p_now, _) = gates.current_pause_and_epoch();
-                    let download_kbps = download_rate(&state, &ctx, &req);
+                    let download_kbps = download_rate(&gates, &ctx, &req_host);
                     if !send_throttled_bytes(
                         out_tx,
-                        Bytes::from(raw_tail),
+                        tail,
                         download_kbps,
                         bypass_flag(ctx.bypass_rules(p_now)),
                         &mut pause_rx,
@@ -1415,9 +2583,9 @@ struct SseEventTiming {
 }
 
 struct SseEventShared<'a> {
-    state: &'a SharedProxyState,
     gates: &'a Arc<GateManager>,
     req: &'a RuleRequest,
+    req_host: &'a str,
     resp: &'a RuleResponse,
     pauses: &'a Arc<Mutex<PauseAccumulator>>,
     start_epoch: u64,
@@ -1442,7 +2610,7 @@ enum EventProcessOutcome {
 }
 
 async fn process_single_sse_event(
-    item: &ParsedSseEvent,
+    item: ParsedSseEvent,
     timing: SseEventTiming,
     shared: &SseEventShared<'_>,
     ctx: &mut FlowRuleContext,
@@ -1457,9 +2625,9 @@ async fn process_single_sse_event(
         gap_ms,
     } = timing;
     let SseEventShared {
-        state,
         gates,
         req,
+        req_host,
         resp,
         pauses,
         start_epoch,
@@ -1499,44 +2667,48 @@ async fn process_single_sse_event(
         ctx.passthrough = true;
     }
 
-    let base_event = SseEvent {
-        event: item.event.clone(),
-        data: item.data.clone(),
-        id: item.id.clone(),
-        retry: item.retry,
-        raw: None,
-        raw_base64: None,
-        dispatch: Some(item.dispatch),
-        sequence,
-        received_at: None,
-        gap_ms: None,
-        forwarded: None,
-        forwarded_at: None,
-        processed_at: None,
-        timing_deferred: None,
-        extra: Default::default(),
-    };
-
     let (paused_before_rules, epoch_before_rules) = gates.current_pause_and_epoch();
     if paused_before_rules || epoch_before_rules != start_epoch {
         ctx.passthrough = true;
     }
-    let matching_rules_exist = {
-        let guard = state.lock();
-        !rules::matching_user_rules(
-            &guard.rules,
+    let maybe_rules = if !ctx.bypass_rules(paused_before_rules)
+        && gates.published().sse_fast_flags() & SSE_FLAG_HAS_EVENT_RULES != 0
+    {
+        let rules_snap = gates.published().snapshot().rules.clone();
+        if rules::user_rules_match(
+            &rules_snap,
             paused_before_rules,
             ctx,
             "event",
             &req.method,
             &req.url,
-        )
-        .is_empty()
+        ) {
+            Some(rules_snap)
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
-    let mut final_event = base_event.clone();
-    if matching_rules_exist && !ctx.bypass_rules(paused_before_rules) {
-        let rules_snap = state.lock().rules.clone();
+    let (wire_bytes, mut final_event, raw_text) = if let Some(rules_snap) = maybe_rules {
+        let base_event = SseEvent {
+            event: item.event,
+            data: item.data,
+            id: item.id,
+            retry: item.retry,
+            raw: None,
+            raw_base64: None,
+            dispatch: Some(item.dispatch),
+            sequence,
+            received_at: None,
+            gap_ms: None,
+            forwarded: None,
+            forwarded_at: None,
+            processed_at: None,
+            timing_deferred: None,
+            extra: Default::default(),
+        };
         let original_val = match serde_json::to_value(&base_event) {
             Ok(v) => v,
             Err(e) => return EventProcessOutcome::Failed(e.to_string()),
@@ -1625,7 +2797,7 @@ async fn process_single_sse_event(
             }
         };
 
-        match edited_res {
+        let edited_event = match edited_res {
             Ok(Ok((edited_val, updated_ctx))) => {
                 *ctx = updated_ctx;
                 let (paused_after, epoch_after) = gates.current_pause_and_epoch();
@@ -1634,28 +2806,52 @@ async fn process_single_sse_event(
                 }
                 if !ctx.bypass_rules(paused_after) && epoch_after == start_epoch {
                     match serde_json::from_value::<SseEvent>(edited_val) {
-                        Ok(ev) => final_event = ev,
+                        Ok(ev) => Some(ev),
                         Err(e) => return EventProcessOutcome::Failed(e.to_string()),
                     }
+                } else {
+                    None
                 }
             }
             Ok(Err(err)) => return EventProcessOutcome::Failed(err.to_string()),
             Err(join_err) => return EventProcessOutcome::Failed(join_err.to_string()),
-        }
-    }
+        };
 
-    let wire_bytes = if wire_fields_equal(&base_event, &final_event) {
-        item.raw_bytes.clone()
-    } else {
-        match sse::serialize_sse_event(&final_event) {
-            Ok(b) => b,
-            Err(e) => return EventProcessOutcome::Failed(e.to_string()),
+        match edited_event {
+            Some(ev) if !wire_fields_equal(&base_event, &ev) => {
+                let bytes = match sse::serialize_sse_event(&ev) {
+                    Ok(b) => b,
+                    Err(e) => return EventProcessOutcome::Failed(e.to_string()),
+                };
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                (bytes, ev, text)
+            }
+            Some(ev) => (item.raw_bytes, ev, item.raw),
+            None => (item.raw_bytes, base_event, item.raw),
         }
+    } else {
+        let ev = SseEvent {
+            event: item.event,
+            data: item.data,
+            id: item.id,
+            retry: item.retry,
+            raw: None,
+            raw_base64: None,
+            dispatch: Some(item.dispatch),
+            sequence,
+            received_at: None,
+            gap_ms: None,
+            forwarded: None,
+            forwarded_at: None,
+            processed_at: None,
+            timing_deferred: None,
+            extra: Default::default(),
+        };
+        (item.raw_bytes, ev, item.raw)
     };
 
     let (paused_final, _) = gates.current_pause_and_epoch();
     let bypassed = ctx.bypass_rules(paused_final);
-    let raw_text = String::from_utf8_lossy(&wire_bytes).into_owned();
     let raw_base64 = if raw_text.as_bytes() != wire_bytes.as_slice() {
         Some(base64::engine::general_purpose::STANDARD.encode(&wire_bytes))
     } else {
@@ -1663,7 +2859,7 @@ async fn process_single_sse_event(
     };
 
     let deferred = ctx.fixture_delays.as_ref().is_some_and(|d| !d.is_empty())
-        || download_rate(state, ctx, req) > 0;
+        || download_rate(gates, ctx, req_host) > 0;
 
     final_event.sequence = sequence;
     final_event.dispatch = Some(true);
@@ -1687,10 +2883,14 @@ fn wire_fields_equal(a: &SseEvent, b: &SseEvent) -> bool {
     a.event == b.event && a.data == b.data && a.id == b.id && a.retry == b.retry
 }
 
-fn download_rate(state: &SharedProxyState, ctx: &FlowRuleContext, req: &RuleRequest) -> u64 {
-    let guard = state.lock();
-    let paused = guard.settings.capture_paused;
-    rules::network_for(&guard.traffic_tools.network, paused, ctx, &req.host())
+fn download_rate(gates: &GateManager, ctx: &FlowRuleContext, req_host: &str) -> u64 {
+    let published = gates.published();
+    if published.sse_fast_flags() & SSE_FLAG_NETWORK_ENABLED == 0 {
+        return 0;
+    }
+    let (paused, _) = published.pause_and_epoch();
+    let cfg = published.snapshot();
+    rules::network_for(&cfg.traffic_tools.network, paused, ctx, req_host)
         .map(|n| n.download_kbps)
         .unwrap_or(0)
 }
@@ -1714,6 +2914,28 @@ async fn read_next_data_frame(body: &mut Incoming) -> Result<Option<Bytes>, Stri
     }
 }
 
+fn build_sse_timings(
+    ctx: &FlowRuleContext,
+    timing_input: &mut TimingInput,
+    pauses: Option<&Mutex<PauseAccumulator>>,
+    ended_at: f64,
+) -> Option<TimingBreakdown> {
+    timing_input.response_end_s = Some(ended_at);
+    let (extra_req_ms, extra_resp_ms) = pauses
+        .map(|p| {
+            let g = *p.lock();
+            (g.request_ms, g.response_ms)
+        })
+        .unwrap_or((0.0, 0.0));
+    timing_input.paused_request_ms = ctx.pauses.request_ms + extra_req_ms;
+    timing_input.paused_response_ms = ctx.pauses.response_ms + extra_resp_ms;
+    if ctx.map_local_id.is_some() {
+        None
+    } else {
+        Some(timings::compute_timings(timing_input))
+    }
+}
+
 async fn finalize_and_flush(
     write_queue: &RecordWriteQueue,
     ctx: &FlowRuleContext,
@@ -1723,15 +2945,7 @@ async fn finalize_and_flush(
     status: SseFinalStatus,
 ) {
     let ended_at = storage::now_epoch_secs();
-    timing_input.response_end_s = Some(ended_at);
-    let p = *pauses.lock();
-    timing_input.paused_request_ms = ctx.pauses.request_ms + p.request_ms;
-    timing_input.paused_response_ms = ctx.pauses.response_ms + p.response_ms;
-    let timings = if ctx.map_local_id.is_some() {
-        None
-    } else {
-        Some(timings::compute_timings(timing_input))
-    };
+    let timings = build_sse_timings(ctx, timing_input, Some(pauses), ended_at);
 
     write_queue.finalize_sse_record(FinalizeSseParams {
         record_id: ctx.flow_id.clone(),

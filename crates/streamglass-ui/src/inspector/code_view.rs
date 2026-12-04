@@ -7,6 +7,7 @@
 //! are formatted on the background executor ([`json_format::prepare_cached`]) so the UI
 //! thread never stalls; folding turns off above 2 MiB.
 
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,14 +18,15 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div,
+    AppContext as _, Bounds, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, point, size,
 };
 
 use super::json_format::{self, PreparedJson};
 use super::ui;
 use crate::actions::FocusSearch;
+use crate::components::editor_support::{self, EditorSearchFollower};
 use crate::components::motion;
 use crate::theme::{ActiveStreamglassTheme, metrics, typography};
 
@@ -42,6 +44,17 @@ pub fn editor_height(lines: usize) -> f32 {
         .clamp(MIN_EDITOR_HEIGHT, metrics::CODE_VIEW_MAX_HEIGHT)
 }
 
+/// Events a [`CodeViewer`] reports to the pane that scrolls it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CodeViewerEvent {
+    /// The find bar's current match moved; window-coordinate bounds of the match. The editor
+    /// scrolls itself, but a short body is laid out at full height inside the inspector's own
+    /// scroll area, so that area must scroll for the match to be seen.
+    RevealMatch(Bounds<Pixels>),
+}
+
+impl EventEmitter<CodeViewerEvent> for CodeViewer {}
+
 /// One read-only code pane.
 pub struct CodeViewer {
     box_id: SharedString,
@@ -55,8 +68,12 @@ pub struct CodeViewer {
     aria_label: SharedString,
     formatting: bool,
     show_copy: bool,
+    fill_pane: bool,
     hovered: bool,
+    parent_scroll: Option<ScrollHandle>,
+    search_follower: EditorSearchFollower,
     _format_task: Option<Task<()>>,
+    _editor_observer: Option<Subscription>,
 }
 
 impl CodeViewer {
@@ -71,7 +88,12 @@ impl CodeViewer {
                 .soft_wrap(true)
                 .folding(true)
                 .searchable(true)
+                .scroll_bounce(false)
+                .scroll_beyond_last_line(Some(0))
                 .context_menu(true)
+        });
+        let observer = cx.observe_in(&editor, window, |this: &mut Self, editor, window, cx| {
+            this.follow_search(&editor, window, cx);
         });
         Self {
             box_id: format!("code-viewer-box-{seq}").into(),
@@ -85,8 +107,62 @@ impl CodeViewer {
             aria_label: "Body text".into(),
             formatting: false,
             show_copy: true,
+            fill_pane: false,
             hovered: false,
+            parent_scroll: None,
+            search_follower: EditorSearchFollower::default(),
             _format_task: None,
+            _editor_observer: Some(observer),
+        }
+    }
+
+    /// Attach the enclosing pane's scroll handle so scrolling past the top or bottom of this
+    /// viewer chains into the surrounding pane.
+    pub fn set_parent_scroll(&mut self, scroll: ScrollHandle) {
+        self.parent_scroll = Some(scroll);
+    }
+
+    /// Render the editor flush inside a framed pane (fills available height without an inner
+    /// rounded border, matching Proxyman's full-bleed Body / Raw panes).
+    pub fn set_fill_pane(&mut self, fill: bool) {
+        self.fill_pane = fill;
+    }
+
+    /// When the find bar's current match changes, scroll the editor itself to the match first,
+    /// then report its (clamped) window bounds on the next frame so the surrounding pane can bring
+    /// the editor/match into view if needed.
+    fn follow_search(
+        &mut self,
+        editor: &Entity<EditorState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(range) = self.search_follower.sync(editor, cx) {
+            cx.on_next_frame(window, move |this, _, cx| this.reveal_match(range, cx));
+        }
+    }
+
+    fn reveal_match(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let input = editor.input_bounds();
+        let bounds = editor.range_to_bounds(&range).or_else(|| {
+            // The match is not yet laid out: estimate its row, clamped inside the editor's own
+            // viewport so the surrounding pane never scrolls past the editor box.
+            let prefix = &self.text.as_bytes()[..range.start.min(self.text.len())];
+            let line = prefix.iter().filter(|&&b| b == b'\n').count();
+            let line_height = editor.line_height()?;
+            let min_y = f32::from(input.origin.y);
+            let max_y = (min_y + f32::from(input.size.height) - f32::from(line_height)).max(min_y);
+            let raw_y = min_y + EDITOR_PADDING / 2.0 + f32::from(line_height) * line as f32
+                - f32::from(editor.scroll_offset().y).abs();
+            let y = gpui_kit::px(raw_y.clamp(min_y, max_y));
+            Some(Bounds::new(
+                point(input.origin.x, y),
+                size(input.size.width, line_height),
+            ))
+        });
+        if let Some(bounds) = bounds {
+            cx.emit(CodeViewerEvent::RevealMatch(bounds));
         }
     }
 
@@ -113,6 +189,7 @@ impl CodeViewer {
         self.language = "plaintext";
         self.aria_label = "Body text".into();
         self.text = SharedString::default();
+        self.search_follower.reset();
         self.editor.update(cx, |editor, cx| {
             editor.set_highlighter("plaintext", cx);
             editor.set_folding(true, window, cx);
@@ -197,6 +274,7 @@ impl CodeViewer {
         self.lines = document.text.lines().count().max(1);
         self.language = language;
         self.text = document.text.into();
+        self.search_follower.reset();
         let text = self.text.clone();
         self.editor.update(cx, |editor, cx| {
             editor.set_highlighter(language, cx);
@@ -222,17 +300,28 @@ impl CodeViewer {
 impl Render for CodeViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
+        let fill = self.fill_pane;
         let height = editor_height(self.lines);
-        let editor = Editor::new(&self.editor)
+        let mut raw_editor = Editor::new(&self.editor)
             .readonly(true)
-            .bordered(true)
+            .bordered(!fill)
             .aria_label(self.aria_label.clone())
-            .h(px(height))
             .text_size(px(typography::CODE));
+        raw_editor = if fill {
+            raw_editor.h_full()
+        } else {
+            raw_editor.h(px(height))
+        };
+        let editor =
+            editor_support::wrap_editor(&self.editor, raw_editor, self.parent_scroll.clone())
+                .when(fill, |d| d.flex_1().h_full().min_h_0().flex().flex_col());
         let editor_box = div()
             .id(self.box_id.clone())
             .relative()
             .w_full()
+            .when(fill, |d| {
+                d.flex_1().min_h(px(140.0)).h_full().flex().flex_col()
+            })
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.hovered != *hovered {
                     this.hovered = *hovered;
@@ -284,6 +373,7 @@ impl Render for CodeViewer {
         div()
             .relative()
             .w_full()
+            .when(fill, |d| d.flex_1().min_h_0().h_full())
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -292,7 +382,11 @@ impl Render for CodeViewer {
                 cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)),
             )
             .when(self.formatting, |d| {
-                d.child(ui::muted("Formatting large body…", &palette).text_size(px(11.0)))
+                d.child(
+                    ui::muted("Formatting large body…", &palette)
+                        .text_size(px(11.0))
+                        .when(fill, |m| m.px(px(10.0)).pt(px(6.0))),
+                )
             })
             .child(editor_box)
     }

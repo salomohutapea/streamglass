@@ -340,9 +340,14 @@ async fn export_record_all_formats_export_all_and_record_subroutes() {
         .req(Method::GET, "/api/export/rec-sse?format=request", &[], None)
         .await;
     assert_eq!(status, 200);
-    assert_eq!(
-        hdrs.get("content-disposition").unwrap(),
-        "attachment; filename=\"rec-sse-request.json\""
+    let disposition = hdrs.get("content-disposition").unwrap().to_str().unwrap();
+    assert!(
+        disposition.starts_with("attachment; filename=\"1_"),
+        "{disposition}"
+    );
+    assert!(
+        disposition.ends_with("_stream_request.json\""),
+        "{disposition}"
     );
     let req_json: Value = serde_json::from_slice(&req_bytes).unwrap();
     assert_eq!(req_json, json!({ "searchId": "search-99" }));
@@ -356,9 +361,14 @@ async fn export_record_all_formats_export_all_and_record_subroutes() {
         )
         .await;
     assert_eq!(status, 200);
-    assert_eq!(
-        hdrs.get("content-disposition").unwrap(),
-        "attachment; filename=\"rec-bin-response.json\""
+    let disposition = hdrs.get("content-disposition").unwrap().to_str().unwrap();
+    assert!(
+        disposition.starts_with("attachment; filename=\"2_"),
+        "{disposition}"
+    );
+    assert!(
+        disposition.ends_with("_bin_response.json\""),
+        "{disposition}"
     );
     let resp_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
     assert_eq!(resp_json, json!({ "ok": true }));
@@ -367,9 +377,14 @@ async fn export_record_all_formats_export_all_and_record_subroutes() {
         .req(Method::GET, "/api/export/rec-sse?format=events", &[], None)
         .await;
     assert_eq!(status, 200);
-    assert_eq!(
-        hdrs.get("content-disposition").unwrap(),
-        "attachment; filename=\"rec-sse-events.json\""
+    let disposition = hdrs.get("content-disposition").unwrap().to_str().unwrap();
+    assert!(
+        disposition.starts_with("attachment; filename=\"1_"),
+        "{disposition}"
+    );
+    assert!(
+        disposition.ends_with("_stream_event.json\""),
+        "{disposition}"
     );
     let ev_json: Value = serde_json::from_slice(&ev_bytes).unwrap();
     assert_eq!(ev_json, json!([{ "n": 0 }, { "n": 1 }]));
@@ -379,10 +394,12 @@ async fn export_record_all_formats_export_all_and_record_subroutes() {
         .req(Method::GET, "/api/export/rec-sse?format=curl", &[], None)
         .await;
     assert_eq!(status, 200);
-    assert_eq!(
-        hdrs.get("content-disposition").unwrap(),
-        "attachment; filename=\"rec-sse.sh\""
+    let disposition = hdrs.get("content-disposition").unwrap().to_str().unwrap();
+    assert!(
+        disposition.starts_with("attachment; filename=\"1_"),
+        "{disposition}"
     );
+    assert!(disposition.ends_with("_stream_curl.sh\""), "{disposition}");
     let curl_str = String::from_utf8(curl_txt.to_vec()).unwrap();
     assert!(curl_str.contains("curl -X POST https://api.example.test/stream"));
     assert!(curl_str.contains("-H 'X-Request-Id: req-rec-sse'"));
@@ -1738,9 +1755,14 @@ async fn export_include_metadata_and_rules_import_contracts() {
         )
         .await;
     assert_eq!(status, 200);
-    assert_eq!(
-        hdrs.get("content-disposition").unwrap(),
-        "attachment; filename=\"rec-plain-response.txt\""
+    let disposition = hdrs.get("content-disposition").unwrap().to_str().unwrap();
+    assert!(
+        disposition.starts_with("attachment; filename=\"1_"),
+        "{disposition}"
+    );
+    assert!(
+        disposition.ends_with("_plain_response.txt\""),
+        "{disposition}"
     );
     assert_eq!(
         String::from_utf8(resp_txt.to_vec()).unwrap(),
