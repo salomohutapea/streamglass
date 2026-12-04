@@ -263,13 +263,39 @@ struct ResizeDrag {
 struct ReorderDrag(ColumnId);
 
 /// Floating drag preview (a header label, or nothing for resizers).
-struct DragGhost(Option<SharedString>);
+struct DragGhost {
+    label: Option<SharedString>,
+    /// Offset from the dragged element's top-left corner to the cursor when the drag started.
+    /// GPUI renders the drag view at `mouse_position - cursor_offset`, so offsetting the pill by
+    /// `cursor_offset` keeps it anchored right beside the cursor even on full-width table rows.
+    cursor_offset: Point<Pixels>,
+}
+
+impl DragGhost {
+    fn labeled(label: SharedString, cursor_offset: Point<Pixels>) -> Self {
+        Self {
+            label: Some(label),
+            cursor_offset,
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            label: None,
+            cursor_offset: Point::default(),
+        }
+    }
+}
 
 impl Render for DragGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
-        match &self.0 {
+        match &self.label {
             Some(label) => div()
+                .relative()
+                .left(self.cursor_offset.x + fixed_px(12.))
+                .top(self.cursor_offset.y - fixed_px(12.))
+                .whitespace_nowrap()
                 .px(px(8.))
                 .py(px(3.))
                 .rounded(px(radii::BADGE))
@@ -869,8 +895,8 @@ impl TrafficTable {
                             cx.notify();
                         }),
                     )
-                    .on_drag(ReorderDrag(id), move |_, _, _, cx| {
-                        cx.new(|_| DragGhost(Some(id.label().into())))
+                    .on_drag(ReorderDrag(id), move |_, cursor_offset, _, cx| {
+                        cx.new(|_| DragGhost::labeled(id.label().into(), cursor_offset))
                     })
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<ReorderDrag>, _, cx| {
@@ -965,7 +991,7 @@ impl TrafficTable {
                                     column: id,
                                     start_width: width,
                                 },
-                                |_, _, _, cx| cx.new(|_| DragGhost(None)),
+                                |_, _, _, cx| cx.new(|_| DragGhost::empty()),
                             )
                             .child(
                                 div()
@@ -1118,8 +1144,8 @@ impl TrafficTable {
             .when(!selected && highlight.is_none(), |el| {
                 el.hover(|s| s.bg(palette.row_hover.to_hsla()))
             })
-            .on_drag(drag_payload, |drag, _, _, cx| {
-                cx.new(|_| DragGhost(Some(drag.label.clone())))
+            .on_drag(drag_payload, |drag, cursor_offset, _, cx| {
+                cx.new(|_| DragGhost::labeled(drag.label.clone(), cursor_offset))
             })
             // `tr.selected{box-shadow:inset 2px 0 var(--accent)}`: square row + 2px accent bar.
             .when(selected, |el| {
