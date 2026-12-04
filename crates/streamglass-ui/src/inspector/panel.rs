@@ -597,8 +597,19 @@ impl InspectorPanel {
     fn apply_inspector_tab_to_panes(&mut self, tab: InspectorTab) {
         match tab {
             InspectorTab::Overview => self.request_tab = RequestPaneTab::Overview,
-            InspectorTab::Request => self.request_tab = RequestPaneTab::Body,
-            InspectorTab::Response => self.response_tab = ResponsePaneTab::Body,
+            InspectorTab::Request => {
+                if self.request_tab == RequestPaneTab::Overview {
+                    self.request_tab = RequestPaneTab::Body;
+                }
+            }
+            InspectorTab::Response => {
+                if matches!(
+                    self.response_tab,
+                    ResponsePaneTab::Events | ResponsePaneTab::Console
+                ) {
+                    self.response_tab = ResponsePaneTab::Body;
+                }
+            }
             InspectorTab::Events => self.response_tab = ResponsePaneTab::Events,
             InspectorTab::Console => self.response_tab = ResponsePaneTab::Console,
         }
@@ -648,6 +659,9 @@ impl InspectorPanel {
             RequestPaneTab::Overview => InspectorTab::Overview,
             _ => InspectorTab::Request,
         };
+        if let Some(sync) = &mut self.last_sync {
+            sync.tab = mapped;
+        }
         if self.locked_id.is_some() {
             self.local_tab = mapped;
         } else {
@@ -679,6 +693,9 @@ impl InspectorPanel {
             ResponsePaneTab::Console => InspectorTab::Console,
             _ => InspectorTab::Response,
         };
+        if let Some(sync) = &mut self.last_sync {
+            sync.tab = mapped;
+        }
         if self.locked_id.is_some() {
             self.local_tab = mapped;
         } else {
