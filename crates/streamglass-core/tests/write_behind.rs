@@ -334,12 +334,20 @@ fn eviction_order_uses_started_at_then_id_and_keeps_pinned() {
     state.save_record(make("e", 6.0, false)).expect("save e");
     let mut ids: Vec<&str> = state.records.keys().map(String::as_str).collect();
     ids.sort_unstable();
-    assert_eq!(ids, ["b", "c", "d", "e", "p0"], "a evicted, pinned p0 stays");
+    assert_eq!(
+        ids,
+        ["b", "c", "d", "e", "p0"],
+        "a evicted, pinned p0 stays"
+    );
 
     state.save_record(make("f", 4.0, false)).expect("save f");
     let mut ids: Vec<&str> = state.records.keys().map(String::as_str).collect();
     ids.sort_unstable();
-    assert_eq!(ids, ["b", "c", "d", "e", "p0"], "f is the oldest and evicts itself");
+    assert_eq!(
+        ids,
+        ["b", "c", "d", "e", "p0"],
+        "f is the oldest and evicts itself"
+    );
     assert!(!state.records.contains_key("f"));
 
     // Re-saving an existing record with a different order moves it in the eviction order.
@@ -379,7 +387,10 @@ fn prepared_record_matches_direct_save_and_handles_event_index_race() {
     direct.save_record(base.clone()).expect("direct");
     let p = EngineState::prepare_record(base.clone()).expect("prepare");
     assert_eq!(p.record().id, "s");
-    prepared.save_prepared(p).map_err(|(e, _)| e).expect("save prepared");
+    prepared
+        .save_prepared(p)
+        .map_err(|(e, _)| e)
+        .expect("save prepared");
 
     // Append events; prepare against a stale hint (too high, too low) and fall back correctly.
     for (n, hint) in [(4u64, 3usize), (5, 0), (6, 99), (7, 6)] {
@@ -481,7 +492,11 @@ fn mixed_group_eviction_keeps_newest_per_group_and_insertion_order() {
         let mut group: Vec<&(String, u64, bool)> =
             seen.iter().filter(|(_, _, i)| *i == inspected).collect();
         group.sort_by(|a, b| (b.1, &b.0).cmp(&(a.1, &a.0)));
-        group.into_iter().take(limit).map(|(id, _, _)| id.clone()).collect()
+        group
+            .into_iter()
+            .take(limit)
+            .map(|(id, _, _)| id.clone())
+            .collect()
     };
     let mut expected: Vec<String> = keep(false, 7);
     expected.extend(keep(true, 11));
@@ -495,7 +510,9 @@ fn mixed_group_eviction_keeps_newest_per_group_and_insertion_order() {
     assert_eq!(state.records.len(), 18);
 
     // Search sees the same insertion order.
-    let found = state.search("url", "api.example.test", "contains").expect("search");
+    let found = state
+        .search("url", "api.example.test", "contains")
+        .expect("search");
     assert_eq!(found.ids, expected_in_insertion_order);
 
     state.storage.flush();
@@ -573,7 +590,10 @@ fn stored_payload(storage: &Storage, id: &str) -> (String, i64) {
 
 fn body_message(body: &[u8]) -> HttpMessage {
     streamglass_core::build_message_value(
-        vec![("content-type".to_string(), "application/octet-stream".to_string())],
+        vec![(
+            "content-type".to_string(),
+            "application/octet-stream".to_string(),
+        )],
         Some(body),
         false,
         Some(("https://api.example.test/body", "POST")),
@@ -590,7 +610,9 @@ fn numbering_a_record_stores_the_same_bytes_as_splicing_seq_into_its_payload() {
         payload
     }
 
-    let binary: Vec<u8> = (0..70_000).map(|i| ((i * 131 + i / 251) % 256) as u8).collect();
+    let binary: Vec<u8> = (0..70_000)
+        .map(|i| ((i * 131 + i / 251) % 256) as u8)
+        .collect();
     let text = "{\"synthetic\":\"body\",\"quote\":\"\\\"\",\"tab\":\"\\t\"}".repeat(900);
     let bodies: Vec<(&str, Vec<u8>)> = vec![
         ("binary", binary),
@@ -606,11 +628,15 @@ fn numbering_a_record_stores_the_same_bytes_as_splicing_seq_into_its_payload() {
         rec.request = Some(body_message(body));
 
         let prepared = EngineState::prepare_record(rec.clone()).expect("prepare");
-        state.save_prepared(prepared).map_err(|(e, _)| e).expect("save");
+        state
+            .save_prepared(prepared)
+            .map_err(|(e, _)| e)
+            .expect("save");
         let seq = state.records[&id].seq.expect("numbered");
         let mut expected_rec = rec.clone();
         expected_rec.request_size = expected_rec.request.as_ref().and_then(|m| m.size);
-        expected_rec.request_size_encoded = expected_rec.request.as_ref().and_then(|m| m.encoded_size);
+        expected_rec.request_size_encoded =
+            expected_rec.request.as_ref().and_then(|m| m.encoded_size);
         let expected = if body.is_empty() {
             old_payload(&expected_rec, seq)
         } else {
@@ -651,7 +677,10 @@ fn queued_write_with_a_seq_is_sized_and_stored_like_the_spliced_payload() {
     let storage = Storage::open_in_memory().expect("open");
     let mut first = write("a", "{\"id\":\"a\",\"x\":1}", false, 0, &[]);
     first.payload_seq = Some(42);
-    assert_eq!(first.stored_payload().unwrap(), "{\"seq\":42,\"id\":\"a\",\"x\":1}");
+    assert_eq!(
+        first.stored_payload().unwrap(),
+        "{\"seq\":42,\"id\":\"a\",\"x\":1}"
+    );
     storage.enqueue_record_write(first, &[]);
     storage.flush();
     assert_eq!(
@@ -663,7 +692,16 @@ fn queued_write_with_a_seq_is_sized_and_stored_like_the_spliced_payload() {
     let mut older = write("b", "{\"id\":\"b\"}", false, 0, &[]);
     older.payload_seq = Some(7);
     storage.enqueue_record_write(older, &[]);
-    storage.enqueue_record_write(write("b", "{\"id\":\"b\",\"seq\":7,\"state\":\"complete\"}", false, 0, &[]), &[]);
+    storage.enqueue_record_write(
+        write(
+            "b",
+            "{\"id\":\"b\",\"seq\":7,\"state\":\"complete\"}",
+            false,
+            0,
+            &[],
+        ),
+        &[],
+    );
     storage.flush();
     assert_eq!(
         stored_payload(&storage, "b").0,
@@ -741,14 +779,32 @@ fn random_message(rng: &mut Lcg, scale: usize) -> HttpMessage {
         // Built from raw bytes the way the proxy builds it (binary, text, identity).
         0 => {
             let raw = rng.bytes_upto(scale + 1);
-            streamglass_core::build_message_value(headers.clone(), Some(&raw), false, Some(("https://h.test/", "POST")), None)
+            streamglass_core::build_message_value(
+                headers.clone(),
+                Some(&raw),
+                false,
+                Some(("https://h.test/", "POST")),
+                None,
+            )
         }
         1 => {
             let raw = rng.text_upto(scale / 8 + 1).into_bytes();
-            streamglass_core::build_message_value(headers.clone(), Some(&raw), false, None, Some(200))
+            streamglass_core::build_message_value(
+                headers.clone(),
+                Some(&raw),
+                false,
+                None,
+                Some(200),
+            )
         }
         // Empty and unavailable bodies.
-        2 => streamglass_core::build_message_value(headers.clone(), Some(&[]), false, None, Some(204)),
+        2 => streamglass_core::build_message_value(
+            headers.clone(),
+            Some(&[]),
+            false,
+            None,
+            Some(204),
+        ),
         3 => streamglass_core::build_message_value(headers.clone(), None, true, None, Some(200)),
         // Free-form strings in every text field.
         _ => HttpMessage {
@@ -764,7 +820,10 @@ fn random_message(rng: &mut Lcg, scale: usize) -> HttpMessage {
         msg.body_preview = Some(rng.text_upto(scale / 16 + 1));
     }
     if rng.below(4) == 0 {
-        msg.extra.insert("custom".to_string(), serde_json::json!({"t": rng.text(4), "n": 1.5}));
+        msg.extra.insert(
+            "custom".to_string(),
+            serde_json::json!({"t": rng.text(4), "n": 1.5}),
+        );
     }
     msg
 }
@@ -814,11 +873,23 @@ fn counted_length_is_exact_for_a_near_cap_record_and_for_empty_ones() {
     let mut big = record("near-cap", 1.0, 0);
     // About 6 MiB of binary: its lossy text and base64 together stay under the 32 MiB cap.
     let raw = rng.bytes(6 * 1024 * 1024);
-    big.request = Some(streamglass_core::build_message_value(Vec::new(), Some(&raw), false, Some(("https://h.test/", "POST")), None));
-    assert_eq!(big.storage_payload_len().unwrap(), big.storage_payload_json().unwrap().len());
+    big.request = Some(streamglass_core::build_message_value(
+        Vec::new(),
+        Some(&raw),
+        false,
+        Some(("https://h.test/", "POST")),
+        None,
+    ));
+    assert_eq!(
+        big.storage_payload_len().unwrap(),
+        big.storage_payload_json().unwrap().len()
+    );
 
     let empty = CaptureRecord::default();
-    assert_eq!(empty.storage_payload_len().unwrap(), empty.storage_payload_json().unwrap().len());
+    assert_eq!(
+        empty.storage_payload_len().unwrap(),
+        empty.storage_payload_json().unwrap().len()
+    );
     let mut with_empty_bodies = record("empty", 1.0, 0);
     with_empty_bodies.request = Some(HttpMessage::default());
     with_empty_bodies.response = Some(HttpMessage::default());
@@ -852,7 +923,10 @@ fn stored_rows_of_prepared_records_are_byte_identical_to_the_eager_payload() {
         let scale = [0, 40, 3_000, 30_000, 120_000][rng.below(5)];
         let rec = random_record(&mut rng, index, scale);
         let prepared = EngineState::prepare_record(rec).expect("prepare");
-        state.save_prepared(prepared).map_err(|(e, _)| e).expect("save");
+        state
+            .save_prepared(prepared)
+            .map_err(|(e, _)| e)
+            .expect("save");
         ids.push(format!("prop-{index}"));
         // Update some records again: the second save carries its number already.
         if rng.below(3) == 0 {
@@ -860,7 +934,10 @@ fn stored_rows_of_prepared_records_are_byte_identical_to_the_eager_payload() {
             again.state = "complete".to_string();
             again.status_code = Some(200);
             let prepared = EngineState::prepare_record(again).expect("prepare");
-            state.save_prepared(prepared).map_err(|(e, _)| e).expect("save again");
+            state
+                .save_prepared(prepared)
+                .map_err(|(e, _)| e)
+                .expect("save again");
         }
     }
     state.storage.flush();
@@ -878,7 +955,10 @@ fn stored_rows_of_prepared_records_are_byte_identical_to_the_eager_payload() {
             unnumbered.storage_payload_json().unwrap()
         };
         spliced.insert_str(1, &format!("\"seq\":{},", rec.seq.unwrap()));
-        assert!(stored == plain || stored == spliced, "{id}: stored bytes differ from the eager payload");
+        assert!(
+            stored == plain || stored == spliced,
+            "{id}: stored bytes differ from the eager payload"
+        );
         assert_eq!(stored_len as usize, stored.len());
         let event_bytes: usize = {
             let conn = state.storage.connection();
@@ -916,18 +996,27 @@ fn eviction_decisions_are_identical_for_counted_and_eager_saves() {
         rec.pinned = None;
         eager.save_record(rec.clone()).expect("eager");
         let prepared = EngineState::prepare_record(rec).expect("prepare");
-        counted.save_prepared(prepared).map_err(|(e, _)| e).expect("counted");
+        counted
+            .save_prepared(prepared)
+            .map_err(|(e, _)| e)
+            .expect("counted");
         let mut a: Vec<_> = counted.records.keys().cloned().collect();
         let mut b: Vec<_> = eager.records.keys().cloned().collect();
         a.sort();
         b.sort();
         assert_eq!(a, b, "retained ids after save {index}");
-        assert_eq!(counted.record_sizes, eager.record_sizes, "sizes after save {index}");
+        assert_eq!(
+            counted.record_sizes, eager.record_sizes,
+            "sizes after save {index}"
+        );
     }
     counted.storage.flush();
     eager.storage.flush();
     assert_eq!(stored_ids(&counted.storage), stored_ids(&eager.storage));
-    assert!(counted.records.len() < 120, "the byte limit evicted something");
+    assert!(
+        counted.records.len() < 120,
+        "the byte limit evicted something"
+    );
 }
 
 #[test]
@@ -937,11 +1026,17 @@ fn a_superseded_counted_write_is_never_serialized_and_the_last_one_is_stored() {
     rec.request = Some(body_message(&vec![0xAB; 40_000]));
     rec.state = "pending".to_string();
     let prepared = EngineState::prepare_record(rec).expect("prepare");
-    state.save_prepared(prepared).map_err(|(e, _)| e).expect("save");
+    state
+        .save_prepared(prepared)
+        .map_err(|(e, _)| e)
+        .expect("save");
     let mut done = state.records["sup"].clone();
     done.state = "complete".to_string();
     let prepared = EngineState::prepare_record(done).expect("prepare");
-    state.save_prepared(prepared).map_err(|(e, _)| e).expect("save done");
+    state
+        .save_prepared(prepared)
+        .map_err(|(e, _)| e)
+        .expect("save done");
     state.storage.flush();
     let (stored, _) = stored_payload(&state.storage, "sup");
     assert_eq!(stored, state.records["sup"].storage_payload_json().unwrap());
@@ -959,10 +1054,17 @@ fn counted_saves_reload_to_the_same_records_after_reopen() {
             let mut rec = random_record(&mut rng, index, 60_000);
             rec.pinned = None;
             let prepared = EngineState::prepare_record(rec).expect("prepare");
-            state.save_prepared(prepared).map_err(|(e, _)| e).expect("save");
+            state
+                .save_prepared(prepared)
+                .map_err(|(e, _)| e)
+                .expect("save");
         }
         for (id, rec) in &state.records {
-            expected.push((id.clone(), rec.storage_payload_json().unwrap(), rec.events.len()));
+            expected.push((
+                id.clone(),
+                rec.storage_payload_json().unwrap(),
+                rec.events.len(),
+            ));
         }
         // Dropping the state flushes and joins the writer.
     }

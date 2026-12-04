@@ -1883,10 +1883,14 @@ impl RecordUiBatch {
         self.record_set.clear();
         self.sse_index.clear();
         let mut out = Vec::with_capacity(self.records.len() + self.sse.len());
-        out.extend(self.records.drain(..).map(|record_id| UiEvent::RecordUpdated {
-            record_id,
-            revision,
-        }));
+        out.extend(
+            self.records
+                .drain(..)
+                .map(|record_id| UiEvent::RecordUpdated {
+                    record_id,
+                    revision,
+                }),
+        );
         out.extend(
             self.sse
                 .drain(..)

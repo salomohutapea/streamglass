@@ -1954,7 +1954,14 @@ mod tests {
                 "{stage} {url} paused={paused}"
             );
         }
-        assert!(!user_rules_match(&[], false, &ctx, "request", "GET", "https://a/"));
+        assert!(!user_rules_match(
+            &[],
+            false,
+            &ctx,
+            "request",
+            "GET",
+            "https://a/"
+        ));
     }
 
     #[test]

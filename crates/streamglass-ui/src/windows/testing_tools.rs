@@ -749,16 +749,18 @@ impl TestingToolsPanel {
             parent_scroll: None,
             _subscriptions: subs,
         };
-        this._subscriptions.push(editor_support::observe_editor_search(
-            &this.c_decode,
-            window,
-            cx,
-        ));
-        this._subscriptions.push(editor_support::observe_editor_search(
-            &this.c_encode,
-            window,
-            cx,
-        ));
+        this._subscriptions
+            .push(editor_support::observe_editor_search(
+                &this.c_decode,
+                window,
+                cx,
+            ));
+        this._subscriptions
+            .push(editor_support::observe_editor_search(
+                &this.c_encode,
+                window,
+                cx,
+            ));
         if let Some(id) = selected {
             this.use_record(id, window, cx);
         }

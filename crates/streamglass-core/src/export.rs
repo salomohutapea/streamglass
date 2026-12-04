@@ -468,15 +468,30 @@ mod tests {
 
     /// Expected name for `sample_record()`; the timestamp is local time, so compute it the same way.
     fn name(kind: &str, ext: &str) -> String {
-        format!("7_{}_v1-chat_{kind}.{ext}", export_timestamp(1_700_000_000.0))
+        format!(
+            "7_{}_v1-chat_{kind}.{ext}",
+            export_timestamp(1_700_000_000.0)
+        )
     }
 
     #[test]
     fn export_names_use_request_number_time_and_endpoint() {
-        assert_eq!(normalized_endpoint("https://api.example.test/v1/chat?x=1#f"), "v1-chat");
-        assert_eq!(normalized_endpoint("https://api.example.test/"), "api.example.test");
-        assert_eq!(normalized_endpoint("http://user@host.test:8080"), "host.test-8080");
-        assert_eq!(normalized_endpoint("https://a.test/users/42/%20x"), "users-42-20x");
+        assert_eq!(
+            normalized_endpoint("https://api.example.test/v1/chat?x=1#f"),
+            "v1-chat"
+        );
+        assert_eq!(
+            normalized_endpoint("https://api.example.test/"),
+            "api.example.test"
+        );
+        assert_eq!(
+            normalized_endpoint("http://user@host.test:8080"),
+            "host.test-8080"
+        );
+        assert_eq!(
+            normalized_endpoint("https://a.test/users/42/%20x"),
+            "users-42-20x"
+        );
         assert_eq!(normalized_endpoint(""), "root");
         assert!(normalized_endpoint(&format!("https://a.test/{}", "a".repeat(200))).len() <= 80);
         assert_eq!(export_timestamp(f64::NAN), "unknown");
@@ -516,10 +531,26 @@ mod tests {
         let bundle = export_record_bundle(&[rec, other, tunnel], false).unwrap();
         assert_eq!(bundle.record_count, 2);
         let names = zip_names(&bundle.bytes);
-        assert!(names.iter().any(|n| n.starts_with("7_") && n.contains("/7_") && n.ends_with("_curl.sh")));
-        assert!(names.iter().any(|n| n.starts_with("8_") && n.ends_with("_request.json")));
-        assert!(!names.iter().any(|n| n.starts_with("8_") && n.contains("_response.")));
-        assert!(!names.iter().any(|n| n.starts_with("8_") && n.contains("_event.")));
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("7_") && n.contains("/7_") && n.ends_with("_curl.sh"))
+        );
+        assert!(
+            names
+                .iter()
+                .any(|n| n.starts_with("8_") && n.ends_with("_request.json"))
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with("8_") && n.contains("_response."))
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.starts_with("8_") && n.contains("_event."))
+        );
         assert!(names.contains(&"NOT_EXPORTED.txt".to_string()));
     }
 

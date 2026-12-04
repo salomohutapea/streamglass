@@ -772,11 +772,12 @@ impl DailyToolsPanel {
             parent_scroll: None,
             _subscriptions: vec![rerender, pick_sub, store_sub],
         };
-        this._subscriptions.push(editor_support::observe_editor_search(
-            &this.field_script,
-            window,
-            cx,
-        ));
+        this._subscriptions
+            .push(editor_support::observe_editor_search(
+                &this.field_script,
+                window,
+                cx,
+            ));
         this.reload(window, cx);
         this
     }

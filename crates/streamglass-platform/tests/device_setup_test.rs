@@ -778,7 +778,10 @@ async fn simulator_connect_without_proxy_permission_asks_for_manual_proxy() {
     assert!(res.ok, "a missing permission is not a setup failure");
     assert_eq!(res.connection.proxy.status, "manual");
     assert_eq!(res.connection.cert.status, "ok");
-    assert!(res.message.contains("Set the Mac proxy to 127.0.0.1:9090 manually"));
+    assert!(
+        res.message
+            .contains("Set the Mac proxy to 127.0.0.1:9090 manually")
+    );
     assert!(!res.message.contains("cannot change"));
     assert!(!f.mac_enabled.load(Ordering::SeqCst));
     // The setup is saved, so auto-connect does not keep retrying the proxy step.

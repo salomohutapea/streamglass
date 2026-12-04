@@ -1590,7 +1590,8 @@ fn render_cell(
             .text_size(px(typography::CELL_TIME))
             .text_color(muted.to_hsla())
             .child(SharedString::from(
-                row.seq.map_or_else(|| "—".to_string(), |seq| seq.to_string()),
+                row.seq
+                    .map_or_else(|| "—".to_string(), |seq| seq.to_string()),
             ))
             .into_any_element(),
         ColumnId::Time => div()
@@ -2037,7 +2038,11 @@ impl FlashSet {
     fn next_expiry(&self, now: Instant) -> Option<Duration> {
         let (at, _) = self.order.front()?;
         let elapsed = now.saturating_duration_since(*at);
-        Some(Self::flash_for().saturating_sub(elapsed).max(Duration::from_millis(1)))
+        Some(
+            Self::flash_for()
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(1)),
+        )
     }
 }
 

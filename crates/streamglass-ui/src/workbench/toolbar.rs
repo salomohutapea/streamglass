@@ -15,9 +15,9 @@ use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Animation, App, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, pulsating_between,
+    Action, Animation, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, pulsating_between,
 };
 
 use super::common::{self, TooltipText as _, icon};

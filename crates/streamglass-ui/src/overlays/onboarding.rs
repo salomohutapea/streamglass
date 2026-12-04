@@ -320,7 +320,8 @@ fn stage(
                 .into_any_element()
         }
         1 => {
-            let pulse_ring = crate::components::motion::pulse_ring(p.accent, "ob-toggle-pulse", 7.0);
+            let pulse_ring =
+                crate::components::motion::pulse_ring(p.accent, "ob-toggle-pulse", 7.0);
             let toggle = div()
                 .relative()
                 .w(px(34.0))
@@ -638,10 +639,13 @@ fn stage(
                     .into_any_element()
             };
             let cursor = crate::components::motion::pulse(
-                div().w(px(6.0)).h(px(13.0)).rounded(px(1.0)).bg(p.text.to_hsla()),
+                div()
+                    .w(px(6.0))
+                    .h(px(13.0))
+                    .rounded(px(1.0))
+                    .bg(p.text.to_hsla()),
                 "ob-cursor-blink",
-                Animation::new(Duration::from_millis(900))
-                    .with_easing(pulsating_between(0.0, 1.0)),
+                Animation::new(Duration::from_millis(900)).with_easing(pulsating_between(0.0, 1.0)),
                 1.0,
                 |el, d| el.opacity(d),
             );

@@ -1327,11 +1327,7 @@ impl ProxyInner {
     }
 
     /// [`Self::update_record`] followed by [`Self::announce`].
-    fn update_and_announce(
-        &self,
-        id: &str,
-        apply: impl FnMut(&mut CaptureRecord) -> bool,
-    ) -> bool {
+    fn update_and_announce(&self, id: &str, apply: impl FnMut(&mut CaptureRecord) -> bool) -> bool {
         match self.update_record(id, apply) {
             Some(update) => {
                 self.announce(update);
@@ -1360,7 +1356,9 @@ impl ProxyInner {
                 rec.device_id = resolved.device.device_id.clone();
                 rec.device_name = resolved.device.device_name.clone();
                 rec.device_kind = resolved.device.device_kind.clone();
-                if alias_routed && rec.host.as_deref() == Some("10.0.2.2") && rec.annotation.is_none()
+                if alias_routed
+                    && rec.host.as_deref() == Some("10.0.2.2")
+                    && rec.annotation.is_none()
                 {
                     rec.annotation = Some(CaptureAnnotation {
                         note: ANDROID_ALIAS_ANNOTATION.to_string(),
@@ -1425,10 +1423,7 @@ impl ProxyInner {
     ) -> Arc<DeferredSave> {
         let deferred = Arc::new(DeferredSave::new_awaiting_upload(pending));
         let mut map = self.deferred_saves.lock();
-        if map
-            .insert(id.to_string(), Arc::clone(&deferred))
-            .is_none()
-        {
+        if map.insert(id.to_string(), Arc::clone(&deferred)).is_none() {
             self.deferred_save_count.fetch_add(1, Ordering::AcqRel);
         }
         deferred
@@ -1440,7 +1435,10 @@ impl ProxyInner {
         let id_owned = id.to_string();
         {
             let mut map = self.deferred_saves.lock();
-            if map.insert(id_owned.clone(), Arc::clone(&deferred)).is_none() {
+            if map
+                .insert(id_owned.clone(), Arc::clone(&deferred))
+                .is_none()
+            {
                 self.deferred_save_count.fetch_add(1, Ordering::AcqRel);
             }
         }
@@ -1465,7 +1463,10 @@ impl ProxyInner {
         }
         let deferred = Arc::new(DeferredSave::new_completion(completion));
         let id_owned = id.to_string();
-        if map.insert(id_owned.clone(), Arc::clone(&deferred)).is_none() {
+        if map
+            .insert(id_owned.clone(), Arc::clone(&deferred))
+            .is_none()
+        {
             self.deferred_save_count.fetch_add(1, Ordering::AcqRel);
         }
         drop(map);
@@ -1561,7 +1562,10 @@ impl ProxyInner {
             }
             guard.revision
         };
-        let _ = self.events_tx.send(ProxyEvent::RecordUpdated { id: id.clone(), state });
+        let _ = self.events_tx.send(ProxyEvent::RecordUpdated {
+            id: id.clone(),
+            state,
+        });
         let _ = self.events_tx.send(ProxyEvent::StateChanged { revision });
 
         if let Some((entry, generation)) = attribution {
@@ -2140,10 +2144,7 @@ enum UploadSource {
     /// Body exceeded [`MAX_BODY`]: forward prefix + remaining stream without retaining bytes.
     OverflowStream(Vec<u8>, Incoming),
     /// Streaming-tee upload awaiting registration in [`execute_http_flow`].
-    StreamingTee {
-        body: Incoming,
-        expected_len: usize,
-    },
+    StreamingTee { body: Incoming, expected_len: usize },
     /// Streaming-tee upload already bound to a [`DeferredSave`] slot (or uncaptured passthrough).
     ReadyTee(TeeUploadBody),
 }
@@ -2160,7 +2161,8 @@ fn is_inline_sized(rec: &CaptureRecord) -> bool {
         })
     };
     rec.events.len() <= INLINE_UPDATE_MAX_EVENTS
-        && message_bytes(&rec.request) + message_bytes(&rec.response) <= INLINE_UPDATE_MAX_BODY_BYTES
+        && message_bytes(&rec.request) + message_bytes(&rec.response)
+            <= INLINE_UPDATE_MAX_BODY_BYTES
 }
 
 /// Result of [`ProxyInner::update_record`].
@@ -2790,6 +2792,9 @@ async fn handle_http_request(
             &url,
             &headers,
         ) {
+            let expects_continue = headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("expect") && v.to_ascii_lowercase().contains("100-continue")
+            });
             let rec = CaptureRecord {
                 id: flow_id.clone(),
                 kind: "request".to_string(),
@@ -2813,6 +2818,9 @@ async fn handle_http_request(
                 ..Default::default()
             };
             inner.save_record_for_connection(conn_id, rec);
+            if !expects_continue {
+                drain_rejected_body(body).await;
+            }
             return Ok(plain_response(
                 StatusCode::from_u16(status).unwrap_or(StatusCode::PAYLOAD_TOO_LARGE),
                 &msg,
@@ -2837,8 +2845,7 @@ async fn handle_http_request(
         && !cfg.may_change_flows()
         && !cfg.traffic_tools.network.enabled
         && !is_idempotent_method(&method)
-        && known_upload_len
-            .is_some_and(|l| (DEFER_PENDING_SAVE_MIN_BODY..=MAX_BODY).contains(&l));
+        && known_upload_len.is_some_and(|l| (DEFER_PENDING_SAVE_MIN_BODY..=MAX_BODY).contains(&l));
 
     let (body_vec, overflowed, upload_source) = if use_streaming_tee {
         (
@@ -2902,9 +2909,14 @@ async fn handle_http_request(
                     ..Default::default()
                 };
                 inner.save_record_for_connection(conn_id, rec);
+                drain_rejected_body(rest).await;
                 return Ok(plain_response(StatusCode::PAYLOAD_TOO_LARGE, &msg));
             }
-            (Vec::new(), true, UploadSource::OverflowStream(collected, rest))
+            (
+                Vec::new(),
+                true,
+                UploadSource::OverflowStream(collected, rest),
+            )
         } else if !cfg.may_change_flows() {
             (
                 Vec::new(),
@@ -3192,8 +3204,14 @@ async fn execute_http_flow(
             inner.state.lock().scenario_used.clone()
         };
         let used_before = used_snap.len();
-        let needs_user_rules =
-            user_rules_match(&cfg.rules, paused_now, &ctx, "request", &rule_req.method, &rule_req.url);
+        let needs_user_rules = user_rules_match(
+            &cfg.rules,
+            paused_now,
+            &ctx,
+            "request",
+            &rule_req.method,
+            &rule_req.url,
+        );
 
         let (stage_outcome, stage_resp, next_used) = if needs_user_rules {
             // Scripts and breakpoint gates block, so they run off the async workers.
@@ -3406,7 +3424,10 @@ async fn execute_http_flow(
     if request_changed {
         req_body_len = rule_req.body.len();
     }
-    if orig_url_for_parts.as_deref().is_some_and(|orig| orig != rule_req.url) {
+    if orig_url_for_parts
+        .as_deref()
+        .is_some_and(|orig| orig != rule_req.url)
+    {
         parts = parse_url_parts(&rule_req.url).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid request URL")
         })?;
@@ -3457,7 +3478,13 @@ async fn handle_synthetic_response(
     let cfg = inner.config();
 
     let mut resp_opt = Some(resp);
-    execute_response_headers_stage(&cfg.traffic_tools.rewrite_rules, paused, ctx, req, &mut resp_opt);
+    execute_response_headers_stage(
+        &cfg.traffic_tools.rewrite_rules,
+        paused,
+        ctx,
+        req,
+        &mut resp_opt,
+    );
     let Some(mut resp) = resp_opt else {
         return Ok(None);
     };
@@ -5547,10 +5574,7 @@ fn build_normalized_url(
         return None;
     };
 
-    let raw_path = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/");
+    let raw_path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
     let path = if raw_path.starts_with('/') {
         raw_path.to_string()
     } else {
@@ -5625,4 +5649,26 @@ async fn collect_unknown_length_up_to_cap(
         }
     }
     Ok((out, false, body))
+}
+
+/// Briefly drain and discard an oversized rejected request body (bounded by bytes and wall time)
+/// so HTTP/1.1 clients finish writing before we reply with `413` instead of hitting a kernel
+/// `TCP RST` (`ECONNRESET` / `"error writing a body to connection"`).
+async fn drain_rejected_body(mut body: Incoming) {
+    const MAX_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+    const DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, async move {
+        let mut drained = 0usize;
+        while drained < MAX_DRAIN_BYTES {
+            match std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        drained = drained.saturating_add(data.len());
+                    }
+                }
+                _ => break,
+            }
+        }
+    })
+    .await;
 }

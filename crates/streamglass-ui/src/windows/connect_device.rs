@@ -17,10 +17,10 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnyElement, App, Bounds, ClickEvent, Context, Div, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div,
-    fill, point, pulsating_between, size,
+    Animation, AnyElement, App, Bounds, ClickEvent, Context, Div, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, canvas, div, fill, point,
+    pulsating_between, size,
 };
 use serde_json::{Value, json};
 use streamglass_core::{SettingsUpdate, StateRow};
@@ -881,7 +881,12 @@ impl ConnectDeviceWindow {
     /// when this account may not change the proxy, or on request from the Mac page.
     fn render_manual_proxy(&self, denied: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let port = crate::store(cx).read(cx).snapshot.settings.settings.proxy_port;
+        let port = crate::store(cx)
+            .read(cx)
+            .snapshot
+            .settings
+            .settings
+            .proxy_port;
         let endpoint = format!("127.0.0.1:{port}");
         let service = self.listing.as_ref().and_then(|l| {
             let id = self.network.as_ref().or(l.active_network_id.as_ref())?;
@@ -908,8 +913,17 @@ impl ConnectDeviceWindow {
                 div()
                     .flex()
                     .gap(px(6.0))
-                    .child(div().flex_none().child(SharedString::from(format!("{}.", index + 1))))
-                    .child(div().flex_1().min_w(px(0.0)).child(SharedString::from(step))),
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(SharedString::from(format!("{}.", index + 1))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(SharedString::from(step)),
+                    ),
             );
         }
         div()
@@ -952,9 +966,21 @@ impl ConnectDeviceWindow {
                             .cursor_pointer()
                             .on_click(move |_, _, cx| cx.open_url(open_url)),
                     )
-                    .child(Self::copy_button("manual-proxy-ip", "Copy IP", "127.0.0.1".into()))
-                    .child(Self::copy_button("manual-proxy-port", "Copy port", port.to_string()))
-                    .child(Self::copy_button("manual-proxy-ipport", "Copy IP:port", endpoint)),
+                    .child(Self::copy_button(
+                        "manual-proxy-ip",
+                        "Copy IP",
+                        "127.0.0.1".into(),
+                    ))
+                    .child(Self::copy_button(
+                        "manual-proxy-port",
+                        "Copy port",
+                        port.to_string(),
+                    ))
+                    .child(Self::copy_button(
+                        "manual-proxy-ipport",
+                        "Copy IP:port",
+                        endpoint,
+                    )),
             )
             .into_any_element()
     }
@@ -2077,7 +2103,9 @@ impl ConnectDeviceWindow {
         let p = ui::palette(cx);
         // `manual`: the simulator is set up but the Mac proxy must be set by hand (no admin
         // rights). It counts as connected so Revert stays available, and tints like partial.
-        let manual_proxy = connection.as_ref().is_some_and(|c| c.proxy.status == "manual");
+        let manual_proxy = connection
+            .as_ref()
+            .is_some_and(|c| c.proxy.status == "manual");
         let connected = connection
             .as_ref()
             .is_some_and(|c| c.proxy.status == "ok" || manual_proxy);
@@ -2743,7 +2771,10 @@ mod tests {
 
     #[test]
     fn manual_proxy_opens_the_matching_settings_pane() {
-        assert_eq!(manual_proxy_settings(Some("Wi-Fi")).0, "Open Wi-Fi settings");
+        assert_eq!(
+            manual_proxy_settings(Some("Wi-Fi")).0,
+            "Open Wi-Fi settings"
+        );
         assert_eq!(manual_proxy_settings(None).0, "Open Wi-Fi settings");
         let (label, url) = manual_proxy_settings(Some("USB 10/100/1000 LAN"));
         assert_eq!(label, "Open Network settings");
@@ -2752,7 +2783,9 @@ mod tests {
 
     #[test]
     fn permission_replies_ask_for_manual_proxy_instead_of_an_error() {
-        assert!(reply_needs_manual_proxy(&json!({ "partial": true, "message": "x" })));
+        assert!(reply_needs_manual_proxy(
+            &json!({ "partial": true, "message": "x" })
+        ));
         assert!(reply_needs_manual_proxy(
             &json!({ "ok": true, "connection": { "proxy": { "status": "manual" } } })
         ));

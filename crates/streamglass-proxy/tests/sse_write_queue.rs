@@ -331,7 +331,11 @@ async fn storage_limit_warning_fallback_truncates_and_preserves_prior_events() {
 
     let guard = shared.lock();
     let rec = guard.records.get("sse-limit").expect("sse-limit present");
-    assert_eq!(rec.events.len(), 2, "prior events must be restored on failure");
+    assert_eq!(
+        rec.events.len(),
+        2,
+        "prior events must be restored on failure"
+    );
     assert_eq!(rec.events[0].data.as_deref(), Some("keep-1"));
     assert_eq!(rec.events[1].data.as_deref(), Some("keep-2"));
 }
@@ -763,10 +767,7 @@ async fn forget_record_cleans_up_raw_streams_and_never_resurrects_deleted_record
         false,
     );
     wq.flush().await;
-    shared
-        .lock()
-        .discard_captures()
-        .expect("discard_captures");
+    shared.lock().discard_captures().expect("discard_captures");
 
     wq.enqueue_sse_raw_chunk(
         Arc::clone(&id_cleared),

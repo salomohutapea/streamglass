@@ -1041,7 +1041,11 @@ impl RuleEditorWindow {
                 }
             },
         ));
-        subscriptions.push(editor_support::observe_editor_search(&script_editor, window, cx));
+        subscriptions.push(editor_support::observe_editor_search(
+            &script_editor,
+            window,
+            cx,
+        ));
 
         if let Some(notice) = initial_notice {
             cx.defer_in(window, move |this, _window, cx| {

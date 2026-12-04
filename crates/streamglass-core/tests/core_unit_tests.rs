@@ -1354,9 +1354,18 @@ fn snapshot_unchanged_rows_keep_arc_identity_and_changed_record_updates() {
 
     let (rows4, _) = state.snapshot_rows_and_icons();
     assert!(!Arc::ptr_eq(&rows1, &rows4));
-    assert!(Arc::ptr_eq(&rows1[0], &rows4[0]), "r3 must keep Arc identity");
-    assert!(!Arc::ptr_eq(&rows1[1], &rows4[1]), "r2 must produce a new Arc");
-    assert!(Arc::ptr_eq(&rows1[2], &rows4[2]), "r1 must keep Arc identity");
+    assert!(
+        Arc::ptr_eq(&rows1[0], &rows4[0]),
+        "r3 must keep Arc identity"
+    );
+    assert!(
+        !Arc::ptr_eq(&rows1[1], &rows4[1]),
+        "r2 must produce a new Arc"
+    );
+    assert!(
+        Arc::ptr_eq(&rows1[2], &rows4[2]),
+        "r1 must keep Arc identity"
+    );
     assert_eq!(rows4[1].status_code, Some(503));
     assert!(rows4[1].pinned);
     assert!(rows4[1].rev > rows1[1].rev);
@@ -1376,9 +1385,18 @@ fn snapshot_unchanged_rows_keep_arc_identity_and_changed_record_updates() {
         Value::Null,
     );
     let (rows5, _) = state.snapshot_rows_and_icons();
-    assert!(Arc::ptr_eq(&rows4[0], &rows5[0]), "r3 keeps Arc on gate open");
-    assert!(Arc::ptr_eq(&rows4[1], &rows5[1]), "r2 keeps Arc on gate open");
-    assert!(!Arc::ptr_eq(&rows4[2], &rows5[2]), "r1 updates on gate open");
+    assert!(
+        Arc::ptr_eq(&rows4[0], &rows5[0]),
+        "r3 keeps Arc on gate open"
+    );
+    assert!(
+        Arc::ptr_eq(&rows4[1], &rows5[1]),
+        "r2 keeps Arc on gate open"
+    );
+    assert!(
+        !Arc::ptr_eq(&rows4[2], &rows5[2]),
+        "r1 updates on gate open"
+    );
     assert_eq!(rows5[2].state, "paused");
 
     state.resolve_pending_gate("tok-1").unwrap();

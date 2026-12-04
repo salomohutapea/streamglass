@@ -155,7 +155,8 @@ pub fn open_route(route: UtilityWindowRoute, cx: &mut App) {
     if matches!(route, UtilityWindowRoute::Paused { .. })
         && matches!(
             decision,
-            WindowOpenDecision::Existing { focus: true, .. } | WindowOpenDecision::OpenNew { focus: true }
+            WindowOpenDecision::Existing { focus: true, .. }
+                | WindowOpenDecision::OpenNew { focus: true }
         )
     {
         cx.activate(true);

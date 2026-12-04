@@ -226,7 +226,10 @@ impl QueueState {
             let before = existing.queued_bytes();
             let result = existing.absorb(write);
             let after = existing.queued_bytes();
-            self.queued_bytes = self.queued_bytes.saturating_sub(before).saturating_add(after);
+            self.queued_bytes = self
+                .queued_bytes
+                .saturating_sub(before)
+                .saturating_add(after);
             match result {
                 Ok(superseded) => return Some(superseded),
                 Err(back) => {
@@ -849,8 +852,7 @@ impl Storage {
         let mut records_vec: Vec<CaptureRecord> = Vec::new();
         let mut record_ids = HashSet::new();
         {
-            let mut stmt =
-                conn.prepare("SELECT id, payload FROM records ORDER BY started DESC")?;
+            let mut stmt = conn.prepare("SELECT id, payload FROM records ORDER BY started DESC")?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
                 let payload: String = row.get(1)?;
@@ -911,7 +913,8 @@ impl Storage {
 
         if !event_records_to_load.is_empty() {
             let mut events_by_record: HashMap<String, Vec<SseEvent>> = HashMap::new();
-            let mut stmt = conn.prepare("SELECT payload FROM events WHERE record=?1 ORDER BY seq")?;
+            let mut stmt =
+                conn.prepare("SELECT payload FROM events WHERE record=?1 ORDER BY seq")?;
             for record_id in &event_records_to_load {
                 let rows = stmt.query_map(params![record_id], |row| row.get::<_, String>(0))?;
                 let mut list = Vec::new();
@@ -1050,11 +1053,13 @@ impl Storage {
             for row in rows {
                 let (id, payload) = row?;
                 // Pinned and saved captures are both kept.
-                let kept = serde_json::from_str::<Value>(&payload).ok().is_some_and(|v| {
-                    ["pinned", "saved"]
-                        .iter()
-                        .any(|key| v.get(*key).and_then(Value::as_bool).unwrap_or(false))
-                });
+                let kept = serde_json::from_str::<Value>(&payload)
+                    .ok()
+                    .is_some_and(|v| {
+                        ["pinned", "saved"]
+                            .iter()
+                            .any(|key| v.get(*key).and_then(Value::as_bool).unwrap_or(false))
+                    });
                 if !kept {
                     to_delete.push(id);
                 }
@@ -1091,7 +1096,8 @@ impl Storage {
         if !keep_captures {
             self.discard_captures()?;
         }
-        self.db().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        self.db()
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 
@@ -2018,14 +2024,26 @@ mod write_queue_tests {
         WriterShared::commit_ops(&mut conn, &ops).expect("batch");
 
         let rows = stored(&conn);
-        assert!(!rows.iter().any(|id| id.starts_with('r')), "old rows deleted");
-        assert!(rows.contains(&"n010".to_string()), "save after delete survives");
-        assert!(!rows.contains(&"n020".to_string()), "delete after save wins");
+        assert!(
+            !rows.iter().any(|id| id.starts_with('r')),
+            "old rows deleted"
+        );
+        assert!(
+            rows.contains(&"n010".to_string()),
+            "save after delete survives"
+        );
+        assert!(
+            !rows.contains(&"n020".to_string()),
+            "delete after save wins"
+        );
         assert_eq!(rows.len(), 450 - 1);
         let leftover_events: i64 = conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .expect("count");
-        assert_eq!(leftover_events, 0, "event rows of deleted records are removed");
+        assert_eq!(
+            leftover_events, 0,
+            "event rows of deleted records are removed"
+        );
         assert_eq!(events_of(&conn, "r000"), 0);
     }
 }

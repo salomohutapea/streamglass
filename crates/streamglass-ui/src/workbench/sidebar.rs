@@ -660,11 +660,13 @@ impl Sidebar {
                         el.drag_over::<common::DraggedCaptures>(move |style, _, _, _| {
                             style.bg(drop_bg).border_1().border_color(drop_accent)
                         })
-                        .on_drop(move |drag: &common::DraggedCaptures, _, cx| match library {
-                            Library::Pinned => common::set_pinned(drag.ids.clone(), true, cx),
-                            Library::Saved => common::set_saved(drag.ids.clone(), true, cx),
-                            _ => {}
-                        })
+                        .on_drop(
+                            move |drag: &common::DraggedCaptures, _, cx| match library {
+                                Library::Pinned => common::set_pinned(drag.ids.clone(), true, cx),
+                                Library::Saved => common::set_saved(drag.ids.clone(), true, cx),
+                                _ => {}
+                            },
+                        )
                     })
                     .on_click(move |_, _, cx| {
                         common::update_store(cx, true, |s, _| select_library(s, library))

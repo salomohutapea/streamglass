@@ -313,8 +313,16 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f3", EditorFindNext, Some("SearchPanel")),
         KeyBinding::new("cmd-shift-g", EditorFindPrev, Some("SearchPanel")),
         KeyBinding::new("shift-f3", EditorFindPrev, Some("SearchPanel")),
-        KeyBinding::new("alt-cmd-enter", editor_input::ReplaceAll, Some("SearchPanel")),
-        KeyBinding::new("cmd-shift-1", editor_input::ReplaceNext, Some("SearchPanel")),
+        KeyBinding::new(
+            "alt-cmd-enter",
+            editor_input::ReplaceAll,
+            Some("SearchPanel"),
+        ),
+        KeyBinding::new(
+            "cmd-shift-1",
+            editor_input::ReplaceNext,
+            Some("SearchPanel"),
+        ),
     ]
 }
 

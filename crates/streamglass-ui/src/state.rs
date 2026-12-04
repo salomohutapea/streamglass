@@ -1288,11 +1288,7 @@ pub fn traffic_devices<R: Borrow<StateRow>>(rows: &[R]) -> Vec<DeviceEntry> {
         .map(|id| {
             let (platforms, name) = info.remove(id).unwrap_or_default();
             let platform = if platforms.len() == 1 {
-                platforms
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default()
-                    .to_string()
+                platforms.into_iter().next().unwrap_or_default().to_string()
             } else {
                 "generic".to_string()
             };
@@ -1372,7 +1368,10 @@ fn platform_slot(platform: Option<&str>) -> Option<usize> {
 }
 
 impl DeviceAgg {
-    pub(crate) fn from_rows<'a>(rows: impl IntoIterator<Item = &'a StateRow>, version: u64) -> Self {
+    pub(crate) fn from_rows<'a>(
+        rows: impl IntoIterator<Item = &'a StateRow>,
+        version: u64,
+    ) -> Self {
         let mut agg = Self::default();
         for row in rows {
             agg.add(row);
@@ -2631,8 +2630,8 @@ impl AppStore {
     pub fn apply_snapshot_changed(&mut self, mut snapshot: EngineSnapshot) -> bool {
         let was_connected = self.connected && self.connection_error.is_none();
         let same_records_arc = Arc::ptr_eq(&self.snapshot.records, &snapshot.records);
-        let diff = (!same_records_arc)
-            .then(|| diff_rows(&self.snapshot.records, &snapshot.records));
+        let diff =
+            (!same_records_arc).then(|| diff_rows(&self.snapshot.records, &snapshot.records));
         let rows_identical = diff.as_ref().is_none_or(RowDiff::identical);
         let others_same = non_row_fields_equal(&self.snapshot, &snapshot);
         if rows_identical && others_same && was_connected && self.snapshot_applied {
@@ -2640,7 +2639,8 @@ impl AppStore {
         }
 
         // Keep the previous `Arc<Vec<_>>` when rows are unchanged so its address (a cache key) holds.
-        let rows_unchanged_vec = rows_identical && self.row_rcs.len() == self.snapshot.records.len();
+        let rows_unchanged_vec =
+            rows_identical && self.row_rcs.len() == self.snapshot.records.len();
         let old_records = std::mem::take(&mut self.snapshot.records);
         let old_rcs = std::mem::take(&mut self.row_rcs);
         let icons_changed = !arc_eq(&self.snapshot.app_icons, &snapshot.app_icons);
@@ -2655,7 +2655,11 @@ impl AppStore {
                 .map(|row| row.id.as_str())
                 .collect();
             self.selection.prune_gone(|id| gone.contains(id));
-            if self.detail.as_ref().is_some_and(|d| gone.contains(d.id.as_str())) {
+            if self
+                .detail
+                .as_ref()
+                .is_some_and(|d| gone.contains(d.id.as_str()))
+            {
                 self.detail = None;
             }
         }
@@ -3051,9 +3055,7 @@ impl AppStore {
         let group_key = self.group_key();
         let query = self.filters.sidebar_query.as_str();
         let full_stale = match &cache.domain_tree {
-            Some(dt) => {
-                dt.group_key != group_key || dt.hidden_domains != self.prefs.hidden_domains
-            }
+            Some(dt) => dt.group_key != group_key || dt.hidden_domains != self.prefs.hidden_domains,
             None => true,
         };
         if full_stale {
@@ -3303,10 +3305,7 @@ impl AppStore {
             ));
         }
         if f.library != Library::All {
-            parts.push(format!(
-                "Library: {}",
-                f.library.label()
-            ));
+            parts.push(format!("Library: {}", f.library.label()));
         }
         if let Some(app) = &f.application {
             let cached_name = {
@@ -4511,17 +4510,14 @@ mod tests {
             let mut parent = node;
             for i in 0..DOMAIN_TREE_DEPTH.min(segments.len()) {
                 let path = format!("/{}", segments[..=i].join("/"));
-                let child = parent
-                    .kids
-                    .entry(path.clone())
-                    .or_insert_with(|| RefNode {
-                        host: host.clone(),
-                        path: Some(path.clone()),
-                        label: format!("/{}", segments[i]),
-                        count: 0,
-                        encrypted: None,
-                        kids: BTreeMap::new(),
-                    });
+                let child = parent.kids.entry(path.clone()).or_insert_with(|| RefNode {
+                    host: host.clone(),
+                    path: Some(path.clone()),
+                    label: format!("/{}", segments[i]),
+                    count: 0,
+                    encrypted: None,
+                    kids: BTreeMap::new(),
+                });
                 child.count += 1;
                 parent = child;
             }
@@ -4546,7 +4542,6 @@ mod tests {
         hosts.into_values().map(finish).collect()
     }
 
-
     /// Tiny deterministic generator so the scenario below is reproducible.
     struct Lcg(u64);
 
@@ -4561,8 +4556,12 @@ mod tests {
     }
 
     fn scenario_row(n: u64, rng: &mut Lcg) -> StateRow {
-        let host = ["api.example.com", "cdn.example.net", "auth.test", "10.0.0.7:8080"]
-            [rng.next(4) as usize];
+        let host = [
+            "api.example.com",
+            "cdn.example.net",
+            "auth.test",
+            "10.0.0.7:8080",
+        ][rng.next(4) as usize];
         let path = ["v1/items", "v1/users/42", "login", "static/app.js", ""][rng.next(5) as usize];
         let mut r = row(
             &format!("r{n}"),
@@ -4585,7 +4584,8 @@ mod tests {
         if rng.next(2) == 0 {
             let dev = rng.next(4);
             r.device_id = Some(format!("ios-simulator:sim{dev}"));
-            r.device_platform = [Some("ios"), Some("android"), None, Some("mac")][rng.next(4) as usize]
+            r.device_platform = [Some("ios"), Some("android"), None, Some("mac")]
+                [rng.next(4) as usize]
                 .map(str::to_string);
             r.device_name = (rng.next(3) != 0).then(|| format!("Sim {}", rng.next(3)));
         }
@@ -4613,17 +4613,33 @@ mod tests {
     }
 
     fn assert_stores_agree(store: &AppStore, cold: &AppStore, step: usize) {
-        assert_eq!(store.visible_ids(), cold.visible_ids(), "visible ids @{step}");
-        assert_eq!(store.filtered_count(), cold.filtered_count(), "count @{step}");
+        assert_eq!(
+            store.visible_ids(),
+            cold.visible_ids(),
+            "visible ids @{step}"
+        );
+        assert_eq!(
+            store.filtered_count(),
+            cold.filtered_count(),
+            "count @{step}"
+        );
         let rows = store.filtered_and_sorted_rows_rc();
         let cold_rows = cold.filtered_and_sorted_rows_rc();
         assert_eq!(rows.len(), cold_rows.len(), "row count @{step}");
         for (a, b) in rows.iter().zip(cold_rows.iter()) {
             assert_eq!(**a, **b, "row content @{step}");
         }
-        assert_eq!(store.domain_tree_items(), cold.domain_tree_items(), "tree @{step}");
+        assert_eq!(
+            store.domain_tree_items(),
+            cold.domain_tree_items(),
+            "tree @{step}"
+        );
         assert_eq!(store.applications(), cold.applications(), "apps @{step}");
-        assert_eq!(store.library_counts(), cold.library_counts(), "libs @{step}");
+        assert_eq!(
+            store.library_counts(),
+            cold.library_counts(),
+            "libs @{step}"
+        );
         let mut dev = store.devices();
         let mut cold_dev = cold.devices();
         dev.sort_by(|a, b| a.id.cmp(&b.id));
@@ -4637,7 +4653,11 @@ mod tests {
             );
         }
         for record in store.snapshot.records.iter() {
-            assert_eq!(store.row_by_id(&record.id), Some(record.as_ref()), "row_by_id @{step}");
+            assert_eq!(
+                store.row_by_id(&record.id),
+                Some(record.as_ref()),
+                "row_by_id @{step}"
+            );
         }
     }
 
@@ -4662,7 +4682,10 @@ mod tests {
                     reference_domain_tree(&live, hidden),
                     "step {n}"
                 );
-                assert_eq!(build_domain_tree(&live, hidden), reference_domain_tree(&live, hidden));
+                assert_eq!(
+                    build_domain_tree(&live, hidden),
+                    reference_domain_tree(&live, hidden)
+                );
             }
         }
     }
@@ -4716,10 +4739,19 @@ mod tests {
     }
 
     /// Reference id match between two row lists.
-    fn reference_prev(old: &[Arc<StateRow>], new: &[Arc<StateRow>]) -> (Vec<Option<usize>>, Vec<usize>) {
-        let index: HashMap<&str, usize> =
-            old.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
-        let prev: Vec<Option<usize>> = new.iter().map(|r| index.get(r.id.as_str()).copied()).collect();
+    fn reference_prev(
+        old: &[Arc<StateRow>],
+        new: &[Arc<StateRow>],
+    ) -> (Vec<Option<usize>>, Vec<usize>) {
+        let index: HashMap<&str, usize> = old
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.as_str(), i))
+            .collect();
+        let prev: Vec<Option<usize>> = new
+            .iter()
+            .map(|r| index.get(r.id.as_str()).copied())
+            .collect();
         let kept: HashSet<usize> = prev.iter().flatten().copied().collect();
         let removed = (0..old.len()).filter(|i| !kept.contains(i)).collect();
         (prev, removed)
@@ -4847,7 +4879,8 @@ mod tests {
                         // device fields change in place (platform learned, name resolved)
                         let ix = rng.next(live.len() as u64) as usize;
                         let old = live[ix].clone();
-                        live[ix].device_platform = Some(["ios", "android", "mac"][rng.next(3) as usize].into());
+                        live[ix].device_platform =
+                            Some(["ios", "android", "mac"][rng.next(3) as usize].into());
                         live[ix].device_name = Some(format!("Name {}", rng.next(3)));
                         live[ix].device_id = Some(format!("android-emulator:e{}", rng.next(3)));
                         agg.remove(&old);
@@ -4933,7 +4966,10 @@ mod tests {
             let snapshot = snapshot_of(rows.clone(), step as u64);
             let ids_now: HashSet<String> = snapshot.records.iter().map(|r| r.id.clone()).collect();
             let events = store.apply_event(UiEvent::StateUpdated(Box::new(snapshot.clone())));
-            assert!(!events.is_empty() || step > 0, "first snapshot always reports");
+            assert!(
+                !events.is_empty() || step > 0,
+                "first snapshot always reports"
+            );
 
             // Seen/new markers: ids that were not in the previous snapshot (none on the first).
             let expected_new: HashSet<String> = if step == 0 {
@@ -4954,7 +4990,10 @@ mod tests {
             );
             if step % 7 == 0 {
                 let visible = store.visible_ids();
-                if let Some(pick) = visible.get(rng.next(visible.len() as u64) as usize).cloned() {
+                if let Some(pick) = visible
+                    .get(rng.next(visible.len() as u64) as usize)
+                    .cloned()
+                {
                     store.update_table_selection(SelectionInput::Click {
                         id: pick.clone(),
                         shift: false,
@@ -5021,7 +5060,10 @@ mod tests {
             record_id: id.into(),
             revision: 9,
         };
-        assert!(store.apply_event(update("sse")).is_empty(), "invisible record");
+        assert!(
+            store.apply_event(update("sse")).is_empty(),
+            "invisible record"
+        );
         assert!(
             store
                 .apply_event(UiEvent::SseEventsAppended {
@@ -5102,9 +5144,18 @@ mod tests {
                 assert!(Rc::ptr_eq(a, b), "{} must not be re-cloned", a.id);
             }
         }
-        assert!(Rc::ptr_eq(&devices, &store.devices_rc()), "devices not rebuilt");
-        assert!(Rc::ptr_eq(&apps, &store.applications_rc()), "apps not rebuilt");
-        assert!(Rc::ptr_eq(&tree, &store.cached_domain_tree().1), "tree not rebuilt");
+        assert!(
+            Rc::ptr_eq(&devices, &store.devices_rc()),
+            "devices not rebuilt"
+        );
+        assert!(
+            Rc::ptr_eq(&apps, &store.applications_rc()),
+            "apps not rebuilt"
+        );
+        assert!(
+            Rc::ptr_eq(&tree, &store.cached_domain_tree().1),
+            "tree not rebuilt"
+        );
 
         // A new host does rebuild the grouping.
         let mut snapshot = store.snapshot.clone();
@@ -5114,7 +5165,12 @@ mod tests {
         );
         store.apply_snapshot(snapshot);
         assert!(!Rc::ptr_eq(&tree, &store.cached_domain_tree().1));
-        assert!(store.domain_tree_items().iter().any(|n| n.host == "brand-new.test"));
+        assert!(
+            store
+                .domain_tree_items()
+                .iter()
+                .any(|n| n.host == "brand-new.test")
+        );
     }
 
     #[test]
@@ -5144,5 +5200,4 @@ mod tests {
                 .all(|(a, b)| Rc::ptr_eq(a, b))
         );
     }
-
 }

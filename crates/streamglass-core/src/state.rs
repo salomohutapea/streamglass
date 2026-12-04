@@ -23,12 +23,13 @@ use crate::custom_fields::CustomFieldEngine;
 use crate::lan_guard::{self, DEVICE_TTL_SECONDS, LanGuard};
 use crate::models::{
     self, ApplicationInfo, CaptureAnnotation, CaptureRecord, CodecProfile, CoreError,
-    CustomFieldScriptRunner, ENDED_STATES, HttpMessage, INSPECTED_MIB_RANGE, LanPendingRequest, MAX_CAPTURE,
-    MAX_INSPECTED_RECORDS, MAX_LIMITED_BYTES, MAX_PINNED_BYTES, MAX_RECORDS, MAX_RULE_BUNDLE_FILES,
-    MAX_RULES, MapLocalRule, PendingGate, ProductivityConfig, RULE_BUNDLE_FORMAT,
-    RULE_BUNDLE_VERSION, RevisionConflict, Rule, RuleFolder, RuleImportSummary, SavedFilter,
-    ScenarioConfig, ScenariosSection, SearchCondition, Settings, SettingsUpdate, SseEvent,
-    SseStatus, TlsFailureInfo, TrafficRulesConfig, TrafficToolsSummary, WorkspaceSnapshot,
+    CustomFieldScriptRunner, ENDED_STATES, HttpMessage, INSPECTED_MIB_RANGE, LanPendingRequest,
+    MAX_CAPTURE, MAX_INSPECTED_RECORDS, MAX_LIMITED_BYTES, MAX_PINNED_BYTES, MAX_RECORDS,
+    MAX_RULE_BUNDLE_FILES, MAX_RULES, MapLocalRule, PendingGate, ProductivityConfig,
+    RULE_BUNDLE_FORMAT, RULE_BUNDLE_VERSION, RevisionConflict, Rule, RuleFolder, RuleImportSummary,
+    SavedFilter, ScenarioConfig, ScenariosSection, SearchCondition, Settings, SettingsUpdate,
+    SseEvent, SseStatus, TlsFailureInfo, TrafficRulesConfig, TrafficToolsSummary,
+    WorkspaceSnapshot,
 };
 use crate::productivity::{self, RecordAnalysis, RecordFacts};
 use crate::published::PublishedConfig;
@@ -325,7 +326,10 @@ enum PreparedPayload {
     /// The serialized JSON.
     Eager(String),
     /// Only its exact length is known; the writer thread serializes `snapshot`.
-    Counted { len: usize, snapshot: Box<CaptureRecord> },
+    Counted {
+        len: usize,
+        snapshot: Box<CaptureRecord>,
+    },
 }
 
 impl PreparedPayload {
@@ -458,7 +462,10 @@ impl EngineState {
         let mut record_sizes = loaded.record_sizes;
         let (next_record_seq, numbered) = assign_missing_seqs(&mut loaded_records);
         // Store numbers given to captures from older versions so they stay the same next launch.
-        for rec in loaded_records.iter().filter(|rec| numbered.contains(&rec.id)) {
+        for rec in loaded_records
+            .iter()
+            .filter(|rec| numbered.contains(&rec.id))
+        {
             let payload = rec.storage_payload_json()?;
             let (event_start, event_bytes) =
                 loaded.event_rows.get(&rec.id).copied().unwrap_or((0, 0));
@@ -956,7 +963,10 @@ impl EngineState {
         &mut self,
         record: CaptureRecord,
     ) -> Result<(), (CoreError, Box<CaptureRecord>)> {
-        let persisted_events = self.event_rows.get(&record.id).map_or(0, |(count, _)| *count);
+        let persisted_events = self
+            .event_rows
+            .get(&record.id)
+            .map_or(0, |(count, _)| *count);
         let prepared = Self::prepare_record_inner(record, persisted_events)?;
         self.save_prepared(prepared)
     }
@@ -1693,7 +1703,10 @@ impl EngineState {
             && !self.snapshot_rows_check_fields
         {
             cache.revision = self.revision;
-            return (Arc::clone(&cache.ordered_rows), Arc::clone(&cache.app_icons));
+            return (
+                Arc::clone(&cache.ordered_rows),
+                Arc::clone(&cache.app_icons),
+            );
         }
 
         let Some(mut cache) = self.snapshot_rows_cache.take() else {

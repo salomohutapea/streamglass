@@ -435,7 +435,8 @@ mod tests {
 
     #[test]
     fn downstream_server_config_is_reused_per_ca_host_and_alpn() {
-        let dir = std::env::temp_dir().join(format!("streamglass-tls-cache-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("streamglass-tls-cache-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let ca = Arc::new(CertAuthority::load_or_generate(&dir).unwrap());
         let other_dir = dir.join("other");
@@ -444,20 +445,34 @@ mod tests {
         let tls = TlsConfigBuilder::try_new(Vec::new()).unwrap();
         let alpn = || vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
-        let first = tls.downstream_server_config(&ca, "a.example.test", alpn()).unwrap();
-        let again = tls.downstream_server_config(&ca, "a.example.test", alpn()).unwrap();
-        assert!(Arc::ptr_eq(&first, &again), "same CA, host and ALPN share a config");
+        let first = tls
+            .downstream_server_config(&ca, "a.example.test", alpn())
+            .unwrap();
+        let again = tls
+            .downstream_server_config(&ca, "a.example.test", alpn())
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "same CA, host and ALPN share a config"
+        );
         assert_eq!(first.alpn_protocols, alpn());
 
-        let other_host = tls.downstream_server_config(&ca, "b.example.test", alpn()).unwrap();
+        let other_host = tls
+            .downstream_server_config(&ca, "b.example.test", alpn())
+            .unwrap();
         assert!(!Arc::ptr_eq(&first, &other_host));
         let other_alpn = tls
             .downstream_server_config(&ca, "a.example.test", vec![b"http/1.1".to_vec()])
             .unwrap();
         assert!(!Arc::ptr_eq(&first, &other_alpn));
         assert_eq!(other_alpn.alpn_protocols, vec![b"http/1.1".to_vec()]);
-        let other = tls.downstream_server_config(&other_ca, "a.example.test", alpn()).unwrap();
-        assert!(!Arc::ptr_eq(&first, &other), "a different CA never shares a config");
+        let other = tls
+            .downstream_server_config(&other_ca, "a.example.test", alpn())
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &other),
+            "a different CA never shares a config"
+        );
 
         // The shared config still mints the host's certificate from the CA on demand.
         let leaf = ca.certified_key_for_host("a.example.test").unwrap();

@@ -16,15 +16,16 @@ use std::time::Duration;
 use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Div, DragMoveEvent, ElementId, Entity,
-    FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, anchored, canvas, deferred, div, point,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, DragMoveEvent,
+    ElementId, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, anchored, canvas,
+    deferred, div, point,
 };
 use streamglass_core::{CaptureRecord, PendingGate, SettingsUpdate, StateRow};
 
@@ -66,15 +67,177 @@ const BELOW_SPLIT_MIN_RATIO: f32 = 0.2;
 const BELOW_SPLIT_MAX_RATIO: f32 = 0.8;
 const BELOW_SPLIT_MIN_SIDE_PX: f32 = 220.0;
 const BELOW_SPLIT_HANDLE_PX: f32 = 5.0;
+const RIGHT_SPLIT_MIN_SIDE_PX: f32 = 140.0;
+
+/// Parameter tabs inside the Proxyman-style Request pane (left in horizontal split, top in
+/// vertical split).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RequestPaneTab {
+    Overview,
+    Headers,
+    Query,
+    #[default]
+    Body,
+    Cookies,
+    Raw,
+}
+
+impl RequestPaneTab {
+    /// Ordered tabs shown in the Request pane header bar.
+    pub const ALL: [Self; 6] = [
+        Self::Overview,
+        Self::Headers,
+        Self::Query,
+        Self::Body,
+        Self::Cookies,
+        Self::Raw,
+    ];
+
+    /// Short display label in the pane header bar.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Headers => "Headers",
+            Self::Query => "Query",
+            Self::Body => "Body",
+            Self::Cookies => "Cookies",
+            Self::Raw => "Raw",
+        }
+    }
+}
+
+/// Parameter tabs inside the Proxyman-style Response pane (right in horizontal split, bottom in
+/// vertical split).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResponsePaneTab {
+    Headers,
+    #[default]
+    Body,
+    SetCookie,
+    Raw,
+    Events,
+    Console,
+}
+
+impl ResponsePaneTab {
+    /// Ordered tabs shown in the Response pane header bar.
+    pub const ALL: [Self; 6] = [
+        Self::Headers,
+        Self::Body,
+        Self::SetCookie,
+        Self::Raw,
+        Self::Events,
+        Self::Console,
+    ];
+
+    /// Short display label in the pane header bar.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Headers => "Headers",
+            Self::Body => "Body",
+            Self::SetCookie => "Set-Cookie",
+            Self::Raw => "Raw",
+            Self::Events => "SSE",
+            Self::Console => "Console",
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct BelowSplitDrag;
+
+#[derive(Clone, Copy)]
+struct RightSplitDrag;
 
 struct BelowSplitGhost;
 
 impl Render for BelowSplitGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
+    }
+}
+
+/// Clamp the vertical split ratio when the inspector is docked on the right.
+#[must_use]
+pub fn clamp_right_split_ratio(ratio: f32, total_height: Option<f32>) -> f32 {
+    if let Some(height) = total_height
+        && height > BELOW_SPLIT_HANDLE_PX
+    {
+        let usable = height - BELOW_SPLIT_HANDLE_PX;
+        let min_r = (RIGHT_SPLIT_MIN_SIDE_PX / usable).clamp(BELOW_SPLIT_MIN_RATIO, 0.45);
+        let max_r = (1.0 - min_r).max(min_r);
+        return ratio.clamp(min_r, max_r);
+    }
+    ratio.clamp(BELOW_SPLIT_MIN_RATIO, BELOW_SPLIT_MAX_RATIO)
+}
+
+/// Pixel height of the top Request pane in the right-docked vertical split layout.
+#[must_use]
+pub fn right_top_height_px(ratio: f32, total_height: f32) -> f32 {
+    let usable = (total_height - BELOW_SPLIT_HANDLE_PX).max(0.0);
+    (usable * clamp_right_split_ratio(ratio, Some(total_height))).round()
+}
+
+type PaneTabAction =
+    Box<dyn Fn(&mut InspectorPanel, &mut Window, &mut Context<InspectorPanel>) + 'static>;
+
+struct PaneTabSpec {
+    id: SharedString,
+    label: &'static str,
+    count: Option<usize>,
+    active: bool,
+    on_select: PaneTabAction,
+}
+
+/// Color for the inspector's top summary status pill (`2xx` green, `3xx` blue, `4xx` amber,
+/// `5xx` red, tunnels/pending muted).
+#[must_use]
+fn summary_status_color(
+    record: &CaptureRecord,
+    palette: &StreamglassPalette,
+) -> crate::theme::Color {
+    if record.kind == "tunnel" {
+        return palette.muted;
+    }
+    match record.status_code {
+        Some(200..=299) => palette.q_ok,
+        Some(300..=399) => palette.accent,
+        Some(400..=499) => palette.q_warn,
+        Some(500..=599) => palette.danger,
+        _ => palette.muted,
+    }
+}
+
+/// Short content-type badge shown at the right edge of the Response pane header bar.
+#[must_use]
+pub fn response_format_badge(record: &CaptureRecord) -> Option<&'static str> {
+    if record.is_sse == Some(true) || !record.events.is_empty() {
+        return Some("SSE");
+    }
+    let resp = record.response.as_ref()?;
+    let ct = http_structure::header_value(&resp.headers, "content-type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ct.contains("json") {
+        Some("JSON")
+    } else if ct.contains("html") {
+        Some("HTML")
+    } else if ct.contains("xml") {
+        Some("XML")
+    } else if ct.contains("javascript") || ct.contains("ecmascript") {
+        Some("JS")
+    } else if ct.contains("css") {
+        Some("CSS")
+    } else if ct.starts_with("image/") {
+        Some("IMAGE")
+    } else if ct.contains("event-stream") {
+        Some("SSE")
+    } else if !resp.body.is_empty() {
+        Some("PLAIN")
+    } else {
+        None
     }
 }
 
@@ -210,10 +373,12 @@ pub struct InspectorPanel {
     missing_retries: u8,
     pub(super) load_error: Option<String>,
     local_tab: InspectorTab,
-    below_left_tab: InspectorTab,
-    below_right_tab: InspectorTab,
+    request_tab: RequestPaneTab,
+    response_tab: ResponsePaneTab,
     below_split_ratio: f32,
     below_split_dragging: bool,
+    right_split_ratio: f32,
+    right_split_dragging: bool,
     scroll: [ScrollHandle; 5],
     pub(super) request_mode: BodyMode,
     pub(super) response_mode: BodyMode,
@@ -236,6 +401,8 @@ pub struct InspectorPanel {
     pub(super) request_structure: Option<(String, RequestStructure)>,
     pub(super) panel_width: Option<f32>,
     panel_origin_x: Option<f32>,
+    panel_height: Option<f32>,
+    panel_origin_y: Option<f32>,
     header_hover: HoverExpandTracker,
     record_epoch: u64,
     tab_epoch: u64,
@@ -275,18 +442,20 @@ impl InspectorPanel {
             },
         );
         let scroll: [ScrollHandle; 5] = Default::default();
-        let viewer = |tab: InspectorTab, window: &mut Window, cx: &mut Context<Self>| {
-            let parent_scroll = scroll[Self::tab_index(tab)].clone();
-            cx.new(|cx| {
-                let mut v = CodeViewer::new(window, cx);
-                v.set_parent_scroll(parent_scroll);
-                v
-            })
-        };
-        let request_body = viewer(InspectorTab::Request, window, cx);
-        let response_body = viewer(InspectorTab::Response, window, cx);
-        let decoded_body = viewer(InspectorTab::Response, window, cx);
-        let console = viewer(InspectorTab::Console, window, cx);
+        let viewer =
+            |tab: InspectorTab, fill_pane: bool, window: &mut Window, cx: &mut Context<Self>| {
+                let parent_scroll = scroll[Self::tab_index(tab)].clone();
+                cx.new(|cx| {
+                    let mut v = CodeViewer::new(window, cx);
+                    v.set_parent_scroll(parent_scroll);
+                    v.set_fill_pane(fill_pane);
+                    v
+                })
+            };
+        let request_body = viewer(InspectorTab::Request, true, window, cx);
+        let response_body = viewer(InspectorTab::Response, true, window, cx);
+        let decoded_body = viewer(InspectorTab::Response, false, window, cx);
+        let console = viewer(InspectorTab::Console, false, window, cx);
         let mut subscriptions = vec![subscription];
         for (code, viewer_tab) in [
             (&request_body, InspectorTab::Request),
@@ -304,17 +473,6 @@ impl InspectorPanel {
                 },
             ));
         }
-        let initial_tab = store.read(cx).inspector_tab;
-        let below_left_tab = if is_below_left_tab(initial_tab) {
-            initial_tab
-        } else {
-            InspectorTab::Overview
-        };
-        let below_right_tab = if !is_below_left_tab(initial_tab) {
-            initial_tab
-        } else {
-            InspectorTab::Response
-        };
         let mut this = Self {
             store,
             locked_id,
@@ -326,10 +484,12 @@ impl InspectorPanel {
             missing_retries: MISSING_DETAIL_RETRIES,
             load_error: None,
             local_tab: InspectorTab::Overview,
-            below_left_tab,
-            below_right_tab,
+            request_tab: RequestPaneTab::Body,
+            response_tab: ResponsePaneTab::Body,
             below_split_ratio: BELOW_SPLIT_DEFAULT,
             below_split_dragging: false,
+            right_split_ratio: BELOW_SPLIT_DEFAULT,
+            right_split_dragging: false,
             scroll,
             request_mode: BodyMode::Structured,
             response_mode: BodyMode::Structured,
@@ -350,6 +510,8 @@ impl InspectorPanel {
             request_structure: None,
             panel_width: None,
             panel_origin_x: None,
+            panel_height: None,
+            panel_origin_y: None,
             header_hover: HoverExpandTracker::default(),
             record_epoch: 0,
             tab_epoch: 0,
@@ -421,20 +583,28 @@ impl InspectorPanel {
         }
     }
 
-    /// Returns `true` when docked below the traffic table (split 50:50 layout).
-    fn is_below_split(&self, cx: &App) -> bool {
-        !self.is_detached()
-            && self.store.read(cx).prefs.inspector_position == InspectorPosition::Below
+    /// Returns `true` when the inspector should split horizontally (Left = Request, Right =
+    /// Response): docked below the traffic table or in a detached inspector window.
+    fn is_horizontal_split(&self, cx: &App) -> bool {
+        self.is_detached()
+            || self.store.read(cx).prefs.inspector_position == InspectorPosition::Below
     }
 
-    /// Switches the active inspector tab and lazily hydrates its viewers.
+    fn apply_inspector_tab_to_panes(&mut self, tab: InspectorTab) {
+        match tab {
+            InspectorTab::Overview => self.request_tab = RequestPaneTab::Overview,
+            InspectorTab::Request => self.request_tab = RequestPaneTab::Body,
+            InspectorTab::Response => self.response_tab = ResponsePaneTab::Body,
+            InspectorTab::Events => self.response_tab = ResponsePaneTab::Events,
+            InspectorTab::Console => self.response_tab = ResponsePaneTab::Console,
+        }
+    }
+
+    /// Switches the active inspector tab (keyboard shortcuts / menu bar) and maps it to the
+    /// corresponding Proxyman-style Request or Response parameter tab.
     pub fn select_tab(&mut self, tab: InspectorTab, window: &mut Window, cx: &mut Context<Self>) {
         self.export_open = false;
-        if is_below_left_tab(tab) {
-            self.below_left_tab = tab;
-        } else {
-            self.below_right_tab = tab;
-        }
+        self.apply_inspector_tab_to_panes(tab);
         if self.tab(cx) != tab {
             self.tab_epoch = self.tab_epoch.wrapping_add(1);
             if let Some(sync) = &mut self.last_sync {
@@ -458,6 +628,67 @@ impl InspectorPanel {
         cx.notify();
     }
 
+    /// Switch the active parameter tab in the Request pane.
+    pub fn select_request_tab(
+        &mut self,
+        tab: RequestPaneTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_open = false;
+        if self.request_tab != tab {
+            self.request_tab = tab;
+            self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        }
+        let mapped = match tab {
+            RequestPaneTab::Overview => InspectorTab::Overview,
+            _ => InspectorTab::Request,
+        };
+        if self.locked_id.is_some() {
+            self.local_tab = mapped;
+        } else {
+            self.store.update(cx, |store, cx| {
+                if store.inspector_tab != mapped {
+                    store.inspector_tab = mapped;
+                    cx.emit(StoreEvent::MenuStateChanged);
+                }
+            });
+        }
+        self.hydrate_active_tab(window, cx);
+        cx.notify();
+    }
+
+    /// Switch the active parameter tab in the Response pane.
+    pub fn select_response_tab(
+        &mut self,
+        tab: ResponsePaneTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_open = false;
+        if self.response_tab != tab {
+            self.response_tab = tab;
+            self.tab_epoch = self.tab_epoch.wrapping_add(1);
+        }
+        let mapped = match tab {
+            ResponsePaneTab::Events => InspectorTab::Events,
+            ResponsePaneTab::Console => InspectorTab::Console,
+            _ => InspectorTab::Response,
+        };
+        if self.locked_id.is_some() {
+            self.local_tab = mapped;
+        } else {
+            self.store.update(cx, |store, cx| {
+                if store.inspector_tab != mapped {
+                    store.inspector_tab = mapped;
+                    cx.emit(StoreEvent::MenuStateChanged);
+                }
+            });
+        }
+        self.hydrate_active_tab(window, cx);
+        cx.notify();
+    }
+
     fn on_below_split_move(
         &mut self,
         event: &DragMoveEvent<BelowSplitDrag>,
@@ -474,6 +705,31 @@ impl InspectorPanel {
         self.below_split_dragging = true;
         if (next - self.below_split_ratio).abs() > 0.001 {
             self.below_split_ratio = next;
+            cx.notify();
+        }
+    }
+
+    fn on_right_split_move(
+        &mut self,
+        event: &DragMoveEvent<RightSplitDrag>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let header_h = metrics::PANE_TITLE_HEIGHT;
+        let Some(total_h) = self
+            .panel_height
+            .map(|h| (h - header_h).max(0.0))
+            .filter(|h| *h > BELOW_SPLIT_HANDLE_PX)
+        else {
+            return;
+        };
+        let origin_y = self.panel_origin_y.unwrap_or(0.0) + header_h;
+        let pointer_y = zoom::logical(event.event.position.y) - origin_y;
+        let usable = (total_h - BELOW_SPLIT_HANDLE_PX).max(1.0);
+        let next = clamp_right_split_ratio(pointer_y / usable, Some(total_h));
+        self.right_split_dragging = true;
+        if (next - self.right_split_ratio).abs() > 0.001 {
+            self.right_split_ratio = next;
             cx.notify();
         }
     }
@@ -579,7 +835,9 @@ impl InspectorPanel {
                 .as_ref()
                 .is_some_and(|prev| prev.tab != next.tab)
             {
+                self.apply_inspector_tab_to_panes(next.tab);
                 self.tab_epoch = self.tab_epoch.wrapping_add(1);
+                self.hydrate_active_tab(window, cx);
             }
             self.last_sync = Some(next);
             cx.notify();
@@ -738,7 +996,7 @@ impl InspectorPanel {
     }
 
     /// Populate heavy viewers (`CodeViewer`, decoded image preview, structured form/cookie parse)
-    /// lazily only when the corresponding tab is active (both panes in below-docked split mode).
+    /// lazily for both active panes (Request + Response).
     fn hydrate_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(record) = self.record.clone() else {
             return;
@@ -746,14 +1004,23 @@ impl InspectorPanel {
         if record.kind == "tunnel" {
             return;
         }
-        if self.is_below_split(cx) {
-            let left = self.below_left_tab;
-            let right = self.below_right_tab;
-            self.hydrate_tab(&record, left, window, cx);
-            self.hydrate_tab(&record, right, window, cx);
-        } else {
-            let tab = self.tab(cx);
-            self.hydrate_tab(&record, tab, window, cx);
+        match self.request_tab {
+            RequestPaneTab::Body | RequestPaneTab::Query | RequestPaneTab::Cookies => {
+                self.hydrate_tab(&record, InspectorTab::Request, window, cx);
+            }
+            RequestPaneTab::Overview | RequestPaneTab::Headers | RequestPaneTab::Raw => {}
+        }
+        match self.response_tab {
+            ResponsePaneTab::Body => {
+                self.hydrate_tab(&record, InspectorTab::Response, window, cx);
+            }
+            ResponsePaneTab::Console => {
+                self.hydrate_tab(&record, InspectorTab::Console, window, cx);
+            }
+            ResponsePaneTab::Headers
+            | ResponsePaneTab::SetCookie
+            | ResponsePaneTab::Raw
+            | ResponsePaneTab::Events => {}
         }
     }
 
@@ -1141,7 +1408,7 @@ impl InspectorPanel {
                     .into_any_element(),
             );
         }
-        let title = if detached {
+        let left_slot: AnyElement = if detached {
             div()
                 .min_w_0()
                 .overflow_hidden()
@@ -1150,6 +1417,9 @@ impl InspectorPanel {
                 .text_size(px(typography::WINDOW_HEADER_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Inspector")
+                .into_any_element()
+        } else if let Some(record) = record {
+            self.render_one_line_summary_items(record, cx)
         } else {
             div()
                 .min_w_0()
@@ -1159,6 +1429,7 @@ impl InspectorPanel {
                 .text_color(palette.text_secondary.to_hsla())
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Inspector")
+                .into_any_element()
         };
         let header = if detached {
             window_header_frame(
@@ -1174,7 +1445,7 @@ impl InspectorPanel {
         } else {
             div()
                 .id("inspector-pane-header")
-                .h(px(metrics::PANE_TITLE_HEIGHT))
+                .h(px(34.0))
                 .min_w_0()
                 .overflow_hidden()
                 .flex_shrink_0()
@@ -1182,13 +1453,14 @@ impl InspectorPanel {
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .pl(px(12.0))
+                .pl(px(10.0))
                 .pr(px(8.0))
+                .bg(palette.raised.opacity(0.35).to_hsla())
                 .border_b_1()
                 .border_color(palette.line.to_hsla())
         };
         header
-            .child(title)
+            .child(left_slot)
             .child(
                 div()
                     .flex()
@@ -1200,38 +1472,126 @@ impl InspectorPanel {
             .into_any_element()
     }
 
-    fn render_summary(&self, record: &CaptureRecord, cx: &App) -> AnyElement {
+    /// Single-line Proxyman-style `[METHOD] [200 OK] https://...` summary cluster.
+    fn render_one_line_summary_items(
+        &self,
+        record: &CaptureRecord,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
         let tunnel = record.kind == "tunnel";
-        let status: AnyElement = if tunnel {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .child(ui::icon(IconName::LockKeyhole, 11.0, palette.muted))
-                .child(ui::selectable_text(
-                    "insp-summary-status",
-                    if record.state == "interrupted" {
-                        "Interrupted"
-                    } else {
-                        "Encrypted"
-                    },
-                ))
-                .into_any_element()
+        let status_label = if tunnel {
+            if record.state == "interrupted" {
+                "Interrupted".to_string()
+            } else {
+                "Encrypted".to_string()
+            }
         } else {
-            let text = record
+            record
                 .status_code
-                .map(|s| s.to_string())
+                .map(ui::format_status_with_reason)
                 .or_else(|| (!record.state.is_empty()).then(|| record.state.clone()))
-                .unwrap_or_else(|| "Pending".into());
-            ui::selectable_text("insp-summary-status", text).into_any_element()
+                .unwrap_or_else(|| "Pending".into())
         };
-        let status_color = if tunnel {
-            palette.muted
-        } else {
-            palette.status_color(record.status_code)
-        };
-        let warning = record.capture_warning.as_ref().map(|warning| {
+        let method_color = palette.method_color(&record.method);
+        let status_color = summary_status_color(record, &palette);
+        let method_pill = div()
+            .id("insp-summary-method")
+            .h(px(20.0))
+            .px(px(7.0))
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(method_color.opacity(0.50).to_hsla())
+            .bg(method_color.opacity(0.16).to_hsla())
+            .text_size(px(10.5))
+            .font_weight(FontWeight::BOLD)
+            .text_color(method_color.to_hsla())
+            .child(SharedString::from(record.method.clone()));
+        let status_pill = div()
+            .id("insp-summary-status")
+            .h(px(20.0))
+            .px(px(7.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0()
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(status_color.opacity(0.55).to_hsla())
+            .bg(status_color.opacity(0.20).to_hsla())
+            .text_size(px(10.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(status_color.to_hsla())
+            .when(tunnel, |d| {
+                d.child(ui::icon(IconName::LockKeyhole, 10.5, status_color))
+            })
+            .child(SharedString::from(status_label));
+        let full_url = record.url.clone();
+        let copy_url = full_url.clone();
+        let tooltip_url = full_url.clone();
+        let url_line = div()
+            .id("insp-summary-url")
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .font_family(ui::mono_font(cx))
+            .text_size(px(typography::CODE - 0.5))
+            .text_color(palette.text.to_hsla())
+            .tooltip(move |window, cx| Tooltip::new(tooltip_url.clone()).build(window, cx))
+            .child(SharedString::from(full_url));
+        let copy_btn = Button::new("insp-summary-copy-url")
+            .icon(IconName::Copy)
+            .ghost()
+            .xsmall()
+            .cursor_pointer()
+            .tooltip("Copy URL")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                this.toast("Copied URL".into(), cx);
+            }));
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .overflow_hidden()
+            .child(method_pill)
+            .child(status_pill)
+            .child(url_line)
+            .child(copy_btn)
+            .into_any_element()
+    }
+
+    /// Optional capture-warning strip (and detached window one-line summary strip).
+    fn render_summary_strips(
+        &self,
+        record: &CaptureRecord,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let mut strips: Vec<AnyElement> = Vec::new();
+        if self.is_detached() {
+            strips.push(
+                div()
+                    .h(px(32.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px(px(10.0))
+                    .bg(palette.raised.opacity(0.35).to_hsla())
+                    .border_b_1()
+                    .border_color(palette.line.to_hsla())
+                    .child(self.render_one_line_summary_items(record, cx))
+                    .into_any_element(),
+            );
+        }
+        if let Some(warning) = record.capture_warning.as_ref() {
             let suffix = if record.events.is_empty() {
                 String::new()
             } else {
@@ -1241,103 +1601,128 @@ impl InspectorPanel {
                     record.event_count
                 )
             };
-            ui::selectable_muted(
-                "insp-summary-warning",
-                format!("{warning}{suffix}"),
-                &palette,
-            )
-            .into_any_element()
-        });
-        ui_motion::fade_in(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .px(px(12.0))
-                .pt(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(ui::pill(
-                            ui::selectable_text(
-                                "insp-summary-method",
-                                SharedString::from(record.method.clone()),
-                            ),
-                            palette.accent,
+            strips.push(
+                div()
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .bg(palette.q_warn.opacity(0.10).to_hsla())
+                    .border_b_1()
+                    .border_color(palette.line.to_hsla())
+                    .child(
+                        ui::selectable_muted(
+                            "insp-summary-warning",
+                            format!("{warning}{suffix}"),
                             &palette,
-                        ))
-                        .child(ui::pill(status, status_color, &palette)),
-                )
-                .child(
-                    ui::selectable_text("insp-summary-url", SharedString::from(record.url.clone()))
-                        .mt(px(4.0))
-                        .text_size(px(typography::BASE)),
-                )
-                .children(warning),
-            ElementId::NamedInteger("inspector-summary-anim".into(), self.record_epoch),
-            theme_motion::DETAILS_MS,
-        )
-        .into_any_element()
+                        )
+                        .text_size(px(11.0)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        strips
     }
 
-    fn render_tabs(
+    /// Render a Proxyman-style pane header bar: bold `Request` / `Response` title + inline
+    /// parameter tabs with optional count badges and optional right-edge trailing controls.
+    fn render_pane_header_bar(
         &self,
-        record: &CaptureRecord,
-        tab: InspectorTab,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let tabs: &[InspectorTab] = if record.kind == "tunnel" {
-            &[InspectorTab::Overview]
-        } else {
-            &InspectorTab::ALL
-        };
-        self.render_tabs_for("inspector-tabs", tabs, record, tab, cx)
-    }
-
-    fn render_tabs_for(
-        &self,
-        id: &'static str,
-        tabs: &[InspectorTab],
-        record: &CaptureRecord,
-        active: InspectorTab,
+        title: &'static str,
+        tabs: Vec<PaneTabSpec>,
+        trailing: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
-        let selected = tabs.iter().position(|t| *t == active).unwrap_or(0);
-        let events = record.events.len();
-        let bar = TabBar::new(id)
-            .underline()
-            .selected_index(selected)
-            .text_size(px(typography::INSPECTOR_TAB))
-            .children(tabs.iter().map(|t| {
-                let mut tab = Tab::new().label(t.label()).cursor_pointer();
-                if *t == InspectorTab::Events && events > 0 {
-                    tab = tab.suffix(
-                        div()
-                            .ml(px(4.0))
-                            .text_size(px(10.0))
-                            .text_color(palette.muted.to_hsla())
-                            .child(events.to_string()),
-                    );
-                }
-                tab
-            }))
-            .on_click({
-                let tabs = tabs.to_vec();
-                cx.listener(move |this, index: &usize, window, cx| {
-                    if let Some(tab) = tabs.get(*index) {
-                        this.select_tab(*tab, window, cx);
-                    }
-                })
-            });
+        let accent = palette.accent.to_hsla();
+        let text_color = palette.text.to_hsla();
+        let muted = palette.muted.to_hsla();
+        let hover_bg = palette.hover.to_hsla();
         div()
+            .h(px(30.0))
             .flex_none()
-            .px(px(8.0))
-            .pt(px(6.0))
-            .child(bar)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .bg(palette.raised.opacity(0.45).to_hsla())
+            .border_b_1()
+            .border_color(palette.line.to_hsla())
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pr(px(6.0))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_color)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(13.0))
+                            .flex_shrink_0()
+                            .mr(px(2.0))
+                            .bg(palette.line.to_hsla()),
+                    )
+                    .children(tabs.into_iter().map(move |spec| {
+                        let PaneTabSpec {
+                            id,
+                            label,
+                            count,
+                            active,
+                            on_select,
+                        } = spec;
+                        div()
+                            .id(id)
+                            .h_full()
+                            .px(px(6.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .border_b_2()
+                            .border_color(if active {
+                                accent
+                            } else {
+                                gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active { accent } else { muted })
+                            .when(!active, |d| {
+                                d.hover(move |s| s.text_color(text_color).bg(hover_bg))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_select(this, window, cx);
+                            }))
+                            .child(label)
+                            .when_some(count.filter(|c| *c > 0), |d, c| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(if active { accent } else { muted })
+                                        .child(c.to_string()),
+                                )
+                            })
+                    })),
+            )
+            .children(trailing)
             .into_any_element()
     }
 
@@ -1438,11 +1823,229 @@ impl InspectorPanel {
             .into_any_element()
     }
 
-    /// Below-docked split view: 50:50 resizable horizontal split with Overview/Request on the
-    /// left and Response/Events/Console on the right.
-    fn render_below_split(
+    fn render_request_pane(
         &mut self,
         record: &CaptureRecord,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let req_headers_count = record.request.as_ref().map_or(0, |r| r.headers.len());
+        let (query_count, cookies_count) = self
+            .cached_request_structure(record)
+            .map(|s| (s.query.len(), s.cookies.len()))
+            .unwrap_or_else(|| (http_structure::parse_query(&record.url).len(), 0));
+        let active = self.request_tab;
+        let tabs = RequestPaneTab::ALL
+            .into_iter()
+            .map(|tab| {
+                let count = match tab {
+                    RequestPaneTab::Headers => Some(req_headers_count),
+                    RequestPaneTab::Query => Some(query_count),
+                    RequestPaneTab::Cookies => Some(cookies_count),
+                    RequestPaneTab::Overview | RequestPaneTab::Body | RequestPaneTab::Raw => None,
+                };
+                PaneTabSpec {
+                    id: SharedString::from(format!("insp-req-tab-{}", tab.label())),
+                    label: tab.label(),
+                    count,
+                    active: tab == active,
+                    on_select: Box::new(
+                        move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                            this.select_request_tab(tab, window, cx);
+                        },
+                    ),
+                }
+            })
+            .collect();
+        let header = self.render_pane_header_bar("Request", tabs, None, cx);
+
+        let is_full_bleed = match active {
+            RequestPaneTab::Body => {
+                let has_form_or_mp = self
+                    .cached_request_structure(record)
+                    .is_some_and(|s| !s.form.is_empty() || !s.parts.is_empty());
+                !has_form_or_mp
+            }
+            _ => false,
+        };
+        let scroll_idx = match active {
+            RequestPaneTab::Overview => Self::tab_index(InspectorTab::Overview),
+            _ => Self::tab_index(InspectorTab::Request),
+        };
+        let inner: AnyElement = match active {
+            RequestPaneTab::Overview => div()
+                .p(px(10.0))
+                .pb(px(16.0))
+                .child(self.render_overview(record, cx))
+                .into_any_element(),
+            RequestPaneTab::Headers => self.render_request_headers(record, cx),
+            RequestPaneTab::Query => self.render_request_query(record, cx),
+            RequestPaneTab::Body => self.render_request_body(record, cx),
+            RequestPaneTab::Cookies => self.render_request_cookies(record, cx),
+            RequestPaneTab::Raw => self.render_request_raw(record, cx),
+        };
+        let content: AnyElement = if is_full_bleed {
+            div()
+                .id("inspector-req-pane-body")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(inner)
+                .into_any_element()
+        } else {
+            div()
+                .id("inspector-req-pane-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.scroll[scroll_idx])
+                .child(inner)
+                .into_any_element()
+        };
+        div()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_response_pane(
+        &mut self,
+        record: &CaptureRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let resp_headers_count = record.response.as_ref().map_or(0, |r| r.headers.len());
+        let set_cookie_count = record.response.as_ref().map_or(0, |r| {
+            http_structure::header_values(&r.headers, "set-cookie").len()
+        });
+        let events_count = record.events.len();
+        let console_count = record.logs.as_ref().map_or(0, Vec::len);
+        let active = self.response_tab;
+        let tabs = ResponsePaneTab::ALL
+            .into_iter()
+            .map(|tab| {
+                let count = match tab {
+                    ResponsePaneTab::Headers => Some(resp_headers_count),
+                    ResponsePaneTab::SetCookie => Some(set_cookie_count),
+                    ResponsePaneTab::Events => Some(events_count),
+                    ResponsePaneTab::Console => Some(console_count),
+                    ResponsePaneTab::Body | ResponsePaneTab::Raw => None,
+                };
+                PaneTabSpec {
+                    id: SharedString::from(format!("insp-res-tab-{}", tab.label())),
+                    label: tab.label(),
+                    count,
+                    active: tab == active,
+                    on_select: Box::new(
+                        move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                            this.select_response_tab(tab, window, cx);
+                        },
+                    ),
+                }
+            })
+            .collect();
+        let decode_btn = (active == ResponsePaneTab::Body)
+            .then(|| self.render_decode_header_button(record, cx))
+            .flatten();
+        let format_badge = response_format_badge(record).map(|fmt| {
+            div()
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.5))
+                .rounded(px(3.0))
+                .border_1()
+                .border_color(palette.line.to_hsla())
+                .bg(palette.panel.to_hsla())
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_secondary.to_hsla())
+                .child(fmt)
+                .into_any_element()
+        });
+        let trailing = (decode_btn.is_some() || format_badge.is_some()).then(|| {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .children(decode_btn)
+                .children(format_badge)
+                .into_any_element()
+        });
+        let header = self.render_pane_header_bar("Response", tabs, trailing, cx);
+
+        let has_image = self.image.as_ref().is_some_and(|i| i.preview.is_some());
+        let is_full_bleed = matches!(active, ResponsePaneTab::Body) && !has_image;
+        let scroll_idx = match active {
+            ResponsePaneTab::Events => Self::tab_index(InspectorTab::Events),
+            ResponsePaneTab::Console => Self::tab_index(InspectorTab::Console),
+            _ => Self::tab_index(InspectorTab::Response),
+        };
+        let inner: AnyElement = match active {
+            ResponsePaneTab::Headers => self.render_response_headers(record, cx),
+            ResponsePaneTab::Body => self.render_response_body(record, window, cx),
+            ResponsePaneTab::SetCookie => self.render_response_set_cookie(record, cx),
+            ResponsePaneTab::Raw => self.render_response_raw(record, cx),
+            ResponsePaneTab::Events => div()
+                .p(px(10.0))
+                .pb(px(16.0))
+                .child(self.render_events(record, cx))
+                .into_any_element(),
+            ResponsePaneTab::Console => div()
+                .p(px(10.0))
+                .pb(px(16.0))
+                .child(self.render_console(record, cx))
+                .into_any_element(),
+        };
+        let content: AnyElement = if is_full_bleed {
+            div()
+                .id("inspector-res-pane-body")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(inner)
+                .into_any_element()
+        } else {
+            div()
+                .id("inspector-res-pane-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&self.scroll[scroll_idx])
+                .child(inner)
+                .into_any_element()
+        };
+        div()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(content)
+            .into_any_element()
+    }
+
+    /// Proxyman-style two-pane inspector:
+    /// - Horizontal 50:50 split (Left = Request, Right = Response) when docked Below or Detached.
+    /// - Vertical 50:50 split (Top = Request, Bottom = Response) when docked on the Right.
+    fn render_proxyman_split(
+        &mut self,
+        record: &CaptureRecord,
+        horizontal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -1464,8 +2067,10 @@ impl InspectorPanel {
             out.push(
                 div()
                     .flex_none()
-                    .px(px(12.0))
-                    .pt(px(8.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(palette.line.to_hsla())
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
@@ -1474,97 +2079,151 @@ impl InspectorPanel {
             );
         }
 
-        let left_tab = self.below_left_tab;
-        let right_tab = self.below_right_tab;
-        let left_tabs = self.render_tabs_for(
-            "inspector-tabs-left",
-            &BELOW_LEFT_TABS,
-            record,
-            left_tab,
-            cx,
-        );
-        let right_tabs = self.render_tabs_for(
-            "inspector-tabs-right",
-            &BELOW_RIGHT_TABS,
-            record,
-            right_tab,
-            cx,
-        );
-        let left_content = self.render_content(record, left_tab, false, window, cx);
-        let right_content = self.render_content(record, right_tab, false, window, cx);
-
-        let mut left_pane = div()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(left_tabs)
-            .child(left_content);
-        if let Some(total_w) = self.panel_width.filter(|w| *w > BELOW_SPLIT_HANDLE_PX) {
-            left_pane = left_pane
-                .flex_none()
-                .w(px(below_left_width_px(self.below_split_ratio, total_w)));
-        } else {
-            left_pane = left_pane.flex_1();
-        }
-
+        let req_pane_inner = self.render_request_pane(record, cx);
+        let res_pane_inner = self.render_response_pane(record, window, cx);
         let accent = palette.accent.to_hsla();
-        let line_color = if self.below_split_dragging {
-            accent
-        } else {
-            palette.line.to_hsla()
-        };
-        let splitter = div()
-            .id("inspector-below-splitter")
-            .w(px(BELOW_SPLIT_HANDLE_PX))
-            .flex_none()
-            .h_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_col_resize()
-            .group("below-splitter")
-            .on_drag(BelowSplitDrag, |_, _, _, cx| cx.new(|_| BelowSplitGhost))
-            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                if event.click_count() >= 2 {
-                    this.below_split_ratio = BELOW_SPLIT_DEFAULT;
-                    cx.notify();
-                }
-            }))
-            .child(
-                div()
-                    .w(px(1.0))
-                    .h_full()
-                    .bg(line_color)
-                    .group_hover("below-splitter", move |s| s.w(px(2.0)).bg(accent)),
-            );
 
-        let right_pane = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .child(right_tabs)
-            .child(right_content);
-
-        out.push(
-            div()
-                .flex_1()
-                .min_h_0()
+        if horizontal {
+            let mut left_pane = div()
                 .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(req_pane_inner);
+            if let Some(total_w) = self.panel_width.filter(|w| *w > BELOW_SPLIT_HANDLE_PX) {
+                left_pane = left_pane
+                    .flex_none()
+                    .w(px(below_left_width_px(self.below_split_ratio, total_w)));
+            } else {
+                left_pane = left_pane.flex_1();
+            }
+            let line_color = if self.below_split_dragging {
+                accent
+            } else {
+                palette.line.to_hsla()
+            };
+            let splitter = div()
+                .id("inspector-below-splitter")
+                .w(px(BELOW_SPLIT_HANDLE_PX))
+                .flex_none()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_col_resize()
+                .group("below-splitter")
+                .on_drag(BelowSplitDrag, |_, _, _, cx| cx.new(|_| BelowSplitGhost))
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    if event.click_count() >= 2 {
+                        this.below_split_ratio = BELOW_SPLIT_DEFAULT;
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h_full()
+                        .bg(line_color)
+                        .group_hover("below-splitter", move |s| s.w(px(2.0)).bg(accent)),
+                );
+            let right_pane = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(res_pane_inner);
+            out.push(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .flex()
+                    .on_drag_move(cx.listener(Self::on_below_split_move))
+                    .on_drop(cx.listener(|this, _: &BelowSplitDrag, _, cx| {
+                        this.below_split_dragging = false;
+                        cx.notify();
+                    }))
+                    .child(left_pane)
+                    .child(splitter)
+                    .child(right_pane)
+                    .into_any_element(),
+            );
+        } else {
+            let header_h = 34.0;
+            let mut top_pane = div()
+                .min_h_0()
                 .w_full()
                 .flex()
-                .on_drag_move(cx.listener(Self::on_below_split_move))
-                .on_drop(cx.listener(|this, _: &BelowSplitDrag, _, cx| {
-                    this.below_split_dragging = false;
-                    cx.notify();
+                .flex_col()
+                .child(req_pane_inner);
+            if let Some(total_h) = self
+                .panel_height
+                .map(|h| (h - header_h).max(0.0))
+                .filter(|h| *h > BELOW_SPLIT_HANDLE_PX)
+            {
+                top_pane = top_pane
+                    .flex_none()
+                    .h(px(right_top_height_px(self.right_split_ratio, total_h)));
+            } else {
+                top_pane = top_pane.flex_1();
+            }
+            let line_color = if self.right_split_dragging {
+                accent
+            } else {
+                palette.line.to_hsla()
+            };
+            let splitter = div()
+                .id("inspector-right-splitter")
+                .h(px(BELOW_SPLIT_HANDLE_PX))
+                .flex_none()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_row_resize()
+                .group("right-splitter")
+                .on_drag(RightSplitDrag, |_, _, _, cx| cx.new(|_| BelowSplitGhost))
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    if event.click_count() >= 2 {
+                        this.right_split_ratio = BELOW_SPLIT_DEFAULT;
+                        cx.notify();
+                    }
                 }))
-                .child(left_pane)
-                .child(splitter)
-                .child(right_pane)
-                .into_any_element(),
-        );
+                .child(
+                    div()
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(line_color)
+                        .group_hover("right-splitter", move |s| s.h(px(2.0)).bg(accent)),
+                );
+            let bottom_pane = div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(res_pane_inner);
+            out.push(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .on_drag_move(cx.listener(Self::on_right_split_move))
+                    .on_drop(cx.listener(|this, _: &RightSplitDrag, _, cx| {
+                        this.right_split_dragging = false;
+                        cx.notify();
+                    }))
+                    .child(top_pane)
+                    .child(splitter)
+                    .child(bottom_pane)
+                    .into_any_element(),
+            );
+        }
         out
     }
 
@@ -1745,26 +2404,18 @@ impl Render for InspectorPanel {
         let palette = ActiveStreamglassTheme::palette(cx);
         let entity = cx.entity();
         let record = self.display_record(cx);
-        let tab = self.tab(cx);
         let header = self.render_header(record.as_deref(), cx);
-        let below_split = self.is_below_split(cx);
+        let horizontal = self.is_horizontal_split(cx);
         let body: Vec<AnyElement> = match &record {
-            Some(record) if below_split && record.kind != "tunnel" => {
-                let mut out = vec![self.render_summary(record, cx)];
-                out.extend(self.render_below_split(record, window, cx));
+            Some(record) if record.kind != "tunnel" => {
+                let mut out = self.render_summary_strips(record, cx);
+                out.extend(self.render_proxyman_split(record, horizontal, window, cx));
                 out
             }
             Some(record) => {
-                let tab = if record.kind == "tunnel" {
-                    InspectorTab::Overview
-                } else {
-                    tab
-                };
-                vec![
-                    self.render_summary(record, cx),
-                    self.render_tabs(record, tab, cx),
-                    self.render_content(record, tab, true, window, cx),
-                ]
+                let mut out = self.render_summary_strips(record, cx);
+                out.push(self.render_content(record, InspectorTab::Overview, true, window, cx));
+                out
             }
             None => vec![
                 ui::empty_state(
@@ -1814,17 +2465,25 @@ impl Render for InspectorPanel {
                 canvas(
                     move |bounds, _, cx| {
                         let w = zoom::logical(bounds.size.width);
+                        let h = zoom::logical(bounds.size.height);
                         let ox = zoom::logical(bounds.origin.x);
+                        let oy = zoom::logical(bounds.origin.y);
                         entity.update(cx, |this, cx| {
-                            let w_changed = this
-                                .panel_width
-                                .is_none_or(|prev| (prev - w).abs() > 0.5);
+                            let w_changed =
+                                this.panel_width.is_none_or(|prev| (prev - w).abs() > 0.5);
+                            let h_changed =
+                                this.panel_height.is_none_or(|prev| (prev - h).abs() > 0.5);
                             let ox_changed = this
                                 .panel_origin_x
                                 .is_none_or(|prev| (prev - ox).abs() > 0.5);
-                            if w_changed || ox_changed {
+                            let oy_changed = this
+                                .panel_origin_y
+                                .is_none_or(|prev| (prev - oy).abs() > 0.5);
+                            if w_changed || h_changed || ox_changed || oy_changed {
                                 this.panel_width = Some(w);
+                                this.panel_height = Some(h);
                                 this.panel_origin_x = Some(ox);
+                                this.panel_origin_y = Some(oy);
                                 cx.notify();
                             }
                         });
@@ -1923,8 +2582,7 @@ mod tests {
             image_cache_key("rec-2", MessageSide::Response, &large_a, Some("image/png"));
         assert_ne!(k1, diff_record);
 
-        let diff_side =
-            image_cache_key("rec-1", MessageSide::Request, &large_a, Some("image/png"));
+        let diff_side = image_cache_key("rec-1", MessageSide::Request, &large_a, Some("image/png"));
         assert_ne!(k1, diff_side);
 
         let diff_len = image_cache_key(
@@ -1951,18 +2609,16 @@ mod tests {
         );
         assert_ne!(k1, diff_suffix);
 
-        let diff_ct = image_cache_key(
-            "rec-1",
-            MessageSide::Response,
-            &large_a,
-            Some("image/jpeg"),
-        );
+        let diff_ct = image_cache_key("rec-1", MessageSide::Response, &large_a, Some("image/jpeg"));
         assert_ne!(k1, diff_ct);
     }
 
     #[test]
     fn below_split_partitions_tabs_and_clamps_ratio() {
-        assert_eq!(BELOW_LEFT_TABS, [InspectorTab::Overview, InspectorTab::Request]);
+        assert_eq!(
+            BELOW_LEFT_TABS,
+            [InspectorTab::Overview, InspectorTab::Request]
+        );
         assert_eq!(
             BELOW_RIGHT_TABS,
             [
@@ -1982,5 +2638,83 @@ mod tests {
         // Extreme ratios respect the 220px minimum per side.
         assert_eq!(below_left_width_px(0.0, 1005.0), 220.0);
         assert_eq!(below_left_width_px(1.0, 1005.0), 780.0);
+        // Vertical right-dock split respects 140px minimum per side.
+        assert_eq!(right_top_height_px(0.5, 605.0), 300.0);
+        assert_eq!(right_top_height_px(0.0, 605.0), 140.0);
+        assert_eq!(right_top_height_px(1.0, 605.0), 460.0);
+    }
+
+    #[test]
+    fn proxyman_pane_tabs_status_reason_and_raw_formatting() {
+        assert_eq!(
+            RequestPaneTab::ALL.map(RequestPaneTab::label),
+            ["Overview", "Headers", "Query", "Body", "Cookies", "Raw"]
+        );
+        assert_eq!(
+            ResponsePaneTab::ALL.map(ResponsePaneTab::label),
+            ["Headers", "Body", "Set-Cookie", "Raw", "SSE", "Console"]
+        );
+        assert_eq!(RequestPaneTab::default(), RequestPaneTab::Body);
+        assert_eq!(ResponsePaneTab::default(), ResponsePaneTab::Body);
+        assert_eq!(ui::format_status_with_reason(200), "200 OK");
+        assert_eq!(ui::format_status_with_reason(404), "404 Not Found");
+        assert_eq!(ui::format_status_with_reason(599), "599");
+
+        let rec = CaptureRecord {
+            method: "POST".into(),
+            url: "https://api.example.test/v1/items?a=1".into(),
+            status_code: Some(200),
+            request: Some(streamglass_core::HttpMessage {
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: "{\"ok\":true}".into(),
+                ..Default::default()
+            }),
+            response: Some(streamglass_core::HttpMessage {
+                status_code: Some(200),
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: "{\"id\":42}".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::inspector::http_view::format_raw_request(&rec),
+            "POST /v1/items?a=1 HTTP/1.1\ncontent-type: application/json\n\n{\"ok\":true}"
+        );
+        assert_eq!(
+            crate::inspector::http_view::format_raw_response(&rec),
+            "HTTP/1.1 200 OK\ncontent-type: application/json\n\n{\"id\":42}"
+        );
+        assert_eq!(response_format_badge(&rec), Some("JSON"));
+
+        let dark = StreamglassPalette::dark();
+        assert_eq!(summary_status_color(&rec, &dark), dark.q_ok);
+        let mut r404 = rec.clone();
+        r404.status_code = Some(404);
+        assert_eq!(summary_status_color(&r404, &dark), dark.q_warn);
+        let mut r500 = rec.clone();
+        r500.status_code = Some(500);
+        assert_eq!(summary_status_color(&r500, &dark), dark.danger);
+        let mut r302 = rec.clone();
+        r302.status_code = Some(302);
+        assert_eq!(summary_status_color(&r302, &dark), dark.accent);
+
+        let cookies = http_structure::parse_set_cookie(&[
+            "__cf_bm=abc123; HttpOnly; SameSite=None; Partitioned; Secure; Path=/; Domain=www.example.com; Expires=Fri, 04 Dec 2026 07:40:27 GMT"
+                .to_string(),
+        ]);
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(
+            crate::inspector::http_view::set_cookie_attribute_rows(&cookies[0]),
+            vec![
+                ("HttpOnly", "True".to_string()),
+                ("SameSite", "None".to_string()),
+                ("Partitioned", "True".to_string()),
+                ("Secure", "True".to_string()),
+                ("Path", "/".to_string()),
+                ("Domain", "www.example.com".to_string()),
+                ("Expires", "Fri, 04 Dec 2026 07:40:27 GMT".to_string()),
+            ]
+        );
     }
 }

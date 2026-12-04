@@ -453,7 +453,10 @@ enum BatchedOp {
         reply: oneshot::Sender<SseParserState>,
     },
     FinalizeSse(FinalizeSseParams),
-    CancelPending { record_id: String, reason: String },
+    CancelPending {
+        record_id: String,
+        reason: String,
+    },
     ForgetRecord(String),
 }
 
@@ -891,10 +894,7 @@ fn apply_write_batch_owned(
                                 Ok(()) => true,
                                 Err((_, rec)) => {
                                     restore_record_events(
-                                        &mut guard,
-                                        &record_id,
-                                        rec.events,
-                                        prev_len,
+                                        &mut guard, &record_id, rec.events, prev_len,
                                     );
                                     false
                                 }
@@ -2135,14 +2135,8 @@ async fn run_sse_stream_loop_with_state(
         if ctx.bypass_rules(paused_now)
             && let Some(mut p) = parser.take()
         {
-            let buffered =
-                trim_already_forwarded(p.drain_buffered_raw(), &mut already_forwarded);
-            if !buffered.is_empty()
-                && out_tx
-                    .send(Ok(Frame::data(buffered)))
-                    .await
-                    .is_err()
-            {
+            let buffered = trim_already_forwarded(p.drain_buffered_raw(), &mut already_forwarded);
+            if !buffered.is_empty() && out_tx.send(Ok(Frame::data(buffered))).await.is_err() {
                 return;
             }
         }
@@ -2224,12 +2218,7 @@ async fn run_sse_stream_loop_with_state(
             {
                 let buffered =
                     trim_already_forwarded(p.drain_buffered_raw(), &mut already_forwarded);
-                if !buffered.is_empty()
-                    && out_tx
-                        .send(Ok(Frame::data(buffered)))
-                        .await
-                        .is_err()
-                {
+                if !buffered.is_empty() && out_tx.send(Ok(Frame::data(buffered))).await.is_err() {
                     return;
                 }
             }

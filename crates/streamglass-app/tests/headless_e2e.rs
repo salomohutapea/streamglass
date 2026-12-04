@@ -438,7 +438,9 @@ fn real_engine_bridge_in_process_e2e() {
     assert!(name.ends_with("_items_response.json"), "{name}");
     assert!(!name.starts_with(&record_id), "{name}");
     assert!(
-        name.split('_').next().is_some_and(|id| id.parse::<u64>().is_ok()),
+        name.split('_')
+            .next()
+            .is_some_and(|id| id.parse::<u64>().is_ok()),
         "{name}"
     );
     let exported_body_only: Value =

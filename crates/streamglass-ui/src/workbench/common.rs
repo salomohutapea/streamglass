@@ -543,9 +543,24 @@ mod tests {
     #[test]
     fn drag_capture_ids_uses_multi_selection_only_when_row_is_selected() {
         let rows = vec![
-            std::rc::Rc::new(synthetic_row("r1", "GET", "https://api.example.test/one", 1.0)),
-            std::rc::Rc::new(synthetic_row("r2", "POST", "https://api.example.test/two", 2.0)),
-            std::rc::Rc::new(synthetic_row("r3", "DELETE", "https://api.example.test/three", 3.0)),
+            std::rc::Rc::new(synthetic_row(
+                "r1",
+                "GET",
+                "https://api.example.test/one",
+                1.0,
+            )),
+            std::rc::Rc::new(synthetic_row(
+                "r2",
+                "POST",
+                "https://api.example.test/two",
+                2.0,
+            )),
+            std::rc::Rc::new(synthetic_row(
+                "r3",
+                "DELETE",
+                "https://api.example.test/three",
+                3.0,
+            )),
         ];
         let mut selection = TableSelection::default();
         selection.selected_ids.insert("r1".into());

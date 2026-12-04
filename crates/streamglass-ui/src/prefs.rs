@@ -1554,7 +1554,10 @@ mod tests {
         assert!(p.apply_id_column_first_run());
         assert_eq!(p.columns.first(), Some(&ColumnId::Id));
         p.columns.retain(|c| *c != ColumnId::Id);
-        assert!(!p.apply_id_column_first_run(), "a hidden ID column stays hidden");
+        assert!(
+            !p.apply_id_column_first_run(),
+            "a hidden ID column stays hidden"
+        );
         assert!(!p.columns.contains(&ColumnId::Id));
     }
 

@@ -199,8 +199,7 @@ pub fn build_message_value(
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
     let trimmed_encoding = encoding.trim();
-    let identity =
-        trimmed_encoding.is_empty() || trimmed_encoding.eq_ignore_ascii_case("identity");
+    let identity = trimmed_encoding.is_empty() || trimmed_encoding.eq_ignore_ascii_case("identity");
 
     // The body is decoded at most once; the preview text and the decoded size both come from it.
     let mut limited = raw.len() > MAX_BUFFERED_BODY;
@@ -438,9 +437,8 @@ mod tests {
             match decode_preview(raw, encoding, MAX_BUFFERED_BODY) {
                 Ok(decoded) if decoded.len() > MAX_BUFFERED_BODY => {
                     limited = true;
-                    preview =
-                        String::from_utf8_lossy(&decoded[..decoded.len().min(MAX_PREVIEW)])
-                            .into_owned();
+                    preview = String::from_utf8_lossy(&decoded[..decoded.len().min(MAX_PREVIEW)])
+                        .into_owned();
                 }
                 Ok(decoded) => {
                     body = String::from_utf8_lossy(&decoded).into_owned();
@@ -548,16 +546,28 @@ mod tests {
         assert_same(with_encoding("GZIP "), Some(&gzip(&binary)), false);
         assert_same(with_encoding("gzip"), Some(&gzip(text.as_bytes())), true);
         assert_same(with_encoding("gzip"), Some(b"not gzip at all"), false);
-        assert_same(with_encoding("deflate"), Some(&zlib(text.as_bytes())), false);
+        assert_same(
+            with_encoding("deflate"),
+            Some(&zlib(text.as_bytes())),
+            false,
+        );
         assert_same(with_encoding("deflate"), Some(b"garbage"), false);
-        assert_same(with_encoding("br"), Some(&brotli_encode(text.as_bytes())), false);
+        assert_same(
+            with_encoding("br"),
+            Some(&brotli_encode(text.as_bytes())),
+            false,
+        );
         assert_same(with_encoding("br"), Some(b"\x00\x01\x02 junk"), false);
         assert_same(
             with_encoding("zstd"),
             Some(&zstd::stream::encode_all(text.as_bytes(), 0).unwrap()),
             false,
         );
-        assert_same(with_encoding("unknown-coding"), Some(text.as_bytes()), false);
+        assert_same(
+            with_encoding("unknown-coding"),
+            Some(text.as_bytes()),
+            false,
+        );
         assert_same(with_encoding("gzip, br"), Some(text.as_bytes()), false);
 
         // Wire body over the retention limit, with and without an encoding.

@@ -736,10 +736,8 @@ pub fn toggle_comment_edit(
         .copied()
         .filter(|l| !l.trim().is_empty())
         .collect();
-    let all_commented = !non_empty.is_empty()
-        && non_empty
-            .iter()
-            .all(|l| l.trim_start().starts_with(prefix));
+    let all_commented =
+        !non_empty.is_empty() && non_empty.iter().all(|l| l.trim_start().starts_with(prefix));
 
     let updated: Vec<String> = if all_commented {
         lines
@@ -870,7 +868,8 @@ mod tests {
         let (r, commented, _) = toggle_comment_edit("  a\n  b", 0..7, "//").unwrap();
         assert_eq!(r, 0..7);
         assert_eq!(commented, "  // a\n  // b");
-        let (_, uncommented, _) = toggle_comment_edit(&commented, 0..commented.len(), "//").unwrap();
+        let (_, uncommented, _) =
+            toggle_comment_edit(&commented, 0..commented.len(), "//").unwrap();
         assert_eq!(uncommented, "  a\n  b");
 
         // Insert line above preserves indentation

@@ -217,7 +217,10 @@ pub struct GateManager {
 impl fmt::Debug for GateManager {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("GateManager")
-            .field("pending_waiters", &self.waiter_count.load(Ordering::Relaxed))
+            .field(
+                "pending_waiters",
+                &self.waiter_count.load(Ordering::Relaxed),
+            )
             .finish()
     }
 }

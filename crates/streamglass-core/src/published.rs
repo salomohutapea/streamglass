@@ -473,7 +473,10 @@ mod tests {
         assert!(published.settle_unsaved("a"));
         assert!(published.settle_unsaved("b"));
         assert!(!published.settle_unsaved("c"), "no removal matched it");
-        assert!(published.unsaved_ids().is_empty(), "settling forgets the capture");
+        assert!(
+            published.unsaved_ids().is_empty(),
+            "settling forgets the capture"
+        );
 
         // Clearing removes every capture, saved or not.
         published.register_unsaved("d", "10.0.0.1");

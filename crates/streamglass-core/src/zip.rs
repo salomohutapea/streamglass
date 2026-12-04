@@ -63,7 +63,9 @@ impl ZipWriter {
     pub fn add_file(&mut self, name: &str, data: &[u8]) -> Result<(), CoreError> {
         let name = name.trim_start_matches('/').as_bytes().to_vec();
         if name.is_empty() || name.len() > usize::from(u16::MAX) {
-            return Err(CoreError::Validation("Invalid file name in export".to_string()));
+            return Err(CoreError::Validation(
+                "Invalid file name in export".to_string(),
+            ));
         }
         if self.entries.len() >= usize::from(u16::MAX) {
             return Err(too_large());

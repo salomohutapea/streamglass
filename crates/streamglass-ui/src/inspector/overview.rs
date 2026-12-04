@@ -556,7 +556,7 @@ impl InspectorPanel {
             &palette,
         ));
         self.identity_rows("ov", record, &mut rows, cx);
-        children.push(ui::dl(rows).into_any_element());
+        children.push(ui::dl_boxed(rows, &palette).into_any_element());
 
         if let Some(failure) = &record.tls_failure {
             children.push(self.render_tls_failure(
@@ -634,7 +634,7 @@ impl InspectorPanel {
                     )
                 })
                 .collect();
-            children.push(ui::dl(rows).into_any_element());
+            children.push(ui::dl_boxed(rows, &palette).into_any_element());
         }
 
         // Sizes.
@@ -671,7 +671,7 @@ impl InspectorPanel {
                 &palette,
             ));
         }
-        children.push(ui::dl(size_rows).into_any_element());
+        children.push(ui::dl_boxed(size_rows, &palette).into_any_element());
 
         if let Some(request) = record.request.as_ref().filter(|r| !r.headers.is_empty()) {
             children.push(self.render_headers(
@@ -758,7 +758,7 @@ impl InspectorPanel {
             ui::selectable_dl_row("tun-conn", "Connection", connection, &palette),
         ];
         self.identity_rows("tun", record, &mut rows, cx);
-        children.push(ui::dl(rows).mt(px(8.0)).into_any_element());
+        children.push(ui::dl_boxed(rows, &palette).mt(px(8.0)).into_any_element());
         if let Some(failure) = &record.tls_failure {
             children.push(self.render_tls_failure(failure, &host, cx));
         }

@@ -840,7 +840,8 @@ impl PausedWindow {
                     let snapshot = &store.read(cx).snapshot;
                     (snapshot.pending.clone(), snapshot.records.clone())
                 };
-                this.model.apply_shared_snapshot(&pending, &records, now_ms());
+                this.model
+                    .apply_shared_snapshot(&pending, &records, now_ms());
                 this.after_change(window, cx);
             }),
             editor_support::observe_editor_search(&headers, window, cx),

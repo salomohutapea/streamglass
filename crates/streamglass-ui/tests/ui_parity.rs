@@ -2739,14 +2739,22 @@ fn mock_bridge_export_include_metadata_and_rules_import() {
         .unwrap();
     // No request number on this synthetic record, so the name starts with the short id.
     assert!(req_default.suggested_name.starts_with("rec-expo_"));
-    assert!(req_default.suggested_name.ends_with("_v1-items_request.json"));
+    assert!(
+        req_default
+            .suggested_name
+            .ends_with("_v1-items_request.json")
+    );
     let req_val: Value = serde_json::from_slice(&req_default.bytes).unwrap();
     assert_eq!(req_val, json!({ "ok": true }));
 
     let res_default = bridge
         .export_record("rec-export".into(), ExportKind::Response)
         .unwrap();
-    assert!(res_default.suggested_name.ends_with("_v1-items_response.txt"));
+    assert!(
+        res_default
+            .suggested_name
+            .ends_with("_v1-items_response.txt")
+    );
     assert_eq!(String::from_utf8(res_default.bytes).unwrap(), "plain body");
 
     bridge

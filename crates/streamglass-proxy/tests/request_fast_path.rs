@@ -35,7 +35,8 @@ struct TempDir {
 
 impl TempDir {
     fn new(label: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("streamglass-fastpath-{label}-{}", Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("streamglass-fastpath-{label}-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
     }
@@ -178,7 +179,9 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
 
 /// Deterministic bytes that are not valid UTF-8, so base64 and lossy previews both matter.
 fn binary_payload(len: usize) -> Vec<u8> {
-    (0..len).map(|i| ((i * 131 + i / 251) % 256) as u8).collect()
+    (0..len)
+        .map(|i| ((i * 131 + i / 251) % 256) as u8)
+        .collect()
 }
 
 fn block_rule(pattern: &str, status: u16) -> BlockRule {
@@ -243,12 +246,17 @@ async fn pause_and_resume_apply_to_the_next_request_without_the_engine_lock() {
     let paused_reply = tokio::time::timeout(Duration::from_secs(3), client.get(&url)).await;
     release_tx.send(()).unwrap();
     holder.join().unwrap();
-    let paused_reply = paused_reply.expect("a paused pass-through request must not wait on the engine lock");
+    let paused_reply =
+        paused_reply.expect("a paused pass-through request must not wait on the engine lock");
     assert_eq!(
         (paused_reply.status, &paused_reply.body[..]),
         (200, &b"origin"[..])
     );
-    assert_eq!(state.lock().records.len(), 1, "paused traffic is not captured");
+    assert_eq!(
+        state.lock().records.len(),
+        1,
+        "paused traffic is not captured"
+    );
 
     // Resuming is also visible to the next request, which is captured again.
     proxy
@@ -299,8 +307,15 @@ async fn rule_snapshot_updates_are_seen_by_the_next_request() {
         st.put_traffic_tools(Some(revision), config).unwrap();
     }
     let reply = client.get(&blocked_url).await;
-    assert_eq!((reply.status, &reply.body[..]), (451, &b"blocked-by-rule"[..]));
-    assert_eq!(client.get(&open_url).await.status, 200, "other URLs are not blocked");
+    assert_eq!(
+        (reply.status, &reply.body[..]),
+        (451, &b"blocked-by-rule"[..])
+    );
+    assert_eq!(
+        client.get(&open_url).await.status,
+        200,
+        "other URLs are not blocked"
+    );
 
     // A direct edit followed by `changed(None)` is published too.
     {
@@ -328,7 +343,11 @@ async fn rule_snapshot_updates_are_seen_by_the_next_request() {
     }
     let scenario_url = format!("http://127.0.0.1:{}/scenario", origin.port());
     assert_eq!(client.get(&scenario_url).await.status, 503);
-    assert_eq!(client.get(&scenario_url).await.status, 200, "the scenario fires once");
+    assert_eq!(
+        client.get(&scenario_url).await.status,
+        200,
+        "the scenario fires once"
+    );
 
     proxy.stop(None).await;
 }
@@ -352,7 +371,11 @@ fn pass_through_rule() -> Rule {
     }
 }
 
-async fn capture_echo(state: &SharedProxyState, proxy_addr: SocketAddr, port: u16) -> CaptureRecord {
+async fn capture_echo(
+    state: &SharedProxyState,
+    proxy_addr: SocketAddr,
+    port: u16,
+) -> CaptureRecord {
     state.lock().discard_captures().unwrap();
     let payload = binary_payload(256 * 1024);
     let url = format!("http://127.0.0.1:{port}/echo");
@@ -409,7 +432,9 @@ async fn skipping_no_op_stages_captures_the_same_record_as_running_them() {
     // The origin's `date` header ticks per second, so the two captures may differ in it alone.
     let without_date = |rec: &CaptureRecord| {
         let mut response = rec.response.clone().unwrap();
-        response.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("date"));
+        response
+            .headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case("date"));
         response
     };
     assert_eq!(without_date(&skipped), without_date(&full));
@@ -578,8 +603,16 @@ async fn a_256_kib_post_round_trips_and_is_captured_intact() {
         )
         .await;
     assert_eq!(reply.status, 200);
-    assert_eq!(&reply.body[..], &payload[..], "response bytes are forwarded intact");
-    assert_eq!(*received.lock(), payload, "origin receives the upload intact");
+    assert_eq!(
+        &reply.body[..],
+        &payload[..],
+        "response bytes are forwarded intact"
+    );
+    assert_eq!(
+        *received.lock(),
+        payload,
+        "origin receives the upload intact"
+    );
 
     let records = wait_for_complete(&state, 1).await;
     let rec = &records[0];
@@ -616,7 +649,11 @@ async fn post_and_capture(
     let mut client = KeepAliveClient::connect(proxy_addr).await;
     let reply = client.send(Method::POST, &url, headers, body).await;
     assert_eq!(reply.status, 200);
-    wait_for_complete(state, 1).await.into_iter().next().unwrap()
+    wait_for_complete(state, 1)
+        .await
+        .into_iter()
+        .next()
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -673,7 +710,11 @@ async fn large_request_bodies_are_stored_exactly_as_the_eager_capture_stored_the
 
     for (label, headers, body) in cases {
         let rec = post_and_capture(&state, proxy_addr, origin.port(), &headers, body.clone()).await;
-        assert_eq!(*received.lock(), body, "{label}: origin receives the upload intact");
+        assert_eq!(
+            *received.lock(),
+            body,
+            "{label}: origin receives the upload intact"
+        );
 
         // What the pre-change code stored: the message built eagerly from the same request.
         let request = rec.request.as_ref().unwrap();
@@ -688,7 +729,10 @@ async fn large_request_bodies_are_stored_exactly_as_the_eager_capture_stored_the
         .to_http_message();
         assert_eq!(*request, expected, "{label}: request message");
         assert_eq!(rec.request_size, expected.size, "{label}: request size");
-        assert_eq!(rec.request_size_encoded, expected.encoded_size, "{label}: encoded size");
+        assert_eq!(
+            rec.request_size_encoded, expected.encoded_size,
+            "{label}: encoded size"
+        );
         assert!(rec.seq.is_some(), "{label}: numbered");
 
         // The row in SQLite is the record's plain serialization, with the same retention size.
@@ -697,11 +741,17 @@ async fn large_request_bodies_are_stored_exactly_as_the_eager_capture_stored_the
             st.storage.flush();
             let conn = st.storage.connection();
             let stored: String = conn
-                .query_row("SELECT payload FROM records WHERE id=?1", [&rec.id], |r| r.get(0))
+                .query_row("SELECT payload FROM records WHERE id=?1", [&rec.id], |r| {
+                    r.get(0)
+                })
                 .unwrap();
             (stored, st.record_sizes[&rec.id])
         };
-        assert_eq!(stored, rec.storage_payload_json().unwrap(), "{label}: stored payload");
+        assert_eq!(
+            stored,
+            rec.storage_payload_json().unwrap(),
+            "{label}: stored payload"
+        );
         assert_eq!(size, stored.len(), "{label}: retention size");
     }
 
@@ -811,7 +861,10 @@ async fn a_fast_origin_never_completes_before_the_pending_save() {
     assert_eq!(seqs.len(), 24, "every capture is numbered exactly once");
     for rec in &records {
         assert_eq!(rec.status_code, Some(200));
-        assert_eq!(rec.request.as_ref().unwrap().size, Some(payload.len() as u64));
+        assert_eq!(
+            rec.request.as_ref().unwrap().size,
+            Some(payload.len() as u64)
+        );
     }
 
     proxy.stop(None).await;
@@ -847,9 +900,16 @@ async fn large_uploads_while_paused_pass_through_uncaptured() {
         .send(Method::POST, &url, &[], binary_payload(256 * 1024))
         .await;
     assert_eq!((reply.status, &reply.body[..]), (200, &b"ok"[..]));
-    assert_eq!(*received.lock(), 256 * 1024, "paused traffic is forwarded unchanged");
+    assert_eq!(
+        *received.lock(),
+        256 * 1024,
+        "paused traffic is forwarded unchanged"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(state.lock().records.is_empty(), "paused traffic is not captured");
+    assert!(
+        state.lock().records.is_empty(),
+        "paused traffic is not captured"
+    );
 
     proxy.stop(None).await;
 }
@@ -953,7 +1013,11 @@ async fn upload_with_removal_before_first_save(
     ids_tx.send(id).unwrap();
     holder.join().unwrap();
 
-    assert_eq!(upload.await.unwrap(), 200, "the client still gets its response");
+    assert_eq!(
+        upload.await.unwrap(),
+        200,
+        "the client still gets its response"
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     let (in_memory, stored) = {
         let st = state.lock();
@@ -977,17 +1041,29 @@ async fn clearing_before_the_deferred_save_leaves_nothing_behind() {
     })
     .await;
     assert_eq!(received, 256 * 1024, "the upload is still forwarded whole");
-    assert_eq!((in_memory, stored), (0, 0), "the cleared capture is not recreated");
+    assert_eq!(
+        (in_memory, stored),
+        (0, 0),
+        "the cleared capture is not recreated"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_by_id_before_the_deferred_save_leaves_nothing_behind() {
     let (received, in_memory, stored) = upload_with_removal_before_first_save(|engine, id| {
-        assert_eq!(engine.delete_records(Some(id), None).unwrap(), 0, "nothing saved yet");
+        assert_eq!(
+            engine.delete_records(Some(id), None).unwrap(),
+            0,
+            "nothing saved yet"
+        );
     })
     .await;
     assert_eq!(received, 256 * 1024);
-    assert_eq!((in_memory, stored), (0, 0), "the deleted capture is not recreated");
+    assert_eq!(
+        (in_memory, stored),
+        (0, 0),
+        "the deleted capture is not recreated"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -998,7 +1074,11 @@ async fn deleting_another_record_before_the_deferred_save_keeps_the_capture() {
     })
     .await;
     assert_eq!(received, 256 * 1024);
-    assert_eq!((in_memory, stored), (1, 1), "unrelated deletes do not suppress the save");
+    assert_eq!(
+        (in_memory, stored),
+        (1, 1),
+        "unrelated deletes do not suppress the save"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1047,7 +1127,11 @@ async fn clearing_between_the_pending_save_and_completion_leaves_nothing_behind(
             .unwrap();
         (st.records.len(), stored)
     };
-    assert_eq!((in_memory, stored), (0, 0), "completion never recreates a cleared capture");
+    assert_eq!(
+        (in_memory, stored),
+        (0, 0),
+        "completion never recreates a cleared capture"
+    );
     proxy.stop(None).await;
 }
 
@@ -1262,7 +1346,10 @@ async fn fast_origin_merges_deferred_save_and_slow_origin_orders_pending_then_co
 
     slow_release.notify_one();
     let slow_reply = slow_task.await.unwrap();
-    assert_eq!((slow_reply.status, &slow_reply.body[..]), (200, &b"slow-ok"[..]));
+    assert_eq!(
+        (slow_reply.status, &slow_reply.body[..]),
+        (200, &b"slow-ok"[..])
+    );
 
     let all_records = wait_for_complete(&state, 6).await;
     let slow_done = all_records
@@ -1321,10 +1408,14 @@ async fn clear_captures_during_deferred_upload_and_large_response_never_resurrec
     let proxy_addr = proxy.start().await.expect("start proxy");
     let published = state.lock().published();
 
-    // Establish a kept-alive connection so requests don't need the engine lock on accept.
+    // Establish a kept-alive connection with a warm-up request so accept-time engine locking
+    // completes before `holder` acquires `state.lock()`.
     let mut client = KeepAliveClient::connect(proxy_addr).await;
     let fast_url = format!("http://127.0.0.1:{}/fast", origin.port());
     let wait_url = format!("http://127.0.0.1:{}/wait", origin.port());
+    assert_eq!(client.get(&fast_url).await.status, 200);
+    wait_for_complete(&state, 1).await;
+    state.lock().discard_captures().unwrap();
 
     // Case A: Clear while a 256 KiB tee upload + 48 KiB deferred completion is waiting on state.
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -1356,7 +1447,10 @@ async fn clear_captures_during_deferred_upload_and_large_response_never_resurrec
     holder.join().unwrap();
 
     assert!(
-        wait_until(Duration::from_secs(5), || published.unsaved_ids().is_empty()).await,
+        wait_until(Duration::from_secs(5), || published
+            .unsaved_ids()
+            .is_empty())
+        .await,
         "deferred save must settle after engine lock is released"
     );
     {
@@ -1498,7 +1592,8 @@ fn json_escaped_len_matches_serde_json_across_edge_cases() {
     }
 
     // Multibyte UTF-8 (2-, 3-, 4-byte scalars + replacement char U+FFFD) mixed with escapes.
-    let utf8_mix = "café € 🚀 \u{FFFD}\u{FFFD}\u{FFFD} \"quote\" \\slash\\ \0\x01\x08\t\n\x0b\x0c\r\x1f end";
+    let utf8_mix =
+        "café € 🚀 \u{FFFD}\u{FFFD}\u{FFFD} \"quote\" \\slash\\ \0\x01\x08\t\n\x0b\x0c\r\x1f end";
     check(utf8_mix, "utf8 mix");
     for pad in 0..8 {
         let padded = format!("{}{utf8_mix}", "z".repeat(pad));

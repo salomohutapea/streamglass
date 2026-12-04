@@ -491,7 +491,10 @@ mod tests {
             ],
         );
         assert_eq!(
-            emitted.iter().filter(|e| **e == StoreEvent::Changed).count(),
+            emitted
+                .iter()
+                .filter(|e| **e == StoreEvent::Changed)
+                .count(),
             1
         );
         assert_eq!(

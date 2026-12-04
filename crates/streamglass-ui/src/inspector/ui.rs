@@ -36,13 +36,93 @@ pub fn h3(text: impl Into<SharedString>, palette: &StreamglassPalette) -> Div {
         .child(SharedString::from(text.to_uppercase()))
 }
 
+/// Standard HTTP reason phrase for compact Proxyman-style status pills (`200 OK`, `404 Not Found`).
+#[must_use]
+pub fn http_reason_phrase(code: u16) -> &'static str {
+    match code {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// Format a status code with its standard HTTP reason phrase (e.g. `200 OK`).
+#[must_use]
+pub fn format_status_with_reason(code: u16) -> String {
+    let reason = http_reason_phrase(code);
+    if reason.is_empty() {
+        code.to_string()
+    } else {
+        format!("{code} {reason}")
+    }
+}
+
+/// Centered muted empty-pane label (e.g. `Empty Body`, `No Headers`), matching Proxyman's
+/// calm empty pane state.
+#[must_use]
+pub fn empty_pane_label(text: impl Into<SharedString>, palette: &StreamglassPalette) -> Div {
+    let text: SharedString = text.into();
+    div()
+        .flex_1()
+        .size_full()
+        .min_h(px(96.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(typography::BASE))
+        .text_color(palette.muted.to_hsla())
+        .child(text)
+}
+
 /// A `dl` container for rows built with [`dl_row`] / [`dl_row_element`].
 #[must_use]
 pub fn dl(rows: Vec<AnyElement>) -> Div {
-    div().flex().flex_col().gap(px(5.0)).children(rows)
+    div().flex().flex_col().children(rows)
 }
 
-/// One `dt`/`dd` row with element contents.
+/// A table-framed `dl` container with crisp outer border around rows built with
+/// [`dl_row`] / [`dl_row_element`].
+#[must_use]
+pub fn dl_boxed(rows: Vec<AnyElement>, palette: &StreamglassPalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(palette.line.to_hsla())
+        .bg(palette.panel.to_hsla())
+        .overflow_hidden()
+        .children(rows)
+}
+
+/// One `dt`/`dd` row styled as a crisp table row with vertical key/value divider.
 #[must_use]
 pub fn dl_row_element(
     label: AnyElement,
@@ -51,13 +131,19 @@ pub fn dl_row_element(
 ) -> AnyElement {
     div()
         .flex()
-        .items_start()
-        .gap(px(10.0))
+        .items_stretch()
         .min_w_0()
+        .border_b_1()
+        .border_color(palette.line_subtle.to_hsla())
         .child(
             div()
-                .w(px(DT_WIDTH))
+                .w(px(DT_WIDTH + 16.0))
                 .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(5.0))
+                .border_r_1()
+                .border_color(palette.line_subtle.to_hsla())
+                .bg(palette.raised.opacity(0.35).to_hsla())
                 .text_color(palette.text_secondary.to_hsla())
                 .child(label),
         )
@@ -65,6 +151,8 @@ pub fn dl_row_element(
             div()
                 .flex_1()
                 .min_w_0()
+                .px(px(8.0))
+                .py(px(5.0))
                 .text_color(palette.text.to_hsla())
                 .child(value),
         )
@@ -234,40 +322,69 @@ pub fn disclosure_header(
         .into_any_element()
 }
 
-/// Two-column pair table (`.structured-table`): header row plus rows of cells.
+/// Table-bordered grid (Proxyman style): outer 1px border, shaded header row, vertical column
+/// dividers, and subtle zebra-striped rows.
 #[must_use]
 pub fn table(columns: &[&str], rows: Vec<Vec<AnyElement>>, palette: &StreamglassPalette) -> Div {
+    let col_count = columns.len();
+    let row_count = rows.len();
+    let is_two_col = col_count == 2;
     let header = div()
         .flex()
-        .gap(px(8.0))
-        .pb(px(3.0))
+        .items_stretch()
+        .bg(palette.raised.to_hsla())
         .border_b_1()
         .border_color(palette.line.to_hsla())
         .text_size(px(typography::COLUMN_HEADING))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.text_secondary.to_hsla())
-        .children(columns.iter().map(|c| {
-            div()
-                .flex_1()
+        .children(columns.iter().enumerate().map(|(ci, c)| {
+            let mut cell = div()
                 .min_w_0()
-                .child(SharedString::from((*c).to_string()))
+                .px(px(8.0))
+                .py(px(5.0))
+                .child(SharedString::from((*c).to_string()));
+            if is_two_col && ci == 0 {
+                cell = cell.w(px(180.0)).flex_shrink_0();
+            } else {
+                cell = cell.flex_1();
+            }
+            if ci + 1 < col_count {
+                cell = cell
+                    .border_r_1()
+                    .border_color(palette.line_subtle.to_hsla());
+            }
+            cell
         }));
     div()
         .flex()
         .flex_col()
-        .gap(px(3.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(palette.line.to_hsla())
+        .bg(palette.panel.to_hsla())
+        .overflow_hidden()
         .child(header)
-        .children(rows.into_iter().map(|cells| {
-            div()
-                .flex()
-                .gap(px(8.0))
-                .py(px(2.0))
-                .border_b_1()
-                .border_color(palette.line_subtle.to_hsla())
-                .children(
-                    cells
-                        .into_iter()
-                        .map(|cell| div().flex_1().min_w_0().child(cell)),
-                )
+        .children(rows.into_iter().enumerate().map(|(ri, cells)| {
+            let cell_count = cells.len();
+            let mut row = div().flex().items_stretch().when(ri % 2 == 1, |d| {
+                d.bg(palette.raised.opacity(0.28).to_hsla())
+            });
+            if ri + 1 < row_count {
+                row = row.border_b_1().border_color(palette.line_subtle.to_hsla());
+            }
+            row.children(cells.into_iter().enumerate().map(|(ci, cell)| {
+                let mut td = div().min_w_0().px(px(8.0)).py(px(4.5)).child(cell);
+                if is_two_col && ci == 0 {
+                    td = td.w(px(180.0)).flex_shrink_0();
+                } else {
+                    td = td.flex_1();
+                }
+                if ci + 1 < cell_count {
+                    td = td.border_r_1().border_color(palette.line_subtle.to_hsla());
+                }
+                td
+            }))
         }))
 }
 

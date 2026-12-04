@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
-use std::path::PathBuf;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2131,9 +2131,16 @@ mod tests {
         assert_eq!(counter.0.load(Ordering::SeqCst), 0);
         drop(clone);
         assert!(rx.senders_gone());
-        assert_eq!(counter.0.load(Ordering::SeqCst), 1, "disconnect wakes the pump");
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "disconnect wakes the pump"
+        );
         assert!(poll_wait(&rx, &waker).is_ready());
-        assert!(rx.try_drain().is_none(), "disconnected and empty ends the pump");
+        assert!(
+            rx.try_drain().is_none(),
+            "disconnected and empty ends the pump"
+        );
     }
 
     #[test]

@@ -1052,9 +1052,10 @@ async fn failed_combined_proxy_preparation_keeps_original_snapshot_without_monit
         .await
         .unwrap();
     assert_eq!(res.partial, Some(true));
-    assert!(res.message.contains(
-        "simulator certificate installed. Set the Mac proxy to 127.0.0.1:"
-    ));
+    assert!(
+        res.message
+            .contains("simulator certificate installed. Set the Mac proxy to 127.0.0.1:")
+    );
     assert!(!res.message.contains("administrator approval"));
     let original = f.read_state_file();
     assert_eq!(
