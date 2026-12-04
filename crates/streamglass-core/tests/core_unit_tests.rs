@@ -1465,16 +1465,27 @@ fn snapshot_ordering_after_insert_evict_and_started_at_ties() {
     assert!(Arc::ptr_eq(&rows2[1], &rows3[2]));
     assert!(Arc::ptr_eq(&rows2[2], &rows3[3]));
 
-    // Explicit delete preserves Arc identity for remaining rows.
+    // Explicit delete renumbers remaining rows sequentially from 1 (oldest first).
     state.delete_records(Some("tie-c"), None).unwrap();
     let (rows4, _) = state.snapshot_rows_and_icons();
     assert_eq!(
         rows4.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
         vec!["tie-a", "newest", "tie-b"]
     );
-    assert!(Arc::ptr_eq(&rows3[0], &rows4[0]));
-    assert!(Arc::ptr_eq(&rows3[1], &rows4[1]));
-    assert!(Arc::ptr_eq(&rows3[3], &rows4[2]));
+    assert_eq!(
+        rows4.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        vec![Some(3), Some(2), Some(1)]
+    );
+
+    // Deleting the highest-numbered capture keeps remaining row numbers and Arc identities intact.
+    state.delete_records(Some("tie-a"), None).unwrap();
+    let (rows5, _) = state.snapshot_rows_and_icons();
+    assert_eq!(
+        rows5.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+        vec!["newest", "tie-b"]
+    );
+    assert!(Arc::ptr_eq(&rows4[1], &rows5[0]));
+    assert!(Arc::ptr_eq(&rows4[2], &rows5[1]));
 }
 
 #[test]
