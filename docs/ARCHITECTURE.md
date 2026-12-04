@@ -1,6 +1,6 @@
 # Architecture
 
-Streamglass is a macOS-first native desktop application written in Rust, combining a GPUI desktop interface (`streamglass-ui`), an in-process HTTP/HTTPS/SSE proxy engine (`streamglass-proxy` on `hyper`, `h2`, `rustls`, and `rcgen`), and an embedded QuickJS JavaScript sandbox (`streamglass-scripts` on `rquickjs`). This document describes the current Rust implementation; [workflows](WORKFLOWS.md) covers user-facing behavior. (The legacy Electron, React, and Python/mitmproxy implementation remains in `electron/`, `frontend/`, and `backend/` during the transition.)
+Streamglass is a macOS-first native desktop application written in Rust, combining a GPUI desktop interface (`streamglass-ui`), an in-process HTTP/HTTPS/SSE proxy engine (`streamglass-proxy` on `hyper`, `h2`, `rustls`, and `rcgen`), and an embedded QuickJS JavaScript sandbox (`streamglass-scripts` on `rquickjs`). This document describes the runtime architecture; [workflows](WORKFLOWS.md) covers user-facing behavior.
 
 ```mermaid
 flowchart LR
@@ -111,4 +111,4 @@ Tools read retained captures and SSE events, manage rules/folders, resolve pendi
 
 ## Qualification
 
-The repository contains Rust unit/integration/E2E suites under `crates/*/tests/` as well as legacy JavaScript/Python/desktop suites. Verification results depend on the exact checkout, architecture, and device. A successful local build does not establish physical-device compatibility, long-duration reliability, Intel packaging, or signed/notarized distribution. The [development guide](DEVELOPMENT.md) lists checks that can be run when requested.
+The repository contains Rust unit, integration, and headless E2E suites under `crates/*/tests/`. Verification results depend on the exact checkout, architecture, and device. A successful local build does not establish physical-device compatibility, long-duration reliability, Intel packaging, or signed/notarized distribution. The [development guide](DEVELOPMENT.md) lists checks that can be run when requested.

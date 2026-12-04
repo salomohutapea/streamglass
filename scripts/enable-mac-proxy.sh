@@ -71,7 +71,7 @@ for kind in web secureweb; do
   to_enable+=("$kind")
 done
 
-/usr/sbin/lsof -t -a -c streamglass-engine -iTCP:"$port" -sTCP:LISTEN >/dev/null ||
+/usr/sbin/lsof -t -a -c streamglass -iTCP:"$port" -sTCP:LISTEN >/dev/null ||
   fail "Start Streamglass and verify its proxy is listening on port $port."
 
 attempted=()

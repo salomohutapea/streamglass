@@ -1,6 +1,6 @@
 # Security
 
-The [security review](docs/SECURITY_REVIEW.md) records the historical hardening defaults, LAN and AI (MCP) access controls, and verification limits. For the Rust desktop app, Cargo dependencies are pinned in `Cargo.lock` and inventoried in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (`python3 scripts/generate-rust-notices.py --check`). CI and the release workflow run `cargo audit --file Cargo.lock` (cargo-audit 0.23.0) and fail on any RustSec vulnerability; unmaintained and yanked crates are reported as warnings for review. Run the same check before a local Rust release. For the legacy Electron/Python build, the [Streamglass compatibility build](docs/DEPENDENCY_PATCH.md) carries a maintenance obligation on Apple Silicon; run `npm run audit:js` and `npm run audit:python` before a legacy release (failed lookups are not passing checks). Passing scans alone do not qualify a signed public release.
+Cargo dependencies are pinned in `Cargo.lock` and inventoried in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (`python3 scripts/generate-rust-notices.py --check`). CI and the release workflow run `cargo audit --file Cargo.lock` (cargo-audit 0.23.0) and fail on any RustSec vulnerability; unmaintained and yanked crates are reported as warnings for review. Run the same check before a local release. Passing scans alone do not qualify a signed public release.
 
 Streamglass inspects and can change traffic routed through its proxy. Use it with applications and devices you are authorized to inspect, with test accounts, and on staging or test services where you can.
 
@@ -42,7 +42,7 @@ LAN access is meant for physical test devices on a trusted network. While it is 
 
 ### Phone setup site
 
-While LAN access is enabled, a separate read-only HTTP listener (`streamglass-platform/src/setup_site.rs`, defaulting to proxy port + 1 while skipping common dev-server ports; `STREAMGLASS_SETUP_PORT` overrides it in the legacy Electron build) helps phones install the certificate. It answers only requests addressed to one of this Mac's LAN IP addresses, which rejects requests sent through other host names (DNS rebinding). It accepts only GET and HEAD, serves a fixed set of routes (`/`, `/cert.pem`, `/cert.crt`, `/streamglass.mobileconfig`, `/proxy.pac`), rejects other paths, and reads no request data beyond the path and Host. Its only dynamic content is the Mac LAN address, proxy port and certificate fingerprint. It serves the public CA certificate only and refuses any file containing private key material; the iOS profile is unsigned and carries only the certificate payload. It exposes no captured data and no management or MCP access, and it stops when LAN access is turned off.
+While LAN access is enabled, a separate read-only HTTP listener (`streamglass-platform/src/setup_site.rs`, defaulting to proxy port + 1 while skipping common dev-server ports) helps phones install the certificate. It answers only requests addressed to one of this Mac's LAN IP addresses, which rejects requests sent through other host names (DNS rebinding). It accepts only GET and HEAD, serves a fixed set of routes (`/`, `/cert.pem`, `/cert.crt`, `/streamglass.mobileconfig`, `/proxy.pac`), rejects other paths, and reads no request data beyond the path and Host. Its only dynamic content is the Mac LAN address, proxy port and certificate fingerprint. It serves the public CA certificate only and refuses any file containing private key material; the iOS profile is unsigned and carries only the certificate payload. It exposes no captured data and no management or MCP access, and it stops when LAN access is turned off.
 
 The setup page and Connect device in the app both show the certificate's SHA-256 fingerprint. Check that they match before trusting the certificate on a device.
 
@@ -82,7 +82,7 @@ Proxy helpers save previous settings for restoration. Stopping the proxy restore
 
 ## Script isolation and distribution
 
-Traffic hooks run in bounded in-process QuickJS sandboxes (`rquickjs` in `crates/streamglass-scripts`, or disposable Node QuickJS workers in the legacy Electron build) without Node, filesystem, network, or device APIs. This limits script capabilities; it does not make an unreviewed transformation safe for a production service. Review scripts before enabling them.
+Traffic hooks run in bounded in-process QuickJS sandboxes (`rquickjs` in `crates/streamglass-scripts`) without Node, filesystem, network, or device APIs. This limits script capabilities; it does not make an unreviewed transformation safe for a production service. Review scripts before enabling them.
 
 Default local releases (including `scripts/bundle-macos-rust.sh` and the GitHub release workflow, whose DMG and ZIP contain the same app) are ad-hoc signed, not distribution-signed or notarized, and do not use the hardened runtime. Signed distribution requires a separate build with Apple credentials, which enables the hardened runtime and notarization, and verification of the resulting artifacts. Install only builds from a source and commit you have reviewed. There is no claim of a completed independent security audit or production qualification.
 

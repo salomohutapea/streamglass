@@ -1,15 +1,8 @@
-node_modules/
-.venv/
 .streamglass-dev/
-frontend/dist/
-engine-dist/
-build/
 release/
-*.spec
+.DS_Store
 __pycache__/
 *.pyc
-.DS_Store
-*.egg-info/
 .env
 .env.*
 !.env.example

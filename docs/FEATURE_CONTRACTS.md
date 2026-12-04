@@ -13,7 +13,7 @@ These are current constraints and extension guidance, not a second API specifica
 | MCP | `crates/streamglass-mcp` (`tools.rs`, `traffic_tools.rs`, `server.rs`); shares core state/validators and owns authenticated `/mcp` transport |
 | Presentation and editor drafts | GPUI (`crates/streamglass-ui`); the engine remains authoritative about whether a gate is pending |
 
-When adding an operation, trace it through the core model/validation, API route, persisted configuration, `UiBackendBridge` + GPUI views, and relevant MCP tool (plus the legacy Electron/Python stack if still maintained). Expose suitable traffic operations through MCP; OS certificate installation and unrestricted local file access are not part of the current MCP boundary.
+When adding an operation, trace it through the core model/validation, API route, persisted configuration, `UiBackendBridge` + GPUI views, and relevant MCP tool. Expose suitable traffic operations through MCP; OS certificate installation and unrestricted local file access are not part of the current MCP boundary.
 
 ## Forwarding is different from retention
 
@@ -37,8 +37,8 @@ These controls came from the 2026-10-29 hardening. Keep them when changing proxy
 - This-Mac destinations (localhost, loopback ranges and addresses assigned to Mac interfaces) have a hard LAN port boundary, even with destination approval: only `crates/streamglass-core/src/lan_guard.rs:DEV_SERVER_PORTS` (3000, 3001, 4200, 5000, 5173, 7000, 8000, 8080, 8081, 8888, 19000, 19001, 19002, 19006) are allowed. Metro on 8081 is available after device approval. Other dev ports additionally require a saved destination approval. The current proxy and management API ports are always blocked for LAN clients. HTTP and CONNECT handlers return explanatory 403 responses before connection; pre-connect and post-connect checks enforce the same boundary for final destinations and DNS rebinding. Loopback peers remain unrestricted.
 - The phone setup site answers only a `Host` header that is one of the Mac's LAN IPv4 addresses (421 otherwise) and shows the CA's SHA-256 fingerprint.
 - MCP actions that send traffic or widen access wait for in-app Allow. Deny is the default, requests expire after 120 seconds, and at most eight can wait. Replay, sensitive Map Remote, Map Local and response Rewrite rules, widening script scope, new TLS domains and loading workspaces require approval. For breakpoint edits that change the destination, HTTP response or SSE event, the engine validates the edit and verifies a proof bound to that gate and edit. Older server approvals are display-only. MCP restricts TLS wildcard syntax and uses a compare-and-swap baseline when updating TLS patterns. Desktop settings remain configurable. Rotating the MCP token closes active MCP sessions and invalidates the old credential.
-- Quitting restores saved Mac system proxy settings that still point at Streamglass; in the legacy Electron build, stopping the proxy listener also restores them and starting it reapplies them through Mac monitoring.
-- On system wake (`PowerWakeMonitor` in `crates/streamglass-platform/src/power.rs` calling `recover_after_wake` in `crates/streamglass-app/src/runtime.rs`, or `POST /api/wake`), `ProxyRuntime::wake` closes every live proxy connection except those holding a paused breakpoint, because keep-alive connections can be half-open after sleep or a network change and clients would otherwise keep waiting on them. In-flight requests end with `WAKE_RESET_REASON`; tunnels finish as complete. A listener that stopped while asleep restarts on the same port. Mac monitoring then reapplies the system proxy (`reconcile_monitor(true)`). A proxy the user stopped stays stopped and its system proxy stays released. In the Rust app, `spawn_system_proxy_follower` in `crates/streamglass-app/src/runtime.rs` follows the `proxyEnabled` setting: turning it off calls `DeviceService::release_system_proxy`, and turning it back on calls `restore_monitor(false)`. Listener status changes from port conflicts or wake restarts do not trigger either. At launch, `spawn_launch_monitor_restore` calls `restore_monitor(true)` in the background, as Electron's startup `restoreMonitor()` did: when Mac monitoring was enabled, it starts the listener if needed and reapplies the system proxy that quitting restored. Shutdown cancels it before quit-time restoration.
+- Quitting restores saved Mac system proxy settings that still point at Streamglass; stopping the proxy listener also restores them and starting it reapplies them through Mac monitoring.
+- On system wake (`PowerWakeMonitor` in `crates/streamglass-platform/src/power.rs` calling `recover_after_wake` in `crates/streamglass-app/src/runtime.rs`, or `POST /api/wake`), `ProxyRuntime::wake` closes every live proxy connection except those holding a paused breakpoint, because keep-alive connections can be half-open after sleep or a network change and clients would otherwise keep waiting on them. In-flight requests end with `WAKE_RESET_REASON`; tunnels finish as complete. A listener that stopped while asleep restarts on the same port. Mac monitoring then reapplies the system proxy (`reconcile_monitor(true)`). A proxy the user stopped stays stopped and its system proxy stays released. `spawn_system_proxy_follower` in `crates/streamglass-app/src/runtime.rs` follows the `proxyEnabled` setting: turning it off calls `DeviceService::release_system_proxy`, and turning it back on calls `restore_monitor(false)`. Listener status changes from port conflicts or wake restarts do not trigger either. At launch, `spawn_launch_monitor_restore` calls `restore_monitor(true)` in the background: when Mac monitoring was enabled, it starts the listener if needed and reapplies the system proxy that quitting restored. Shutdown cancels it before quit-time restoration.
 
 ## Device setup
 
@@ -52,19 +52,19 @@ These controls came from the 2026-10-29 hardening. Keep them when changing proxy
 
 The iOS Simulator, the Android Emulator (`10.0.2.2`) and `adb reverse` all reach a `127.0.0.1` listener over loopback, so the client address cannot tell them from the Mac.
 
-- A record's `device` is still the client address. Loopback records can also carry `deviceId`, `deviceName` and `deviceKind`, which come from the desktop's per-connection lookup (`POST /application` on the script service, `createApplicationResolver().resolveClient` in `electron/applications.mjs`). The lookup finds the process that owns the client socket (`lsof`, then `ps`):
+- A record's `device` is still the client address. Loopback records can also carry `deviceId`, `deviceName` and `deviceKind`, resolved per connection by `crates/streamglass-platform/src/applications.rs` and `socket_owners.rs`. The lookup finds the process that owns the client socket (via in-process `libproc` first, falling back to `lsof` and `ps`):
   - A path under `CoreSimulator/Devices/<UDID>` or `XCTestDevices/<UDID>` gives `ios-simulator:<UDID>`. Runtime processes outside that folder, such as Safari, WebKit networking and `nsurlsessiond`, use the `launchd_sim` parent's bootstrap path. The name is the simulator's `device.plist` name and runtime, for example "iPhone 16 Pro (iOS 18.2)".
   - `qemu-system-*` or `emulator` gives `android-emulator:<AVD>`, taken from `-avd` or `@name`. The name is the AVD's `avd.ini.displayname`, or the AVD name with spaces for underscores.
   - Newer emulators send guest traffic (`10.0.2.2`) through one shared `netsimd` daemon, whose socket names no AVD. `netsimd` gives the AVD of the running `qemu-system-*` process when exactly one AVD is running, otherwise `android-emulator:unknown`. Like `qemu` and `adb`, it is a relay and is never shown as an application.
-  - The adb server gives `android-device:<serial>` when exactly one online device reverses the proxy port. An emulator serial maps to its AVD id. Otherwise the record gets the shared `android-device:adb`. The resolver runs only the SDK's adb (`findAdb` in `electron/devices.mjs`), never the binary at the socket owner's path.
+  - The adb server gives `android-device:<serial>` when exactly one online device reverses the proxy port. An emulator serial maps to its AVD id. Otherwise the record gets the shared `android-device:adb`. The resolver runs only the SDK's adb (`find_adb` in `crates/streamglass-platform/src/devices.rs`), never the binary at the socket owner's path.
   - A simulator process whose UDID cannot be found becomes `ios-simulator:unknown`. Every other Mac process has no device and stays under the Mac's address.
-  - Electron groups simulator apps by bundle identifier when available, so reinstalls keep one Applications entry. Apps without a bundle identifier use their executable's app bundle path.
+  - Simulator apps are grouped by bundle identifier when available, so reinstalls keep one Applications entry. Apps without a bundle identifier use their executable's app bundle path.
 - The socket lookup includes closing TCP connections whose client socket still has a process owner. If that socket is gone before the lookup, the record stays under its address.
-- `device_value` in `backend/service.py` accepts a device only when `clientIsLocal` is true, and only with a known id prefix, a 1–128 character name without control characters, and a kind and platform that match the prefix. A LAN client cannot claim one. Records start under their address and switch when the lookup answers. Electron runs up to 16 lookups concurrently, with up to 64 additional lookups queued for up to two seconds. If a shared scan misses a socket, concurrent callers share a newer scan for the retry. During capture pause, only Android alias routing initiates a lookup. Connections that exceed the queue or wait limit stay under their peer address.
+- Only loopback clients can receive a resolved device identity (`deviceId`, `deviceName`, `deviceKind`), validated for a known prefix, a 1–128 character name without control characters, and a matching kind and platform. A LAN client cannot claim one. Records start under their address and switch when the lookup answers. During capture pause, only Android alias routing initiates a lookup.
 - `devicePlatform` in state rows comes from `deviceKind` first, then the user agent. Device fields are display and filter data only. LAN-guard policy, LAN approvals and the network profile's `deviceId` still key on the client address.
-- The effective device id everywhere (sidebar, device filter, `DELETE /api/records?device=`, MCP `list_captures`/`clear_captures`) is `deviceId`, falling back to `device`. Deleting `127.0.0.1` therefore leaves simulator and emulator captures alone. The renderer names engine devices from `deviceName` and sends only address ids to the reverse-DNS `device-names` IPC. Saved sessions keep the three fields.
-- The Rust proxy runs up to 16 local lookups at a time and admits up to 64 additional requests into a bounded queue. Lookup queueing and socket scans run in the background. When a shared scan misses a socket, the resolver shares a newer scan for the retry. Once an identity is resolved, later response saves preserve it. Connections with no confirmed owner stay under their peer address.
-- On macOS the Rust resolver reads socket owners in-process through `libproc` before falling back to `lsof`. It first checks the 16 most recent socket owners, then every process; a full scan takes milliseconds instead of the hundreds `lsof` needs, so connections that close soon after a reply are still found. An identity found this way is reused for five seconds per owner process and proxy port. If the native scan finds no single owner, the `lsof` scan runs as before.
+- The effective device id everywhere (sidebar, device filter, `DELETE /api/records?device=`, MCP `list_captures`/`clear_captures`) is `deviceId`, falling back to `device`. Deleting `127.0.0.1` therefore leaves simulator and emulator captures alone. Saved sessions keep the three fields.
+- The proxy runs up to 16 local lookups at a time and admits up to 64 additional requests into a bounded queue. Lookup queueing and socket scans run in the background. When a shared scan misses a socket, the resolver shares a newer scan for the retry. Once an identity is resolved, later response saves preserve it. Connections with no confirmed owner stay under their peer address.
+- On macOS the resolver reads socket owners in-process through `libproc` before falling back to `lsof`. It first checks the 16 most recent socket owners, then every process; a full scan takes milliseconds instead of the hundreds `lsof` needs, so connections that close soon after a reply are still found. An identity found this way is reused for five seconds per owner process and proxy port. If the native scan finds no single owner, the `lsof` scan runs as before.
 - A proxy-generated reply (an upstream connect failure, a malformed request, or another `plain_response`), a reply carrying `Connection: close`, or a request that fails without a response waits up to 500 ms for a pending lookup on its connection. The client cannot close its socket before the reply arrives, so the lookup can still find the owner. Upstream replies on kept-alive connections are not delayed, and connections without a lookup, including those accepted while capture is paused, never wait.
 
 ## TLS failure diagnostics
@@ -95,7 +95,7 @@ SSE connection status comes from `SseStatus` in `crates/streamglass-core/src/mod
 
 ## SSE and body handling
 
-Use `crates/streamglass-core/src/sse.rs` and `crates/streamglass-proxy/src/sse_stream.rs` (or `backend/sse.py` and `backend/engine.py` in the legacy Python engine, which verifies the pinned mitmproxy implementation).
+Use `crates/streamglass-core/src/sse.rs` and `crates/streamglass-proxy/src/sse_stream.rs`.
 
 Preserve incremental UTF-8 and line framing, event order, multiline data, comments, IDs, retry fields, supported compression, and incomplete EOF behavior. An untouched event should keep its original wire bytes. A retained event is not proof that the entire response has completed.
 
@@ -205,7 +205,7 @@ preference. Resizing splitters is immediate and does not start this animation.
 
 Devices keep a stable order: a device holds its position for the session regardless of which one sent the latest
 request, and a new device is appended (oldest first request first on initial load). Use `stable_device_order` in
-`crates/streamglass-ui/src/state.rs` (or `stableDeviceOrder` in legacy `frontend/src/device-labels.mjs`); do not derive display order from record order.
+`crates/streamglass-ui/src/state.rs`; do not derive display order from record order.
 
 The pin/collapse header button has a full-row hit target even though only its
 icon carries pressed styling. Device action buttons use a separate inline group:
@@ -236,15 +236,3 @@ either window is open, the main window holds back its device approval popup beca
 both show approval requests inline. Height changes inside Connect a device animate
 over 200 ms unless reduced motion is requested. Workbench shortcuts apply when
 the main window has focus.
-
-### Packaged layout inspection snapshot
-
-The 2026-10-30 local build `1.1.0-2026-10-30T13-41-59-660Z` was inspected in an
-isolated synthetic-data profile. Native page zoom 1 and 1.2 at widths 900, 1100
-and 1480 kept the toolbar at 52 physical points. The TLS footer opened HTTPS / TLS,
-approved-device icon/text centers matched, the full sidebar hit target unpinned
-and collapsed to 48 points, and no device checkmark remained. Inspector motion
-reported 260 ms; rapid toggles kept the final request, reduced motion skipped
-animation, selection stayed intact, and no renderer errors were observed. This
-was packaged UI inspection; no test suites were run. Local evidence is under the
-ignored `release/layout-fixes-preview/` directory.

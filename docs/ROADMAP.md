@@ -30,7 +30,7 @@ The [daily debugging guide](DAILY_TOOLS.md) covers immutable named capture archi
 
 ## Security hardening implemented on 2026-10-29
 
-Safer defaults (LAN access off, MCP off), LAN device approval and a LAN destination guard, a Host-checked phone setup site with a certificate fingerprint, in-app approval of risky MCP actions, proxy-stop restoration of Mac proxy settings, bounded decoding and a separate inspected-capture budget, `scripts/uninstall.sh`, and dependency updates are implemented. See the [security review](SECURITY_REVIEW.md#2026-10-29-hardening), [device setup](DEVICES.md#local-network-exposure) and [MCP approvals](MCP.md#actions-that-need-your-approval).
+Safer defaults (LAN access off, MCP off), LAN device approval and a LAN destination guard, a Host-checked phone setup site with a certificate fingerprint, in-app approval of risky MCP actions, proxy-stop restoration of Mac proxy settings, bounded decoding and a separate inspected-capture budget, `scripts/uninstall.sh`, and dependency updates are implemented. See [security](../SECURITY.md), [device setup](DEVICES.md#local-network-exposure) and [MCP approvals](MCP.md#actions-that-need-your-approval).
 
 ## Follow-ups, not implemented
 
@@ -38,9 +38,7 @@ Safer defaults (LAN access off, MCP off), LAN device approval and a LAN destinat
 2. Fixture directories and optional file watching with scoped path resolution.
 3. Revision checks for every concurrent desktop/MCP rule edit; workspace restoration is atomic, but individual editors still use fetch-latest conflict handling.
 4. Full SSE transport recording, including unretained heartbeat/comment frames, beyond retained event fixtures.
-5. Developer ID signing, notarization and the hardened runtime for local unsigned builds. `scripts/bundle-macos-rust.sh` and `release.yml` produce ad-hoc signed Apple Silicon `.app` / ZIP / DMG builds without the hardened runtime or notarization; the legacy Electron `npm run build:release -- --signed` path already enables the hardened runtime and notarization when Apple credentials are configured.
+5. Developer ID signing, notarization and the hardened runtime for macOS releases. `scripts/bundle-macos-rust.sh` and `release.yml` currently produce ad-hoc signed Apple Silicon `.app` / ZIP / DMG builds without the hardened runtime or notarization.
 6. Encryption at rest for retained captures, which are stored unencrypted in the local SQLite database.
-
-(In the legacy Python/mitmproxy stack, mitmproxy offers [local mapping options](https://docs.mitmproxy.org/stable/concepts/options/) and [replay features](https://docs.mitmproxy.org/stable/overview/features/). Any feature additions in the Rust engine—`streamglass-core` and `streamglass-proxy`—must preserve Streamglass's pause, validation and incremental SSE contracts.)
 
 Use [feature contracts](FEATURE_CONTRACTS.md) and the [source/test map](AGENT_GUIDE.md) when implementing follow-ups. Only the user's requested scope authorizes work.

@@ -1,6 +1,6 @@
 # Contributing
 
-Contributions come from forks: fork the repository, work on a branch in your fork, and open a pull request against `main`. The required CI checks (`Rust CI` and, for legacy paths, `Test`) must pass and a code owner must approve before merging; see the [README](README.md#contributing) for the step-by-step flow. By contributing you agree that your work is released under the [MIT License](LICENSE).
+Contributions come from forks: fork the repository, work on a branch in your fork, and open a pull request against `main`. The required CI check (`Test`) must pass and a code owner must approve before merging; see the [README](README.md#contributing) for the step-by-step flow. By contributing you agree that your work is released under the [MIT License](LICENSE).
 
 Keep changes focused and preserve the behavior of traffic passing through the proxy. Start with the [development guide](docs/DEVELOPMENT.md), [architecture](docs/ARCHITECTURE.md), and the workflow affected by your change.
 
@@ -14,7 +14,7 @@ Never attach real bearer tokens, cookies, private CA keys, customer data, or unr
 
 ## Implementation
 
-Follow the existing layer boundaries and reuse current validators and helpers. Changes to core engine contracts must cover callers in the UI bridge (`crates/streamglass-ui` / `crates/streamglass-app`), HTTP API (`crates/streamglass-api`), editors, exports, MCP tools (`crates/streamglass-mcp`), and platform helpers (`crates/streamglass-platform`) where applicable (plus the legacy Electron/Python implementation while it remains in the repository).
+Follow the existing layer boundaries and reuse current validators and helpers. Changes to core engine contracts must cover callers in the UI bridge (`crates/streamglass-ui` / `crates/streamglass-app`), HTTP API (`crates/streamglass-api`), editors, exports, MCP tools (`crates/streamglass-mcp`), and platform helpers (`crates/streamglass-platform`) where applicable.
 
 Preserve duplicate headers, binary bodies, SSE ordering, and explicit incomplete-capture metadata. Capture pause, record deletion, connection drop, and proxy stop have distinct semantics; keep the UI and MCP behavior consistent. Setup changes must preserve previous proxy settings and provide restoration.
 
