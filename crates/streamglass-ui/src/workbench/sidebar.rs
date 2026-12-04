@@ -621,7 +621,7 @@ impl Sidebar {
 
     fn render_library(&self, palette: &StreamglassPalette, cx: &App) -> Vec<AnyElement> {
         let s = self.store.read(cx);
-        let (all, sse, pinned) = s.library_counts();
+        let (all, sse, pinned, saved) = s.library_counts();
         let f = &s.filters;
         let rows = [
             (
@@ -642,11 +642,30 @@ impl Sidebar {
                 pinned,
                 f.library == Library::Pinned,
             ),
+            (
+                Library::Saved,
+                IconName::Bookmark,
+                saved,
+                f.library == Library::Saved,
+            ),
         ];
         let mut out = vec![Self::heading("Library", palette).into_any_element()];
+        let drop_accent = palette.accent.to_hsla();
+        let drop_bg = palette.selection.to_hsla();
         for (library, glyph, count, selected) in rows {
+            let can_drop = matches!(library, Library::Pinned | Library::Saved);
             out.push(
                 Self::nav_row(("library", library as usize), selected, palette)
+                    .when(can_drop, |el| {
+                        el.drag_over::<common::DraggedCaptures>(move |style, _, _, _| {
+                            style.bg(drop_bg).border_1().border_color(drop_accent)
+                        })
+                        .on_drop(move |drag: &common::DraggedCaptures, _, cx| match library {
+                            Library::Pinned => common::set_pinned(drag.ids.clone(), true, cx),
+                            Library::Saved => common::set_saved(drag.ids.clone(), true, cx),
+                            _ => {}
+                        })
+                    })
                     .on_click(move |_, _, cx| {
                         common::update_store(cx, true, |s, _| select_library(s, library))
                     })
@@ -1286,7 +1305,14 @@ impl Sidebar {
                 device.id.clone(),
                 device.id.clone(),
             );
-            let differs = name != device.id;
+            let differs = name != device.id && !crate::state::is_loopback_device_id(&device.id);
+            let effective_platform = if (device.platform.is_empty() || device.platform == "generic")
+                && crate::state::is_loopback_device_id(&device.id)
+            {
+                "mac"
+            } else {
+                device.platform.as_str()
+            };
             rows.push(
                 Self::nav_row(
                     SharedString::from(format!("device-{}", device.id)),
@@ -1306,7 +1332,7 @@ impl Sidebar {
                     common::update_store(cx, true, |s, _| select_device(s, Some(id)))
                 })
                 .child(icon(
-                    device_icon(label.map(|l| l.icon), &device.platform),
+                    device_icon(label.map(|l| l.icon), effective_platform),
                     metrics::ICON,
                     tint,
                 ))
@@ -1920,12 +1946,16 @@ impl Sidebar {
                 .into_any_element()
         };
         items.push(rule());
+        let drop_accent = palette.accent.to_hsla();
+        let drop_bg = palette.selection.to_hsla();
         for (entry, glyph) in [
             (Library::All, IconName::Globe),
             (Library::Sse, IconName::Radio),
             (Library::Pinned, IconName::Pin),
+            (Library::Saved, IconName::Bookmark),
         ] {
             let selected = library.0 == entry && (entry != Library::All || library.1);
+            let can_drop = matches!(entry, Library::Pinned | Library::Saved);
             items.push(
                 Self::rail_item(
                     ("rail-library", entry as usize),
@@ -1933,6 +1963,16 @@ impl Sidebar {
                     entry.label(),
                     palette,
                 )
+                .when(can_drop, |el| {
+                    el.drag_over::<common::DraggedCaptures>(move |style, _, _, _| {
+                        style.bg(drop_bg).border_1().border_color(drop_accent)
+                    })
+                    .on_drop(move |drag: &common::DraggedCaptures, _, cx| match entry {
+                        Library::Pinned => common::set_pinned(drag.ids.clone(), true, cx),
+                        Library::Saved => common::set_saved(drag.ids.clone(), true, cx),
+                        _ => {}
+                    })
+                })
                 .on_click(move |_, _, cx| {
                     common::update_store(cx, true, |s, _| select_library(s, entry))
                 })
@@ -1996,6 +2036,13 @@ impl Sidebar {
                 .unwrap_or(palette.text_secondary);
             let selected = selected_device.as_deref() == Some(device.id.as_str());
             let id = device.id.clone();
+            let effective_platform = if (device.platform.is_empty() || device.platform == "generic")
+                && crate::state::is_loopback_device_id(&device.id)
+            {
+                "mac"
+            } else {
+                device.platform.as_str()
+            };
             items.push(
                 Self::rail_item(
                     SharedString::from(format!("rail-device-{}", device.id)),
@@ -2008,7 +2055,7 @@ impl Sidebar {
                     common::update_store(cx, true, |s, _| select_device(s, Some(id)))
                 })
                 .child(icon(
-                    device_icon(label.map(|l| l.icon), &device.platform),
+                    device_icon(label.map(|l| l.icon), effective_platform),
                     metrics::ICON,
                     tint,
                 ))

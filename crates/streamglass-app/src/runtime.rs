@@ -1,7 +1,7 @@
 //! Unified in-process application runtime managing Tokio background threads,
 //! SQLite storage, proxy, management API, MCP server, workspaces, devices, and updater.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -58,6 +58,9 @@ const DEVICE_NAME_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Coalesce rapid engine state pushes during traffic bursts (trailing edge flush).
 const STATE_PUSH_COALESCE: Duration = Duration::from_millis(100);
+/// Record and SSE updates are collected for this long and sent once per record, so a busy proxy
+/// does not push two UI events per request through the channel to the main thread.
+const RECORD_PUSH_COALESCE: Duration = Duration::from_millis(33);
 
 /// Configuration options for starting [`AppRuntime`].
 #[derive(Clone)]
@@ -226,6 +229,46 @@ struct CachedDeviceName {
     cached_at: Instant,
 }
 
+#[derive(Default)]
+struct UiSinks {
+    sinks: Mutex<Vec<UiEventSink>>,
+    has_any: AtomicBool,
+}
+
+impl UiSinks {
+    fn is_empty(&self) -> bool {
+        !self.has_any.load(Ordering::Acquire)
+    }
+
+    fn push(&self, sink: UiEventSink) {
+        let mut guard = self.sinks.lock();
+        guard.push(sink);
+        self.has_any.store(true, Ordering::Release);
+    }
+
+    fn broadcast(&self, event: UiEvent) {
+        if self.is_empty() {
+            return;
+        }
+        let mut guard = self.sinks.lock();
+        if guard.is_empty() {
+            self.has_any.store(false, Ordering::Release);
+            return;
+        }
+        if guard.len() == 1 {
+            if !guard[0].send(event) {
+                guard.clear();
+                self.has_any.store(false, Ordering::Release);
+            }
+            return;
+        }
+        guard.retain(|sink| sink.send(event.clone()));
+        if guard.is_empty() {
+            self.has_any.store(false, Ordering::Release);
+        }
+    }
+}
+
 struct RuntimeInner {
     data_dir: PathBuf,
     instance_lock: Mutex<Option<InstanceLock>>,
@@ -250,7 +293,7 @@ struct RuntimeInner {
     runner: Arc<dyn CommandRunner>,
     lan_addresses: Arc<Mutex<Vec<String>>>,
     device_names_cache: Mutex<HashMap<String, CachedDeviceName>>,
-    ui_sinks: Arc<Mutex<Vec<UiEventSink>>>,
+    ui_sinks: Arc<UiSinks>,
     bg_shutdown: CancellationToken,
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
     power_monitor: Mutex<Option<PowerWakeMonitor>>,
@@ -566,7 +609,7 @@ impl AppRuntime {
             }
         });
 
-        let ui_sinks: Arc<Mutex<Vec<UiEventSink>>> = Arc::new(Mutex::new(Vec::new()));
+        let ui_sinks = Arc::new(UiSinks::default());
         let mut resources = StartupResources {
             proxy: proxy.clone(),
             api_shutdown: api_shutdown.clone(),
@@ -616,7 +659,6 @@ impl AppRuntime {
         );
         bg_tasks.push(spawn_system_proxy_follower(
             &handle,
-            &proxy,
             &state,
             &init.device_service,
             &bg_shutdown,
@@ -892,12 +934,12 @@ impl AppRuntime {
 
     /// Register a UI event sink to receive pushed state and record updates.
     pub fn subscribe_ui(&self, sink: UiEventSink) {
-        self.inner.ui_sinks.lock().push(sink);
+        self.inner.ui_sinks.push(sink);
     }
 
     /// Push a fresh [`EngineSnapshot`] to all subscribed UI sinks.
     pub fn emit_state_updated(&self) {
-        if self.inner.ui_sinks.lock().is_empty() {
+        if self.inner.ui_sinks.is_empty() {
             return;
         }
         let snapshot = self.snapshot();
@@ -910,8 +952,8 @@ impl AppRuntime {
     /// Build a full [`EngineSnapshot`] directly from the current engine state.
     #[must_use]
     pub fn snapshot(&self) -> EngineSnapshot {
-        let mut guard = self.inner.state.lock();
         let lan_addrs = self.inner.lan_addresses.lock().clone();
+        let mut guard = self.inner.state.lock();
         build_engine_snapshot(&mut guard, &lan_addrs)
     }
 
@@ -1197,7 +1239,7 @@ fn init_after_proxy(
     state: &SharedProxyState,
     runner: &Arc<dyn CommandRunner>,
     lan_addresses: &Arc<Mutex<Vec<String>>>,
-    ui_sinks: &Arc<Mutex<Vec<UiEventSink>>>,
+    ui_sinks: &Arc<UiSinks>,
     initial_effective_proxy_port: u16,
     api_token: &str,
     mcp_approval_key: Vec<u8>,
@@ -1303,6 +1345,7 @@ fn init_after_proxy(
                     {
                         let mut guard = st.lock();
                         guard.settings.proxy_enabled = true;
+                        guard.publish_proxy_enabled();
                     }
                     px.start()
                         .await
@@ -1573,11 +1616,11 @@ async fn wait_for_os_shutdown_signal() -> std::io::Result<()> {
 fn push_snapshot_to_sinks(
     st_proxy: &SharedProxyState,
     lan_proxy: &Mutex<Vec<String>>,
-    sinks_proxy: &Arc<Mutex<Vec<UiEventSink>>>,
+    sinks_proxy: &UiSinks,
 ) {
+    let addrs = lan_proxy.lock().clone();
     let snap = {
         let mut guard = st_proxy.lock();
-        let addrs = lan_proxy.lock().clone();
         build_engine_snapshot(&mut guard, &addrs)
     };
     broadcast_ui_event(sinks_proxy, UiEvent::StateUpdated(Box::new(snap)));
@@ -1620,28 +1663,27 @@ fn proxy_enabled_transition(last: &mut Option<bool>, now: bool) -> Option<bool> 
 /// `shutdown_async_components`, which cancels this task first.
 fn spawn_system_proxy_follower(
     handle: &tokio::runtime::Handle,
-    proxy: &ProxyRuntime,
     state: &SharedProxyState,
     device_service: &DeviceService,
     shutdown: &CancellationToken,
 ) -> JoinHandle<()> {
-    let mut rx = proxy.subscribe();
-    let state = Arc::clone(state);
+    let published = state.lock().published();
+    let mut rx = published.subscribe_proxy_enabled();
+    let initial = *rx.borrow_and_update();
     let devices = device_service.clone();
     let cancel = shutdown.clone();
     handle.spawn(async move {
-        let mut last = Some(state.lock().settings.proxy_enabled);
+        let mut last = Some(initial);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                res = rx.recv() => match res {
-                    Ok(ProxyEvent::StateChanged { .. } | ProxyEvent::ProxyStatusChanged { .. })
-                    | Err(RecvError::Lagged(_)) => {}
-                    Ok(_) => continue,
-                    Err(RecvError::Closed) => break,
-                },
+                res = rx.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                }
             }
-            let enabled = state.lock().settings.proxy_enabled;
+            let enabled = *rx.borrow_and_update();
             let Some(enabled) = proxy_enabled_transition(&mut last, enabled) else {
                 continue;
             };
@@ -1678,11 +1720,12 @@ fn spawn_event_forwarders(
     state: &SharedProxyState,
     broker: &Arc<InteractiveApprovalBroker>,
     lan_addresses: &Arc<Mutex<Vec<String>>>,
-    ui_sinks: &Arc<Mutex<Vec<UiEventSink>>>,
+    ui_sinks: &Arc<UiSinks>,
     shutdown: &CancellationToken,
 ) -> Vec<JoinHandle<()>> {
     let mut rx_proxy = proxy.subscribe();
     let st_proxy = Arc::clone(state);
+    let published_proxy = state.lock().published();
     let lan_proxy = Arc::clone(lan_addresses);
     let sinks_proxy = Arc::clone(ui_sinks);
     let cancel_proxy = shutdown.clone();
@@ -1691,6 +1734,9 @@ fn spawn_event_forwarders(
         let mut state_dirty = false;
         let flush_sleep = tokio::time::sleep(Duration::from_secs(3600));
         tokio::pin!(flush_sleep);
+        let mut dirty_records = RecordUiBatch::default();
+        let record_sleep = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(record_sleep);
 
         loop {
             let mut flush_now = false;
@@ -1700,6 +1746,15 @@ fn spawn_event_forwarders(
                 _ = cancel_proxy.cancelled() => break,
                 _ = &mut flush_sleep, if state_dirty => {
                     flush_now = true;
+                }
+                _ = &mut record_sleep, if !dirty_records.is_empty() => {
+                    if !sinks_proxy.is_empty() {
+                        for event in dirty_records.take(published_proxy.revision()) {
+                            broadcast_ui_event(&sinks_proxy, event);
+                        }
+                    } else {
+                        dirty_records.take(0);
+                    }
                 }
                 res = rx_proxy.recv() => match res {
                     Ok(
@@ -1711,33 +1766,30 @@ fn spawn_event_forwarders(
                         schedule_state = true;
                     }
                     Ok(ProxyEvent::RecordUpdated { id, .. }) => {
-                        if !sinks_proxy.lock().is_empty() {
-                            let rev = st_proxy.lock().revision;
-                            broadcast_ui_event(
-                                &sinks_proxy,
-                                UiEvent::RecordUpdated {
-                                    record_id: id,
-                                    revision: rev,
-                                },
-                            );
+                        if !sinks_proxy.is_empty() {
+                            if dirty_records.is_empty() {
+                                record_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + RECORD_PUSH_COALESCE);
+                            }
+                            dirty_records.record(id);
                         }
                     }
                     Ok(ProxyEvent::SseEvent {
                         record_id,
                         sequence,
                     }) => {
-                        if !sinks_proxy.lock().is_empty() {
-                            broadcast_ui_event(
-                                &sinks_proxy,
-                                UiEvent::SseEventsAppended {
-                                    record_id,
-                                    event_count: sequence,
-                                },
-                            );
+                        if !sinks_proxy.is_empty() {
+                            if dirty_records.is_empty() {
+                                record_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + RECORD_PUSH_COALESCE);
+                            }
+                            dirty_records.sse(record_id, sequence);
                         }
                     }
                     Ok(ProxyEvent::GateOpened { .. } | ProxyEvent::GateResolved { .. }) => {
-                        if !sinks_proxy.lock().is_empty() {
+                        if !sinks_proxy.is_empty() {
                             let pending = st_proxy.lock().pending_summary();
                             broadcast_ui_event(&sinks_proxy, UiEvent::PendingGatesChanged(pending));
                         }
@@ -1747,7 +1799,7 @@ fn spawn_event_forwarders(
             }
 
             if schedule_state {
-                if sinks_proxy.lock().is_empty() {
+                if sinks_proxy.is_empty() {
                     state_dirty = false;
                 } else {
                     let now = tokio::time::Instant::now();
@@ -1764,7 +1816,7 @@ fn spawn_event_forwarders(
             }
 
             if flush_now {
-                if !sinks_proxy.lock().is_empty() {
+                if !sinks_proxy.is_empty() {
                     push_snapshot_to_sinks(&st_proxy, &lan_proxy, &sinks_proxy);
                     last_state_push = Some(tokio::time::Instant::now());
                 }
@@ -1795,18 +1847,60 @@ fn spawn_event_forwarders(
     vec![proxy_task, approval_task]
 }
 
-fn broadcast_ui_event(sinks: &Arc<Mutex<Vec<UiEventSink>>>, event: UiEvent) {
-    let mut guard = sinks.lock();
-    if guard.is_empty() {
-        return;
+/// Record and SSE updates waiting for the next coalesced push. Ids keep first-seen order so the
+/// UI sees the same relative order it would have seen event by event.
+#[derive(Default)]
+struct RecordUiBatch {
+    records: Vec<String>,
+    record_set: HashSet<String>,
+    sse: Vec<(String, u64)>,
+    sse_index: HashMap<String, usize>,
+}
+
+impl RecordUiBatch {
+    fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.sse.is_empty()
     }
-    if guard.len() == 1 {
-        if !guard[0].send(event) {
-            guard.clear();
+
+    fn record(&mut self, id: String) {
+        if self.record_set.insert(id.clone()) {
+            self.records.push(id);
         }
-        return;
     }
-    guard.retain(|sink| sink.send(event.clone()));
+
+    fn sse(&mut self, id: String, sequence: u64) {
+        match self.sse_index.get(&id) {
+            Some(&ix) => self.sse[ix].1 = sequence,
+            None => {
+                self.sse_index.insert(id.clone(), self.sse.len());
+                self.sse.push((id, sequence));
+            }
+        }
+    }
+
+    /// Everything collected so far as UI events (one per record, newest values), emptying it.
+    fn take(&mut self, revision: u64) -> Vec<UiEvent> {
+        self.record_set.clear();
+        self.sse_index.clear();
+        let mut out = Vec::with_capacity(self.records.len() + self.sse.len());
+        out.extend(self.records.drain(..).map(|record_id| UiEvent::RecordUpdated {
+            record_id,
+            revision,
+        }));
+        out.extend(
+            self.sse
+                .drain(..)
+                .map(|(record_id, event_count)| UiEvent::SseEventsAppended {
+                    record_id,
+                    event_count,
+                }),
+        );
+        out
+    }
+}
+
+fn broadcast_ui_event(sinks: &UiSinks, event: UiEvent) {
+    sinks.broadcast(event);
 }
 
 pub(crate) fn convert_pending_approval(item: PendingApproval) -> UiApprovalRequest {
@@ -1843,32 +1937,30 @@ pub(crate) fn build_engine_snapshot(
     lan_addresses: &[String],
 ) -> EngineSnapshot {
     let now = storage::now_epoch_secs();
-    let mut settings_snap = engine.settings.clone();
-    let (lan_requests, prune) = engine.lan_guard.summary(&mut settings_snap, now);
+    let (lan_requests, prune) = engine.lan_guard.summary(&mut engine.settings, now);
     if !prune.expired_ips.is_empty() {
-        engine.settings = settings_snap;
+        engine.mark_settings_changed();
         let _ = engine.persist_config();
+    } else if prune.changed {
+        engine.mark_settings_changed();
     }
 
     let (rows, app_icons) = engine.snapshot_rows_and_icons();
+    let config = engine.snapshot_config();
 
     EngineSnapshot {
         revision: engine.revision,
         instance: engine.instance.clone(),
-        settings: SettingsSnapshot {
-            settings: engine.settings.clone(),
-            proxy_running: engine.proxy_running,
-            proxy_error: engine.proxy_error.clone(),
-        },
+        settings: config.settings,
         records: rows,
         app_icons,
         lan_requests,
         lan_device_ttl_seconds: streamglass_core::DEVICE_TTL_SECONDS as u64,
         lan_addresses: lan_addresses.to_vec(),
-        rules: engine.rules.clone(),
+        rules: config.rules,
         rules_revision: engine.rules_revision,
-        folders: engine.folders.clone(),
-        traffic_tools: engine.traffic_tools.summary(),
+        folders: config.folders,
+        traffic_tools: config.traffic_tools,
         traffic_tools_revision: engine.traffic_tools_revision,
         pending: engine.pending_summary(),
         productivity: ProductivitySummary {
@@ -1882,8 +1974,8 @@ pub(crate) fn build_engine_snapshot(
                 .count(),
             replay_running: engine.replay_running,
         },
-        scenarios: engine.scenarios.clone(),
-        saved_filters: engine.productivity.views.clone(),
+        scenarios: config.scenarios,
+        saved_filters: config.saved_filters,
     }
 }
 
@@ -2026,6 +2118,45 @@ pub(crate) fn sanitize_export_stem(raw: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn record_ui_batch_sends_one_event_per_record_with_latest_values() {
+        let mut batch = super::RecordUiBatch::default();
+        assert!(batch.is_empty());
+        batch.record("a".into());
+        batch.record("b".into());
+        batch.record("a".into());
+        batch.sse("a".into(), 1);
+        batch.sse("c".into(), 7);
+        batch.sse("a".into(), 4);
+        assert!(!batch.is_empty());
+        let events = batch.take(9);
+        assert_eq!(
+            events,
+            vec![
+                UiEvent::RecordUpdated {
+                    record_id: "a".into(),
+                    revision: 9
+                },
+                UiEvent::RecordUpdated {
+                    record_id: "b".into(),
+                    revision: 9
+                },
+                UiEvent::SseEventsAppended {
+                    record_id: "a".into(),
+                    event_count: 4
+                },
+                UiEvent::SseEventsAppended {
+                    record_id: "c".into(),
+                    event_count: 7
+                },
+            ]
+        );
+        assert!(batch.is_empty());
+        // Reusable after a flush.
+        batch.record("a".into());
+        assert_eq!(batch.take(10).len(), 1);
+    }
+
+    #[test]
     fn proxy_enabled_transition_reports_only_changes_after_startup() {
         let mut last = None;
         assert_eq!(super::proxy_enabled_transition(&mut last, true), None);
@@ -2126,5 +2257,48 @@ mod tests {
             .decode(ev.raw_base64.as_deref().expect("event raw_base64"))
             .expect("decode sanitized raw_base64");
         assert!(!String::from_utf8_lossy(&decoded_ev_b64).contains(secret));
+    }
+
+    #[test]
+    fn sanitize_record_export_skips_base64_reencode_when_redaction_is_noop() {
+        use base64::Engine as _;
+
+        let raw_b64 = "cHJlc2VydmVkLW5vb3A=";
+        let ev_b64 = "ZXZlbnQtbm9vcA==";
+        let rec = CaptureRecord {
+            id: "rec-noop".into(),
+            kind: "request".into(),
+            url: "https://example.test/public".into(),
+            method: "POST".into(),
+            state: "complete".into(),
+            request: Some(HttpMessage {
+                body: "plain body without secrets".into(),
+                body_base64: raw_b64.into(),
+                ..Default::default()
+            }),
+            events: vec![SseEvent {
+                sequence: 1,
+                raw: Some("data: ok\n\n".into()),
+                raw_base64: Some(ev_b64.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let noop = sanitize_record_export(&rec, &["secret-not-present"]);
+        let noop_req = noop.request.as_ref().expect("noop request");
+        assert_eq!(noop_req.body, "plain body without secrets");
+        assert_eq!(noop_req.body_base64, raw_b64);
+        assert_eq!(noop.events[0].raw_base64.as_deref(), Some(ev_b64));
+
+        let mut changed_rec = rec;
+        changed_rec.request.as_mut().unwrap().body = "token=secret-not-present".into();
+        let changed = sanitize_record_export(&changed_rec, &["secret-not-present"]);
+        let changed_req = changed.request.as_ref().expect("changed request");
+        assert_eq!(changed_req.body, "token=[redacted]");
+        assert_eq!(
+            changed_req.body_base64,
+            base64::engine::general_purpose::STANDARD.encode("token=[redacted]")
+        );
     }
 }

@@ -1582,6 +1582,7 @@ async fn proxy_lifecycle_ports_occupied_wake_drain_pause_sse_and_map_local_disca
             file_name: None,
             event_delays_ms: None,
         }];
+        st.changed(None);
     }
     let mut events_rx = proxy.subscribe();
     let item_url = format!("http://127.0.0.1:{}/local-item", origin.port());
@@ -1743,6 +1744,7 @@ async fn large_body_streaming_preview_breakpoint_and_oversized_upload_413() {
             folder_id: None,
             extra: Default::default(),
         }];
+        st.changed(None);
     }
     let mut events_rx = proxy.subscribe();
     let late_url = format!("http://127.0.0.1:{}/large/chunked?late=1", origin.port());
@@ -1821,6 +1823,7 @@ async fn large_body_streaming_preview_breakpoint_and_oversized_upload_413() {
         let mut st = state.lock();
         st.rules.clear();
         st.discard_captures().unwrap();
+        st.changed(None);
     }
     let big_upload = Bytes::from(vec![b'U'; MAX_BODY + 1024 * 1024]); // 9 MiB
     let upload_url = format!("http://127.0.0.1:{}/upload", origin.port());
@@ -1855,6 +1858,7 @@ async fn large_body_streaming_preview_breakpoint_and_oversized_upload_413() {
             status_code: 403,
             body: Some("blocked".into()),
         }];
+        st.changed(None);
     }
     // 5a) Known Content-Length > 8 MiB
     let (s413_len, _, b413_len) = send_via_http_proxy(
@@ -1886,6 +1890,7 @@ async fn large_body_streaming_preview_breakpoint_and_oversized_upload_413() {
             file_name: None,
             event_delays_ms: None,
         }];
+        st.changed(None);
     }
     let tcp_chunked = TcpStream::connect(proxy_addr).await.unwrap();
     let (mut sender_c, conn_c) = hyper::client::conn::http1::Builder::new()
@@ -1965,6 +1970,7 @@ async fn network_conditioner_delay_throttle_and_immediate_pause_cancel() {
             host_pattern: "*".into(),
             device_id: String::new(),
         };
+        st.changed(None);
     }
     let url = format!("http://127.0.0.1:{}/net", origin.port());
     let t0 = Instant::now();
@@ -1991,6 +1997,7 @@ async fn network_conditioner_delay_throttle_and_immediate_pause_cancel() {
             host_pattern: "*".into(),
             device_id: String::new(),
         };
+        st.changed(None);
     }
     let url_c = url.clone();
     let t1 = Instant::now();
@@ -2041,6 +2048,7 @@ async fn network_conditioner_delay_throttle_and_immediate_pause_cancel() {
         st.traffic_tools.network.delay_ms = 0;
         st.traffic_tools.network.upload_kbps = 0;
         st.traffic_tools.network.download_kbps = 1;
+        st.changed(None);
     }
     let url_dl = url.clone();
     let t2 = Instant::now();

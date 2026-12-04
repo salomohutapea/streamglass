@@ -1,13 +1,17 @@
 //! SQLite WAL persistence for Streamglass configuration, live captures, SSE events,
 //! and immutable named capture session archives (`backend/service.py` & `backend/capture_sessions.py`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -47,9 +51,482 @@ pub struct LoadedCaptures {
     pub event_rows: HashMap<String, (usize, usize)>,
 }
 
+/// Most queued operations the background writer commits in one transaction.
+const WRITE_BATCH_MAX_OPS: usize = 1024;
+/// How long the writer lingers after the first queued operation so that updates to the same
+/// record (pending, then complete) coalesce before they reach SQLite.
+const WRITE_BATCH_LINGER: Duration = Duration::from_millis(4);
+/// Queued, unwritten bytes after which enqueueing blocks until the writer catches up, so a
+/// stalled disk cannot grow the queue without bound.
+const WRITE_QUEUE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Queued bytes after which [`WriteBackpressure::wait_for_capacity`] blocks. Callers wait here
+/// before taking the engine lock, so the hard limit above (which blocks under the lock) is only
+/// reached when many writers pass the soft check together.
+const WRITE_QUEUE_SOFT_BYTES: usize = WRITE_QUEUE_MAX_BYTES / 2;
+/// Ids per `DELETE ... WHERE id IN (...)` statement.
+const DELETE_CHUNK: usize = 200;
+
+/// One serialized capture record write handed to the background writer.
+///
+/// `events` holds the JSON of the newly stored SSE events; event `i` lands in row
+/// `event_start + i`. `rewrite` first deletes every stored event row of the record.
+/// A record payload the writer thread serializes itself, with the exact length of the result.
+#[derive(Debug, Clone)]
+pub struct LazyPayload {
+    /// The record as it must be stored; `events` only matters for being empty or not.
+    pub record: Box<CaptureRecord>,
+    /// `record.storage_payload_json().len()`, counted by [`CaptureRecord::storage_payload_len`].
+    pub len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecordWrite {
+    pub id: String,
+    pub started_at: f64,
+    pub payload: String,
+    /// Stored in place of `payload` (which is then empty) after the writer thread serializes it,
+    /// so a write that a later save of the same record supersedes is never serialized.
+    pub lazy_payload: Option<LazyPayload>,
+    /// When set, the stored payload is `payload` with `"seq":N,` spliced in after its opening
+    /// brace ([`Self::stored_payload`]), so a caller can number a serialized record without
+    /// moving its (possibly megabytes long) JSON.
+    pub payload_seq: Option<u64>,
+    pub rewrite: bool,
+    pub event_start: usize,
+    pub events: Vec<String>,
+    /// True only when the caller knows no SQLite row exists for `id` yet, so a delete that
+    /// arrives before this write is committed has nothing to remove. Leave false when unsure.
+    pub new_record: bool,
+}
+
+/// The `"seq":N,` text spliced into a record payload for [`RecordWrite::payload_seq`].
+pub(crate) fn seq_prefix(seq: u64) -> String {
+    format!("\"seq\":{seq},")
+}
+
+/// Payload buffers displaced when a newer save supersedes an unflushed queued save; dropped
+/// after releasing `QueueState`'s lock so deallocating large records never extends lock hold time.
+struct SupersededSave {
+    _payload: String,
+    _lazy_payload: Option<LazyPayload>,
+    _events: Vec<String>,
+}
+
+impl RecordWrite {
+    fn queued_bytes(&self) -> usize {
+        self.lazy_payload
+            .as_ref()
+            .map_or(self.payload.len(), |lazy| lazy.len)
+            + self.payload_seq.map_or(0, |seq| seq_prefix(seq).len())
+            + self.events.iter().map(String::len).sum::<usize>()
+    }
+
+    /// The exact text stored in the `records` table for this write.
+    pub fn stored_payload(&self) -> Result<std::borrow::Cow<'_, str>, CoreError> {
+        let json: std::borrow::Cow<'_, str> = match &self.lazy_payload {
+            Some(lazy) => {
+                let json = lazy.record.storage_payload_json()?;
+                debug_assert_eq!(json.len(), lazy.len, "counted payload length drifted");
+                if json.len() != lazy.len {
+                    tracing::error!(
+                        counted = lazy.len,
+                        actual = json.len(),
+                        "Counted record payload length differs from the stored payload"
+                    );
+                }
+                std::borrow::Cow::Owned(json)
+            }
+            None => std::borrow::Cow::Borrowed(self.payload.as_str()),
+        };
+        Ok(match self.payload_seq {
+            Some(seq) if json.starts_with('{') => {
+                let prefix = seq_prefix(seq);
+                let mut out = String::with_capacity(json.len() + prefix.len());
+                out.push('{');
+                out.push_str(&prefix);
+                out.push_str(&json[1..]);
+                std::borrow::Cow::Owned(out)
+            }
+            _ => json,
+        })
+    }
+
+    /// Fold a later write of the same record into this unflushed one. Returns `Ok(superseded)`
+    /// holding any displaced payloads to drop outside the queue lock, or `Err(later)` when the
+    /// event rows cannot be merged contiguously.
+    fn absorb(&mut self, later: RecordWrite) -> Result<SupersededSave, RecordWrite> {
+        let replaced_events = if later.rewrite {
+            // A rewrite resets the event rows, so earlier unflushed events are irrelevant.
+            self.rewrite = true;
+            self.event_start = later.event_start;
+            std::mem::replace(&mut self.events, later.events)
+        } else {
+            let end = self.event_start + self.events.len();
+            if later.event_start < self.event_start || later.event_start > end {
+                return Err(later);
+            }
+            let offset = later.event_start - self.event_start;
+            let mut replaced = Vec::new();
+            for (idx, event) in later.events.into_iter().enumerate() {
+                match self.events.get_mut(offset + idx) {
+                    Some(slot) => replaced.push(std::mem::replace(slot, event)),
+                    None => self.events.push(event),
+                }
+            }
+            replaced
+        };
+        self.started_at = later.started_at;
+        let old_payload = std::mem::replace(&mut self.payload, later.payload);
+        let old_lazy_payload = std::mem::replace(&mut self.lazy_payload, later.lazy_payload);
+        self.payload_seq = later.payload_seq;
+        Ok(SupersededSave {
+            _payload: old_payload,
+            _lazy_payload: old_lazy_payload,
+            _events: replaced_events,
+        })
+    }
+}
+
+enum WriteOp {
+    Save(RecordWrite),
+    Delete(Vec<String>),
+}
+
+impl WriteOp {
+    fn queued_bytes(&self) -> usize {
+        match self {
+            Self::Save(write) => write.queued_bytes(),
+            Self::Delete(ids) => ids.iter().map(String::len).sum(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct QueueState {
+    next_seq: u64,
+    ops: BTreeMap<u64, WriteOp>,
+    /// Sequence number of the newest unflushed [`WriteOp::Save`] per record id.
+    latest_save: HashMap<String, u64>,
+    /// Ids whose only unflushed write is a single queued [`WriteOp::Save`] of a record that has
+    /// no SQLite row. Deleting such a record needs no SQL at all.
+    unpersisted: HashSet<String>,
+    queued_bytes: usize,
+    /// Lowest sequence number of the batch the writer is committing right now.
+    in_flight_min: Option<u64>,
+    flush_waiters: usize,
+    shutdown: bool,
+}
+
+impl QueueState {
+    fn push_save(&mut self, write: RecordWrite) -> Option<SupersededSave> {
+        let mut write = write;
+        if let Some(&seq) = self.latest_save.get(&write.id)
+            && let Some(WriteOp::Save(existing)) = self.ops.get_mut(&seq)
+        {
+            let before = existing.queued_bytes();
+            let result = existing.absorb(write);
+            let after = existing.queued_bytes();
+            self.queued_bytes = self.queued_bytes.saturating_sub(before).saturating_add(after);
+            match result {
+                Ok(superseded) => return Some(superseded),
+                Err(back) => {
+                    // Two saves of the record are now queued; a delete cannot just cancel one.
+                    self.unpersisted.remove(&back.id);
+                    write = back;
+                }
+            }
+        } else if write.new_record {
+            self.unpersisted.insert(write.id.clone());
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.queued_bytes = self.queued_bytes.saturating_add(write.queued_bytes());
+        self.latest_save.insert(write.id.clone(), seq);
+        self.ops.insert(seq, WriteOp::Save(write));
+        None
+    }
+
+    fn push_delete(&mut self, ids: &[String]) -> Vec<WriteOp> {
+        let mut cancelled_ops = Vec::new();
+        if ids.is_empty() {
+            return cancelled_ops;
+        }
+        let mut sql_ids: Vec<String> = Vec::with_capacity(ids.len());
+        for id in ids {
+            // The delete supersedes any unflushed upsert of the record.
+            let mut cancelled = false;
+            if let Some(seq) = self.latest_save.remove(id)
+                && let Some(op) = self.ops.remove(&seq)
+            {
+                self.queued_bytes = self.queued_bytes.saturating_sub(op.queued_bytes());
+                cancelled_ops.push(op);
+                cancelled = true;
+            }
+            // A record that never reached SQLite has nothing to delete once its save is gone.
+            if self.unpersisted.remove(id) && cancelled {
+                continue;
+            }
+            sql_ids.push(id.clone());
+        }
+        if sql_ids.is_empty() {
+            return cancelled_ops;
+        }
+        let added: usize = sql_ids.iter().map(String::len).sum();
+        self.queued_bytes = self.queued_bytes.saturating_add(added);
+        if let Some(mut last) = self.ops.last_entry()
+            && let WriteOp::Delete(existing) = last.get_mut()
+        {
+            existing.append(&mut sql_ids);
+            return cancelled_ops;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.ops.insert(seq, WriteOp::Delete(sql_ids));
+        cancelled_ops
+    }
+
+    fn flushed_before(&self, target: u64) -> bool {
+        self.ops.keys().next().is_none_or(|&seq| seq >= target)
+            && self.in_flight_min.is_none_or(|seq| seq >= target)
+    }
+}
+
+/// State shared between a [`Storage`] and its background writer thread.
+struct WriterShared {
+    conn: Arc<Mutex<Connection>>,
+    queue: Mutex<QueueState>,
+    /// Wakes the writer (new work, flush request, shutdown).
+    work: Condvar,
+    /// Wakes flushers and blocked enqueuers (a batch finished or left the queue).
+    progress: Condvar,
+    errors: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl WriterShared {
+    fn record_error(&self, err: &rusqlite::Error) {
+        tracing::error!(error = %err, "streamglass: background capture write failed");
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        *self.last_error.lock() = Some(err.to_string());
+    }
+
+    fn enqueue(&self, write: Option<RecordWrite>, delete_ids: &[String]) {
+        let mut queue = self.queue.lock();
+        while queue.queued_bytes > WRITE_QUEUE_MAX_BYTES && !queue.shutdown {
+            self.progress.wait(&mut queue);
+        }
+        let superseded = write.and_then(|write| queue.push_save(write));
+        let cancelled = queue.push_delete(delete_ids);
+        drop(queue);
+        self.work.notify_one();
+        drop((superseded, cancelled));
+    }
+
+    /// Block until the queue is below the soft limit. Callers use this before taking the engine
+    /// lock so that a slow disk stalls only the writer's callers, not every reader of the state.
+    fn wait_for_capacity(&self) {
+        let mut queue = self.queue.lock();
+        while queue.queued_bytes > WRITE_QUEUE_SOFT_BYTES && !queue.shutdown {
+            self.progress.wait(&mut queue);
+        }
+    }
+
+    fn flush(&self) {
+        let mut queue = self.queue.lock();
+        let target = queue.next_seq;
+        if queue.flushed_before(target) {
+            return;
+        }
+        queue.flush_waiters += 1;
+        self.work.notify_all();
+        while !queue.flushed_before(target) {
+            self.progress.wait(&mut queue);
+        }
+        queue.flush_waiters -= 1;
+    }
+
+    fn run(&self) {
+        loop {
+            let batch: Vec<WriteOp> = {
+                let mut queue = self.queue.lock();
+                while queue.ops.is_empty() {
+                    if queue.shutdown {
+                        return;
+                    }
+                    self.work.wait(&mut queue);
+                }
+                let deadline = Instant::now() + WRITE_BATCH_LINGER;
+                while queue.flush_waiters == 0
+                    && !queue.shutdown
+                    && queue.ops.len() < WRITE_BATCH_MAX_OPS
+                    && !self.work.wait_until(&mut queue, deadline).timed_out()
+                {}
+                let mut batch = Vec::with_capacity(queue.ops.len().min(WRITE_BATCH_MAX_OPS));
+                let mut first = None;
+                while batch.len() < WRITE_BATCH_MAX_OPS
+                    && let Some((seq, op)) = queue.ops.pop_first()
+                {
+                    first.get_or_insert(seq);
+                    if let WriteOp::Save(write) = &op {
+                        if queue.latest_save.get(&write.id) == Some(&seq) {
+                            queue.latest_save.remove(&write.id);
+                        }
+                        // Committing now: the record will have a row.
+                        queue.unpersisted.remove(&write.id);
+                    }
+                    queue.queued_bytes = queue.queued_bytes.saturating_sub(op.queued_bytes());
+                    batch.push(op);
+                }
+                queue.in_flight_min = first;
+                self.progress.notify_all();
+                batch
+            };
+
+            self.commit(&batch);
+
+            let mut queue = self.queue.lock();
+            queue.in_flight_min = None;
+            drop(queue);
+            self.progress.notify_all();
+        }
+    }
+
+    /// Commit everything queued on the calling thread (used only if no writer thread exists).
+    fn drain_inline(&self) {
+        let batch: Vec<WriteOp> = {
+            let mut queue = self.queue.lock();
+            queue.latest_save.clear();
+            queue.unpersisted.clear();
+            queue.queued_bytes = 0;
+            std::mem::take(&mut queue.ops).into_values().collect()
+        };
+        if !batch.is_empty() {
+            self.commit(&batch);
+        }
+        self.progress.notify_all();
+    }
+
+    fn commit(&self, batch: &[WriteOp]) {
+        let mut conn = self.conn.lock();
+        if let Err(err) = Self::commit_ops(&mut conn, batch) {
+            if batch.len() > 1 {
+                // Isolate the failing operation so one bad write cannot drop its neighbours.
+                self.record_error(&err);
+                for op in batch {
+                    if let Err(err) = Self::commit_ops(&mut conn, std::slice::from_ref(op)) {
+                        self.record_error(&err);
+                    }
+                }
+            } else {
+                self.record_error(&err);
+            }
+        }
+    }
+
+    fn commit_ops(conn: &mut Connection, ops: &[WriteOp]) -> Result<(), rusqlite::Error> {
+        let tx = conn.transaction()?;
+        // Deletes are gathered and issued as a few multi-row statements. A delete only has to
+        // run before a later save of the same id, so a save of any other id does not break the
+        // run, and a save of a pending id flushes it first.
+        let mut pending: Vec<&str> = Vec::new();
+        let mut pending_set: HashSet<&str> = HashSet::new();
+        for op in ops {
+            match op {
+                WriteOp::Save(write) => {
+                    if pending_set.contains(write.id.as_str()) {
+                        Self::delete_ids(&tx, &pending)?;
+                        pending.clear();
+                        pending_set.clear();
+                    }
+                    let payload = write
+                        .stored_payload()
+                        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+                    tx.prepare_cached("INSERT OR REPLACE INTO records VALUES (?1, ?2, ?3)")?
+                        .execute(params![write.id, write.started_at, &*payload])?;
+                    if write.rewrite {
+                        tx.prepare_cached("DELETE FROM events WHERE record=?1")?
+                            .execute(params![write.id])?;
+                    }
+                    if !write.events.is_empty() {
+                        let mut stmt =
+                            tx.prepare_cached("INSERT OR REPLACE INTO events VALUES (?1, ?2, ?3)")?;
+                        for (idx, item) in write.events.iter().enumerate() {
+                            let seq = (write.event_start + idx) as i64;
+                            stmt.execute(params![write.id, seq, item])?;
+                        }
+                    }
+                }
+                WriteOp::Delete(ids) => {
+                    for id in ids {
+                        if pending_set.insert(id.as_str()) {
+                            pending.push(id.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        Self::delete_ids(&tx, &pending)?;
+        tx.commit()
+    }
+
+    /// Delete `ids` from `records` and `events` with chunked `IN (...)` statements.
+    fn delete_ids(tx: &rusqlite::Transaction<'_>, ids: &[&str]) -> Result<(), rusqlite::Error> {
+        for chunk in ids.chunks(DELETE_CHUNK) {
+            for sql in [
+                "DELETE FROM records WHERE id IN ",
+                "DELETE FROM events WHERE record IN ",
+            ] {
+                let mut full = String::with_capacity(sql.len() + chunk.len() * 2 + 2);
+                full.push_str(sql);
+                full.push('(');
+                for n in 0..chunk.len() {
+                    if n > 0 {
+                        full.push(',');
+                    }
+                    full.push('?');
+                }
+                full.push(')');
+                if chunk.len() == DELETE_CHUNK {
+                    tx.prepare_cached(&full)?
+                        .execute(rusqlite::params_from_iter(chunk.iter()))?;
+                } else {
+                    tx.prepare(&full)?
+                        .execute(rusqlite::params_from_iter(chunk.iter()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Cloneable handle to the write queue's backpressure. [`Self::wait_for_capacity`] returns at
+/// once unless a lot of unwritten data is queued (a stalled disk), so callers can call it
+/// before every save, outside any lock.
+#[derive(Clone)]
+pub struct WriteBackpressure(Arc<WriterShared>);
+
+impl WriteBackpressure {
+    /// Block while the queue holds more than half of its memory budget.
+    pub fn wait_for_capacity(&self) {
+        self.0.wait_for_capacity();
+    }
+}
+
+impl Debug for WriteBackpressure {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str("WriteBackpressure")
+    }
+}
+
 /// SQLite WAL database handle owning `captures.sqlite3`.
+///
+/// Capture record upserts, event appends and eviction deletes are queued and committed in
+/// batches by a background writer thread, so callers never wait on SQLite for them. Every other
+/// method flushes the queue first, which keeps operations ordered.
 pub struct Storage {
-    conn: Connection,
+    conn: Arc<Mutex<Connection>>,
+    shared: Arc<WriterShared>,
+    writer: Mutex<Option<JoinHandle<()>>>,
     db_path: PathBuf,
 }
 
@@ -61,7 +538,37 @@ impl Debug for Storage {
     }
 }
 
+impl Drop for Storage {
+    fn drop(&mut self) {
+        self.flush();
+        self.shared.queue.lock().shutdown = true;
+        self.shared.work.notify_all();
+        self.shared.progress.notify_all();
+        if let Some(handle) = self.writer.lock().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl Storage {
+    fn from_connection(conn: Connection, db_path: PathBuf) -> Self {
+        let conn = Arc::new(Mutex::new(conn));
+        let shared = Arc::new(WriterShared {
+            conn: Arc::clone(&conn),
+            queue: Mutex::new(QueueState::default()),
+            work: Condvar::new(),
+            progress: Condvar::new(),
+            errors: AtomicU64::new(0),
+            last_error: Mutex::new(None),
+        });
+        Self {
+            conn,
+            shared,
+            writer: Mutex::new(None),
+            db_path,
+        }
+    }
+
     /// Open or initialize `{data_dir}/captures.sqlite3` with WAL mode and 0700 permissions.
     pub fn open(data_dir: &Path) -> Result<Self, CoreError> {
         std::fs::create_dir_all(data_dir)?;
@@ -74,24 +581,25 @@ impl Storage {
         let db_path = data_dir.join("captures.sqlite3");
         let conn = Connection::open(&db_path)?;
         Self::init_conn(&conn)?;
-        Ok(Self { conn, db_path })
+        Ok(Self::from_connection(conn, db_path))
     }
 
     /// Open an in-memory SQLite database (useful for isolated unit tests).
     pub fn open_in_memory() -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory()?;
         Self::init_conn(&conn)?;
-        Ok(Self {
-            conn,
-            db_path: PathBuf::from(":memory:"),
-        })
+        Ok(Self::from_connection(conn, PathBuf::from(":memory:")))
     }
 
     fn init_conn(conn: &Connection) -> Result<(), CoreError> {
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
+            PRAGMA wal_autocheckpoint=4000;
+            PRAGMA temp_store=MEMORY;
+            PRAGMA cache_size=-8192;
             CREATE TABLE IF NOT EXISTS config (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -139,16 +647,81 @@ impl Storage {
             return Ok(None);
         }
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(Some(Self {
-            conn,
-            db_path: db_path.to_owned(),
-        }))
+        conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(Some(Self::from_connection(conn, db_path.to_owned())))
     }
 
-    /// Expose raw connection reference for testing/diagnostics.
+    /// Flush queued capture writes, then lock the connection for testing/diagnostics.
+    ///
+    /// The guard excludes the background writer, so drop it before calling other `Storage`
+    /// methods (they lock the same connection).
     #[must_use]
-    pub fn connection(&self) -> &Connection {
-        &self.conn
+    pub fn connection(&self) -> MutexGuard<'_, Connection> {
+        self.db()
+    }
+
+    /// Block until every capture write queued so far is committed to SQLite.
+    pub fn flush(&self) {
+        self.shared.flush();
+    }
+
+    /// Number of background write batches that failed (each failure was logged).
+    #[must_use]
+    pub fn write_error_count(&self) -> u64 {
+        self.shared.errors.load(Ordering::Relaxed)
+    }
+
+    /// Message of the most recent background write failure, if any.
+    #[must_use]
+    pub fn last_write_error(&self) -> Option<String> {
+        self.shared.last_error.lock().clone()
+    }
+
+    /// Flush queued writes and lock the connection.
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.flush();
+        self.conn.lock()
+    }
+
+    /// Handle for waiting out a backed-up write queue without holding the engine lock.
+    #[must_use]
+    pub fn backpressure(&self) -> WriteBackpressure {
+        WriteBackpressure(Arc::clone(&self.shared))
+    }
+
+    /// Queue `write` and delete `evict_ids` (applied after it), returning without SQLite I/O.
+    /// The writer commits them in order with neighbouring queued operations.
+    pub fn enqueue_record_write(&self, write: RecordWrite, evict_ids: &[String]) {
+        self.shared.enqueue(Some(write), evict_ids);
+        self.ensure_writer();
+    }
+
+    /// Queue deletion of live capture records and their event rows without SQLite I/O.
+    pub fn enqueue_delete_records(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.shared.enqueue(None, ids);
+        self.ensure_writer();
+    }
+
+    /// Start the writer thread on first use; without one, commit queued work inline.
+    fn ensure_writer(&self) {
+        let mut writer = self.writer.lock();
+        if writer.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        match std::thread::Builder::new()
+            .name("streamglass-storage-writer".to_string())
+            .spawn(move || shared.run())
+        {
+            Ok(handle) => *writer = Some(handle),
+            Err(err) => {
+                tracing::error!(error = %err, "streamglass: cannot start capture writer thread");
+                self.shared.drain_inline();
+            }
+        }
     }
 
     /// Load all 9 config keys from `config`, applying defaults and legacy migrations
@@ -157,7 +730,8 @@ impl Storage {
         &self,
         default_proxy_port: Option<u16>,
     ) -> Result<PersistedConfig, CoreError> {
-        let mut stmt = self.conn.prepare("SELECT key, value FROM config")?;
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT key, value FROM config")?;
         let rows = stmt.query_map([], |row| {
             let k: String = row.get(0)?;
             let v: String = row.get(1)?;
@@ -257,7 +831,8 @@ impl Storage {
             ("codecs", serde_json::to_string(&cfg.codecs)?),
             ("productivity", serde_json::to_string(&cfg.productivity)?),
         ];
-        let tx = self.conn.transaction()?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare("INSERT OR REPLACE INTO config VALUES (?1, ?2)")?;
             for (key, value) in &entries {
@@ -270,12 +845,12 @@ impl Storage {
 
     /// Load retained records, sizes, and SSE event rows from SQLite.
     pub fn load_live_captures(&mut self) -> Result<LoadedCaptures, CoreError> {
+        let conn = self.db();
         let mut records_vec: Vec<CaptureRecord> = Vec::new();
         let mut record_ids = HashSet::new();
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, payload FROM records ORDER BY started DESC")?;
+            let mut stmt =
+                conn.prepare("SELECT id, payload FROM records ORDER BY started DESC")?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
                 let payload: String = row.get(1)?;
@@ -291,9 +866,7 @@ impl Storage {
 
         let mut record_sizes = HashMap::with_capacity(record_ids.len());
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, length(CAST(payload AS BLOB)) FROM records")?;
+            let mut stmt = conn.prepare("SELECT id, length(CAST(payload AS BLOB)) FROM records")?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
                 let size: i64 = row.get(1)?;
@@ -310,7 +883,7 @@ impl Storage {
         let mut event_rows = HashMap::new();
         let mut event_records_to_load = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = conn.prepare(
                 "SELECT record, COUNT(*), COALESCE(SUM(length(CAST(payload AS BLOB))), 0) \
                  FROM events GROUP BY record",
             )?;
@@ -338,9 +911,7 @@ impl Storage {
 
         if !event_records_to_load.is_empty() {
             let mut events_by_record: HashMap<String, Vec<SseEvent>> = HashMap::new();
-            let mut stmt = self
-                .conn
-                .prepare("SELECT payload FROM events WHERE record=?1 ORDER BY seq")?;
+            let mut stmt = conn.prepare("SELECT payload FROM events WHERE record=?1 ORDER BY seq")?;
             for record_id in &event_records_to_load {
                 let rows = stmt.query_map(params![record_id], |row| row.get::<_, String>(0))?;
                 let mut list = Vec::new();
@@ -364,7 +935,7 @@ impl Storage {
                 rec.state = "interrupted".to_string();
                 rec.interruption_reason = Some(SSL_INTERRUPTION_REASON.to_string());
                 let payload = rec.storage_payload_json()?;
-                self.conn.execute(
+                conn.execute(
                     "INSERT OR REPLACE INTO records VALUES (?1, ?2, ?3)",
                     params![rec.id, rec.started_at, payload],
                 )?;
@@ -380,8 +951,12 @@ impl Storage {
         })
     }
 
-    /// Persist a capture record, append new SSE event rows (or rewrite on shrink),
-    /// and delete any evicted record IDs atomically in one transaction (`service.py:333-374`).
+    /// Validate and queue a capture record, appending new SSE event rows (or rewriting them on
+    /// shrink) and deleting any evicted record IDs in the same background transaction
+    /// (`service.py:333-374`). Returns `(payload_size, event_count, event_bytes)`.
+    ///
+    /// Only validation and serialization errors are returned; SQLite failures are logged by the
+    /// writer and counted in [`Self::write_error_count`].
     pub fn save_record_and_evict(
         &mut self,
         record: &CaptureRecord,
@@ -409,26 +984,20 @@ impl Storage {
             ));
         }
 
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO records VALUES (?1, ?2, ?3)",
-            params![record.id, record.started_at, payload],
-        )?;
-        if rewrite {
-            tx.execute("DELETE FROM events WHERE record=?1", params![record.id])?;
-        }
-        if !serialized_new_events.is_empty() {
-            let mut stmt = tx.prepare("INSERT OR REPLACE INTO events VALUES (?1, ?2, ?3)")?;
-            for (idx, item) in serialized_new_events.iter().enumerate() {
-                stmt.execute(params![record.id, (start_idx + idx) as i64, item])?;
-            }
-        }
-        for evict_id in evict_ids {
-            tx.execute("DELETE FROM records WHERE id=?1", params![evict_id])?;
-            tx.execute("DELETE FROM events WHERE record=?1", params![evict_id])?;
-        }
-        tx.commit()?;
-
+        self.enqueue_record_write(
+            RecordWrite {
+                id: record.id.clone(),
+                started_at: record.started_at,
+                payload,
+                lazy_payload: None,
+                payload_seq: None,
+                rewrite,
+                event_start: start_idx,
+                events: serialized_new_events,
+                new_record: false,
+            },
+            evict_ids,
+        );
         Ok((payload_size, record.events.len(), event_bytes))
     }
 
@@ -437,7 +1006,12 @@ impl Storage {
         if ids.is_empty() {
             return Ok(());
         }
-        let tx = self.conn.transaction()?;
+        let mut conn = self.db();
+        Self::delete_records_conn(&mut conn, ids)
+    }
+
+    fn delete_records_conn(conn: &mut Connection, ids: &[String]) -> Result<(), CoreError> {
+        let tx = conn.transaction()?;
         {
             let mut del_rec = tx.prepare("DELETE FROM records WHERE id=?1")?;
             let mut del_ev = tx.prepare("DELETE FROM events WHERE record=?1")?;
@@ -453,19 +1027,21 @@ impl Storage {
     /// Delete every live capture record and event row, keeping config and saved archives
     /// (`service.py:457-462`).
     pub fn discard_captures(&mut self) -> Result<(), CoreError> {
-        let tx = self.conn.transaction()?;
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
         tx.execute("DELETE FROM records", [])?;
         tx.execute("DELETE FROM events", [])?;
         tx.commit()?;
-        self.conn.execute_batch("VACUUM;")?;
+        conn.execute_batch("VACUUM;")?;
         Ok(())
     }
 
     /// Clear unpinned live captures on startup while preserving pinned records and named archives.
     pub fn clear_unpinned_captures(&mut self) -> Result<usize, CoreError> {
+        let mut conn = self.db();
         let mut to_delete = Vec::new();
         {
-            let mut stmt = self.conn.prepare("SELECT id, payload FROM records")?;
+            let mut stmt = conn.prepare("SELECT id, payload FROM records")?;
             let rows = stmt.query_map([], |row| {
                 let id: String = row.get(0)?;
                 let payload: String = row.get(1)?;
@@ -473,19 +1049,21 @@ impl Storage {
             })?;
             for row in rows {
                 let (id, payload) = row?;
-                let pinned = serde_json::from_str::<Value>(&payload)
-                    .ok()
-                    .and_then(|v| v.get("pinned").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                if !pinned {
+                // Pinned and saved captures are both kept.
+                let kept = serde_json::from_str::<Value>(&payload).ok().is_some_and(|v| {
+                    ["pinned", "saved"]
+                        .iter()
+                        .any(|key| v.get(*key).and_then(Value::as_bool).unwrap_or(false))
+                });
+                if !kept {
                     to_delete.push(id);
                 }
             }
         }
         let deleted = to_delete.len();
         if deleted > 0 {
-            self.delete_records(&to_delete)?;
-            self.conn.execute_batch("VACUUM;")?;
+            Self::delete_records_conn(&mut conn, &to_delete)?;
+            conn.execute_batch("VACUUM;")?;
         }
         Ok(deleted)
     }
@@ -513,8 +1091,7 @@ impl Storage {
         if !keep_captures {
             self.discard_captures()?;
         }
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        self.db().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
     }
 
@@ -577,7 +1154,8 @@ impl Storage {
         let created = now_epoch_secs();
         let count = payloads.len();
 
-        let tx = self.conn.transaction()?;
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
         Self::session_capacity_check_conn(&tx, total_size)?;
         tx.execute(
             "INSERT INTO capture_sessions VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -597,13 +1175,19 @@ impl Storage {
         }
         tx.commit()?;
 
-        self.get_session_meta(&session_id)
+        Self::session_meta_conn(&conn, &session_id)
     }
 
     /// Fetch metadata for a saved session archive by ID.
     pub fn get_session_meta(&self, session_id: &str) -> Result<CaptureSessionMeta, CoreError> {
-        let row = self
-            .conn
+        Self::session_meta_conn(&self.db(), session_id)
+    }
+
+    fn session_meta_conn(
+        conn: &Connection,
+        session_id: &str,
+    ) -> Result<CaptureSessionMeta, CoreError> {
+        let row = conn
             .query_row(
                 "SELECT id, name, created, count, bytes FROM capture_sessions WHERE id=?1",
                 params![session_id],
@@ -623,7 +1207,8 @@ impl Storage {
 
     /// List saved sessions newest first (`capture_sessions.py:137-138`).
     pub fn list_sessions(&self) -> Result<Vec<CaptureSessionMeta>, CoreError> {
-        let mut stmt = self.conn.prepare(
+        let conn = self.db();
+        let mut stmt = conn.prepare(
             "SELECT id, name, created, count, bytes FROM capture_sessions ORDER BY created DESC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -644,10 +1229,10 @@ impl Storage {
 
     /// Load a read-only archive summary with projected row fields (`capture_sessions.py:150-154`).
     pub fn load_session(&self, session_id: &str) -> Result<CaptureSessionDetail, CoreError> {
-        let meta = self.get_session_meta(session_id)?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT payload FROM session_records WHERE session=?1 ORDER BY ordinal")?;
+        let conn = self.db();
+        let meta = Self::session_meta_conn(&conn, session_id)?;
+        let mut stmt =
+            conn.prepare("SELECT payload FROM session_records WHERE session=?1 ORDER BY ordinal")?;
         let rows = stmt.query_map(params![session_id], |row| row.get::<_, String>(0))?;
         let mut records = Vec::new();
         for row in rows {
@@ -692,9 +1277,9 @@ impl Storage {
         session_id: &str,
         record_id: &str,
     ) -> Result<Value, CoreError> {
-        let _ = self.get_session_meta(session_id)?;
-        let payload: Option<String> = self
-            .conn
+        let conn = self.db();
+        let _ = Self::session_meta_conn(&conn, session_id)?;
+        let payload: Option<String> = conn
             .query_row(
                 "SELECT payload FROM session_records WHERE session=?1 AND id=?2",
                 params![session_id, record_id],
@@ -718,20 +1303,22 @@ impl Storage {
         new_name: &str,
     ) -> Result<CaptureSessionMeta, CoreError> {
         let clean_name = validate_session_name(new_name)?;
-        let updated = self.conn.execute(
+        let conn = self.db();
+        let updated = conn.execute(
             "UPDATE capture_sessions SET name=?1 WHERE id=?2",
             params![clean_name, session_id],
         )?;
         if updated == 0 {
             return Err(CoreError::NotFound("Saved session not found".to_string()));
         }
-        self.get_session_meta(session_id)
+        Self::session_meta_conn(&conn, session_id)
     }
 
     /// Delete a saved session and its records atomically (`capture_sessions.py:143-149`).
     pub fn delete_session(&mut self, session_id: &str) -> Result<(), CoreError> {
-        let _ = self.get_session_meta(session_id)?;
-        let tx = self.conn.transaction()?;
+        let mut conn = self.db();
+        let _ = Self::session_meta_conn(&conn, session_id)?;
+        let tx = conn.transaction()?;
         tx.execute(
             "DELETE FROM session_records WHERE session=?1",
             params![session_id],
@@ -750,8 +1337,9 @@ impl Storage {
         session_id: &str,
         writer: &mut dyn Write,
     ) -> Result<CaptureSessionMeta, CoreError> {
-        let snapshot = self.conn.unchecked_transaction()?;
-        let meta = self.get_session_meta(session_id)?;
+        let conn = self.db();
+        let snapshot = conn.unchecked_transaction()?;
+        let meta = Self::session_meta_conn(&conn, session_id)?;
         let header = CaptureSessionArchiveHeader {
             format: "streamglass-session".to_string(),
             version: 2,
@@ -794,7 +1382,8 @@ impl Storage {
         let max_line_read = (MAX_ARCHIVE_RECORD_BYTES + 3) as u64;
         let session_id = Uuid::new_v4().to_string();
         let created = now_epoch_secs();
-        let tx = self.conn.transaction()?;
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
         Self::session_capacity_check_conn(&tx, 0)?;
 
         loop {
@@ -929,7 +1518,7 @@ impl Storage {
         )?;
         tx.commit()?;
 
-        self.get_session_meta(&session_id)
+        Self::session_meta_conn(&conn, &session_id)
     }
 
     /// Write version-1 export-all JSON matching `GET /api/export-all` (`api.py:523-542`).
@@ -1049,6 +1638,7 @@ pub fn validate_archive_record(value: &mut Value) -> Result<&Map<String, Value>,
 
     for key in [
         "pinned",
+        "saved",
         "isEncrypted",
         "sslInspected",
         "isSSE",
@@ -1272,4 +1862,170 @@ pub fn now_epoch_secs() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod write_queue_tests {
+    use super::*;
+
+    fn write(id: &str, new_record: bool) -> RecordWrite {
+        RecordWrite {
+            id: id.to_string(),
+            started_at: 1.0,
+            payload: format!("payload-{id}"),
+            lazy_payload: None,
+            payload_seq: None,
+            rewrite: false,
+            event_start: 0,
+            events: Vec::new(),
+            new_record,
+        }
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn delete_count(queue: &QueueState) -> usize {
+        queue
+            .ops
+            .values()
+            .map(|op| match op {
+                WriteOp::Delete(ids) => ids.len(),
+                WriteOp::Save(_) => 0,
+            })
+            .sum()
+    }
+
+    #[test]
+    fn delete_of_an_unflushed_new_record_is_dropped_entirely() {
+        let mut queue = QueueState::default();
+        queue.push_save(write("a", true));
+        queue.push_delete(&ids(&["a"]));
+        assert!(queue.ops.is_empty());
+        assert_eq!(queue.queued_bytes, 0);
+        assert!(queue.latest_save.is_empty() && queue.unpersisted.is_empty());
+    }
+
+    #[test]
+    fn new_record_updates_before_the_delete_still_drop_it() {
+        let mut queue = QueueState::default();
+        queue.push_save(write("a", true));
+        // A later update of the same record is absorbed into the queued save.
+        queue.push_save(write("a", false));
+        assert_eq!(queue.ops.len(), 1);
+        queue.push_delete(&ids(&["a"]));
+        assert!(queue.ops.is_empty());
+        assert_eq!(queue.queued_bytes, 0);
+    }
+
+    #[test]
+    fn delete_is_kept_when_the_record_may_already_be_stored() {
+        // Caller did not vouch that the record is new (loaded from SQLite, imported, unsure).
+        let mut queue = QueueState::default();
+        queue.push_save(write("a", false));
+        queue.push_delete(&ids(&["a"]));
+        assert_eq!(delete_count(&queue), 1);
+        assert!(!queue.ops.values().any(|op| matches!(op, WriteOp::Save(_))));
+
+        // No queued save at all: the row can only be in SQLite.
+        let mut queue = QueueState::default();
+        queue.push_delete(&ids(&["b"]));
+        assert_eq!(delete_count(&queue), 1);
+    }
+
+    #[test]
+    fn delete_is_kept_once_the_save_left_the_queue() {
+        let mut queue = QueueState::default();
+        queue.push_save(write("a", true));
+        // The writer popped the save into a batch (it is being committed).
+        let (seq, _) = queue.ops.pop_first().expect("save");
+        queue.latest_save.remove("a");
+        queue.unpersisted.remove("a");
+        let _ = seq;
+        queue.push_delete(&ids(&["a"]));
+        assert_eq!(delete_count(&queue), 1);
+    }
+
+    #[test]
+    fn two_queued_saves_of_a_new_record_keep_the_delete() {
+        let mut queue = QueueState::default();
+        queue.push_save(write("a", true));
+        // A rewrite that cannot be merged contiguously forces a second queued save.
+        let mut gap = write("a", false);
+        gap.event_start = 5;
+        gap.events = vec!["e".to_string()];
+        queue.push_save(gap);
+        assert_eq!(queue.ops.len(), 2);
+        queue.push_delete(&ids(&["a"]));
+        assert_eq!(delete_count(&queue), 1, "the older save is still queued");
+    }
+
+    #[test]
+    fn mixed_delete_keeps_only_ids_that_may_be_stored() {
+        let mut queue = QueueState::default();
+        queue.push_save(write("fresh", true));
+        queue.push_delete(&ids(&["fresh", "old"]));
+        assert_eq!(delete_count(&queue), 1);
+        match queue.ops.values().next() {
+            Some(WriteOp::Delete(list)) => assert_eq!(list, &ids(&["old"])),
+            _ => panic!("expected the delete of the stored record"),
+        }
+    }
+
+    fn stored(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT id FROM records ORDER BY id")
+            .expect("prepare");
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect()
+    }
+
+    fn events_of(conn: &Connection, id: &str) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM events WHERE record=?1", [id], |r| {
+            r.get(0)
+        })
+        .expect("count")
+    }
+
+    #[test]
+    fn batched_deletes_coalesce_but_stay_ordered_against_saves_of_the_same_id() {
+        let storage = Storage::open_in_memory().expect("open");
+        let mut conn = storage.conn.lock();
+        let with_event = |id: &str| {
+            let mut w = write(id, false);
+            w.events = vec!["ev".to_string()];
+            WriteOp::Save(w)
+        };
+        // Seed rows 0..450 so the delete spans several chunks.
+        let seed: Vec<WriteOp> = (0..450).map(|n| with_event(&format!("r{n:03}"))).collect();
+        WriterShared::commit_ops(&mut conn, &seed).expect("seed");
+        assert_eq!(stored(&conn).len(), 450);
+
+        // Alternating save/delete as the proxy produces under eviction, plus a delete of an id
+        // that is saved again afterwards (the save must survive) and the reverse order.
+        let mut ops: Vec<WriteOp> = Vec::new();
+        for n in 0..450 {
+            ops.push(WriteOp::Save(write(&format!("n{n:03}"), true)));
+            ops.push(WriteOp::Delete(vec![format!("r{n:03}")]));
+        }
+        ops.push(WriteOp::Delete(vec!["n010".to_string()])); // delete after its save
+        ops.push(WriteOp::Save(write("n010", false))); // save after the delete
+        ops.push(WriteOp::Save(write("n020", false)));
+        ops.push(WriteOp::Delete(vec!["n020".to_string()])); // save then delete
+        WriterShared::commit_ops(&mut conn, &ops).expect("batch");
+
+        let rows = stored(&conn);
+        assert!(!rows.iter().any(|id| id.starts_with('r')), "old rows deleted");
+        assert!(rows.contains(&"n010".to_string()), "save after delete survives");
+        assert!(!rows.contains(&"n020".to_string()), "delete after save wins");
+        assert_eq!(rows.len(), 450 - 1);
+        let leftover_events: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(leftover_events, 0, "event rows of deleted records are removed");
+        assert_eq!(events_of(&conn, "r000"), 0);
+    }
 }

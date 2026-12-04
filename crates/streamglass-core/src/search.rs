@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::lan_guard::fnmatch_case;
 use crate::models::{CaptureRecord, CoreError, HttpMessage, SearchCondition};
+use crate::record_order::RecordIds;
 
 pub const MAX_QUERY_CHARS: usize = 1024;
 pub const SEARCH_WARNING: &str =
@@ -574,7 +575,7 @@ impl SearchCache {
     /// using the multi-entry LRU cache and per-record signature incremental updates.
     pub fn search(
         &mut self,
-        record_order: &[String],
+        record_order: &(impl RecordIds + ?Sized),
         records: &HashMap<String, CaptureRecord>,
         record_revs: &HashMap<String, u64>,
         content_revision: u64,
@@ -596,7 +597,7 @@ impl SearchCache {
 
         if let Some(entry) = self.entries.get(&key)
             && entry.content_revision == content_revision
-            && entry.per_record.len() == record_order.len()
+            && entry.per_record.len() == record_order.id_count()
         {
             let cloned = entry.result.clone();
             self.touch(&key);
@@ -605,11 +606,11 @@ impl SearchCache {
 
         let prev_per_record = self.entries.get(&key).map(|e| &e.per_record);
 
-        let mut next_per_record = HashMap::with_capacity(record_order.len());
+        let mut next_per_record = HashMap::with_capacity(record_order.id_count());
         let mut ids = Vec::new();
         let mut incomplete = false;
 
-        for id in record_order {
+        for id in record_order.each_id() {
             let Some(record) = records.get(id) else {
                 continue;
             };
@@ -657,7 +658,7 @@ impl SearchCache {
     /// multi-entry LRU cache for every sub-condition!
     pub fn search_compound(
         &mut self,
-        record_order: &[String],
+        record_order: &(impl RecordIds + ?Sized),
         records: &HashMap<String, CaptureRecord>,
         record_revs: &HashMap<String, u64>,
         content_revision: u64,
@@ -729,7 +730,7 @@ impl SearchCache {
         }
 
         let ordered_ids: Vec<String> = record_order
-            .iter()
+            .each_id()
             .filter(|id| records.contains_key(*id))
             .cloned()
             .collect();

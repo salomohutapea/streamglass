@@ -19,8 +19,8 @@ use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use serde_json::{Map, Value, json};
 use streamglass_core::{CaptureRecord, CodecProfile, MapLocalRule, ScenarioConfig};
@@ -32,6 +32,7 @@ use super::tools_window::tool_empty;
 use super::ui;
 use crate::bridge::{ExportKind, ToolId};
 use crate::components::TooltipText as _;
+use crate::components::editor_support;
 
 /// Captures one batch replay may send (`MAX_REPLAY`).
 pub const MAX_REPLAY: usize = 20;
@@ -626,6 +627,7 @@ pub struct TestingToolsPanel {
     c_decode: Entity<EditorState>,
     c_encode: Entity<EditorState>,
     c_key: Entity<InputState>,
+    parent_scroll: Option<ScrollHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -653,6 +655,12 @@ impl TestingToolsPanel {
                 EditorState::new(window, cx)
                     .language("javascript")
                     .line_number(true)
+                    .searchable(true)
+                    .replaceable(true)
+                    .soft_wrap(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
+                    .context_menu(true)
                     .placeholder("(body, headers, context) => text")
             })
         };
@@ -680,7 +688,7 @@ impl TestingToolsPanel {
                 }),
             );
         }
-        let scenarios = crate::store(cx).read(cx).snapshot.scenarios.clone();
+        let scenarios = (*crate::store(cx).read(cx).snapshot.scenarios).clone();
         let mut this = Self {
             tool,
             busy: false,
@@ -738,13 +746,28 @@ impl TestingToolsPanel {
                     .placeholder("Session key (empty clears)")
                     .masked(true)
             }),
+            parent_scroll: None,
             _subscriptions: subs,
         };
+        this._subscriptions.push(editor_support::observe_editor_search(
+            &this.c_decode,
+            window,
+            cx,
+        ));
+        this._subscriptions.push(editor_support::observe_editor_search(
+            &this.c_encode,
+            window,
+            cx,
+        ));
         if let Some(id) = selected {
             this.use_record(id, window, cx);
         }
         this.set_tool(tool, cx);
         this
+    }
+
+    pub fn set_parent_scroll(&mut self, scroll: ScrollHandle) {
+        self.parent_scroll = Some(scroll);
     }
 
     pub fn set_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
@@ -769,7 +792,7 @@ impl TestingToolsPanel {
                 },
             ),
             ToolId::Scenarios if !self.scenarios_dirty() => {
-                self.scenarios = crate::store(cx).read(cx).snapshot.scenarios.clone();
+                self.scenarios = (*crate::store(cx).read(cx).snapshot.scenarios).clone();
                 self.scenarios_baseline = self.scenarios.clone();
             }
             _ => {}
@@ -1141,7 +1164,7 @@ impl TestingToolsPanel {
                     this.renaming = None;
                     this.notice = notice.into();
                     if notice.starts_with("Workspace loaded") {
-                        this.scenarios = crate::store(cx).read(cx).snapshot.scenarios.clone();
+                        this.scenarios = (*crate::store(cx).read(cx).snapshot.scenarios).clone();
                         this.scenarios_baseline = this.scenarios.clone();
                     }
                 }
@@ -2276,8 +2299,8 @@ impl TestingToolsPanel {
             })))
             .when(codec.kind == "custom-js", |d| {
                 d.child(ui::muted("(body, headers, context) => text · sandboxed, no files or network · source is exported, keep secrets out", &p))
-                    .child(ui::field("Decode function", div().h(px(130.0)).child(Editor::new(&self.c_decode).h(px(130.0))), &p))
-                    .child(ui::field("Encode function", div().h(px(130.0)).child(Editor::new(&self.c_encode).h(px(130.0))), &p))
+                    .child(ui::field("Decode function", div().h(px(130.0)).child(editor_support::wrap_editor(&self.c_decode, Editor::new(&self.c_decode).h(px(130.0)), self.parent_scroll.clone())), &p))
+                    .child(ui::field("Encode function", div().h(px(130.0)).child(editor_support::wrap_editor(&self.c_encode, Editor::new(&self.c_encode).h(px(130.0)), self.parent_scroll.clone())), &p))
             })
             .when(codec.kind.starts_with("aes-"), |d| {
                 d.child(ui::muted("AES profiles read base64(IV + ciphertext), optionally gzip. CBC/CTR cannot verify a key or plaintext.", &p))

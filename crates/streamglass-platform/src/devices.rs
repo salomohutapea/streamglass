@@ -385,6 +385,10 @@ pub struct DeviceListResponse {
     pub monitor_enabled: bool,
     pub monitor_override: Option<String>,
     pub monitor_error: String,
+    /// The last monitor failure was a missing permission (no admin rights, or the prompt was
+    /// declined). The UI offers manual proxy steps instead of showing `monitor_error`.
+    #[serde(default)]
+    pub monitor_needs_manual_proxy: bool,
 }
 
 /// Snapshot of macOS network services and system proxy monitor state.
@@ -460,8 +464,17 @@ struct NetworkObservation {
     network_notice: String,
 }
 
+/// Store a monitor failure, remembering whether it was a missing permission.
+fn record_monitor_error(state: &Mutex<MacCoreState>, err: &PlatformError) {
+    let mut st = state.lock();
+    st.monitor_error = err.to_string();
+    st.monitor_permission = err.is_proxy_permission();
+}
+
 struct MacCoreState {
     monitor_error: String,
+    /// `monitor_error` came from a [`PlatformError::ProxyPermission`].
+    monitor_permission: bool,
     network_cache: Option<Vec<NetworkServiceInfo>>,
     observed_network: Option<NetworkObservation>,
     admin_membership: Option<bool>,
@@ -1086,7 +1099,10 @@ impl MacProxyCore {
         } else {
             None
         };
-        let monitor_error = self.state.lock().monitor_error.clone();
+        let (monitor_error, monitor_needs_manual_proxy) = {
+            let st = self.state.lock();
+            (st.monitor_error.clone(), st.monitor_permission)
+        };
 
         Ok(DeviceListResponse {
             simulator_notice,
@@ -1105,6 +1121,7 @@ impl MacProxyCore {
             monitor_enabled,
             monitor_override,
             monitor_error,
+            monitor_needs_manual_proxy,
         })
     }
 
@@ -1242,12 +1259,14 @@ impl MacProxyCore {
                 if let Err(err) = enable_res {
                     if err.is_proxy_permission() {
                         return Ok(PerformActionResult {
+                            // No admin rights (or the prompt was declined): not an error. The
+                            // UI offers manual proxy steps; `partial` marks this case.
                             message: format!(
-                                "{completed}. The system proxy was not changed: {err} Simulator \
-                                 apps follow the Mac's system proxy, so either ask IT to set the \
-                                 HTTP/HTTPS proxy to 127.0.0.1:{proxy_port}, or point the app \
-                                 under test at the Streamglass proxy itself. Then add API domains \
-                                 to the TLS allowlist."
+                                "{completed}. Set the Mac proxy to 127.0.0.1:{proxy_port} \
+                                 manually: System Settings › Wi-Fi › Details › Proxies, then turn \
+                                 on Web proxy (HTTP) and Secure web proxy (HTTPS). Simulator apps \
+                                 follow the Mac's system proxy. Then add API domains to the TLS \
+                                 allowlist."
                             ),
                             partial: Some(true),
                             devices: Some(self.list().await?),
@@ -1545,6 +1564,7 @@ impl MacProxyCore {
                     let mut st = self.state.lock();
                     st.last_network = Some(target.clone());
                     st.monitor_error.clear();
+                    st.monitor_permission = false;
                 }
                 if network_only {
                     return Ok(PerformActionResult {
@@ -1579,7 +1599,11 @@ impl MacProxyCore {
                     .restore_mac_proxies(&mut state, ProxyRestoreTrigger::Manual, scope)
                     .await;
                 let joined = failures.join("\n");
-                self.state.lock().monitor_error = joined.clone();
+                {
+                    let mut st = self.state.lock();
+                    st.monitor_error = joined.clone();
+                    st.monitor_permission = false;
+                }
                 if !failures.is_empty() {
                     return Err(PlatformError::Command(format!(
                         "Monitoring is disabled. Some saved proxies still need restoration; retry \
@@ -1660,7 +1684,7 @@ impl MacProxyCore {
                 let _pending = PendingTick(&strong.monitor_tick_pending);
                 let _guard = strong.action_queue.lock().await;
                 if let Err(err) = strong.reconcile_monitor_inner(false).await {
-                    strong.state.lock().monitor_error = err.to_string();
+                    record_monitor_error(&strong.state, &err);
                 }
             }
         }));
@@ -1685,6 +1709,7 @@ impl MacProxyCore {
             let mut st = self.state.lock();
             st.last_network = None;
             st.monitor_error = network.network_notice;
+            st.monitor_permission = false;
             return Ok(());
         };
         if !force && self.state.lock().last_network.as_deref() == Some(target.as_str()) {
@@ -1705,11 +1730,14 @@ impl MacProxyCore {
             .await
         {
             Ok(_) => {
-                self.state.lock().monitor_error.clear();
+                let mut st = self.state.lock();
+                st.monitor_error.clear();
+                st.monitor_permission = false;
+                drop(st);
                 Ok(())
             }
             Err(err) => {
-                self.state.lock().monitor_error = err.to_string();
+                record_monitor_error(&self.state, &err);
                 Err(err)
             }
         }
@@ -1878,6 +1906,7 @@ impl DeviceService {
             action_queue: Arc::new(tokio::sync::Mutex::new(())),
             state: Mutex::new(MacCoreState {
                 monitor_error: String::new(),
+                monitor_permission: false,
                 network_cache: None,
                 observed_network: None,
                 admin_membership: None,
@@ -1983,7 +2012,7 @@ impl DeviceService {
         }
         .await;
         if let Err(ref err) = res {
-            self.core.state.lock().monitor_error = err.to_string();
+            record_monitor_error(&self.core.state, err);
         }
         res
     }
@@ -2016,7 +2045,11 @@ impl DeviceService {
         if !device_result.ok {
             errors.push(device_result.message);
         }
-        self.core.state.lock().monitor_error = errors.join("\n");
+        {
+            let mut st = self.core.state.lock();
+            st.monitor_error = errors.join("\n");
+            st.monitor_permission = false;
+        }
 
         let mut remaining = self.core.read_state_map().await?;
         if mac_errors.is_empty() && !remaining.keys().any(|k| k.starts_with("mac:")) {
@@ -2117,7 +2150,7 @@ impl DeviceService {
         {
             Ok(res) => Ok(res),
             Err(err) => {
-                self.core.state.lock().monitor_error = err.to_string();
+                record_monitor_error(&self.core.state, &err);
                 Err(err)
             }
         }

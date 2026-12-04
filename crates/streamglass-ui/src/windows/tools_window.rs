@@ -13,7 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 
@@ -189,6 +189,7 @@ pub struct ToolsWindow {
     daily: Option<Entity<DailyToolsPanel>>,
     compare: Option<Entity<ComparePanel>>,
     testing: Option<Entity<TestingToolsPanel>>,
+    body_scroll: ScrollHandle,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -222,6 +223,7 @@ impl ToolsWindow {
             daily: None,
             compare: None,
             testing: None,
+            body_scroll: ScrollHandle::new(),
             focus,
             _subscriptions: vec![query_sub, store_sub],
         };
@@ -320,7 +322,12 @@ impl ToolsWindow {
                 self.traffic = Some(cx.new(|cx| TrafficToolsPanel::new(tool, window, cx)));
             }
             ToolPanelKind::Daily if self.daily.is_none() => {
-                let panel = cx.new(|cx| DailyToolsPanel::new(tool, window, cx));
+                let body_scroll = self.body_scroll.clone();
+                let panel = cx.new(|cx| {
+                    let mut panel = DailyToolsPanel::new(tool, window, cx);
+                    panel.set_parent_scroll(body_scroll);
+                    panel
+                });
                 let sub = cx.subscribe_in(
                     &panel,
                     window,
@@ -341,10 +348,20 @@ impl ToolsWindow {
             ToolPanelKind::Compare if self.compare.is_none() => {
                 let selected =
                     record_id.or_else(|| crate::store(cx).read(cx).selection.focused_id.clone());
-                self.compare = Some(cx.new(|cx| ComparePanel::new(selected, window, cx)));
+                let body_scroll = self.body_scroll.clone();
+                self.compare = Some(cx.new(|cx| {
+                    let mut panel = ComparePanel::new(selected, window, cx);
+                    panel.set_parent_scroll(body_scroll);
+                    panel
+                }));
             }
             ToolPanelKind::Testing if self.testing.is_none() => {
-                let panel = cx.new(|cx| TestingToolsPanel::new(tool, record_id, window, cx));
+                let body_scroll = self.body_scroll.clone();
+                let panel = cx.new(|cx| {
+                    let mut panel = TestingToolsPanel::new(tool, record_id, window, cx);
+                    panel.set_parent_scroll(body_scroll);
+                    panel
+                });
                 let sub = cx.subscribe_in(
                     &panel,
                     window,
@@ -519,6 +536,7 @@ impl Render for ToolsWindow {
                             .flex_1()
                             .min_w(px(0.0))
                             .overflow_y_scroll()
+                            .track_scroll(&self.body_scroll)
                             .p(px(14.0))
                             .when(!connected, |d| {
                                 d.child(ui::muted("Connecting to Streamglass…", &p))

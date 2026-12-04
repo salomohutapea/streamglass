@@ -33,7 +33,18 @@ pub struct TlsConfigBuilder {
     /// Upstream client configs by ALPN offer. Reusing one config per offer avoids rebuilding it
     /// per request and lets rustls resume TLS sessions on new upstream connections.
     client_configs: Arc<Mutex<HashMap<Vec<Vec<u8>>, Arc<ClientConfig>>>>,
+    /// Downstream (MITM) server configs by CA, fallback host and ALPN offer. A config only holds
+    /// a resolver that asks the CA for the leaf certificate at handshake time, so reusing it
+    /// never serves a stale certificate.
+    server_configs: Arc<Mutex<HashMap<ServerConfigKey, Arc<ServerConfig>>>>,
 }
+
+/// `(CA address, fallback host, ALPN offer)`. The cached config keeps its CA alive, so the
+/// address cannot be reused by another CA while the entry exists.
+type ServerConfigKey = (usize, String, Vec<Vec<u8>>);
+
+/// Cached downstream configs; the cache is dropped when it fills up.
+const MAX_SERVER_CONFIGS: usize = 1024;
 
 impl fmt::Debug for TlsConfigBuilder {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -61,6 +72,7 @@ impl TlsConfigBuilder {
         Ok(Self {
             root_store: Arc::new(store),
             client_configs: Arc::new(Mutex::new(HashMap::new())),
+            server_configs: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -104,13 +116,29 @@ impl TlsConfigBuilder {
         fallback_host: &str,
         alpn_protocols: Vec<Vec<u8>>,
     ) -> Result<Arc<ServerConfig>, ProxyError> {
+        let key = (
+            Arc::as_ptr(ca) as usize,
+            fallback_host.to_string(),
+            alpn_protocols,
+        );
+        if let Some(cfg) = self.server_configs.lock().get(&key) {
+            return Ok(Arc::clone(cfg));
+        }
         let resolver = ca.resolver_for_host(fallback_host);
         let mut cfg = ServerConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_cert_resolver(resolver);
-        cfg.alpn_protocols = alpn_protocols;
-        Ok(Arc::new(cfg))
+        cfg.alpn_protocols = key.2.clone();
+        // A fresh config per CONNECT never resumed sessions of an earlier connection. Keep it
+        // that way now that the config is shared.
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        let cfg = Arc::new(cfg);
+        let mut cache = self.server_configs.lock();
+        if cache.len() >= MAX_SERVER_CONFIGS {
+            cache.clear();
+        }
+        Ok(Arc::clone(cache.entry(key).or_insert(cfg)))
     }
 }
 
@@ -132,6 +160,32 @@ pub fn compile_tls_allowlist(domains: &[String]) -> Vec<Regex> {
         .into_iter()
         .filter_map(|p| Regex::new(&p).ok())
         .collect()
+}
+
+/// The compiled [`compile_tls_allowlist`] patterns of the last `tls_domains` list seen, so a
+/// CONNECT does not recompile them. Keyed on the list itself, so an edit can never be missed.
+#[derive(Debug, Default)]
+pub struct TlsAllowlistCache {
+    last: Mutex<Option<(Vec<String>, Arc<Vec<Regex>>)>>,
+}
+
+impl TlsAllowlistCache {
+    /// The cached patterns when they were compiled from exactly `domains`.
+    #[must_use]
+    pub fn lookup(&self, domains: &[String]) -> Option<Arc<Vec<Regex>>> {
+        self.last
+            .lock()
+            .as_ref()
+            .filter(|(cached, _)| cached.as_slice() == domains)
+            .map(|(_, patterns)| Arc::clone(patterns))
+    }
+
+    /// Compile `domains` and remember the result.
+    pub fn compile(&self, domains: Vec<String>) -> Arc<Vec<Regex>> {
+        let patterns = Arc::new(compile_tls_allowlist(&domains));
+        *self.last.lock() = Some((domains, Arc::clone(&patterns)));
+        patterns
+    }
 }
 
 /// Check if `(host, port)` matches any allowlisted TLS inspection pattern.
@@ -351,6 +405,65 @@ impl TlsFailureTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowlist_cache_recompiles_only_when_tls_domains_change() {
+        let cache = TlsAllowlistCache::default();
+        let first = vec!["*.example.test".to_string()];
+        assert!(cache.lookup(&first).is_none(), "nothing cached yet");
+        let patterns = cache.compile(first.clone());
+        assert!(is_host_allowlisted(&patterns, "api.example.test", 443));
+        assert!(!is_host_allowlisted(&patterns, "api.other.test", 443));
+
+        let hit = cache.lookup(&first).expect("same list hits the cache");
+        assert!(Arc::ptr_eq(&hit, &patterns));
+
+        // An edited list misses, and the new patterns replace the old ones.
+        let second = vec!["api.other.test".to_string()];
+        assert!(cache.lookup(&second).is_none());
+        let patterns = cache.compile(second.clone());
+        assert!(is_host_allowlisted(&patterns, "api.other.test", 443));
+        assert!(!is_host_allowlisted(&patterns, "api.example.test", 443));
+        assert!(cache.lookup(&first).is_none());
+
+        // An empty list inspects nothing, exactly as `compile_tls_allowlist` does.
+        let empty: Vec<String> = Vec::new();
+        assert!(cache.lookup(&empty).is_none());
+        let patterns = cache.compile(empty);
+        assert!(!is_host_allowlisted(&patterns, "api.other.test", 443));
+    }
+
+    #[test]
+    fn downstream_server_config_is_reused_per_ca_host_and_alpn() {
+        let dir = std::env::temp_dir().join(format!("streamglass-tls-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = Arc::new(CertAuthority::load_or_generate(&dir).unwrap());
+        let other_dir = dir.join("other");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other_ca = Arc::new(CertAuthority::load_or_generate(&other_dir).unwrap());
+        let tls = TlsConfigBuilder::try_new(Vec::new()).unwrap();
+        let alpn = || vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+
+        let first = tls.downstream_server_config(&ca, "a.example.test", alpn()).unwrap();
+        let again = tls.downstream_server_config(&ca, "a.example.test", alpn()).unwrap();
+        assert!(Arc::ptr_eq(&first, &again), "same CA, host and ALPN share a config");
+        assert_eq!(first.alpn_protocols, alpn());
+
+        let other_host = tls.downstream_server_config(&ca, "b.example.test", alpn()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other_host));
+        let other_alpn = tls
+            .downstream_server_config(&ca, "a.example.test", vec![b"http/1.1".to_vec()])
+            .unwrap();
+        assert!(!Arc::ptr_eq(&first, &other_alpn));
+        assert_eq!(other_alpn.alpn_protocols, vec![b"http/1.1".to_vec()]);
+        let other = tls.downstream_server_config(&other_ca, "a.example.test", alpn()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other), "a different CA never shares a config");
+
+        // The shared config still mints the host's certificate from the CA on demand.
+        let leaf = ca.certified_key_for_host("a.example.test").unwrap();
+        assert!(!leaf.cert.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn tracker_state_evicts_oldest_entries_at_capacity() {

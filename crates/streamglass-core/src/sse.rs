@@ -104,6 +104,12 @@ impl SseParser {
         }
     }
 
+    /// Number of unparsed partial bytes currently buffered inside the parser.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.block.len() + self.buffer.len()
+    }
+
     /// Drain buffered partial bytes when capture is paused mid-stream (`service.py:1151-1156`).
     pub fn drain_buffered_raw(&mut self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.block.len() + self.buffer.len());
@@ -123,30 +129,39 @@ impl SseParser {
     ) -> Result<Vec<ParsedSseEvent>, SseEventTooLarge> {
         self.buffer.extend_from_slice(chunk);
         let mut events = Vec::new();
+        let mut cursor = 0usize;
 
-        while !self.buffer.is_empty() {
-            let next_pos = self.buffer.iter().position(|&b| b == b'\r' || b == b'\n');
-            let Some(index) = next_pos else {
+        while cursor < self.buffer.len() {
+            let remaining = &self.buffer[cursor..];
+            let next_pos = remaining.iter().position(|&b| b == b'\r' || b == b'\n');
+            let Some(rel_index) = next_pos else {
                 break;
             };
-            if self.buffer[index] == b'\r' && index + 1 == self.buffer.len() && !end {
+            if remaining[rel_index] == b'\r' && rel_index + 1 == remaining.len() && !end {
                 break;
             }
-            let width = if self.buffer[index] == b'\r'
-                && index + 1 < self.buffer.len()
-                && self.buffer[index + 1] == b'\n'
+            let width = if remaining[rel_index] == b'\r'
+                && rel_index + 1 < remaining.len()
+                && remaining[rel_index + 1] == b'\n'
             {
                 2
             } else {
                 1
             };
 
-            let mut line = self.buffer[..index].to_vec();
-            let raw_line = &self.buffer[..index + width];
-            self.block.extend_from_slice(raw_line);
-            self.buffer.drain(..index + width);
+            let line_start = cursor;
+            let line_end = cursor + rel_index;
+            let next_cursor = line_end + width;
+            self.block
+                .extend_from_slice(&self.buffer[line_start..next_cursor]);
+            cursor = next_cursor;
 
             if self.block.len() > MAX_EVENT {
+                if cursor == self.buffer.len() {
+                    self.buffer.clear();
+                } else if cursor > 0 {
+                    self.buffer.drain(..cursor);
+                }
                 let mut combined = Vec::with_capacity(self.block.len() + self.buffer.len());
                 combined.extend_from_slice(&self.block);
                 combined.extend_from_slice(&self.buffer);
@@ -157,15 +172,16 @@ impl SseParser {
                 });
             }
 
+            let mut line = &self.buffer[line_start..line_end];
             if self.first {
-                if line.starts_with(&[0xef, 0xbb, 0xbf]) {
-                    line.drain(..3);
+                if let Some(stripped) = line.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+                    line = stripped;
                 }
                 self.first = false;
             }
 
             if !line.is_empty() {
-                self.lines.push(line);
+                self.lines.push(line.to_vec());
             } else {
                 let mut event_type = "message".to_string();
                 let mut event_id: Option<String> = None;
@@ -232,6 +248,12 @@ impl SseParser {
                     dispatch,
                 });
             }
+        }
+
+        if cursor == self.buffer.len() {
+            self.buffer.clear();
+        } else if cursor > 0 {
+            self.buffer.drain(..cursor);
         }
 
         if self.buffer.len() + self.block.len() > MAX_EVENT {
@@ -442,7 +464,9 @@ pub enum SseDecodeOutput {
     Error(String),
 }
 
-/// Start a decoder on a blocking worker with one item of buffering in either direction.
+/// Start a decoder on a blocking worker with bounded input and output queues.
+/// Output capacity `4` lets single-step chunks emit both `Chunk` and `InputComplete`
+/// without stalling the worker thread on every frame.
 /// Dropping both channel handles stops a worker waiting on input or output.
 pub fn bounded_sse_decoder(
     encoding: Option<&str>,
@@ -453,7 +477,7 @@ pub fn bounded_sse_decoder(
     ),
     CoreError,
 > {
-    let (output_tx, output_rx) = tokio::sync::mpsc::channel(1);
+    let (output_tx, output_rx) = tokio::sync::mpsc::channel(4);
     let sink = ChunkStepSink {
         steps: Vec::new(),
         sender: Some(output_tx.clone()),

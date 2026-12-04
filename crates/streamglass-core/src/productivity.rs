@@ -657,6 +657,7 @@ pub fn apply_saved_filter(
         match filter.library.as_str() {
             "sse" if !rec.is_sse_record() => continue,
             "pinned" if !rec.is_pinned() => continue,
+            "saved" if !rec.is_saved() => continue,
             _ => {}
         }
         if filter.device != "all" && rec.effective_device() != filter.device {

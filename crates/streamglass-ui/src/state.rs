@@ -10,8 +10,9 @@
 //! - `table-selection.mjs` + `App.tsx:424,453-466` (ID-based selection)
 //! - `domain-tree.mjs`, `applications.mjs`, `device-labels.mjs`, `App.tsx:365-369` (filter pipeline)
 
+use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -51,6 +52,8 @@ pub enum Library {
     All,
     Sse,
     Pinned,
+    /// Captures the user saved to the sidebar (kept through Clear).
+    Saved,
 }
 
 impl Library {
@@ -59,6 +62,7 @@ impl Library {
             Self::All => "All requests",
             Self::Sse => "SSE",
             Self::Pinned => "Pinned",
+            Self::Saved => "Saved",
         }
     }
 }
@@ -660,6 +664,7 @@ pub fn matches_library(row: &StateRow, library: Library) -> bool {
         Library::All => true,
         Library::Sse => is_sse(row),
         Library::Pinned => row.pinned,
+        Library::Saved => row.saved,
     }
 }
 
@@ -916,6 +921,7 @@ pub fn column_value(row: &StateRow, column: ColumnId) -> Option<CellValue> {
             .map(Text),
         ColumnId::Protocol => Some(Text(protocol(row).label().into())),
         ColumnId::Method => Some(Text(row.method.clone())),
+        ColumnId::Id => row.seq.map(|seq| Number(seq as f64)),
     }
 }
 
@@ -934,15 +940,20 @@ pub fn sort_rows<'a>(rows: &mut [&'a StateRow], column: ColumnId, direction: Sor
     }
 }
 
-fn sort_filtered_indices(
-    rows: &[StateRow],
+fn sort_filtered_indices<R: Borrow<StateRow>>(
+    rows: &[R],
     indices: &[usize],
     column: ColumnId,
     direction: SortDirection,
 ) -> Vec<usize> {
     let mut keyed: Vec<(usize, Option<SortKey>)> = indices
         .iter()
-        .map(|&ix| (ix, column_value(&rows[ix], column).map(SortKey::from_cell)))
+        .map(|&ix| {
+            (
+                ix,
+                column_value(rows[ix].borrow(), column).map(SortKey::from_cell),
+            )
+        })
         .collect();
     keyed.sort_by(|(_, left), (_, right)| cmp_opt_sort_key(left, right, direction));
     keyed.into_iter().map(|(ix, _)| ix).collect()
@@ -975,13 +986,142 @@ impl DomainNode {
     }
 }
 
-struct BuildNode {
-    host: String,
-    path: Option<String>,
+/// One counted node of the domain tree: a host, or a path prefix below it.
+#[derive(Debug, Clone, Default)]
+struct AggNode {
+    /// Display label (`/seg` for path nodes; unused for hosts, which use their map key).
     label: String,
     count: usize,
-    encrypted: Option<usize>,
-    kids: BTreeMap<String, BuildNode>,
+    /// Encrypted/tunnel request count (host nodes only).
+    encrypted: usize,
+    kids: BTreeMap<String, AggNode>,
+}
+
+/// Running per-host / per-path request counts behind the sidebar domain tree.
+///
+/// Rows are added and removed individually, so a snapshot that only appends a few rows costs a few
+/// URL parses plus a walk over the (small) node set, never a re-parse of every retained row.
+#[derive(Debug, Clone, Default)]
+pub struct DomainAgg {
+    hosts: BTreeMap<String, AggNode>,
+}
+
+impl DomainAgg {
+    /// Aggregate `rows` from scratch.
+    pub fn from_rows<'a>(rows: impl IntoIterator<Item = &'a StateRow>) -> Self {
+        let mut agg = Self::default();
+        for row in rows {
+            agg.add(row);
+        }
+        agg
+    }
+
+    /// Count one row.
+    pub fn add(&mut self, row: &StateRow) {
+        let (host, segments) = record_host_segments(row);
+        if host.is_empty() {
+            return;
+        }
+        let node = self.hosts.entry(host.clone()).or_default();
+        node.count += 1;
+        if is_tunnel(row) || row.is_encrypted == Some(true) {
+            node.encrypted += 1;
+        }
+        let mut parent = node;
+        for i in 0..DOMAIN_TREE_DEPTH.min(segments.len()) {
+            let path = format!("/{}", segments[..=i].join("/"));
+            let child = parent.kids.entry(path).or_default();
+            if child.count == 0 {
+                child.label = format!("/{}", segments[i]);
+            }
+            child.count += 1;
+            parent = child;
+        }
+    }
+
+    /// Un-count a row previously passed to [`Self::add`] (same host, URL and kind).
+    pub fn remove(&mut self, row: &StateRow) {
+        let (host, segments) = record_host_segments(row);
+        if host.is_empty() {
+            return;
+        }
+        let Some(node) = self.hosts.get_mut(&host) else {
+            return;
+        };
+        node.count = node.count.saturating_sub(1);
+        if is_tunnel(row) || row.is_encrypted == Some(true) {
+            node.encrypted = node.encrypted.saturating_sub(1);
+        }
+        if node.count == 0 {
+            self.hosts.remove(&host);
+            return;
+        }
+        let mut parent = node;
+        for i in 0..DOMAIN_TREE_DEPTH.min(segments.len()) {
+            let path = format!("/{}", segments[..=i].join("/"));
+            let Some(child) = parent.kids.get_mut(&path) else {
+                return;
+            };
+            child.count = child.count.saturating_sub(1);
+            if child.count == 0 {
+                parent.kids.remove(&path);
+                return;
+            }
+            parent = parent.kids.get_mut(&path).expect("child kept above");
+        }
+    }
+
+    /// Whether `a` and `b` contribute differently to the tree.
+    #[must_use]
+    pub fn contribution_differs(a: &StateRow, b: &StateRow) -> bool {
+        a.url != b.url
+            || a.host != b.host
+            || a.kind != b.kind
+            || (a.is_encrypted == Some(true)) != (b.is_encrypted == Some(true))
+    }
+
+    /// Build the display tree, skipping `hidden` hosts: each level keeps the 40 busiest
+    /// children, ordered by label.
+    #[must_use]
+    pub fn tree(&self, hidden: &HashSet<String>) -> Vec<DomainNode> {
+        fn finish(
+            host: &str,
+            path: Option<&str>,
+            label: &str,
+            node: &AggNode,
+            encrypted: Option<usize>,
+        ) -> DomainNode {
+            let mut sorted: Vec<(&String, &AggNode)> = node.kids.iter().collect();
+            sorted.sort_by(|a, b| {
+                b.1.count
+                    .cmp(&a.1.count)
+                    .then_with(|| a.1.label.cmp(&b.1.label))
+            });
+            let total = sorted.len();
+            sorted.truncate(DOMAIN_TREE_MAX_CHILDREN);
+            sorted.sort_by(|a, b| a.1.label.cmp(&b.1.label));
+            let kept = sorted.len();
+            DomainNode {
+                host: host.to_string(),
+                path: path.map(str::to_string),
+                label: label.to_string(),
+                count: node.count,
+                encrypted,
+                children: sorted
+                    .into_iter()
+                    .map(|(child_path, child)| {
+                        finish(host, Some(child_path), &child.label, child, None)
+                    })
+                    .collect(),
+                more: total - kept,
+            }
+        }
+        self.hosts
+            .iter()
+            .filter(|(host, _)| !hidden.contains(*host))
+            .map(|(host, node)| finish(host, None, host, node, Some(node.encrypted)))
+            .collect()
+    }
 }
 
 /// `buildDomainTree(records, {depth: 2, hidden})`: hosts by name; each level keeps the 40
@@ -990,60 +1130,7 @@ pub fn build_domain_tree<'a>(
     rows: impl IntoIterator<Item = &'a StateRow>,
     hidden: &HashSet<String>,
 ) -> Vec<DomainNode> {
-    let mut hosts: BTreeMap<String, BuildNode> = BTreeMap::new();
-    for row in rows {
-        let (host, segments) = record_host_segments(row);
-        if host.is_empty() || hidden.contains(&host) {
-            continue;
-        }
-        let node = hosts.entry(host.clone()).or_insert_with(|| BuildNode {
-            host: host.clone(),
-            path: None,
-            label: host.clone(),
-            count: 0,
-            encrypted: Some(0),
-            kids: BTreeMap::new(),
-        });
-        node.count += 1;
-        if is_tunnel(row) || row.is_encrypted == Some(true) {
-            *node.encrypted.get_or_insert(0) += 1;
-        }
-        let mut parent = node;
-        for i in 0..DOMAIN_TREE_DEPTH.min(segments.len()) {
-            let path = format!("/{}", segments[..=i].join("/"));
-            let child = parent
-                .kids
-                .entry(path.clone())
-                .or_insert_with(|| BuildNode {
-                    host: host.clone(),
-                    path: Some(path.clone()),
-                    label: format!("/{}", segments[i]),
-                    count: 0,
-                    encrypted: None,
-                    kids: BTreeMap::new(),
-                });
-            child.count += 1;
-            parent = child;
-        }
-    }
-    fn finish(node: BuildNode) -> DomainNode {
-        let mut sorted: Vec<BuildNode> = node.kids.into_values().collect();
-        sorted.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
-        let total = sorted.len();
-        sorted.truncate(DOMAIN_TREE_MAX_CHILDREN);
-        sorted.sort_by(|a, b| a.label.cmp(&b.label));
-        let kept = sorted.len();
-        DomainNode {
-            host: node.host,
-            path: node.path,
-            label: node.label,
-            count: node.count,
-            encrypted: node.encrypted,
-            children: sorted.into_iter().map(finish).collect(),
-            more: total - kept,
-        }
-    }
-    hosts.into_values().map(finish).collect()
+    DomainAgg::from_rows(rows).tree(hidden)
 }
 
 /// `filterHostNodes`: sidebar query matches host names only.
@@ -1078,19 +1165,34 @@ pub struct ApplicationEntry {
     pub count: usize,
 }
 
+/// Borrowed form of [`record_application_id`]; avoids allocating per row.
+fn application_id_ref(row: &StateRow) -> Option<&str> {
+    match row
+        .application
+        .as_ref()
+        .and_then(|a| a.id.as_deref())
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => Some(id),
+        None if row.client_is_local == Some(true) => Some(UNKNOWN_APPLICATION_ID),
+        None => None,
+    }
+}
+
 /// `trafficApplications`: by name, the unknown bucket last.
-pub fn traffic_applications(
-    rows: &[StateRow],
+pub fn traffic_applications<R: Borrow<StateRow>>(
+    rows: &[R],
     icons: &HashMap<String, String>,
 ) -> Vec<ApplicationEntry> {
-    let mut map: HashMap<String, ApplicationEntry> = HashMap::new();
+    let mut map: HashMap<&str, ApplicationEntry> = HashMap::new();
     for row in rows {
-        let Some(id) = record_application_id(row) else {
+        let row = row.borrow();
+        let Some(id) = application_id_ref(row) else {
             continue;
         };
         let app = row.application.as_ref();
-        let entry = map.entry(id.clone()).or_insert_with(|| ApplicationEntry {
-            id: id.clone(),
+        let entry = map.entry(id).or_insert_with(|| ApplicationEntry {
+            id: id.to_string(),
             name: app
                 .and_then(|a| a.name.clone())
                 .filter(|n| !n.is_empty())
@@ -1105,10 +1207,10 @@ pub fn traffic_applications(
         entry.count += 1;
         if entry.icon.is_none() {
             entry.icon = icons
-                .get(&id)
-                .cloned()
-                .or_else(|| app.and_then(|a| a.icon.clone()))
-                .filter(|i| i.starts_with("data:image/png;base64,"));
+                .get(id)
+                .or_else(|| app.and_then(|a| a.icon.as_ref()))
+                .filter(|i| i.starts_with("data:image/png;base64,"))
+                .cloned();
         }
     }
     let mut out: Vec<ApplicationEntry> = map.into_values().collect();
@@ -1139,6 +1241,16 @@ pub struct DeviceEntry {
 }
 
 /// `isAddressDevice`: only client addresses go to reverse DNS.
+/// Returns `true` when `id` is a loopback address (`127.0.0.1`, `127.*`, `::1`, or `localhost`)
+/// representing traffic originating from this Mac.
+#[must_use]
+pub fn is_loopback_device_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    matches!(trimmed, "127.0.0.1" | "::1")
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.starts_with("127.")
+}
+
 pub fn is_address_device(id: &str) -> bool {
     !(id.starts_with("ios-simulator:")
         || id.starts_with("android-emulator:")
@@ -1146,53 +1258,253 @@ pub fn is_address_device(id: &str) -> bool {
 }
 
 /// `trafficDevices`.
-pub fn traffic_devices(rows: &[StateRow]) -> Vec<DeviceEntry> {
-    let mut order: Vec<String> = Vec::new();
-    let mut info: HashMap<String, (HashSet<String>, Option<String>)> = HashMap::new();
+pub fn traffic_devices<R: Borrow<StateRow>>(rows: &[R]) -> Vec<DeviceEntry> {
+    let mut order: Vec<&str> = Vec::new();
+    let mut info: HashMap<&str, (HashSet<&str>, Option<&str>)> = HashMap::new();
     for row in rows {
+        let row = row.borrow();
         let id = row_device_id(row);
         if id.is_empty() {
             continue;
         }
-        let entry = info.entry(id.to_string()).or_insert_with(|| {
-            order.push(id.to_string());
+        let entry = info.entry(id).or_insert_with(|| {
+            order.push(id);
             (HashSet::new(), None)
         });
         if let Some(platform) = row.device_platform.as_deref()
             && matches!(platform, "android" | "ios" | "mac")
         {
-            entry.0.insert(platform.to_string());
+            entry.0.insert(platform);
         }
         if row.device_id.is_some()
             && let Some(name) = row.device_name.as_deref().filter(|n| !n.is_empty())
             && entry.1.is_none()
         {
-            entry.1 = Some(name.to_string());
+            entry.1 = Some(name);
         }
     }
     order
         .into_iter()
         .map(|id| {
-            let (platforms, name) = info.remove(&id).unwrap_or_default();
+            let (platforms, name) = info.remove(id).unwrap_or_default();
             let platform = if platforms.len() == 1 {
-                platforms.into_iter().next().unwrap_or_default()
+                platforms
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string()
             } else {
                 "generic".to_string()
             };
-            DeviceEntry { id, platform, name }
+            DeviceEntry {
+                id: id.to_string(),
+                platform,
+                name: name.map(str::to_string),
+            }
         })
         .collect()
 }
 
+/// Newest-first row order of the engine snapshot: `started_at` descending, ties by id descending.
+pub(crate) fn row_order(a: &StateRow, b: &StateRow) -> std::cmp::Ordering {
+    b.started_at
+        .total_cmp(&a.started_at)
+        .then_with(|| b.id.cmp(&a.id))
+}
+
+/// Rows are strictly newest first (the order the engine produces).
+pub(crate) fn rows_newest_first<R: Borrow<StateRow>>(rows: &[R]) -> bool {
+    rows.windows(2)
+        .all(|w| row_order(w[0].borrow(), w[1].borrow()) == std::cmp::Ordering::Less)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TotalF64(f64);
+
+impl PartialEq for TotalF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for TotalF64 {}
+impl PartialOrd for TotalF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for TotalF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// Rows of one device, ordered so the scan-order-first row is the largest key.
+type DeviceRowKey = (TotalF64, String);
+
+#[derive(Debug, Clone, Default)]
+struct DeviceBucket {
+    /// Every row of the device; the largest key is its newest row (first in scan order).
+    rows: BTreeSet<DeviceRowKey>,
+    /// Rows per `android | ios | mac` platform.
+    platforms: [usize; 3],
+    /// Rows that carry an engine device id and a non-empty name; the largest key's name wins.
+    named: BTreeMap<DeviceRowKey, String>,
+    /// Multiset of row start times (non-finite counted as 0), for the first request time.
+    times: BTreeMap<TotalF64, usize>,
+}
+
+/// Running per-device summary of newest-first rows: the incremental form of [`traffic_devices`]
+/// and of the first-request times behind [`stable_device_order`]. It is only meaningful for rows
+/// in engine order, and is trusted only while `version` matches the store's row version.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DeviceAgg {
+    buckets: HashMap<String, DeviceBucket>,
+    version: Option<u64>,
+}
+
+fn platform_slot(platform: Option<&str>) -> Option<usize> {
+    match platform {
+        Some("android") => Some(0),
+        Some("ios") => Some(1),
+        Some("mac") => Some(2),
+        _ => None,
+    }
+}
+
+impl DeviceAgg {
+    pub(crate) fn from_rows<'a>(rows: impl IntoIterator<Item = &'a StateRow>, version: u64) -> Self {
+        let mut agg = Self::default();
+        for row in rows {
+            agg.add(row);
+        }
+        agg.version = Some(version);
+        agg
+    }
+
+    pub(crate) fn valid_for(&self, version: u64) -> bool {
+        self.version == Some(version)
+    }
+
+    pub(crate) fn stamp(&mut self, version: u64) {
+        self.version = Some(version);
+    }
+
+    pub(crate) fn add(&mut self, row: &StateRow) {
+        let id = row_device_id(row);
+        if id.is_empty() {
+            return;
+        }
+        let bucket = match self.buckets.get_mut(id) {
+            Some(bucket) => bucket,
+            None => self.buckets.entry(id.to_string()).or_default(),
+        };
+        let key = (TotalF64(row.started_at), row.id.clone());
+        if let Some(slot) = platform_slot(row.device_platform.as_deref()) {
+            bucket.platforms[slot] += 1;
+        }
+        if row.device_id.is_some()
+            && let Some(name) = row.device_name.as_deref().filter(|n| !n.is_empty())
+        {
+            bucket.named.insert(key.clone(), name.to_string());
+        }
+        let at = if row.started_at.is_finite() {
+            row.started_at
+        } else {
+            0.0
+        };
+        *bucket.times.entry(TotalF64(at)).or_insert(0) += 1;
+        bucket.rows.insert(key);
+    }
+
+    pub(crate) fn remove(&mut self, row: &StateRow) {
+        let id = row_device_id(row);
+        if id.is_empty() {
+            return;
+        }
+        let Some(bucket) = self.buckets.get_mut(id) else {
+            return;
+        };
+        let key = (TotalF64(row.started_at), row.id.clone());
+        if !bucket.rows.remove(&key) {
+            return;
+        }
+        if let Some(slot) = platform_slot(row.device_platform.as_deref()) {
+            bucket.platforms[slot] = bucket.platforms[slot].saturating_sub(1);
+        }
+        bucket.named.remove(&key);
+        let at = if row.started_at.is_finite() {
+            row.started_at
+        } else {
+            0.0
+        };
+        if let Some(count) = bucket.times.get_mut(&TotalF64(at)) {
+            *count -= 1;
+            if *count == 0 {
+                bucket.times.remove(&TotalF64(at));
+            }
+        }
+        if bucket.rows.is_empty() {
+            self.buckets.remove(id);
+        }
+    }
+
+    /// Same list as [`traffic_devices`] over the rows this was built from.
+    pub(crate) fn devices(&self) -> Vec<DeviceEntry> {
+        let mut order: Vec<(&DeviceRowKey, &String, &DeviceBucket)> = self
+            .buckets
+            .iter()
+            .filter_map(|(id, bucket)| bucket.rows.last().map(|newest| (newest, id, bucket)))
+            .collect();
+        order.sort_by(|a, b| b.0.cmp(a.0));
+        order
+            .into_iter()
+            .map(|(_, id, bucket)| {
+                let distinct = bucket.platforms.iter().filter(|&&n| n > 0).count();
+                let platform = if distinct == 1 {
+                    ["android", "ios", "mac"][bucket
+                        .platforms
+                        .iter()
+                        .position(|&n| n > 0)
+                        .unwrap_or_default()]
+                    .to_string()
+                } else {
+                    "generic".to_string()
+                };
+                DeviceEntry {
+                    id: id.clone(),
+                    platform,
+                    name: bucket.named.last_key_value().map(|(_, name)| name.clone()),
+                }
+            })
+            .collect()
+    }
+
+    /// Earliest start time of any row of `id` (non-finite counted as 0).
+    pub(crate) fn first_seen(&self, id: &str) -> Option<f64> {
+        self.buckets
+            .get(id)
+            .and_then(|b| b.times.first_key_value())
+            .map(|(at, _)| at.0)
+    }
+
+    /// [`stable_device_order`] answered from the running summary.
+    pub(crate) fn stable_order(&self, previous: &[String]) -> (Vec<String>, Vec<DeviceEntry>) {
+        order_devices(self.devices(), previous, |id| {
+            self.first_seen(id).unwrap_or(0.0)
+        })
+    }
+}
+
 /// `stableDeviceOrder`: known devices keep their slot; new ones append by first request time.
-pub fn stable_device_order(
+pub fn stable_device_order<R: Borrow<StateRow>>(
     devices: Vec<DeviceEntry>,
     previous: &[String],
-    rows: &[StateRow],
+    rows: &[R],
 ) -> (Vec<String>, Vec<DeviceEntry>) {
     let known: HashSet<&str> = previous.iter().map(String::as_str).collect();
     let mut first_seen: HashMap<&str, f64> = HashMap::new();
     for row in rows {
+        let row = row.borrow();
         let id = row_device_id(row);
         if id.is_empty() || known.contains(id) {
             continue;
@@ -1207,17 +1519,25 @@ pub fn stable_device_order(
             .and_modify(|v| *v = v.min(at))
             .or_insert(at);
     }
+    order_devices(devices, previous, |id| {
+        first_seen.get(id).copied().unwrap_or(0.0)
+    })
+}
+
+/// [`stable_device_order`] given each device's first request time instead of the rows.
+fn order_devices(
+    devices: Vec<DeviceEntry>,
+    previous: &[String],
+    first_seen: impl Fn(&str) -> f64,
+) -> (Vec<String>, Vec<DeviceEntry>) {
+    let known: HashSet<&str> = previous.iter().map(String::as_str).collect();
     let mut added: Vec<String> = devices
         .iter()
         .map(|d| d.id.clone())
         .filter(|id| !known.contains(id.as_str()))
         .collect();
     added.reverse();
-    added.sort_by(|a, b| {
-        let fa = first_seen.get(a.as_str()).copied().unwrap_or(0.0);
-        let fb = first_seen.get(b.as_str()).copied().unwrap_or(0.0);
-        fa.total_cmp(&fb)
-    });
+    added.sort_by(|a, b| first_seen(a).total_cmp(&first_seen(b)));
     let mut order: Vec<String> = previous.to_vec();
     order.extend(added);
     if order.len() > 512 {
@@ -1228,6 +1548,200 @@ pub fn stable_device_order(
     let mut sorted = devices;
     sorted.sort_by_key(|d| position.get(&d.id).copied().unwrap_or(usize::MAX));
     (order, sorted)
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot diffing
+// ---------------------------------------------------------------------------
+
+/// How a new snapshot's rows relate to the previous snapshot's rows.
+#[derive(Debug, Default)]
+pub(crate) struct RowDiff {
+    /// For each new row, the index of the same-id row in the previous snapshot.
+    pub prev: Vec<Option<usize>>,
+    /// `same[i]`: new row `i` exists before and is field-for-field equal.
+    pub same: Vec<bool>,
+    /// Previous-snapshot indices whose ids are gone.
+    pub removed: Vec<usize>,
+    /// New rows with no predecessor.
+    pub added: usize,
+    /// Rows present in both snapshots whose content differs.
+    pub changed: usize,
+    /// Same ids at the same indices (nothing added, removed or moved).
+    pub identity: bool,
+    /// A row's grouping fields changed (device, application, kind, pin, SSE, host/url).
+    pub regroup: bool,
+    /// `(old index, new index)` of rows whose domain-tree contribution changed.
+    pub regroup_rows: Vec<(usize, usize)>,
+    /// `(old index, new index)` of rows whose device summary inputs changed.
+    pub device_rows: Vec<(usize, usize)>,
+    /// The new rows are strictly newest first (engine order).
+    pub sorted: bool,
+}
+
+impl RowDiff {
+    /// Every row is unchanged and in place.
+    pub fn identical(&self) -> bool {
+        self.added == 0 && self.changed == 0 && self.identity
+    }
+}
+
+fn grouping_fields_differ(a: &StateRow, b: &StateRow) -> bool {
+    a.device != b.device
+        || a.device_id != b.device_id
+        || a.device_name != b.device_name
+        || a.device_platform != b.device_platform
+        || a.application != b.application
+        || a.client_is_local != b.client_is_local
+        || is_sse(a) != is_sse(b)
+        || a.started_at != b.started_at
+        || a.kind != b.kind
+        || a.pinned != b.pinned
+        || a.saved != b.saved
+}
+
+/// Diff `new` against `old` (both newest first). Rows normally arrive by prepending and retention
+/// trims the tail or the middle (limited and inspected captures evict independently), so the two
+/// lists are merged by the engine's row order: a row present in both is matched at the heads with
+/// a pointer/id check and no hashing. Only the leftovers, rows that exist on one side only or
+/// moved, are matched by id through a small index, so the result equals a full id match.
+pub(crate) fn diff_rows(old: &[Arc<StateRow>], new: &[Arc<StateRow>]) -> RowDiff {
+    let mut diff = RowDiff {
+        prev: vec![None; new.len()],
+        same: vec![false; new.len()],
+        ..RowDiff::default()
+    };
+    let mut unmatched_new: Vec<usize> = Vec::new();
+    let mut unmatched_old: Vec<usize> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < new.len() && j < old.len() {
+        let (n, o) = (&new[i], &old[j]);
+        if Arc::ptr_eq(n, o) || n.id == o.id {
+            diff.prev[i] = Some(j);
+            i += 1;
+            j += 1;
+        } else if row_order(n, o) == std::cmp::Ordering::Greater {
+            // `o` sorts before `n` and did not match: gone, or moved elsewhere.
+            unmatched_old.push(j);
+            j += 1;
+        } else {
+            unmatched_new.push(i);
+            i += 1;
+        }
+    }
+    unmatched_new.extend(i..new.len());
+    unmatched_old.extend(j..old.len());
+
+    if !unmatched_new.is_empty() && !unmatched_old.is_empty() {
+        let index: HashMap<&str, usize> = unmatched_old
+            .iter()
+            .map(|&ix| (old[ix].id.as_str(), ix))
+            .collect();
+        let mut matched: HashSet<usize> = HashSet::new();
+        for &ni in &unmatched_new {
+            if let Some(&oj) = index.get(new[ni].id.as_str()) {
+                diff.prev[ni] = Some(oj);
+                matched.insert(oj);
+            }
+        }
+        unmatched_old.retain(|ix| !matched.contains(ix));
+    }
+    diff.removed = unmatched_old;
+    diff.sorted = rows_newest_first(new);
+    diff.identity = diff.removed.is_empty()
+        && diff
+            .prev
+            .iter()
+            .enumerate()
+            .all(|(i, prev)| *prev == Some(i));
+    for (i, prev) in diff.prev.iter().enumerate() {
+        match prev {
+            None => diff.added += 1,
+            Some(j) if Arc::ptr_eq(&old[*j], &new[i]) || old[*j] == new[i] => diff.same[i] = true,
+            Some(j) => {
+                diff.changed += 1;
+                if DomainAgg::contribution_differs(&old[*j], &new[i]) {
+                    diff.regroup = true;
+                    diff.regroup_rows.push((*j, i));
+                } else if grouping_fields_differ(&old[*j], &new[i]) {
+                    diff.regroup = true;
+                }
+                if device_fields_differ(&old[*j], &new[i]) {
+                    diff.device_rows.push((*j, i));
+                }
+            }
+        }
+    }
+    diff
+}
+
+fn device_fields_differ(a: &StateRow, b: &StateRow) -> bool {
+    a.device != b.device
+        || a.device_id != b.device_id
+        || a.device_name != b.device_name
+        || a.device_platform != b.device_platform
+        || a.started_at.to_bits() != b.started_at.to_bits()
+}
+
+/// New shared rows for `new`: unchanged rows reuse the previous `Rc`, the rest are cloned once.
+fn build_row_rcs(
+    old_rcs: &[Rc<StateRow>],
+    old: &[Arc<StateRow>],
+    new: &[Arc<StateRow>],
+    diff: &RowDiff,
+) -> Vec<Rc<StateRow>> {
+    let reusable = old_rcs.len() == old.len();
+    new.iter()
+        .enumerate()
+        .map(|(i, row)| match diff.prev[i] {
+            Some(j) if reusable && diff.same[i] => Rc::clone(&old_rcs[j]),
+            _ => Rc::new((**row).clone()),
+        })
+        .collect()
+}
+
+fn arc_eq<T: PartialEq>(a: &Arc<T>, b: &Arc<T>) -> bool {
+    Arc::ptr_eq(a, b) || a == b
+}
+
+/// Every snapshot field except the rows is equal. Destructures exhaustively so a new field must be
+/// handled here.
+fn non_row_fields_equal(a: &EngineSnapshot, b: &EngineSnapshot) -> bool {
+    let EngineSnapshot {
+        revision,
+        instance,
+        settings,
+        records: _,
+        app_icons,
+        lan_requests,
+        lan_device_ttl_seconds,
+        lan_addresses,
+        rules,
+        rules_revision,
+        folders,
+        traffic_tools,
+        traffic_tools_revision,
+        pending,
+        productivity,
+        scenarios,
+        saved_filters,
+    } = a;
+    *revision == b.revision
+        && *instance == b.instance
+        && arc_eq(settings, &b.settings)
+        && arc_eq(app_icons, &b.app_icons)
+        && *lan_requests == b.lan_requests
+        && *lan_device_ttl_seconds == b.lan_device_ttl_seconds
+        && *lan_addresses == b.lan_addresses
+        && arc_eq(rules, &b.rules)
+        && *rules_revision == b.rules_revision
+        && arc_eq(folders, &b.folders)
+        && arc_eq(traffic_tools, &b.traffic_tools)
+        && *traffic_tools_revision == b.traffic_tools_revision
+        && *pending == b.pending
+        && *productivity == b.productivity
+        && arc_eq(scenarios, &b.scenarios)
+        && arc_eq(saved_filters, &b.saved_filters)
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,6 +1934,20 @@ impl TableSelection {
     }
 
     /// `pruneIds` for ids that disappeared from the engine.
+    /// Drop selection state for ids that `gone` reports as removed.
+    pub fn prune_gone(&mut self, gone: impl Fn(&str) -> bool) {
+        if self.selected_ids.is_empty() && self.anchor_id.is_none() && self.focused_id.is_none() {
+            return;
+        }
+        self.selected_ids.retain(|id| !gone(id));
+        if self.anchor_id.as_deref().is_some_and(&gone) {
+            self.anchor_id = None;
+        }
+        if self.focused_id.as_deref().is_some_and(&gone) {
+            self.focused_id = None;
+        }
+    }
+
     pub fn prune(&mut self, valid: &HashSet<String>) {
         self.selected_ids.retain(|id| valid.contains(id));
         if self.anchor_id.as_ref().is_some_and(|a| !valid.contains(a)) {
@@ -1580,7 +2108,7 @@ impl WindowKey {
 /// What the window layer should do for a route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowOpenDecision<H> {
-    /// Create a new window; `focus = false` means show inactive (breakpoint arrivals).
+    /// Create a new window; `focus = false` means show it without activating it.
     OpenNew { focus: bool },
     /// Route into the existing window; activate it only when `focus`.
     Existing { handle: H, focus: bool },
@@ -1617,10 +2145,11 @@ impl<H: Copy + PartialEq> WindowRegistry<H> {
                 ..
             }
         );
+        // Breakpoint arrivals also take focus: the held request is waiting on the user.
         if let Some(handle) = self.handle(&key) {
             return WindowOpenDecision::Existing {
                 handle,
-                focus: !automatic,
+                focus: true,
             };
         }
         if self.windows.len() >= MAX_OPEN_WINDOWS {
@@ -1630,7 +2159,7 @@ impl<H: Copy + PartialEq> WindowRegistry<H> {
                 WindowOpenDecision::LimitReached
             };
         }
-        WindowOpenDecision::OpenNew { focus: !automatic }
+        WindowOpenDecision::OpenNew { focus: true }
     }
 
     pub fn register(&mut self, key: WindowKey, handle: H) {
@@ -1822,24 +2351,32 @@ pub enum StoreEvent {
 // AppStore
 // ---------------------------------------------------------------------------
 
+/// Inputs of the grouping caches (id index, counts, applications, devices, domain tree). Row value
+/// edits that leave every grouping field alone keep this key, so those caches survive them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SnapshotKey {
-    records_version: u64,
-    revision: u64,
+struct GroupKey {
+    grouping_version: u64,
     len: usize,
-    ptr: usize,
-    first_rev: u64,
-    last_rev: u64,
     icons_len: usize,
     device_order_len: usize,
     device_order_ptr: usize,
 }
 
+/// Inputs of the filtered/sorted row caches: everything in [`GroupKey`] plus any row value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SnapshotKey {
+    group: GroupKey,
+    records_version: u64,
+    ptr: usize,
+    first_rev: u64,
+    last_rev: u64,
+}
+
 #[derive(Debug)]
 struct SnapshotDerived {
-    key: SnapshotKey,
+    key: GroupKey,
     id_to_index: HashMap<String, usize>,
-    library_counts: (usize, usize, usize),
+    library_counts: (usize, usize, usize, usize),
     applications: Rc<Vec<ApplicationEntry>>,
     app_names: HashMap<String, String>,
     devices: Rc<Vec<DeviceEntry>>,
@@ -1849,7 +2386,7 @@ struct SnapshotDerived {
 
 #[derive(Debug)]
 struct DomainTreeDerived {
-    snapshot_key: SnapshotKey,
+    group_key: GroupKey,
     hidden_domains: Vec<String>,
     full_tree: Rc<Vec<DomainNode>>,
     filtered_query: String,
@@ -1877,7 +2414,7 @@ struct FilteredDerived {
     filtered_indices: Rc<Vec<usize>>,
     sorted_indices: Rc<Vec<usize>>,
     sorted_ids: Option<Rc<Vec<String>>>,
-    sorted_rows: Option<Rc<Vec<StateRow>>>,
+    sorted_rows: Option<Rc<Vec<Rc<StateRow>>>>,
 }
 
 #[derive(Debug, Default)]
@@ -1928,9 +2465,22 @@ pub struct AppStore {
     pub device_order: Vec<String>,
     /// Rows that arrived since the last snapshot (500ms flash).
     pub incoming_ids: HashSet<String>,
-    seen_ids: Option<HashSet<String>>,
+    /// A snapshot has been applied (rows seen before it are not "new").
+    snapshot_applied: bool,
     toast_tick: u64,
+    /// Bumped when any row value changes (filtered/sorted caches depend on it).
     records_version: u64,
+    /// Bumped when row identity, order or a grouping field changes (id index, counts, apps,
+    /// devices and the domain tree depend on it).
+    grouping_version: u64,
+    /// Shared per-row copies parallel to `snapshot.records`; unchanged rows keep their `Rc`
+    /// across snapshots so the table never deep-clones the whole list.
+    row_rcs: Vec<Rc<StateRow>>,
+    /// Running domain-tree counts for `snapshot.records`.
+    domain_agg: DomainAgg,
+    /// Running device summary for `snapshot.records`; used only while its version matches
+    /// `records_version`, otherwise devices are recomputed from the rows.
+    device_agg: DeviceAgg,
     derived: RefCell<DerivedCache>,
 }
 
@@ -1978,9 +2528,13 @@ impl AppStore {
             device_names: HashMap::new(),
             device_order: Vec::new(),
             incoming_ids: HashSet::new(),
-            seen_ids: None,
+            snapshot_applied: false,
             toast_tick: 0,
             records_version: 0,
+            grouping_version: 0,
+            row_rcs: Vec::new(),
+            domain_agg: DomainAgg::default(),
+            device_agg: DeviceAgg::default(),
             derived: RefCell::new(DerivedCache::default()),
         }
     }
@@ -1988,39 +2542,75 @@ impl AppStore {
     /// Force invalidation of cached snapshot-derived data after an in-place row mutation.
     pub fn invalidate_records_cache(&mut self) {
         self.records_version = self.records_version.wrapping_add(1);
+        self.grouping_version = self.grouping_version.wrapping_add(1);
+        self.domain_agg = DomainAgg::from_rows(self.snapshot.records.iter().map(Arc::as_ref));
+        self.rebuild_device_agg();
+        self.row_rcs = self
+            .snapshot
+            .records
+            .iter()
+            .map(|row| Rc::new((**row).clone()))
+            .collect();
+    }
+
+    /// Rebuild the device summary from `snapshot.records` (invalid when not in engine order).
+    fn rebuild_device_agg(&mut self) {
+        let rows = &self.snapshot.records;
+        self.device_agg = if rows_newest_first(rows) {
+            DeviceAgg::from_rows(rows.iter().map(Arc::as_ref), self.records_version)
+        } else {
+            DeviceAgg::default()
+        };
     }
 
     /// Update pin flags for the given record IDs and invalidate derived caches if anything changed.
     pub fn set_rows_pinned(&mut self, ids: &[String], pinned: bool) {
-        let mut changed = false;
-        if ids.len() <= 8 {
-            for row in self
-                .snapshot
-                .records
-                .iter_mut()
-                .filter(|r| ids.contains(&r.id))
-            {
-                if row.pinned != pinned {
-                    row.pinned = pinned;
-                    changed = true;
-                }
-            }
-        } else {
-            let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-            for row in self
-                .snapshot
-                .records
-                .iter_mut()
-                .filter(|r| set.contains(r.id.as_str()))
-            {
-                if row.pinned != pinned {
-                    row.pinned = pinned;
-                    changed = true;
-                }
+        self.set_rows_flag(ids, pinned, |row| row.pinned, |row, v| row.pinned = v);
+    }
+
+    /// Update Saved flags for the given record IDs (optimistic, before the engine confirms).
+    pub fn set_rows_saved(&mut self, ids: &[String], saved: bool) {
+        self.set_rows_flag(ids, saved, |row| row.saved, |row, v| row.saved = v);
+    }
+
+    fn set_rows_flag(
+        &mut self,
+        ids: &[String],
+        value: bool,
+        get: fn(&StateRow) -> bool,
+        set_flag: fn(&mut StateRow, bool),
+    ) {
+        let set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let indices: Vec<usize> = self
+            .snapshot
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| set.contains(row.id.as_str()) && get(row) != value)
+            .map(|(ix, _)| ix)
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let rcs_in_sync = self.row_rcs.len() == self.snapshot.records.len();
+        let records = Arc::make_mut(&mut self.snapshot.records);
+        for ix in indices {
+            let row = Arc::make_mut(&mut records[ix]);
+            set_flag(row, value);
+            if rcs_in_sync {
+                self.row_rcs[ix] = Rc::new(row.clone());
             }
         }
-        if changed {
-            self.invalidate_records_cache();
+        // Pin/Saved state feeds the library counts and the filter caches, not the domain tree.
+        self.records_version = self.records_version.wrapping_add(1);
+        self.grouping_version = self.grouping_version.wrapping_add(1);
+        if !rcs_in_sync {
+            self.row_rcs = self
+                .snapshot
+                .records
+                .iter()
+                .map(|row| Rc::new((**row).clone()))
+                .collect();
         }
     }
 
@@ -2028,25 +2618,109 @@ impl AppStore {
 
     /// Replace the engine snapshot, tracking new rows, pruning selection and caches.
     pub fn apply_snapshot(&mut self, snapshot: EngineSnapshot) {
-        self.records_version = self.records_version.wrapping_add(1);
-        *self.derived.borrow_mut() = DerivedCache::default();
+        self.apply_snapshot_changed(snapshot);
+    }
 
-        let ids: HashSet<String> = snapshot.records.iter().map(|r| r.id.clone()).collect();
-        self.incoming_ids = match &self.seen_ids {
-            None => HashSet::new(),
-            Some(seen) => ids.difference(seen).cloned().collect(),
-        };
-        let seen = self.seen_ids.get_or_insert_with(HashSet::new);
-        seen.retain(|id| ids.contains(id));
-        seen.extend(ids.iter().cloned());
-
-        self.selection.prune(&ids);
-        if self.detail.as_ref().is_some_and(|d| !ids.contains(&d.id)) {
-            self.detail = None;
+    /// [`Self::apply_snapshot`], reporting whether anything observable changed. `false` means the
+    /// snapshot equals what the store already shows and no view needs to wake.
+    ///
+    /// The cost is proportional to what changed: rows are diffed against the previous snapshot
+    /// (skipping immediately when the shared list `Arc` or per-row `Arc`s match), unchanged rows
+    /// keep their shared `Rc`, the domain tree is updated by adding/removing only the delta rows,
+    /// and derived caches are invalidated only for the inputs that moved.
+    pub fn apply_snapshot_changed(&mut self, mut snapshot: EngineSnapshot) -> bool {
+        let was_connected = self.connected && self.connection_error.is_none();
+        let same_records_arc = Arc::ptr_eq(&self.snapshot.records, &snapshot.records);
+        let diff = (!same_records_arc)
+            .then(|| diff_rows(&self.snapshot.records, &snapshot.records));
+        let rows_identical = diff.as_ref().is_none_or(RowDiff::identical);
+        let others_same = non_row_fields_equal(&self.snapshot, &snapshot);
+        if rows_identical && others_same && was_connected && self.snapshot_applied {
+            return false;
         }
-        let devices = traffic_devices(&snapshot.records);
-        let (order, _) = stable_device_order(devices, &self.device_order, &snapshot.records);
-        self.device_order = order;
+
+        // Keep the previous `Arc<Vec<_>>` when rows are unchanged so its address (a cache key) holds.
+        let rows_unchanged_vec = rows_identical && self.row_rcs.len() == self.snapshot.records.len();
+        let old_records = std::mem::take(&mut self.snapshot.records);
+        let old_rcs = std::mem::take(&mut self.row_rcs);
+        let icons_changed = !arc_eq(&self.snapshot.app_icons, &snapshot.app_icons);
+
+        if let Some(diff) = &diff
+            && !diff.removed.is_empty()
+        {
+            let gone: HashSet<&str> = diff
+                .removed
+                .iter()
+                .filter_map(|&ix| old_records.get(ix))
+                .map(|row| row.id.as_str())
+                .collect();
+            self.selection.prune_gone(|id| gone.contains(id));
+            if self.detail.as_ref().is_some_and(|d| gone.contains(d.id.as_str())) {
+                self.detail = None;
+            }
+        }
+
+        if rows_identical {
+            self.incoming_ids.clear();
+        } else if let Some(diff) = &diff {
+            self.incoming_ids = if self.snapshot_applied {
+                snapshot
+                    .records
+                    .iter()
+                    .zip(&diff.prev)
+                    .filter(|(_, prev)| prev.is_none())
+                    .map(|(row, _)| row.id.clone())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+        }
+        self.snapshot_applied = true;
+
+        if rows_unchanged_vec {
+            snapshot.records = old_records;
+            self.row_rcs = old_rcs;
+        } else if let Some(diff) = &diff {
+            self.row_rcs = build_row_rcs(&old_rcs, &old_records, &snapshot.records, diff);
+            let prev_version = self.records_version;
+            self.records_version = self.records_version.wrapping_add(1);
+            self.update_domain_agg(&old_records, &snapshot.records, diff);
+            self.update_device_agg(&old_records, &snapshot.records, diff, prev_version);
+        } else {
+            self.row_rcs = snapshot
+                .records
+                .iter()
+                .map(|row| Rc::new((**row).clone()))
+                .collect();
+            self.records_version = self.records_version.wrapping_add(1);
+            self.domain_agg = DomainAgg::from_rows(snapshot.records.iter().map(Arc::as_ref));
+            self.device_agg = if rows_newest_first(&snapshot.records) {
+                DeviceAgg::from_rows(
+                    snapshot.records.iter().map(Arc::as_ref),
+                    self.records_version,
+                )
+            } else {
+                DeviceAgg::default()
+            };
+        }
+        let rows_regrouped = diff
+            .as_ref()
+            .is_some_and(|d| !rows_identical && (d.regroup || !d.identity));
+        if rows_regrouped || icons_changed {
+            self.grouping_version = self.grouping_version.wrapping_add(1);
+        }
+
+        if rows_regrouped {
+            let (order, _) = if self.device_agg.valid_for(self.records_version) {
+                self.device_agg.stable_order(&self.device_order)
+            } else {
+                let devices = traffic_devices(&snapshot.records);
+                stable_device_order(devices, &self.device_order, &snapshot.records)
+            };
+            if order != self.device_order {
+                self.device_order = order;
+            }
+        }
         if snapshot.productivity.fields > 0 && self.prefs.apply_fields_column_first_run(true) {
             self.save_prefs();
         }
@@ -2062,6 +2736,70 @@ impl AppStore {
         self.snapshot = snapshot;
         self.connected = true;
         self.connection_error = None;
+        true
+    }
+
+    /// Bring [`Self::domain_agg`] in line with `new_rows` using the row diff.
+    fn update_domain_agg(
+        &mut self,
+        old_rows: &[Arc<StateRow>],
+        new_rows: &[Arc<StateRow>],
+        diff: &RowDiff,
+    ) {
+        let delta = diff.added + diff.removed.len() + diff.regroup_rows.len();
+        if old_rows.is_empty() || delta > new_rows.len().max(old_rows.len()) / 2 {
+            self.domain_agg = DomainAgg::from_rows(new_rows.iter().map(Arc::as_ref));
+            return;
+        }
+        for &ix in &diff.removed {
+            self.domain_agg.remove(&old_rows[ix]);
+        }
+        for (row, prev) in new_rows.iter().zip(&diff.prev) {
+            if prev.is_none() {
+                self.domain_agg.add(row);
+            }
+        }
+        for &(old_ix, new_ix) in &diff.regroup_rows {
+            self.domain_agg.remove(&old_rows[old_ix]);
+            self.domain_agg.add(&new_rows[new_ix]);
+        }
+    }
+
+    /// Bring [`Self::device_agg`] in line with `new_rows` using the row diff. `prev_version` is the
+    /// row version the summary had to match to describe `old_rows`.
+    fn update_device_agg(
+        &mut self,
+        old_rows: &[Arc<StateRow>],
+        new_rows: &[Arc<StateRow>],
+        diff: &RowDiff,
+        prev_version: u64,
+    ) {
+        if !diff.sorted {
+            self.device_agg = DeviceAgg::default();
+            return;
+        }
+        let delta = diff.added + diff.removed.len() + diff.device_rows.len();
+        if !self.device_agg.valid_for(prev_version)
+            || old_rows.is_empty()
+            || delta > new_rows.len().max(old_rows.len()) / 2
+        {
+            self.device_agg =
+                DeviceAgg::from_rows(new_rows.iter().map(Arc::as_ref), self.records_version);
+            return;
+        }
+        for &ix in &diff.removed {
+            self.device_agg.remove(&old_rows[ix]);
+        }
+        for (row, prev) in new_rows.iter().zip(&diff.prev) {
+            if prev.is_none() {
+                self.device_agg.add(row);
+            }
+        }
+        for &(old_ix, new_ix) in &diff.device_rows {
+            self.device_agg.remove(&old_rows[old_ix]);
+            self.device_agg.add(&new_rows[new_ix]);
+        }
+        self.device_agg.stamp(self.records_version);
     }
 
     /// Fold an engine push event into the store.
@@ -2069,13 +2807,20 @@ impl AppStore {
         let mut out = vec![StoreEvent::Changed];
         match event {
             UiEvent::StateUpdated(snapshot) => {
-                self.apply_snapshot(*snapshot);
+                if !self.apply_snapshot_changed(*snapshot) {
+                    // Identical to what is on screen: wake nothing.
+                    return self.route_events(Vec::new());
+                }
                 out.push(StoreEvent::MenuStateChanged);
             }
             UiEvent::RecordUpdated { record_id, .. }
             | UiEvent::SseEventsAppended { record_id, .. } => {
+                // The row itself arrives with the next `StateUpdated`, so only a record the user
+                // is looking at (focused detail) or has selected needs its views to wake now.
                 if self.selection.focused_id.as_deref() == Some(record_id.as_str()) {
                     out.push(StoreEvent::RecordInvalidated(record_id));
+                } else if !self.selection.selected_ids.contains(&record_id) {
+                    return self.route_events(Vec::new());
                 }
             }
             UiEvent::PendingGatesChanged(pending) => {
@@ -2110,6 +2855,11 @@ impl AppStore {
                 out.push(StoreEvent::MenuStateChanged);
             }
         }
+        self.route_events(out)
+    }
+
+    /// Append a `RouteRequested` for every route still queued for the window layer.
+    fn route_events(&self, mut out: Vec<StoreEvent>) -> Vec<StoreEvent> {
         for route in self.pending_routes.iter() {
             let event = StoreEvent::RouteRequested(route.clone());
             if !out.contains(&event) {
@@ -2202,7 +2952,11 @@ impl AppStore {
                 .get(id)
                 .copied()
         }?;
-        self.snapshot.records.get(ix).filter(|r| r.id == id)
+        self.snapshot
+            .records
+            .get(ix)
+            .filter(|r| r.id == id)
+            .map(Arc::as_ref)
     }
 
     pub fn selected_row(&self) -> Option<&StateRow> {
@@ -2219,28 +2973,35 @@ impl AppStore {
 
     // --- derived views ----------------------------------------------------
 
-    fn snapshot_key(&self) -> SnapshotKey {
-        SnapshotKey {
-            records_version: self.records_version,
-            revision: self.snapshot.revision,
+    fn group_key(&self) -> GroupKey {
+        GroupKey {
+            grouping_version: self.grouping_version,
             len: self.snapshot.records.len(),
-            ptr: self.snapshot.records.as_ptr() as usize,
-            first_rev: self.snapshot.records.first().map_or(0, |r| r.rev),
-            last_rev: self.snapshot.records.last().map_or(0, |r| r.rev),
             icons_len: self.snapshot.app_icons.len(),
             device_order_len: self.device_order.len(),
             device_order_ptr: self.device_order.as_ptr() as usize,
         }
     }
 
+    fn snapshot_key(&self) -> SnapshotKey {
+        SnapshotKey {
+            group: self.group_key(),
+            records_version: self.records_version,
+            ptr: self.snapshot.records.as_ptr() as usize,
+            first_rev: self.snapshot.records.first().map_or(0, |r| r.rev),
+            last_rev: self.snapshot.records.last().map_or(0, |r| r.rev),
+        }
+    }
+
     fn ensure_snapshot_cache<'a>(&self, cache: &'a mut DerivedCache) -> &'a SnapshotDerived {
-        let key = self.snapshot_key();
+        let key = self.group_key();
         let stale = cache.snapshot.as_ref().is_none_or(|s| s.key != key);
         if stale {
             let rows = &self.snapshot.records;
             let mut id_to_index = HashMap::with_capacity(rows.len());
             let mut sse_count = 0usize;
             let mut pinned_count = 0usize;
+            let mut saved_count = 0usize;
             for (ix, row) in rows.iter().enumerate() {
                 id_to_index.entry(row.id.clone()).or_insert(ix);
                 if is_sse(row) {
@@ -2249,14 +3010,21 @@ impl AppStore {
                 if row.pinned {
                     pinned_count += 1;
                 }
+                if row.saved {
+                    saved_count += 1;
+                }
             }
             let apps = traffic_applications(rows, &self.snapshot.app_icons);
             let mut app_names = HashMap::with_capacity(apps.len());
             for app in &apps {
                 app_names.insert(app.id.clone(), app.name.clone());
             }
-            let raw_devices = traffic_devices(rows);
-            let (_, devices) = stable_device_order(raw_devices, &self.device_order, rows);
+            let (_, devices) = if self.device_agg.valid_for(self.records_version) {
+                self.device_agg.stable_order(&self.device_order)
+            } else {
+                let raw_devices = traffic_devices(rows);
+                stable_device_order(raw_devices, &self.device_order, rows)
+            };
             let mut device_engine_names = HashMap::with_capacity(devices.len());
             let mut device_ids_present = HashSet::with_capacity(devices.len());
             for dev in &devices {
@@ -2268,7 +3036,7 @@ impl AppStore {
             cache.snapshot = Some(SnapshotDerived {
                 key,
                 id_to_index,
-                library_counts: (rows.len(), sse_count, pinned_count),
+                library_counts: (rows.len(), sse_count, pinned_count, saved_count),
                 applications: Rc::new(apps),
                 app_names,
                 devices: Rc::new(devices),
@@ -2280,24 +3048,24 @@ impl AppStore {
     }
 
     fn ensure_domain_tree<'a>(&self, cache: &'a mut DerivedCache) -> &'a DomainTreeDerived {
-        let snap_key = self.snapshot_key();
+        let group_key = self.group_key();
         let query = self.filters.sidebar_query.as_str();
         let full_stale = match &cache.domain_tree {
             Some(dt) => {
-                dt.snapshot_key != snap_key || dt.hidden_domains != self.prefs.hidden_domains
+                dt.group_key != group_key || dt.hidden_domains != self.prefs.hidden_domains
             }
             None => true,
         };
         if full_stale {
             let hidden = self.hidden_hosts();
-            let full_tree = Rc::new(build_domain_tree(&self.snapshot.records, &hidden));
+            let full_tree = Rc::new(self.domain_agg.tree(&hidden));
             let filtered_tree = if query.trim().is_empty() {
                 Rc::clone(&full_tree)
             } else {
                 Rc::new(filter_host_nodes((*full_tree).clone(), query))
             };
             cache.domain_tree = Some(DomainTreeDerived {
-                snapshot_key: snap_key,
+                group_key,
                 hidden_domains: self.prefs.hidden_domains.clone(),
                 full_tree,
                 filtered_query: query.to_string(),
@@ -2430,7 +3198,7 @@ impl AppStore {
         };
         indices
             .iter()
-            .filter_map(|&ix| self.snapshot.records.get(ix))
+            .filter_map(|&ix| self.snapshot.records.get(ix).map(Arc::as_ref))
             .collect()
     }
 
@@ -2441,7 +3209,7 @@ impl AppStore {
         };
         indices
             .iter()
-            .filter_map(|&ix| self.snapshot.records.get(ix))
+            .filter_map(|&ix| self.snapshot.records.get(ix).map(Arc::as_ref))
             .collect()
     }
 
@@ -2462,7 +3230,9 @@ impl AppStore {
         ids
     }
 
-    pub fn filtered_and_sorted_rows_rc(&self) -> Rc<Vec<StateRow>> {
+    /// Visible rows in display order as shared handles; unchanged rows are the same `Rc` as in the
+    /// previous snapshot, so building this is a pointer copy per row, never a deep clone.
+    pub fn filtered_and_sorted_rows_rc(&self) -> Rc<Vec<Rc<StateRow>>> {
         let mut cache = self.derived.borrow_mut();
         let filtered = self.ensure_filtered(&mut cache);
         if let Some(rows) = &filtered.sorted_rows {
@@ -2472,7 +3242,13 @@ impl AppStore {
             filtered
                 .sorted_indices
                 .iter()
-                .filter_map(|&ix| self.snapshot.records.get(ix).cloned())
+                .filter_map(|&ix| {
+                    let row = self.snapshot.records.get(ix)?;
+                    Some(match self.row_rcs.get(ix) {
+                        Some(rc) if rc.id == row.id => Rc::clone(rc),
+                        _ => Rc::new((**row).clone()),
+                    })
+                })
                 .collect(),
         );
         filtered.sorted_rows = Some(Rc::clone(&rows));
@@ -2529,11 +3305,7 @@ impl AppStore {
         if f.library != Library::All {
             parts.push(format!(
                 "Library: {}",
-                if f.library == Library::Sse {
-                    "SSE"
-                } else {
-                    "Pinned"
-                }
+                f.library.label()
             ));
         }
         if let Some(app) = &f.application {
@@ -2607,8 +3379,8 @@ impl AppStore {
         };
     }
 
-    /// (all, sse, pinned) sidebar counts.
-    pub fn library_counts(&self) -> (usize, usize, usize) {
+    /// (all, sse, pinned, saved) sidebar counts.
+    pub fn library_counts(&self) -> (usize, usize, usize, usize) {
         let mut cache = self.derived.borrow_mut();
         self.ensure_snapshot_cache(&mut cache).library_counts
     }
@@ -2645,7 +3417,7 @@ impl AppStore {
         (*self.devices_rc()).clone()
     }
 
-    /// Label name, engine name, reverse-DNS name, then the id.
+    /// Label name, engine name, reverse-DNS name, `"Mac"` for loopback addresses, then the id.
     pub fn device_display_name(&self, id: &str) -> String {
         if let Some(label) = self
             .prefs
@@ -2661,14 +3433,22 @@ impl AppStore {
                 .ensure_snapshot_cache(&mut cache)
                 .device_engine_names
                 .get(id)
+                .filter(|n| !n.is_empty() && !is_loopback_device_id(n))
             {
                 return name.clone();
             }
         }
-        self.device_names
+        if let Some(name) = self
+            .device_names
             .get(id)
-            .cloned()
-            .unwrap_or_else(|| id.to_string())
+            .filter(|n| !n.is_empty() && !is_loopback_device_id(n))
+        {
+            return name.clone();
+        }
+        if is_loopback_device_id(id) {
+            return "Mac".to_string();
+        }
+        id.to_string()
     }
 
     /// Resolved columns for the table (`table_width` lets the request column fill the rest).
@@ -3113,7 +3893,7 @@ impl AppStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::synthetic_row;
+    use crate::bridge::{shared_rows, synthetic_row};
     use streamglass_core::{ApplicationInfo, TlsFailureInfo};
 
     fn row(id: &str, method: &str, url: &str, t: f64) -> StateRow {
@@ -3123,10 +3903,10 @@ mod tests {
     fn store_with(rows: Vec<StateRow>) -> AppStore {
         let mut store = AppStore::default();
         let mut snapshot = EngineSnapshot {
-            records: rows,
+            records: shared_rows(rows),
             ..Default::default()
         };
-        snapshot.settings.proxy_running = true;
+        Arc::make_mut(&mut snapshot.settings).proxy_running = true;
         store.apply_snapshot(snapshot);
         store
     }
@@ -3370,7 +4150,7 @@ mod tests {
         );
         // Records that disappear are pruned.
         let mut snapshot = store.snapshot.clone();
-        snapshot.records.retain(|r| r.id != "img");
+        Arc::make_mut(&mut snapshot.records).retain(|r| r.id != "img");
         store.apply_snapshot(snapshot);
         assert_eq!(store.selection.focused_id, None);
         assert_eq!(move_id(&order, None, NavKey::Up).as_deref(), Some("img"));
@@ -3528,16 +4308,16 @@ mod tests {
         };
         assert_eq!(
             registry.decide(&auto),
-            WindowOpenDecision::OpenNew { focus: false }
+            WindowOpenDecision::OpenNew { focus: true }
         );
         registry.register(WindowKey::Paused, 8);
         assert_eq!(
             registry.decide(&auto),
             WindowOpenDecision::Existing {
                 handle: 8,
-                focus: false
+                focus: true
             },
-            "arrivals never steal focus"
+            "arrivals bring the Breakpoints window forward"
         );
         // Rule windows are keyed by record.
         registry.register(WindowKey::Breakpoints { record_id: None }, 9);
@@ -3565,7 +4345,7 @@ mod tests {
             }),
             WindowOpenDecision::Existing {
                 handle: 8,
-                focus: false
+                focus: true
             }
         );
 
@@ -3604,7 +4384,7 @@ mod tests {
     fn snapshot_routes_new_gates_without_focus() {
         let mut store = AppStore::default();
         let mut snapshot = EngineSnapshot::default();
-        snapshot.settings.proxy_running = true;
+        Arc::make_mut(&mut snapshot.settings).proxy_running = true;
         snapshot.pending.push(PendingGate {
             token: "t1".into(),
             record_id: "r1".into(),
@@ -3629,12 +4409,14 @@ mod tests {
         let mut store = store_with(sample());
         assert_eq!(store.capture_status(), CaptureStatus::Recording);
         assert_eq!(store.proxy_address(), "127.0.0.1:9090");
-        store.snapshot.settings.settings.capture_paused = true;
+        Arc::make_mut(&mut store.snapshot.settings)
+            .settings
+            .capture_paused = true;
         assert_eq!(
             store.capture_status().footer_label(),
             "Paused · rules bypassed"
         );
-        store.snapshot.settings.proxy_running = false;
+        Arc::make_mut(&mut store.snapshot.settings).proxy_running = false;
         assert_eq!(store.capture_status(), CaptureStatus::Stopped);
         assert_eq!(store.proxy_address(), "");
         store.apply_event(UiEvent::ConnectionLost("refused".into()));
@@ -3654,7 +4436,9 @@ mod tests {
         assert!(store.prefs.inspector_hidden);
         assert_eq!(store.prefs.inspector_width, 440.0, "stored width kept");
 
-        store.snapshot.settings.settings.tls_domains = vec!["*.example.com".into()];
+        Arc::make_mut(&mut store.snapshot.settings)
+            .settings
+            .tls_domains = vec!["*.example.com".into()];
         store.snapshot.productivity.fields = 2;
         let labels: Vec<String> = store
             .active_tool_chips()
@@ -3667,6 +4451,9 @@ mod tests {
         assert_eq!(apps.last().unwrap().id, UNKNOWN_APPLICATION_ID);
         assert_eq!(apps[0].name, "Example");
         assert_eq!(store.device_display_name("ios-simulator:ABC"), "iPhone 17");
+        assert_eq!(store.device_display_name("127.0.0.1"), "Mac");
+        assert_eq!(store.device_display_name("::1"), "Mac");
+        assert_eq!(store.device_display_name("localhost"), "Mac");
         assert!(!is_address_device("ios-simulator:ABC"));
         assert_eq!(format_duration(1234.0), "1.23 s");
         assert_eq!(format_duration(12.0), "12.00 ms");
@@ -3679,10 +4466,683 @@ mod tests {
         let mut store = store_with(vec![row("a", "GET", "http://x.test/", 1.0)]);
         assert!(store.incoming_ids.is_empty());
         let mut snapshot = store.snapshot.clone();
-        snapshot
-            .records
-            .insert(0, row("b", "GET", "http://x.test/b", 2.0));
+        Arc::make_mut(&mut snapshot.records)
+            .insert(0, Arc::new(row("b", "GET", "http://x.test/b", 2.0)));
         store.apply_snapshot(snapshot);
         assert_eq!(store.incoming_ids, HashSet::from(["b".to_string()]));
     }
+
+    // --- incremental store vs the previous (from-scratch) behavior ---------------------------
+
+    /// The original per-snapshot domain-tree builder, kept as the oracle for [`DomainAgg`].
+    struct RefNode {
+        host: String,
+        path: Option<String>,
+        label: String,
+        count: usize,
+        encrypted: Option<usize>,
+        kids: BTreeMap<String, RefNode>,
+    }
+
+    /// `buildDomainTree(records, {depth: 2, hidden})`: hosts by name; each level keeps the 40
+    /// busiest children, then orders them by label so rows do not move as traffic arrives.
+    fn reference_domain_tree<'a>(
+        rows: impl IntoIterator<Item = &'a StateRow>,
+        hidden: &HashSet<String>,
+    ) -> Vec<DomainNode> {
+        let mut hosts: BTreeMap<String, RefNode> = BTreeMap::new();
+        for row in rows {
+            let (host, segments) = record_host_segments(row);
+            if host.is_empty() || hidden.contains(&host) {
+                continue;
+            }
+            let node = hosts.entry(host.clone()).or_insert_with(|| RefNode {
+                host: host.clone(),
+                path: None,
+                label: host.clone(),
+                count: 0,
+                encrypted: Some(0),
+                kids: BTreeMap::new(),
+            });
+            node.count += 1;
+            if is_tunnel(row) || row.is_encrypted == Some(true) {
+                *node.encrypted.get_or_insert(0) += 1;
+            }
+            let mut parent = node;
+            for i in 0..DOMAIN_TREE_DEPTH.min(segments.len()) {
+                let path = format!("/{}", segments[..=i].join("/"));
+                let child = parent
+                    .kids
+                    .entry(path.clone())
+                    .or_insert_with(|| RefNode {
+                        host: host.clone(),
+                        path: Some(path.clone()),
+                        label: format!("/{}", segments[i]),
+                        count: 0,
+                        encrypted: None,
+                        kids: BTreeMap::new(),
+                    });
+                child.count += 1;
+                parent = child;
+            }
+        }
+        fn finish(node: RefNode) -> DomainNode {
+            let mut sorted: Vec<RefNode> = node.kids.into_values().collect();
+            sorted.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+            let total = sorted.len();
+            sorted.truncate(DOMAIN_TREE_MAX_CHILDREN);
+            sorted.sort_by(|a, b| a.label.cmp(&b.label));
+            let kept = sorted.len();
+            DomainNode {
+                host: node.host,
+                path: node.path,
+                label: node.label,
+                count: node.count,
+                encrypted: node.encrypted,
+                children: sorted.into_iter().map(finish).collect(),
+                more: total - kept,
+            }
+        }
+        hosts.into_values().map(finish).collect()
+    }
+
+
+    /// Tiny deterministic generator so the scenario below is reproducible.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % bound.max(1)
+        }
+    }
+
+    fn scenario_row(n: u64, rng: &mut Lcg) -> StateRow {
+        let host = ["api.example.com", "cdn.example.net", "auth.test", "10.0.0.7:8080"]
+            [rng.next(4) as usize];
+        let path = ["v1/items", "v1/users/42", "login", "static/app.js", ""][rng.next(5) as usize];
+        let mut r = row(
+            &format!("r{n}"),
+            ["GET", "POST", "PUT"][rng.next(3) as usize],
+            &format!("https://{host}/{path}"),
+            n as f64,
+        );
+        r.rev = 1;
+        r.device = ["127.0.0.1", "192.168.1.5", "192.168.1.9"][rng.next(3) as usize].into();
+        r.status_code = Some([200, 201, 404, 500][rng.next(4) as usize]);
+        r.is_sse = rng.next(7) == 0;
+        r.is_encrypted = (rng.next(5) == 0).then_some(true);
+        if rng.next(3) == 0 {
+            r.application = Some(ApplicationInfo {
+                id: Some(format!("app{}", rng.next(3))),
+                name: Some(format!("App {}", rng.next(3))),
+                ..ApplicationInfo::default()
+            });
+        }
+        if rng.next(2) == 0 {
+            let dev = rng.next(4);
+            r.device_id = Some(format!("ios-simulator:sim{dev}"));
+            r.device_platform = [Some("ios"), Some("android"), None, Some("mac")][rng.next(4) as usize]
+                .map(str::to_string);
+            r.device_name = (rng.next(3) != 0).then(|| format!("Sim {}", rng.next(3)));
+        }
+        r
+    }
+
+    fn snapshot_of(rows: Vec<StateRow>, revision: u64) -> EngineSnapshot {
+        let mut snapshot = EngineSnapshot {
+            records: shared_rows(rows),
+            revision,
+            ..Default::default()
+        };
+        Arc::make_mut(&mut snapshot.settings).proxy_running = true;
+        snapshot
+    }
+
+    /// A store that sees only `snapshot`: no history, no incremental state.
+    fn cold_store(incremental: &AppStore, snapshot: &EngineSnapshot) -> AppStore {
+        let mut cold = AppStore::default();
+        cold.filters = incremental.filters.clone();
+        cold.sort = incremental.sort;
+        cold.prefs.hidden_domains = incremental.prefs.hidden_domains.clone();
+        cold.apply_snapshot(snapshot.clone());
+        cold
+    }
+
+    fn assert_stores_agree(store: &AppStore, cold: &AppStore, step: usize) {
+        assert_eq!(store.visible_ids(), cold.visible_ids(), "visible ids @{step}");
+        assert_eq!(store.filtered_count(), cold.filtered_count(), "count @{step}");
+        let rows = store.filtered_and_sorted_rows_rc();
+        let cold_rows = cold.filtered_and_sorted_rows_rc();
+        assert_eq!(rows.len(), cold_rows.len(), "row count @{step}");
+        for (a, b) in rows.iter().zip(cold_rows.iter()) {
+            assert_eq!(**a, **b, "row content @{step}");
+        }
+        assert_eq!(store.domain_tree_items(), cold.domain_tree_items(), "tree @{step}");
+        assert_eq!(store.applications(), cold.applications(), "apps @{step}");
+        assert_eq!(store.library_counts(), cold.library_counts(), "libs @{step}");
+        let mut dev = store.devices();
+        let mut cold_dev = cold.devices();
+        dev.sort_by(|a, b| a.id.cmp(&b.id));
+        cold_dev.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(dev, cold_dev, "devices @{step}");
+        if store.device_agg.valid_for(store.records_version) {
+            assert_eq!(
+                store.device_agg.devices(),
+                traffic_devices(&store.snapshot.records),
+                "incremental devices @{step}"
+            );
+        }
+        for record in store.snapshot.records.iter() {
+            assert_eq!(store.row_by_id(&record.id), Some(record.as_ref()), "row_by_id @{step}");
+        }
+    }
+
+    #[test]
+    fn domain_agg_matches_the_reference_tree_through_adds_and_removals() {
+        let mut rng = Lcg(7);
+        let mut live: Vec<StateRow> = Vec::new();
+        let mut agg = DomainAgg::default();
+        let hidden_sets = [HashSet::new(), HashSet::from(["auth.test".to_string()])];
+        for n in 0..300u64 {
+            if live.len() > 20 && rng.next(3) == 0 {
+                let gone = live.remove(rng.next(live.len() as u64) as usize);
+                agg.remove(&gone);
+            } else {
+                let added = scenario_row(n, &mut rng);
+                agg.add(&added);
+                live.push(added);
+            }
+            for hidden in &hidden_sets {
+                assert_eq!(
+                    agg.tree(hidden),
+                    reference_domain_tree(&live, hidden),
+                    "step {n}"
+                );
+                assert_eq!(build_domain_tree(&live, hidden), reference_domain_tree(&live, hidden));
+            }
+        }
+    }
+
+    #[test]
+    fn row_diff_aligns_prepends_trims_and_falls_back_for_deletes() {
+        let rows: Vec<Arc<StateRow>> = (0..6)
+            .map(|n| Arc::new(row(&format!("r{n}"), "GET", "http://a.test/", n as f64)))
+            .collect();
+        // Newest first: prepend two, trim one from the tail.
+        let mut next = vec![
+            Arc::new(row("n2", "GET", "http://a.test/", 9.0)),
+            Arc::new(row("n1", "GET", "http://a.test/", 8.0)),
+        ];
+        next.extend(rows[..5].iter().cloned());
+        let d = diff_rows(&rows, &next);
+        assert_eq!(d.added, 2);
+        assert_eq!(d.removed, vec![5]);
+        assert_eq!(d.changed, 0);
+        assert!(!d.identity && !d.identical());
+        assert_eq!(&d.prev[..4], &[None, None, Some(0), Some(1)]);
+
+        // Identical snapshot.
+        let same = diff_rows(&rows, &rows);
+        assert!(same.identical() && same.identity);
+
+        // Same ids, one edited row: changed but in place.
+        let mut edited = rows.clone();
+        Arc::make_mut(&mut edited[3]).status_code = Some(500);
+        let d = diff_rows(&rows, &edited);
+        assert_eq!((d.added, d.changed, d.removed.len()), (0, 1, 0));
+        assert!(d.identity && !d.identical());
+        assert!(d.same.iter().enumerate().all(|(i, same)| *same == (i != 3)));
+
+        // A delete in the middle breaks the alignment and uses the id index.
+        let mut deleted = rows.clone();
+        deleted.remove(2);
+        let d = diff_rows(&rows, &deleted);
+        assert_eq!(d.removed, vec![2]);
+        assert_eq!(d.added, 0);
+        assert_eq!(d.prev, vec![Some(0), Some(1), Some(3), Some(4), Some(5)]);
+
+        // Everything replaced.
+        let fresh = vec![Arc::new(row("x", "GET", "http://a.test/", 1.0))];
+        let d = diff_rows(&rows, &fresh);
+        assert_eq!((d.added, d.removed.len()), (1, 6));
+        // From and to empty.
+        assert_eq!(diff_rows(&[], &rows).added, 6);
+        assert_eq!(diff_rows(&rows, &[]).removed.len(), 6);
+        assert!(diff_rows(&[], &[]).identical());
+    }
+
+    /// Reference id match between two row lists.
+    fn reference_prev(old: &[Arc<StateRow>], new: &[Arc<StateRow>]) -> (Vec<Option<usize>>, Vec<usize>) {
+        let index: HashMap<&str, usize> =
+            old.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
+        let prev: Vec<Option<usize>> = new.iter().map(|r| index.get(r.id.as_str()).copied()).collect();
+        let kept: HashSet<usize> = prev.iter().flatten().copied().collect();
+        let removed = (0..old.len()).filter(|i| !kept.contains(i)).collect();
+        (prev, removed)
+    }
+
+    #[test]
+    fn row_diff_handles_middle_eviction_and_moves_like_a_full_id_match() {
+        // Engine order: newest first.
+        let rows: Vec<Arc<StateRow>> = (0..10)
+            .rev()
+            .map(|n| Arc::new(row(&format!("r{n}"), "GET", "http://a.test/", n as f64)))
+            .collect();
+        // Two prepends, two middle evictions (limited and inspected groups evict independently).
+        let mut next = vec![
+            Arc::new(row("n2", "GET", "http://a.test/", 12.0)),
+            Arc::new(row("n1", "GET", "http://a.test/", 11.0)),
+        ];
+        next.extend(
+            rows.iter()
+                .filter(|r| r.id != "r6" && r.id != "r2")
+                .cloned(),
+        );
+        let d = diff_rows(&rows, &next);
+        let (prev, removed) = reference_prev(&rows, &next);
+        assert_eq!((d.prev.clone(), d.removed.clone()), (prev, removed));
+        assert_eq!((d.added, d.changed, d.removed.len()), (2, 0, 2));
+        assert!(d.sorted && !d.identity);
+
+        // A row whose start time changed moves; it is matched by id, not reported as add+remove.
+        let mut moved = rows.clone();
+        let mut bumped = (*moved.remove(7)).clone();
+        bumped.started_at = 50.0;
+        moved.insert(0, Arc::new(bumped));
+        let d = diff_rows(&rows, &moved);
+        let (prev, removed) = reference_prev(&rows, &moved);
+        assert_eq!((d.prev.clone(), d.removed.clone()), (prev, removed));
+        assert_eq!((d.added, d.removed.len(), d.changed), (0, 0, 1));
+        assert!(d.sorted && !d.identity);
+
+        // Unsorted input is still diffed correctly (it only loses the fast alignment).
+        let mut shuffled = rows.clone();
+        shuffled.reverse();
+        let d = diff_rows(&rows, &shuffled);
+        let (prev, removed) = reference_prev(&rows, &shuffled);
+        assert_eq!((d.prev.clone(), d.removed.clone()), (prev, removed));
+        assert!(!d.sorted);
+    }
+
+    #[test]
+    fn row_diff_matches_a_full_id_match_over_random_sequences() {
+        let mut rng = Lcg(2024);
+        let mut live: Vec<StateRow> = Vec::new();
+        let mut next_id = 0u64;
+        let mut previous: Vec<Arc<StateRow>> = Vec::new();
+        for step in 0..400 {
+            for _ in 0..rng.next(6) {
+                match rng.next(5) {
+                    0 | 1 => {
+                        // new row at an arbitrary time, ties included
+                        live.push(row(
+                            &format!("q{next_id}"),
+                            "GET",
+                            "http://a.test/",
+                            rng.next(30) as f64,
+                        ));
+                        next_id += 1;
+                    }
+                    2 if !live.is_empty() => {
+                        live.remove(rng.next(live.len() as u64) as usize);
+                    }
+                    3 if !live.is_empty() => {
+                        let ix = rng.next(live.len() as u64) as usize;
+                        live[ix].started_at = rng.next(30) as f64; // moves the row
+                    }
+                    4 if !live.is_empty() => {
+                        let ix = rng.next(live.len() as u64) as usize;
+                        live[ix].status_code = Some(500);
+                        live[ix].rev += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let mut sorted = live.clone();
+            sorted.sort_by(row_order_cmp);
+            let current: Vec<Arc<StateRow>> = sorted.into_iter().map(Arc::new).collect();
+            let d = diff_rows(&previous, &current);
+            let (prev, removed) = reference_prev(&previous, &current);
+            assert_eq!(d.prev, prev, "prev @{step}");
+            assert_eq!(d.removed, removed, "removed @{step}");
+            assert!(d.sorted, "engine order @{step}");
+            previous = current;
+        }
+    }
+
+    fn row_order_cmp(a: &StateRow, b: &StateRow) -> std::cmp::Ordering {
+        super::row_order(a, b)
+    }
+
+    #[test]
+    fn device_agg_matches_the_full_recompute_over_random_sequences() {
+        let mut rng = Lcg(99);
+        let mut live: Vec<StateRow> = Vec::new();
+        let mut agg = DeviceAgg::default();
+        let mut order: Vec<String> = Vec::new();
+        let mut next_id = 0u64;
+        for step in 0..500u64 {
+            for _ in 0..=rng.next(4) {
+                match rng.next(6) {
+                    0 | 1 | 2 => {
+                        let mut r = scenario_row(next_id, &mut rng);
+                        r.started_at = rng.next(40) as f64; // ties and out-of-order arrival
+                        if rng.next(25) == 0 {
+                            r.started_at = f64::NAN;
+                        }
+                        next_id += 1;
+                        agg.add(&r);
+                        live.push(r);
+                        live.sort_by(row_order_cmp);
+                    }
+                    3 if !live.is_empty() => {
+                        let gone = live.remove(rng.next(live.len() as u64) as usize);
+                        agg.remove(&gone);
+                    }
+                    4 if !live.is_empty() => {
+                        // device fields change in place (platform learned, name resolved)
+                        let ix = rng.next(live.len() as u64) as usize;
+                        let old = live[ix].clone();
+                        live[ix].device_platform = Some(["ios", "android", "mac"][rng.next(3) as usize].into());
+                        live[ix].device_name = Some(format!("Name {}", rng.next(3)));
+                        live[ix].device_id = Some(format!("android-emulator:e{}", rng.next(3)));
+                        agg.remove(&old);
+                        agg.add(&live[ix]);
+                    }
+                    _ => {}
+                }
+            }
+            let full = traffic_devices(&live);
+            assert_eq!(agg.devices(), full, "devices @{step}");
+            let (order_full, sorted_full) = stable_device_order(full, &order, &live);
+            let (order_inc, sorted_inc) = agg.stable_order(&order);
+            assert_eq!(order_inc, order_full, "order @{step}");
+            assert_eq!(sorted_inc, sorted_full, "sorted devices @{step}");
+            order = order_full;
+        }
+    }
+
+    #[test]
+    fn snapshot_sequences_match_a_cold_store() {
+        let mut rng = Lcg(42);
+        let mut next_id = 0u64;
+        let mut rows: Vec<StateRow> = Vec::new();
+        let mut store = AppStore::default();
+        let mut previous_ids: HashSet<String> = HashSet::new();
+        let mut selected: Vec<String> = Vec::new();
+
+        for step in 0..120usize {
+            // Engine-side mutation for this step.
+            match rng.next(6) {
+                0 => {} // identical snapshot
+                1 => {
+                    // content edit: same ids, bumped rev
+                    if !rows.is_empty() {
+                        let ix = rng.next(rows.len() as u64) as usize;
+                        rows[ix].status_code = Some(418);
+                        rows[ix].rev += 1;
+                        rows[ix].event_count += 1;
+                    }
+                }
+                2 => {
+                    // delete from the middle
+                    if rows.len() > 3 {
+                        rows.remove(rng.next(rows.len() as u64) as usize);
+                    }
+                }
+                3 => {
+                    // pin flip from the engine
+                    if !rows.is_empty() {
+                        let ix = rng.next(rows.len() as u64) as usize;
+                        rows[ix].pinned = !rows[ix].pinned;
+                        rows[ix].rev += 1;
+                    }
+                }
+                _ => {
+                    for _ in 0..=rng.next(5) {
+                        rows.insert(0, scenario_row(next_id, &mut rng));
+                        next_id += 1;
+                    }
+                }
+            }
+            rows.truncate(40); // retention trims the tail
+            // UI-side state changes.
+            if step == 20 {
+                store.filters.library = Library::Pinned;
+            }
+            if step == 40 {
+                store.filters.library = Library::All;
+                store.sort = Some(SortState {
+                    column: ColumnId::Status,
+                    direction: SortDirection::Desc,
+                });
+            }
+            if step == 60 {
+                store.sort = None;
+                store.filters.device = Some("192.168.1.5".into());
+            }
+            if step == 80 {
+                store.filters.device = None;
+                store.prefs.hidden_domains = vec!["auth.test".into()];
+            }
+
+            let snapshot = snapshot_of(rows.clone(), step as u64);
+            let ids_now: HashSet<String> = snapshot.records.iter().map(|r| r.id.clone()).collect();
+            let events = store.apply_event(UiEvent::StateUpdated(Box::new(snapshot.clone())));
+            assert!(!events.is_empty() || step > 0, "first snapshot always reports");
+
+            // Seen/new markers: ids that were not in the previous snapshot (none on the first).
+            let expected_new: HashSet<String> = if step == 0 {
+                HashSet::new()
+            } else {
+                ids_now.difference(&previous_ids).cloned().collect()
+            };
+            assert_eq!(store.incoming_ids, expected_new, "incoming @{step}");
+            previous_ids = ids_now.clone();
+
+            // Selection follows ids across snapshots and prunes vanished ones.
+            selected.retain(|id| ids_now.contains(id));
+            let held: HashSet<String> = store.selection.selected_ids.iter().cloned().collect();
+            assert_eq!(
+                held,
+                selected.iter().cloned().collect::<HashSet<_>>(),
+                "selection @{step}"
+            );
+            if step % 7 == 0 {
+                let visible = store.visible_ids();
+                if let Some(pick) = visible.get(rng.next(visible.len() as u64) as usize).cloned() {
+                    store.update_table_selection(SelectionInput::Click {
+                        id: pick.clone(),
+                        shift: false,
+                        toggle: false,
+                    });
+                    selected = vec![pick];
+                }
+            }
+
+            let cold = cold_store(&store, &snapshot);
+            assert_stores_agree(&store, &cold, step);
+            assert!(
+                store.device_agg.valid_for(store.records_version),
+                "engine-ordered rows keep the device summary live @{step}"
+            );
+        }
+    }
+
+    #[test]
+    fn engine_pin_and_optimistic_pin_agree_with_a_cold_store() {
+        let mut store = store_with(sample());
+        let ids = vec!["sse".to_string()];
+        let baseline = store.library_counts().2;
+        let baseline_ids = store.visible_ids();
+        store.set_rows_pinned(&ids, true);
+        assert_eq!(
+            store.library_counts().2,
+            baseline + 1,
+            "optimistic pin updates the count"
+        );
+        store.filters.library = Library::Pinned;
+        assert!(store.visible_ids().contains(&"sse".to_string()));
+        let _ = baseline_ids;
+        // The engine confirms with a bumped row revision.
+        let mut snapshot = store.snapshot.clone();
+        for row in Arc::make_mut(&mut snapshot.records) {
+            if row.id == "sse" {
+                Arc::make_mut(row).rev += 1;
+            }
+        }
+        store.apply_snapshot(snapshot.clone());
+        assert!(store.visible_ids().contains(&"sse".to_string()));
+        // The engine rejects the pin: its row is unpinned again and wins.
+        let mut rejected = snapshot;
+        for row in Arc::make_mut(&mut rejected.records) {
+            Arc::make_mut(row).pinned = false;
+        }
+        store.apply_snapshot(rejected);
+        assert!(store.visible_ids().is_empty());
+        assert_eq!(store.library_counts().2, 0);
+    }
+
+    #[test]
+    fn unchanged_snapshots_and_background_record_updates_wake_nothing() {
+        let mut store = store_with(sample());
+        let snapshot = store.snapshot.clone();
+        assert!(
+            store
+                .apply_event(UiEvent::StateUpdated(Box::new(snapshot)))
+                .is_empty(),
+            "an identical snapshot changes nothing observable"
+        );
+        let update = |id: &str| UiEvent::RecordUpdated {
+            record_id: id.into(),
+            revision: 9,
+        };
+        assert!(store.apply_event(update("sse")).is_empty(), "invisible record");
+        assert!(
+            store
+                .apply_event(UiEvent::SseEventsAppended {
+                    record_id: "sse".into(),
+                    event_count: 4,
+                })
+                .is_empty()
+        );
+
+        store.update_table_selection(SelectionInput::Click {
+            id: "sse".into(),
+            shift: false,
+            toggle: false,
+        });
+        let events = store.apply_event(update("sse"));
+        assert!(events.contains(&StoreEvent::Changed));
+        assert!(events.contains(&StoreEvent::RecordInvalidated("sse".into())));
+        assert!(
+            store.apply_event(update("other")).is_empty(),
+            "unrelated records still wake nothing"
+        );
+
+        // A real change wakes views, and a pending route is never swallowed.
+        let mut changed = store.snapshot.clone();
+        {
+            let row = Arc::make_mut(&mut Arc::make_mut(&mut changed.records)[0]);
+            row.status_code = Some(502);
+            row.rev += 1;
+        }
+        assert!(
+            store
+                .apply_event(UiEvent::StateUpdated(Box::new(changed)))
+                .contains(&StoreEvent::Changed)
+        );
+        store.pending_routes.push_back(UtilityWindowRoute::About);
+        assert!(
+            store
+                .apply_event(update("other"))
+                .contains(&StoreEvent::RouteRequested(UtilityWindowRoute::About))
+        );
+    }
+
+    #[test]
+    fn disconnected_store_reconnects_even_when_rows_are_identical() {
+        let mut store = store_with(sample());
+        let snapshot = store.snapshot.clone();
+        store.apply_event(UiEvent::ConnectionLost("down".into()));
+        assert!(!store.connected);
+        let events = store.apply_event(UiEvent::StateUpdated(Box::new(snapshot)));
+        assert!(events.contains(&StoreEvent::Changed));
+        assert!(store.connected && store.connection_error.is_none());
+    }
+
+    #[test]
+    fn unchanged_rows_share_their_rc_and_value_edits_keep_grouping_caches() {
+        let mut store = store_with(sample());
+        let before = store.filtered_and_sorted_rows_rc();
+        let devices = store.devices_rc();
+        let apps = store.applications_rc();
+        let (_, tree) = store.cached_domain_tree();
+
+        let mut snapshot = store.snapshot.clone();
+        let edited = snapshot.records.len() - 1;
+        {
+            let row = Arc::make_mut(&mut Arc::make_mut(&mut snapshot.records)[edited]);
+            row.status_code = Some(503);
+            row.rev += 1;
+        }
+        store.apply_snapshot(snapshot);
+
+        let after = store.filtered_and_sorted_rows_rc();
+        assert_eq!(before.len(), after.len());
+        for (a, b) in before.iter().zip(after.iter()) {
+            if b.id == store.snapshot.records[edited].id {
+                assert!(!Rc::ptr_eq(a, b));
+                assert_eq!(b.status_code, Some(503));
+            } else {
+                assert!(Rc::ptr_eq(a, b), "{} must not be re-cloned", a.id);
+            }
+        }
+        assert!(Rc::ptr_eq(&devices, &store.devices_rc()), "devices not rebuilt");
+        assert!(Rc::ptr_eq(&apps, &store.applications_rc()), "apps not rebuilt");
+        assert!(Rc::ptr_eq(&tree, &store.cached_domain_tree().1), "tree not rebuilt");
+
+        // A new host does rebuild the grouping.
+        let mut snapshot = store.snapshot.clone();
+        Arc::make_mut(&mut snapshot.records).insert(
+            0,
+            Arc::new(row("fresh", "GET", "https://brand-new.test/x", 99.0)),
+        );
+        store.apply_snapshot(snapshot);
+        assert!(!Rc::ptr_eq(&tree, &store.cached_domain_tree().1));
+        assert!(store.domain_tree_items().iter().any(|n| n.host == "brand-new.test"));
+    }
+
+    #[test]
+    fn shared_arc_snapshot_fast_path_preserves_rows_and_skips_noop() {
+        let mut store = store_with(sample());
+        let rows_before = store.filtered_and_sorted_rows_rc();
+        let records_arc = Arc::clone(&store.snapshot.records);
+
+        // Identical snapshot sharing the same Arcs returns false and keeps everything intact.
+        let identical = store.snapshot.clone();
+        assert!(!store.apply_snapshot_changed(identical));
+        assert!(Arc::ptr_eq(&records_arc, &store.snapshot.records));
+
+        // Changing a non-row field while sharing records Arc keeps all row Rcs and records Arc.
+        let mut settings_changed = store.snapshot.clone();
+        settings_changed.revision += 1;
+        Arc::make_mut(&mut settings_changed.settings)
+            .settings
+            .capture_paused = true;
+        assert!(store.apply_snapshot_changed(settings_changed));
+        assert!(Arc::ptr_eq(&records_arc, &store.snapshot.records));
+        let rows_after = store.filtered_and_sorted_rows_rc();
+        assert!(
+            rows_before
+                .iter()
+                .zip(rows_after.iter())
+                .all(|(a, b)| Rc::ptr_eq(a, b))
+        );
+    }
+
 }

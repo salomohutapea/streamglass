@@ -223,7 +223,7 @@ impl UiBackendBridge for RealEngineBridge {
                             guard
                                 .records
                                 .get(*id)
-                                .is_some_and(|r| !r.is_pinned() && r.effective_device() == dev)
+                                .is_some_and(|r| !r.is_kept() && r.effective_device() == dev)
                         })
                         .cloned()
                         .collect();
@@ -261,6 +261,15 @@ impl UiBackendBridge for RealEngineBridge {
         {
             let mut guard = self.runtime.state().lock();
             guard.set_pin(&id, pinned).map_err(map_core_err)?;
+        }
+        self.runtime.emit_state_updated();
+        Ok(())
+    }
+
+    fn set_record_saved(&self, id: String, saved: bool) -> BridgeResult<()> {
+        {
+            let mut guard = self.runtime.state().lock();
+            guard.set_saved(&id, saved).map_err(map_core_err)?;
         }
         self.runtime.emit_state_updated();
         Ok(())
@@ -921,6 +930,28 @@ impl UiBackendBridge for RealEngineBridge {
             suggested_name: "streamglass-session.json".into(),
             mime: "application/json; charset=utf-8".into(),
             bytes: buf,
+        })
+    }
+
+    fn export_bundle(&self, ids: Vec<String>) -> BridgeResult<ExportPayload> {
+        // Clone under the lock, then format and compress without it.
+        let (records, include_metadata) = {
+            let guard = self.runtime.state().lock();
+            let records: Vec<CaptureRecord> = ids
+                .iter()
+                .filter_map(|id| guard.records.get(id).cloned())
+                .collect();
+            (records, guard.settings.export_include_metadata)
+        };
+        if records.is_empty() {
+            return Err(BridgeError::NotFound("Record not found".into()));
+        }
+        let bundle = streamglass_core::export_record_bundle(&records, include_metadata)
+            .map_err(map_core_err)?;
+        Ok(ExportPayload {
+            suggested_name: bundle.filename,
+            mime: "application/zip".into(),
+            bytes: bundle.bytes,
         })
     }
 

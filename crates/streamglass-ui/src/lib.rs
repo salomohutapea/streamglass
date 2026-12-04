@@ -38,7 +38,7 @@ pub use app::{
 };
 pub use bridge::{
     BridgeError, BridgeResult, EngineSnapshot, MockBridge, SharedBridge, UiBackendBridge, UiEvent,
-    UiEventReceiver, UiEventSink, UtilityWindowRoute, ui_event_channel,
+    UiEventReceiver, UiEventSink, UtilityWindowRoute, shared_rows, ui_event_channel,
 };
 pub use menu::{MenuState, MenuWindowRole, build_native_menus, install_native_menus};
 pub use prefs::{UiPreferences, load_preferences, save_preferences};

@@ -4,14 +4,15 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use streamglass_core::{
     CoreError, CustomFieldScriptRequest, CustomFieldScriptRunner, DecodedGateEdit, FlowRuleContext,
-    GateResolution, HmacApprovalStamp, HttpMessage, PauseAccumulator, PendingGate, RuleGateHandler,
-    RuleRequest, RuleResponse, ScriptExecutionRequest, ScriptExecutionResult, ScriptExecutor,
-    SseEvent, codecs, rules, security, sse, storage,
+    GateResolution, HmacApprovalStamp, HttpMessage, PauseAccumulator, PendingGate, PublishedConfig,
+    RuleGateHandler, RuleRequest, RuleResponse, ScriptExecutionRequest, ScriptExecutionResult,
+    ScriptExecutor, SseEvent, codecs, rules, security, sse, storage,
 };
 use streamglass_scripts::{
     CustomFieldContext, CustomFieldScriptRequest as SandboxFieldRequest, ScriptHook,
@@ -203,7 +204,9 @@ struct GateWaiter {
 /// Coordinates async breakpoint gates, pause/pass-through epoch signalling, and QuickJS execution.
 pub struct GateManager {
     state: SharedProxyState,
+    published: Arc<PublishedConfig>,
     waiters: Mutex<HashMap<String, GateWaiter>>,
+    waiter_count: AtomicUsize,
     pause_tx: watch::Sender<(bool, u64)>,
     pause_rx: watch::Receiver<(bool, u64)>,
     events_tx: broadcast::Sender<ProxyEvent>,
@@ -214,7 +217,7 @@ pub struct GateManager {
 impl fmt::Debug for GateManager {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("GateManager")
-            .field("pending_waiters", &self.waiters.lock().len())
+            .field("pending_waiters", &self.waiter_count.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -228,20 +231,57 @@ impl GateManager {
         script_bridge: Arc<SandboxScriptBridge>,
         mcp_approval_key: Option<Vec<u8>>,
     ) -> Self {
-        let (paused, epoch) = {
+        let (paused, epoch, published) = {
             let guard = state.lock();
-            (guard.settings.capture_paused, guard.capture_epoch)
+            (
+                guard.settings.capture_paused,
+                guard.capture_epoch,
+                guard.published(),
+            )
         };
         let (pause_tx, pause_rx) = watch::channel((paused, epoch));
         Self {
             state,
+            published,
             waiters: Mutex::new(HashMap::new()),
+            waiter_count: AtomicUsize::new(0),
             pause_tx,
             pause_rx,
             events_tx,
             script_bridge,
             mcp_approval_key: Mutex::new(mcp_approval_key),
         }
+    }
+
+    /// Return `true` if any breakpoint gate currently has an active waiter (lock-free).
+    #[must_use]
+    pub fn has_any_waiters(&self) -> bool {
+        self.waiter_count.load(Ordering::Acquire) != 0
+    }
+
+    fn insert_waiter(&self, token: String, waiter: GateWaiter) {
+        let mut waiters = self.waiters.lock();
+        waiters.insert(token, waiter);
+        self.waiter_count.store(waiters.len(), Ordering::Release);
+    }
+
+    fn remove_waiter(&self, token: &str) -> Option<GateWaiter> {
+        let mut waiters = self.waiters.lock();
+        let removed = waiters.remove(token);
+        if removed.is_some() {
+            self.waiter_count.store(waiters.len(), Ordering::Release);
+        }
+        removed
+    }
+
+    fn drain_waiters(&self) -> Vec<(String, GateWaiter)> {
+        let mut waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            return Vec::new();
+        }
+        let drained: Vec<_> = waiters.drain().collect();
+        self.waiter_count.store(0, Ordering::Release);
+        drained
     }
 
     /// Borrow the shared [`SandboxScriptBridge`].
@@ -261,11 +301,19 @@ impl GateManager {
         self.pause_rx.clone()
     }
 
-    /// Return the current `(capture_paused, capture_epoch)` tuple from engine state.
+    /// Return the current `(capture_paused, capture_epoch)` tuple.
+    ///
+    /// Reads the engine's published pause cell, so it never takes the engine lock and a pause or
+    /// resume applied by [`EngineState::update_settings`] is visible to the very next call.
     #[must_use]
     pub fn current_pause_and_epoch(&self) -> (bool, u64) {
-        let guard = self.state.lock();
-        (guard.settings.capture_paused, guard.capture_epoch)
+        self.published.pause_and_epoch()
+    }
+
+    /// Lock-free handle to the published pause switch and rule/tool/scenario snapshots.
+    #[must_use]
+    pub fn published(&self) -> &Arc<PublishedConfig> {
+        &self.published
     }
 
     /// Notify watchers of a pause/epoch transition and release all pending gates with their
@@ -282,7 +330,7 @@ impl GateManager {
         };
         let _ = self.pause_tx.send((paused, epoch));
         if paused {
-            let drained: Vec<(String, GateWaiter)> = self.waiters.lock().drain().collect();
+            let drained = self.drain_waiters();
             for (token, waiter) in drained {
                 let record_id = waiter.record_id.clone();
                 let _ = waiter.tx.send(Ok(waiter.original));
@@ -300,6 +348,9 @@ impl GateManager {
     /// Check if `record_id` currently has an open pending breakpoint gate.
     #[must_use]
     pub fn has_pending_gate_for_record(&self, record_id: &str) -> bool {
+        if !self.has_any_waiters() {
+            return false;
+        }
         self.waiters
             .lock()
             .values()
@@ -309,6 +360,9 @@ impl GateManager {
     /// Return the set of record IDs currently paused at a breakpoint gate.
     #[must_use]
     pub fn pending_record_ids(&self) -> Vec<String> {
+        if !self.has_any_waiters() {
+            return Vec::new();
+        }
         self.waiters
             .lock()
             .values()
@@ -318,6 +372,9 @@ impl GateManager {
 
     /// Cancel and reject all pending gates belonging to `record_id`.
     pub fn cancel_record(&self, record_id: &str, reason: &str) {
+        if !self.has_any_waiters() {
+            return;
+        }
         let tokens: Vec<String> = {
             let waiters = self.waiters.lock();
             waiters
@@ -327,7 +384,7 @@ impl GateManager {
                 .collect()
         };
         for token in tokens {
-            let waiter = self.waiters.lock().remove(&token);
+            let waiter = self.remove_waiter(&token);
             let _ = self.state.lock().resolve_pending_gate(&token);
             if let Some(w) = waiter {
                 let _ = w.tx.send(Err(reason.to_string()));
@@ -341,7 +398,10 @@ impl GateManager {
 
     /// Cancel every pending gate (used when shutting down the proxy).
     pub fn cancel_all(&self, reason: &str) {
-        let drained: Vec<(String, GateWaiter)> = self.waiters.lock().drain().collect();
+        if !self.has_any_waiters() {
+            return;
+        }
+        let drained = self.drain_waiters();
         for (token, waiter) in drained {
             let record_id = waiter.record_id.clone();
             let _ = self.state.lock().resolve_pending_gate(&token);
@@ -439,7 +499,7 @@ impl GateManager {
         match resolution {
             GateResolution::Drop => {
                 let removed = self.state.lock().resolve_pending_gate(token)?;
-                if let Some(waiter) = self.waiters.lock().remove(token) {
+                if let Some(waiter) = self.remove_waiter(token) {
                     let _ = waiter.tx.send(Err("Dropped by user".to_string()));
                 }
                 let _ = self.events_tx.send(ProxyEvent::GateResolved {
@@ -536,7 +596,7 @@ impl GateManager {
                 }
 
                 let removed = self.state.lock().resolve_pending_gate(token)?;
-                if let Some(waiter) = self.waiters.lock().remove(token) {
+                if let Some(waiter) = self.remove_waiter(token) {
                     let _ = waiter.tx.send(Ok(candidate));
                 }
                 let _ = self.events_tx.send(ProxyEvent::GateResolved {
@@ -590,7 +650,7 @@ impl RuleGateHandler for FlowGateHandler {
         };
 
         let (tx, rx) = oneshot::channel::<Result<Value, String>>();
-        self.manager.waiters.lock().insert(
+        self.manager.insert_waiter(
             token.clone(),
             GateWaiter {
                 record_id: ctx.flow_id.clone(),
@@ -603,7 +663,7 @@ impl RuleGateHandler for FlowGateHandler {
             let mut st = self.manager.state.lock();
             if st.settings.capture_paused || st.capture_epoch != start_epoch {
                 drop(st);
-                self.manager.waiters.lock().remove(&token);
+                self.manager.remove_waiter(&token);
                 return Ok(original);
             }
             st.insert_pending_gate(gate.clone(), original.clone());
@@ -618,7 +678,7 @@ impl RuleGateHandler for FlowGateHandler {
         let recv_result = rx.blocking_recv();
         let ended_s = storage::now_epoch_secs();
         self.pauses.lock().note_pause(stage, paused_at_s, ended_s);
-        self.manager.waiters.lock().remove(&token);
+        self.manager.remove_waiter(&token);
         let _ = self.manager.state.lock().resolve_pending_gate(&token);
 
         match recv_result {

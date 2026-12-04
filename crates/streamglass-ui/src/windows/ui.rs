@@ -284,10 +284,22 @@ pub fn spawn_bridge<V: 'static, T: Send + 'static>(
     op: impl FnOnce(&dyn UiBackendBridge) -> BridgeResult<T> + Send + 'static,
     done: impl FnOnce(&mut V, Result<T, String>, &mut Context<V>) + 'static,
 ) {
+    spawn_bridge_typed(cx, op, |view, result, cx| {
+        done(view, result.map_err(|e| e.to_string()), cx)
+    });
+}
+
+/// [`spawn_bridge`] that keeps the [`crate::bridge::BridgeError`] kind, for callers that treat
+/// some failures (for example a missing permission) differently from an error banner.
+pub fn spawn_bridge_typed<V: 'static, T: Send + 'static>(
+    cx: &mut Context<V>,
+    op: impl FnOnce(&dyn UiBackendBridge) -> BridgeResult<T> + Send + 'static,
+    done: impl FnOnce(&mut V, BridgeResult<T>, &mut Context<V>) + 'static,
+) {
     let bridge = crate::bridge(cx);
     let task = cx
         .background_executor()
-        .spawn(async move { op(bridge.as_ref()).map_err(|e| e.to_string()) });
+        .spawn(async move { op(bridge.as_ref()) });
     cx.spawn(async move |this, cx| {
         let result = task.await;
         let _ = this.update(cx, |view, cx| {

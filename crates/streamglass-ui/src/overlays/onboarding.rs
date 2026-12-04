@@ -320,24 +320,7 @@ fn stage(
                 .into_any_element()
         }
         1 => {
-            let pulse_ring = div()
-                .absolute()
-                .inset_0()
-                .rounded_full()
-                .border_2()
-                .border_color(p.accent.to_hsla())
-                .with_animation(
-                    "ob-toggle-pulse",
-                    Animation::new(Duration::from_millis(1600)).repeat(),
-                    |el, d| {
-                        let grow = px(7.0 * d);
-                        el.opacity(0.65 * (1.0 - d))
-                            .top(-grow)
-                            .left(-grow)
-                            .right(-grow)
-                            .bottom(-grow)
-                    },
-                );
+            let pulse_ring = crate::components::motion::pulse_ring(p.accent, "ob-toggle-pulse", 7.0);
             let toggle = div()
                 .relative()
                 .w(px(34.0))
@@ -360,17 +343,14 @@ fn stage(
                                 .bg(p.q_on_accent.to_hsla()),
                         ),
                 );
-            let live_dot = div()
-                .size(px(7.0))
-                .rounded_full()
-                .bg(p.q_ok.to_hsla())
-                .with_animation(
-                    "ob-live-dot",
-                    Animation::new(Duration::from_millis(1400))
-                        .repeat()
-                        .with_easing(pulsating_between(0.2, 1.0)),
-                    |el, d| el.opacity(d),
-                );
+            let live_dot = crate::components::motion::pulse(
+                div().size(px(7.0)).rounded_full().bg(p.q_ok.to_hsla()),
+                "ob-live-dot",
+                Animation::new(Duration::from_millis(1400))
+                    .with_easing(pulsating_between(0.2, 1.0)),
+                0.7,
+                |el, d| el.opacity(d),
+            );
             div()
                 .w(px(310.0))
                 .p(px(14.0))
@@ -439,19 +419,17 @@ fn stage(
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
+                .child(crate::components::motion::pulse(
                     div()
                         .size(px(78.0))
                         .rounded_full()
-                        .bg(p.accent.mix(p.bg, 14.0).to_hsla())
-                        .with_animation(
-                            "ob-shield-glow",
-                            Animation::new(Duration::from_millis(2000))
-                                .repeat()
-                                .with_easing(pulsating_between(0.45, 0.95)),
-                            |el, d| el.opacity(d),
-                        ),
-                )
+                        .bg(p.accent.mix(p.bg, 14.0).to_hsla()),
+                    "ob-shield-glow",
+                    Animation::new(Duration::from_millis(2000))
+                        .with_easing(pulsating_between(0.45, 0.95)),
+                    0.7,
+                    |el, d| el.opacity(d),
+                ))
                 .child(
                     div()
                         .absolute()
@@ -659,18 +637,14 @@ fn stage(
                     )
                     .into_any_element()
             };
-            let cursor = div()
-                .w(px(6.0))
-                .h(px(13.0))
-                .rounded(px(1.0))
-                .bg(p.text.to_hsla())
-                .with_animation(
-                    "ob-cursor-blink",
-                    Animation::new(Duration::from_millis(900))
-                        .repeat()
-                        .with_easing(pulsating_between(0.0, 1.0)),
-                    |el, d| el.opacity(d),
-                );
+            let cursor = crate::components::motion::pulse(
+                div().w(px(6.0)).h(px(13.0)).rounded(px(1.0)).bg(p.text.to_hsla()),
+                "ob-cursor-blink",
+                Animation::new(Duration::from_millis(900))
+                    .with_easing(pulsating_between(0.0, 1.0)),
+                1.0,
+                |el, d| el.opacity(d),
+            );
             div()
                 .w(px(430.0))
                 .min_h(px(140.0))

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyper::client::conn::{http1, http2};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::sse_stream::ProxyBoxBody;
 
@@ -142,27 +142,28 @@ impl ConnUpstreamPool {
 /// Pools for every live client connection, keyed by connection id.
 #[derive(Default)]
 pub(crate) struct UpstreamPools {
-    conns: Mutex<HashMap<String, Arc<ConnUpstreamPool>>>,
+    /// Read on every request, written only when a client connection opens or closes.
+    conns: RwLock<HashMap<String, Arc<ConnUpstreamPool>>>,
 }
 
 impl UpstreamPools {
     /// Called when a client connection is accepted.
     pub fn register(&self, conn_id: &str) {
         self.conns
-            .lock()
+            .write()
             .insert(conn_id.to_string(), Arc::new(ConnUpstreamPool::default()));
     }
 
     /// Called when a client connection closes. Dropping the pool drops its senders, which closes
     /// idle upstream connections and lets busy ones close after their response completes.
     pub fn unregister(&self, conn_id: &str) {
-        let pool = self.conns.lock().remove(conn_id);
+        let pool = self.conns.write().remove(conn_id);
         drop(pool);
     }
 
     /// The pool for a live client connection. Requests without one (for example replays) dial a
     /// fresh connection as before.
     pub fn get(&self, conn_id: &str) -> Option<Arc<ConnUpstreamPool>> {
-        self.conns.lock().get(conn_id).cloned()
+        self.conns.read().get(conn_id).cloned()
     }
 }

@@ -295,6 +295,12 @@ pub fn matches_pattern_method(
     method_ok && fnmatch_case(rule_pattern, match_url)
 }
 
+fn user_rule_applies(rule: &Rule, stage: &str, req_method: &str, match_url: &str) -> bool {
+    rule.is_enabled()
+        && rule.stages.iter().any(|s| s == stage)
+        && matches_pattern_method(true, &rule.method, &rule.pattern, req_method, match_url)
+}
+
 /// Return matching user `rules` in stored (folder-tree) order for `stage` (`service.py:606-609`).
 pub fn matching_user_rules<'a>(
     rules: &'a [Rule],
@@ -310,12 +316,29 @@ pub fn matching_user_rules<'a>(
     let match_url = ctx.match_url(req_url);
     rules
         .iter()
-        .filter(|rule| {
-            rule.is_enabled()
-                && rule.stages.iter().any(|s| s == stage)
-                && matches_pattern_method(true, &rule.method, &rule.pattern, req_method, match_url)
-        })
+        .filter(|rule| user_rule_applies(rule, stage, req_method, match_url))
         .collect()
+}
+
+/// True when [`matching_user_rules`] would return at least one rule, without allocating.
+///
+/// Callers use it to skip the whole script/breakpoint machinery (the HTTP message build, the JSON
+/// round trip and the blocking-pool hop) for a flow that no user rule can touch.
+pub fn user_rules_match(
+    rules: &[Rule],
+    capture_paused: bool,
+    ctx: &FlowRuleContext,
+    stage: &str,
+    req_method: &str,
+    req_url: &str,
+) -> bool {
+    if ctx.bypass_rules(capture_paused) || rules.is_empty() {
+        return false;
+    }
+    let match_url = ctx.match_url(req_url);
+    rules
+        .iter()
+        .any(|rule| user_rule_applies(rule, stage, req_method, match_url))
 }
 
 /// Check if an enabled Block rule matches so request upload buffering must be bounded (`traffic_rules.py:141-143`).
@@ -1262,24 +1285,33 @@ pub fn execute_request_stage(
         None
     };
 
-    let original_msg = serde_json::to_value(req.to_http_message())?;
-    let edited_val = process_user_rules(
-        cfg.rules,
-        is_paused_and_epoch,
-        ctx,
-        "request",
-        req,
-        None,
-        original_msg.clone(),
-        script_executor,
-        gate_handler,
-    )?;
+    // The message build, JSON round trip and compare are only needed when a user rule can edit
+    // the request; otherwise they cost O(body) for nothing.
+    let user_edit = if user_rules_match(cfg.rules, paused, ctx, "request", &req.method, &req.url) {
+        let original_msg = serde_json::to_value(req.to_http_message())?;
+        let edited_val = process_user_rules(
+            cfg.rules,
+            is_paused_and_epoch,
+            ctx,
+            "request",
+            req,
+            None,
+            original_msg.clone(),
+            script_executor,
+            gate_handler,
+        )?;
+        Some((original_msg, edited_val))
+    } else {
+        None
+    };
     let (paused_now, current_epoch) = is_paused_and_epoch();
     if paused_now || current_epoch != start_epoch {
         ctx.passthrough = true;
         return Ok(RequestStageOutcome::Passthrough);
     }
-    if edited_val != original_msg {
+    if let Some((original_msg, edited_val)) = user_edit
+        && edited_val != original_msg
+    {
         apply_message_to_request(req, &edited_val)?;
     }
 
@@ -1368,7 +1400,10 @@ pub fn execute_response_stage(
     rewrite_response_headers(rewrite_rules, paused, ctx, req, resp.as_mut());
     rewrite_response_body(rewrite_rules, paused, ctx, req, resp.as_mut());
 
-    if !ctx.is_active_sse_stream && !ctx.response_processed {
+    if !ctx.is_active_sse_stream
+        && !ctx.response_processed
+        && user_rules_match(rules, paused, ctx, "response", &req.method, &req.url)
+    {
         if let Some(r) = resp.as_mut() {
             let original_msg = serde_json::to_value(r.to_http_message())?;
             let edited_val = process_user_rules(
@@ -1875,5 +1910,137 @@ mod tests {
         assert_eq!(changes["headers"], serde_json::json!([]));
         assert_eq!(changes["omittedHeaders"], serde_json::json!(0));
         assert_eq!(changes["body"], serde_json::json!("unchanged"));
+    }
+
+    fn observer_rule(stage: &str, pattern: &str) -> Rule {
+        Rule {
+            id: format!("observe-{stage}"),
+            pattern: pattern.to_string(),
+            method: "*".to_string(),
+            stages: vec![stage.to_string()],
+            script: None,
+            breakpoint: Some(false),
+            enabled: Some(true),
+            order: None,
+            folder_id: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn user_rules_match_agrees_with_matching_user_rules() {
+        let mut disabled = observer_rule("request", "https://api.example.com/*");
+        disabled.enabled = Some(false);
+        let rules = vec![
+            disabled,
+            observer_rule("response", "https://api.example.com/*"),
+            observer_rule("request", "https://other.example.com/*"),
+        ];
+        let mut passthrough = FlowRuleContext::new("flow", "127.0.0.1");
+        passthrough.passthrough = true;
+        let ctx = FlowRuleContext::new("flow", "127.0.0.1");
+
+        for (stage, url, paused, flow) in [
+            ("request", "https://api.example.com/a", false, &ctx),
+            ("response", "https://api.example.com/a", false, &ctx),
+            ("response", "https://api.example.com/a", true, &ctx),
+            ("response", "https://api.example.com/a", false, &passthrough),
+            ("request", "https://other.example.com/a", false, &ctx),
+            ("event", "https://api.example.com/a", false, &ctx),
+        ] {
+            assert_eq!(
+                user_rules_match(&rules, paused, flow, stage, "GET", url),
+                !matching_user_rules(&rules, paused, flow, stage, "GET", url).is_empty(),
+                "{stage} {url} paused={paused}"
+            );
+        }
+        assert!(!user_rules_match(&[], false, &ctx, "request", "GET", "https://a/"));
+    }
+
+    #[test]
+    fn stages_without_a_matching_user_rule_leave_the_flow_untouched() {
+        let rules = vec![observer_rule("request", "https://other.example.com/*")];
+        let cfg = RequestStageInput {
+            rules: &rules,
+            block_rules: &[],
+            map_local_rules: &[],
+            map_remote_rules: &[],
+            rewrite_rules: &[],
+            scenarios: &[],
+        };
+        let mut ctx = FlowRuleContext::new("flow", "127.0.0.1");
+        let mut request = req("https://api.example.com/v1/items", "POST");
+        request.body = b"payload".to_vec();
+        let before = request.clone();
+        let mut synthetic = None;
+        let mut used = HashSet::new();
+
+        let outcome = execute_request_stage(
+            &cfg,
+            &mut used,
+            &|| (false, 0),
+            &mut ctx,
+            &mut request,
+            &mut synthetic,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, RequestStageOutcome::ForwardUpstream);
+        assert_eq!(request, before);
+        assert!(synthetic.is_none());
+        assert!(ctx.applied_rules.is_empty());
+
+        let mut response = Some(RuleResponse {
+            status_code: 200,
+            headers: vec![("content-type".to_string(), "text/plain".to_string())],
+            body: Some(b"body".to_vec()),
+            is_streamed: false,
+        });
+        let before_response = response.clone();
+        execute_response_stage(
+            &rules,
+            &[],
+            &|| (false, 0),
+            &mut ctx,
+            &mut request,
+            &mut response,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(response, before_response);
+    }
+
+    #[test]
+    fn matching_user_rule_without_script_or_gate_still_round_trips_the_message() {
+        let rules = vec![observer_rule("request", "https://api.example.com/*")];
+        let cfg = RequestStageInput {
+            rules: &rules,
+            block_rules: &[],
+            map_local_rules: &[],
+            map_remote_rules: &[],
+            rewrite_rules: &[],
+            scenarios: &[],
+        };
+        let mut ctx = FlowRuleContext::new("flow", "127.0.0.1");
+        let mut request = req("https://api.example.com/v1/items", "POST");
+        request.body = b"payload".to_vec();
+        let before = request.clone();
+        let mut synthetic = None;
+        let mut used = HashSet::new();
+        let outcome = execute_request_stage(
+            &cfg,
+            &mut used,
+            &|| (false, 0),
+            &mut ctx,
+            &mut request,
+            &mut synthetic,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, RequestStageOutcome::ForwardUpstream);
+        assert_eq!(request, before);
     }
 }

@@ -476,7 +476,7 @@ impl OverlayHost {
                         spot.height,
                     )),
             )
-            .child(
+            .child(crate::components::motion::pulse(
                 div()
                     .absolute()
                     .left(px(spot.left))
@@ -486,15 +486,13 @@ impl OverlayHost {
                     .rounded(px(radii::SPOTLIGHT))
                     // `.walk-spot`: a 1px accent ring.
                     .border_1()
-                    .border_color(p.accent.to_hsla())
-                    .with_animation(
-                        "walk-spot-pulse",
-                        Animation::new(Duration::from_millis(1600))
-                            .repeat()
-                            .with_easing(pulsating_between(0.45, 1.0)),
-                        |el, d| el.opacity(d),
-                    ),
-            );
+                    .border_color(p.accent.to_hsla()),
+                "walk-spot-pulse",
+                Animation::new(Duration::from_millis(1600))
+                    .with_easing(pulsating_between(0.45, 1.0)),
+                0.8,
+                |el, d| el.opacity(d),
+            ));
 
         let tip_w = metrics::WALKTHROUGH_TIP_WIDTH.min(vp.0 - metrics::OVERLAY_VIEWPORT_GUTTER);
         let (_, left, top) = place_tooltip(spot, (tip_w, TIP_HEIGHT_ESTIMATE), vp);

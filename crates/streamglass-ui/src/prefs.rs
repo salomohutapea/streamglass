@@ -70,6 +70,8 @@ pub const KEY_ONBOARDING: &str = "streamglass.onboarding.v1";
 pub const KEY_UPDATE_DISMISSED: &str = "streamglass.update.dismissed";
 /// Not a localStorage key: Electron kept it in `ui-zoom.json` (`{level}`), shared by all windows.
 pub const KEY_UI_ZOOM: &str = "uiZoom";
+/// First-run ID column flag key (Rust app only; not an Electron `localStorage` key).
+pub const KEY_ID_COLUMN: &str = "streamglass.idColumn.v1";
 
 /// The 18 renderer `localStorage` keys, in spec §L order.
 pub const LOCAL_STORAGE_KEYS: [&str; 18] = [
@@ -119,6 +121,7 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ColumnId {
+    Id,
     Method,
     Request,
     Time,
@@ -137,7 +140,8 @@ pub enum ColumnId {
 
 impl ColumnId {
     /// `columnIds` in source order.
-    pub const ALL: [ColumnId; 14] = [
+    pub const ALL: [ColumnId; 15] = [
+        Self::Id,
         Self::Method,
         Self::Request,
         Self::Time,
@@ -168,6 +172,7 @@ impl ColumnId {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Id => "id",
             Self::Method => "method",
             Self::Request => "request",
             Self::Time => "time",
@@ -195,6 +200,7 @@ impl ColumnId {
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
+            Self::Id => "ID",
             Self::Method => "Method",
             Self::Request => "Request",
             Self::Time => "Time",
@@ -216,6 +222,7 @@ impl ColumnId {
     #[must_use]
     pub fn default_width(self) -> Option<u32> {
         match self {
+            Self::Id => Some(60),
             Self::Method => Some(104),
             Self::Request => None,
             Self::Time | Self::ServerTime => Some(100),
@@ -500,6 +507,9 @@ pub struct UiPreferences {
     /// `streamglass.fieldsColumn.v1` — `'shown'` once the Fields column was auto-added.
     #[serde(rename = "streamglass.fieldsColumn.v1")]
     pub fields_column_shown: bool,
+    /// `streamglass.idColumn.v1` — set once the ID column was inserted first.
+    #[serde(rename = "streamglass.idColumn.v1")]
+    pub id_column_shown: bool,
     /// `streamglass.deviceLabels` — id to `{name,color,icon}`.
     #[serde(rename = "streamglass.deviceLabels")]
     pub device_labels: BTreeMap<String, DeviceLabel>,
@@ -534,6 +544,7 @@ impl Default for UiPreferences {
             column_widths: BTreeMap::new(),
             ssl_column_shown: false,
             fields_column_shown: false,
+            id_column_shown: false,
             device_labels: BTreeMap::new(),
             palette_recent: Vec::new(),
             onboarding_done: false,
@@ -606,6 +617,9 @@ impl UiPreferences {
         }
         if let Some(v) = field(object, KEY_FIELDS_COLUMN) {
             prefs.fields_column_shown = v;
+        }
+        if let Some(v) = field(object, KEY_ID_COLUMN) {
+            prefs.id_column_shown = v;
         }
         if let Some(Value::Object(raw)) = object.get(KEY_DEVICE_LABELS) {
             prefs.device_labels = raw
@@ -830,6 +844,19 @@ impl UiPreferences {
         match self.columns.iter().position(|c| *c == ColumnId::Request) {
             Some(at) => self.columns.insert(at, ColumnId::Ssl),
             None => self.columns.push(ColumnId::Ssl),
+        }
+        true
+    }
+
+    /// First-run ID column insertion: shows the request number as the first column once, so
+    /// existing column layouts gain it too. Later the user can hide or move it.
+    pub fn apply_id_column_first_run(&mut self) -> bool {
+        if self.id_column_shown {
+            return false;
+        }
+        self.id_column_shown = true;
+        if !self.columns.contains(&ColumnId::Id) {
+            self.columns.insert(0, ColumnId::Id);
         }
         true
     }
@@ -1317,7 +1344,8 @@ mod tests {
             assert!(object.contains_key(key), "missing {key}");
         }
         assert!(object.contains_key(KEY_UI_ZOOM));
-        assert_eq!(object.len(), 19);
+        assert!(object.contains_key(KEY_ID_COLUMN));
+        assert_eq!(object.len(), 20);
         assert_eq!(object[KEY_THEME], "dark");
         assert_eq!(object[KEY_INSPECTOR_POSITION], "right");
     }
@@ -1523,6 +1551,11 @@ mod tests {
         assert!(!p.apply_fields_column_first_run(false));
         assert!(p.apply_fields_column_first_run(true));
         assert_eq!(p.columns.last(), Some(&ColumnId::Fields));
+        assert!(p.apply_id_column_first_run());
+        assert_eq!(p.columns.first(), Some(&ColumnId::Id));
+        p.columns.retain(|c| *c != ColumnId::Id);
+        assert!(!p.apply_id_column_first_run(), "a hidden ID column stays hidden");
+        assert!(!p.columns.contains(&ColumnId::Id));
     }
 
     #[test]

@@ -14,6 +14,7 @@
 
 pub(crate) mod brand;
 pub mod dialog;
+pub mod editor_support;
 pub mod hover_button;
 pub mod motion;
 pub mod primitives;

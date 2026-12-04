@@ -132,6 +132,24 @@ pub fn body_sizes(headers: &[(String, String)], raw: &[u8], limited: bool) -> (O
     }
 }
 
+/// Convert `raw` to an owned UTF-8 `String`, replacing invalid byte sequences with U+FFFD.
+///
+/// Fast-paths valid UTF-8 and pre-allocates `raw.len() + raw.len() / 2` for invalid UTF-8 so
+/// large binary payloads avoid repeated growth reallocations.
+fn from_utf8_lossy_owned(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len().saturating_add(raw.len() / 2));
+    for chunk in raw.utf8_chunks() {
+        out.push_str(chunk.valid());
+        if !chunk.invalid().is_empty() {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    out
+}
+
 /// Build an [`HttpMessage`] for retention matching `service.py:109-132` and `body_preview.py:43-53`.
 /// Retained limits never truncate forwarded wire bytes.
 pub fn build_message_value(
@@ -174,31 +192,44 @@ pub fn build_message_value(
         };
     };
 
+    let encoded_len = raw.len() as u64;
+    let encoding = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let trimmed_encoding = encoding.trim();
+    let identity =
+        trimmed_encoding.is_empty() || trimmed_encoding.eq_ignore_ascii_case("identity");
+
+    // The body is decoded at most once; the preview text and the decoded size both come from it.
     let mut limited = raw.len() > MAX_BUFFERED_BODY;
     let mut body = String::new();
     let mut preview = String::new();
+    let mut decoded_size: Option<u64> = None;
 
     if limited {
-        preview = String::from_utf8_lossy(&raw[..raw.len().min(MAX_PREVIEW)]).into_owned();
+        preview = from_utf8_lossy_owned(&raw[..raw.len().min(MAX_PREVIEW)]);
+    } else if identity {
+        body = from_utf8_lossy_owned(raw);
+        decoded_size = Some(encoded_len);
     } else {
-        let encoding = headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
-            .map(|(_, v)| v.as_str())
-            .unwrap_or("");
         match decode_preview(raw, encoding, MAX_BUFFERED_BODY) {
             Ok(decoded) if decoded.len() > MAX_BUFFERED_BODY => {
                 limited = true;
-                preview = String::from_utf8_lossy(&decoded[..decoded.len().min(MAX_PREVIEW)])
-                    .into_owned();
+                preview = from_utf8_lossy_owned(&decoded[..decoded.len().min(MAX_PREVIEW)]);
             }
             Ok(decoded) => {
-                body = String::from_utf8_lossy(&decoded).into_owned();
+                let decoded_len = decoded.len() as u64;
+                body = match String::from_utf8(decoded) {
+                    Ok(s) => s,
+                    Err(err) => from_utf8_lossy_owned(err.as_bytes()),
+                };
+                decoded_size = Some(decoded_len);
             }
             Err(_) => {
                 // Invalid or unsupported encodings stay opaque, as on the wire (`service.py:120-121`).
-                body =
-                    String::from_utf8_lossy(&raw[..raw.len().min(MAX_BUFFERED_BODY)]).into_owned();
+                body = from_utf8_lossy_owned(raw);
             }
         }
     }
@@ -209,11 +240,13 @@ pub fn build_message_value(
         base64::engine::general_purpose::STANDARD.encode(raw)
     };
 
+    // Same result as `body_sizes(&headers, raw, limited)` without decoding a second time.
     let (size, encoded_size) = if is_streamed {
         (None, None)
+    } else if identity {
+        (Some(encoded_len), Some(encoded_len))
     } else {
-        let (s, e) = body_sizes(&headers, raw, limited);
-        (s, Some(e))
+        (decoded_size.filter(|_| !limited), Some(encoded_len))
     };
 
     HttpMessage {
@@ -292,7 +325,7 @@ impl StreamPreviewAccumulator {
     /// Finalize into a preview-only [`HttpMessage`] (`large_body.py:81-96`).
     pub fn finalize(&self, headers: Vec<(String, String)>, status_code: u16) -> HttpMessage {
         let preview_bytes = self.preview.len() as u64;
-        let preview_text = String::from_utf8_lossy(&self.preview).into_owned();
+        let preview_text = from_utf8_lossy_owned(&self.preview);
         HttpMessage {
             headers,
             body: String::new(),
@@ -341,4 +374,197 @@ pub fn validate_streamed_header_edit(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::{GzEncoder, ZlibEncoder};
+
+    use super::*;
+
+    /// The pre-optimization implementation, which decoded an encoded body twice.
+    fn reference_build_message_value(
+        headers: Vec<(String, String)>,
+        raw: Option<&[u8]>,
+        is_streamed: bool,
+        request_meta: Option<(&str, &str)>,
+        status_code: Option<u16>,
+    ) -> HttpMessage {
+        let (url, method) = match request_meta {
+            Some((u, m)) => (Some(u.to_string()), Some(m.to_string())),
+            None => (None, None),
+        };
+        let Some(raw) = raw else {
+            if is_streamed {
+                return HttpMessage {
+                    headers,
+                    body: String::new(),
+                    body_base64: String::new(),
+                    url,
+                    method,
+                    status_code,
+                    body_unavailable: Some(true),
+                    body_unavailable_reason: Some(STREAMED_BODY_REASON.to_string()),
+                    ..Default::default()
+                };
+            }
+            let (size, encoded_size) = body_sizes(&headers, &[], false);
+            return HttpMessage {
+                headers,
+                body: String::new(),
+                body_base64: String::new(),
+                url,
+                method,
+                status_code,
+                size,
+                encoded_size: Some(encoded_size),
+                ..Default::default()
+            };
+        };
+        let mut limited = raw.len() > MAX_BUFFERED_BODY;
+        let mut body = String::new();
+        let mut preview = String::new();
+        if limited {
+            preview = String::from_utf8_lossy(&raw[..raw.len().min(MAX_PREVIEW)]).into_owned();
+        } else {
+            let encoding = headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            match decode_preview(raw, encoding, MAX_BUFFERED_BODY) {
+                Ok(decoded) if decoded.len() > MAX_BUFFERED_BODY => {
+                    limited = true;
+                    preview =
+                        String::from_utf8_lossy(&decoded[..decoded.len().min(MAX_PREVIEW)])
+                            .into_owned();
+                }
+                Ok(decoded) => {
+                    body = String::from_utf8_lossy(&decoded).into_owned();
+                }
+                Err(_) => {
+                    body = String::from_utf8_lossy(&raw[..raw.len().min(MAX_BUFFERED_BODY)])
+                        .into_owned();
+                }
+            }
+        }
+        let body_base64 = if raw.len() > MAX_BUFFERED_BODY {
+            String::new()
+        } else {
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        };
+        let (size, encoded_size) = if is_streamed {
+            (None, None)
+        } else {
+            let (s, e) = body_sizes(&headers, raw, limited);
+            (s, Some(e))
+        };
+        HttpMessage {
+            headers,
+            body,
+            body_base64,
+            url,
+            method,
+            status_code,
+            size,
+            encoded_size,
+            body_unavailable: if limited || is_streamed {
+                Some(true)
+            } else {
+                None
+            },
+            body_unavailable_reason: if is_streamed {
+                Some(STREAMED_BODY_REASON.to_string())
+            } else if limited {
+                Some(DECODED_LIMIT_REASON.to_string())
+            } else {
+                None
+            },
+            body_preview: if limited { Some(preview) } else { None },
+            ..Default::default()
+        }
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn zlib(bytes: &[u8]) -> Vec<u8> {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn brotli_encode(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = brotli::CompressorWriter::new(&mut out, 4096, 4, 20);
+            enc.write_all(bytes).unwrap();
+        }
+        out
+    }
+
+    fn with_encoding(encoding: &str) -> Vec<(String, String)> {
+        vec![
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("Content-Encoding".to_string(), encoding.to_string()),
+        ]
+    }
+
+    fn assert_same(headers: Vec<(String, String)>, raw: Option<&[u8]>, streamed: bool) {
+        let meta = Some(("https://example.test/x", "POST"));
+        let new = build_message_value(headers.clone(), raw, streamed, meta, None);
+        let old = reference_build_message_value(headers.clone(), raw, streamed, meta, None);
+        assert_eq!(new, old, "request message for {headers:?}");
+        let new = build_message_value(headers.clone(), raw, streamed, None, Some(200));
+        let old = reference_build_message_value(headers.clone(), raw, streamed, None, Some(200));
+        assert_eq!(new, old, "response message for {headers:?}");
+    }
+
+    #[test]
+    fn single_decode_message_matches_double_decode_reference() {
+        let text = "{\"hello\":\"world\",\"n\":[1,2,3]}".repeat(40);
+        let binary: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+        let zero_9mib = vec![0u8; 9 * 1024 * 1024];
+        let large_plain = vec![b'a'; MAX_BUFFERED_BODY + 10];
+
+        for encoding in ["", "identity", " Identity ", "IDENTITY"] {
+            assert_same(with_encoding(encoding), Some(text.as_bytes()), false);
+            assert_same(with_encoding(encoding), Some(&binary), false);
+            assert_same(with_encoding(encoding), Some(&[]), false);
+        }
+        assert_same(vec![], Some(text.as_bytes()), false);
+        assert_same(vec![], None, false);
+        assert_same(vec![], None, true);
+        assert_same(vec![], Some(text.as_bytes()), true);
+        assert_same(with_encoding("gzip"), None, false);
+
+        assert_same(with_encoding("gzip"), Some(&gzip(text.as_bytes())), false);
+        assert_same(with_encoding("GZIP "), Some(&gzip(&binary)), false);
+        assert_same(with_encoding("gzip"), Some(&gzip(text.as_bytes())), true);
+        assert_same(with_encoding("gzip"), Some(b"not gzip at all"), false);
+        assert_same(with_encoding("deflate"), Some(&zlib(text.as_bytes())), false);
+        assert_same(with_encoding("deflate"), Some(b"garbage"), false);
+        assert_same(with_encoding("br"), Some(&brotli_encode(text.as_bytes())), false);
+        assert_same(with_encoding("br"), Some(b"\x00\x01\x02 junk"), false);
+        assert_same(
+            with_encoding("zstd"),
+            Some(&zstd::stream::encode_all(text.as_bytes(), 0).unwrap()),
+            false,
+        );
+        assert_same(with_encoding("unknown-coding"), Some(text.as_bytes()), false);
+        assert_same(with_encoding("gzip, br"), Some(text.as_bytes()), false);
+
+        // Wire body over the retention limit, with and without an encoding.
+        assert_same(with_encoding(""), Some(&large_plain), false);
+        assert_same(with_encoding("gzip"), Some(&large_plain), false);
+        // Small wire body that decodes past the limit.
+        assert_same(with_encoding("gzip"), Some(&gzip(&zero_9mib)), false);
+        assert_same(with_encoding("br"), Some(&brotli_encode(&zero_9mib)), false);
+    }
 }

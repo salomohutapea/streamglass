@@ -19,8 +19,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt;
 use std::path::PathBuf;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -30,8 +34,8 @@ use streamglass_core::{
     CaptureAnnotation, CaptureRecord, CaptureSessionMeta, CodecDecodeResult, CodecProfile,
     FolderMutation, GateResolution, HttpMessage, LanPendingRequest, MAX_RULE_BUNDLE_FILES,
     MAX_RULES, PendingGate, ProductivityConfig, RULE_BUNDLE_FORMAT, RULE_BUNDLE_VERSION, Rule,
-    RuleFolder, RuleImportSummary, SavedFilter, ScenarioConfig, SearchCondition, Settings,
-    SettingsUpdate, StateRow, TrafficRulesConfig, TrafficToolsSummary,
+    RuleFolder, RuleImportSummary, SavedFilter, ScenarioConfig, SearchCondition, SettingsUpdate,
+    StateRow, TrafficRulesConfig, TrafficToolsSummary,
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::devices::QuitPrepareResult;
@@ -85,15 +89,56 @@ pub type BridgeResult<T> = Result<T, BridgeError>;
 // Snapshot & DTOs
 // ---------------------------------------------------------------------------
 
-/// Settings plus runtime proxy status (`/api/state` `settings`).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SettingsSnapshot {
-    #[serde(flatten)]
-    pub settings: Settings,
-    pub proxy_running: bool,
-    #[serde(default)]
-    pub proxy_error: String,
+pub use streamglass_core::SettingsSnapshot;
+
+mod serde_arc {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        val: &Arc<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        val.as_ref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<T>, D::Error> {
+        T::deserialize(deserializer).map(Arc::new)
+    }
+}
+
+mod serde_arc_rows {
+    use std::sync::Arc;
+
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use streamglass_core::StateRow;
+
+    pub fn serialize<S: Serializer>(
+        val: &Arc<Vec<Arc<StateRow>>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(val.len()))?;
+        for row in val.iter() {
+            seq.serialize_element(row.as_ref())?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<Arc<StateRow>>>, D::Error> {
+        let rows = Vec::<StateRow>::deserialize(deserializer)?;
+        Ok(Arc::new(rows.into_iter().map(Arc::new).collect()))
+    }
+}
+
+/// Wrap owned `StateRow` values into the shared snapshot representation.
+pub fn shared_rows(rows: impl IntoIterator<Item = StateRow>) -> Arc<Vec<Arc<StateRow>>> {
+    Arc::new(rows.into_iter().map(Arc::new).collect())
 }
 
 /// `/api/state` `productivity` summary.
@@ -113,23 +158,31 @@ pub struct EngineSnapshot {
     /// Engine process-lifetime revision (bumps on every change).
     pub revision: u64,
     pub instance: String,
-    pub settings: SettingsSnapshot,
+    #[serde(with = "serde_arc")]
+    pub settings: Arc<SettingsSnapshot>,
     /// Newest first (engine order).
-    pub records: Vec<StateRow>,
+    #[serde(with = "serde_arc_rows")]
+    pub records: Arc<Vec<Arc<StateRow>>>,
     /// Application icons keyed by application id (sent once instead of per row).
-    pub app_icons: HashMap<String, String>,
+    #[serde(with = "serde_arc")]
+    pub app_icons: Arc<HashMap<String, String>>,
     pub lan_requests: Vec<LanPendingRequest>,
     pub lan_device_ttl_seconds: u64,
     pub lan_addresses: Vec<String>,
-    pub rules: Vec<Rule>,
+    #[serde(with = "serde_arc")]
+    pub rules: Arc<Vec<Rule>>,
     pub rules_revision: u64,
-    pub folders: Vec<RuleFolder>,
-    pub traffic_tools: TrafficToolsSummary,
+    #[serde(with = "serde_arc")]
+    pub folders: Arc<Vec<RuleFolder>>,
+    #[serde(with = "serde_arc")]
+    pub traffic_tools: Arc<TrafficToolsSummary>,
     pub traffic_tools_revision: u64,
     pub pending: Vec<PendingGate>,
     pub productivity: ProductivitySummary,
-    pub scenarios: Vec<ScenarioConfig>,
-    pub saved_filters: Vec<SavedFilter>,
+    #[serde(with = "serde_arc")]
+    pub scenarios: Arc<Vec<ScenarioConfig>>,
+    #[serde(with = "serde_arc")]
+    pub saved_filters: Arc<Vec<SavedFilter>>,
 }
 
 impl Default for EngineSnapshot {
@@ -137,21 +190,21 @@ impl Default for EngineSnapshot {
         Self {
             revision: 0,
             instance: String::new(),
-            settings: SettingsSnapshot::default(),
-            records: Vec::new(),
-            app_icons: HashMap::new(),
+            settings: Arc::new(SettingsSnapshot::default()),
+            records: Arc::new(Vec::new()),
+            app_icons: Arc::new(HashMap::new()),
             lan_requests: Vec::new(),
             lan_device_ttl_seconds: 0,
             lan_addresses: Vec::new(),
-            rules: Vec::new(),
+            rules: Arc::new(Vec::new()),
             rules_revision: 0,
-            folders: Vec::new(),
-            traffic_tools: TrafficRulesConfig::default().summary(),
+            folders: Arc::new(Vec::new()),
+            traffic_tools: Arc::new(TrafficRulesConfig::default().summary()),
             traffic_tools_revision: 0,
             pending: Vec::new(),
             productivity: ProductivitySummary::default(),
-            scenarios: Vec::new(),
-            saved_filters: Vec::new(),
+            scenarios: Arc::new(Vec::new()),
+            saved_filters: Arc::new(Vec::new()),
         }
     }
 }
@@ -513,17 +566,85 @@ pub enum UiEvent {
 // Channel
 // ---------------------------------------------------------------------------
 
+/// Wake-up state shared by every sink and the receiver: lets the foreground pump sleep until the
+/// engine pushes something instead of polling on a timer.
+#[derive(Debug, Default)]
+struct WakeState {
+    /// Set by senders (and by the last sender dropping); cleared when the waiter observes it.
+    pending: AtomicBool,
+    /// Live [`UiEventSink`] handles; the receiver treats zero as "engine side gone".
+    senders: AtomicUsize,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl WakeState {
+    fn notify(&self) {
+        self.pending.store(true, Ordering::Release);
+        if let Some(waker) = self.waker.lock().take() {
+            waker.wake();
+        }
+    }
+}
+
+/// Future returned by [`UiEventReceiver::wait`]; resolves once a sender has signalled since the
+/// previous wait completed. A signal that arrives before the future is polled is not lost.
+pub struct UiEventWait<'a> {
+    state: &'a WakeState,
+}
+
+impl Future for UiEventWait<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let state = self.state;
+        if state.pending.swap(false, Ordering::AcqRel) {
+            return Poll::Ready(());
+        }
+        *state.waker.lock() = Some(cx.waker().clone());
+        // A sender may have signalled between the check above and storing the waker.
+        if state.pending.swap(false, Ordering::AcqRel) {
+            state.waker.lock().take();
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    }
+}
+
 /// Cloneable, thread-safe sending half handed to the engine.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UiEventSink {
     tx: Sender<UiEvent>,
+    wake: Arc<WakeState>,
+}
+
+impl Clone for UiEventSink {
+    fn clone(&self) -> Self {
+        self.wake.senders.fetch_add(1, Ordering::AcqRel);
+        Self {
+            tx: self.tx.clone(),
+            wake: Arc::clone(&self.wake),
+        }
+    }
+}
+
+impl Drop for UiEventSink {
+    fn drop(&mut self) {
+        if self.wake.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Last sender: wake the pump so it can observe the disconnect and stop.
+            self.wake.notify();
+        }
+    }
 }
 
 impl UiEventSink {
-    /// Returns `false` once the UI side has gone away.
+    /// Returns `false` once the UI side has gone away. Also wakes the foreground pump.
     #[must_use]
     pub fn send(&self, event: UiEvent) -> bool {
-        self.tx.send(event).is_ok()
+        let sent = self.tx.send(event).is_ok();
+        if sent {
+            self.wake.notify();
+        }
+        sent
     }
 }
 
@@ -531,9 +652,22 @@ impl UiEventSink {
 #[derive(Debug)]
 pub struct UiEventReceiver {
     rx: Receiver<UiEvent>,
+    wake: Arc<WakeState>,
 }
 
 impl UiEventReceiver {
+    /// Wait until the engine has pushed an event (or every sink has been dropped). Cheap to call
+    /// in a loop: it costs nothing while idle. Call [`Self::try_drain`] after it resolves.
+    pub fn wait(&self) -> UiEventWait<'_> {
+        UiEventWait { state: &self.wake }
+    }
+
+    /// `true` once every [`UiEventSink`] has been dropped (buffered events may remain).
+    #[must_use]
+    pub fn senders_gone(&self) -> bool {
+        self.wake.senders.load(Ordering::Acquire) == 0
+    }
+
     /// Drain every queued event without blocking, coalescing snapshots and redundant
     /// per-record/status updates across the whole batch in linear time.
     ///
@@ -630,7 +764,17 @@ impl UiEventReceiver {
 #[must_use]
 pub fn ui_event_channel() -> (UiEventSink, UiEventReceiver) {
     let (tx, rx) = mpsc::channel();
-    (UiEventSink { tx }, UiEventReceiver { rx })
+    let wake = Arc::new(WakeState {
+        senders: AtomicUsize::new(1),
+        ..WakeState::default()
+    });
+    (
+        UiEventSink {
+            tx,
+            wake: Arc::clone(&wake),
+        },
+        UiEventReceiver { rx, wake },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +816,8 @@ pub trait UiBackendBridge: Send + Sync {
     fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize>;
     fn delete_records(&self, ids: Vec<String>) -> BridgeResult<usize>;
     fn pin_record(&self, id: String, pinned: bool) -> BridgeResult<()>;
+    /// Add a capture to, or remove it from, the sidebar's Saved list.
+    fn set_record_saved(&self, id: String, saved: bool) -> BridgeResult<()>;
     fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()>;
     /// Full record with bodies/events for the read-only inspector.
     fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>>;
@@ -837,6 +983,9 @@ pub trait UiBackendBridge: Send + Sync {
     // --- export --------------------------------------------------------------------
     fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload>;
     fn export_all(&self) -> BridgeResult<ExportPayload>;
+    /// "Export all" for the given captures: one ZIP with their cURL, request, response and
+    /// (when present) SSE event exports.
+    fn export_bundle(&self, ids: Vec<String>) -> BridgeResult<ExportPayload>;
     /// cURL command text for Cmd+C / "Export cURL".
     fn curl_command(&self, id: String) -> BridgeResult<String>;
 }
@@ -854,6 +1003,7 @@ pub const BRIDGE_OPERATIONS: &[&str] = &[
     "clear_captures",
     "delete_records",
     "pin_record",
+    "set_record_saved",
     "annotate_record",
     "get_record_detail",
     "get_record_analysis",
@@ -917,6 +1067,7 @@ pub const BRIDGE_OPERATIONS: &[&str] = &[
     "mcp_copy_config",
     "export_record",
     "export_all",
+    "export_bundle",
     "curl_command",
 ];
 
@@ -1096,27 +1247,30 @@ impl UiBackendBridge for MockBridge {
     }
     fn toggle_capture(&self) -> BridgeResult<SettingsSnapshot> {
         self.mutate("toggle_capture", |s| {
-            if !s.settings.proxy_running {
-                s.settings.proxy_running = true;
-                s.settings.settings.proxy_enabled = true;
-                s.settings.settings.capture_paused = false;
+            let settings = Arc::make_mut(&mut s.settings);
+            if !settings.proxy_running {
+                settings.proxy_running = true;
+                settings.settings.proxy_enabled = true;
+                settings.settings.capture_paused = false;
             } else {
-                s.settings.settings.capture_paused = !s.settings.settings.capture_paused;
+                settings.settings.capture_paused = !settings.settings.capture_paused;
             }
-            s.settings.clone()
+            settings.clone()
         })
     }
     fn toggle_proxy(&self) -> BridgeResult<SettingsSnapshot> {
         self.mutate("toggle_proxy", |s| {
-            s.settings.proxy_running = !s.settings.proxy_running;
-            s.settings.settings.proxy_enabled = s.settings.proxy_running;
-            s.settings.clone()
+            let settings = Arc::make_mut(&mut s.settings);
+            settings.proxy_running = !settings.proxy_running;
+            settings.settings.proxy_enabled = settings.proxy_running;
+            settings.clone()
         })
     }
     fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize> {
         self.mutate("clear_captures", |s| {
-            let before = s.records.len();
-            s.records.retain(|r| {
+            let records = Arc::make_mut(&mut s.records);
+            let before = records.len();
+            records.retain(|r| {
                 r.pinned
                     || device.as_deref().is_some_and(|d| {
                         r.device_id
@@ -1126,35 +1280,47 @@ impl UiBackendBridge for MockBridge {
                             != d
                     })
             });
-            before - s.records.len()
+            before - records.len()
         })
     }
     fn delete_records(&self, ids: Vec<String>) -> BridgeResult<usize> {
         self.mutate("delete_records", |s| {
-            let before = s.records.len();
-            s.records.retain(|r| !ids.contains(&r.id));
-            before - s.records.len()
+            let records = Arc::make_mut(&mut s.records);
+            let before = records.len();
+            records.retain(|r| !ids.contains(&r.id));
+            before - records.len()
         })
     }
     fn pin_record(&self, id: String, pinned: bool) -> BridgeResult<()> {
         self.try_mutate("pin_record", |s| {
-            let row = s
-                .records
+            let records = Arc::make_mut(&mut s.records);
+            let row = records
                 .iter_mut()
                 .find(|r| r.id == id)
                 .ok_or_else(|| not_found("Record"))?;
-            row.pinned = pinned;
+            Arc::make_mut(row).pinned = pinned;
+            Ok(())
+        })
+    }
+    fn set_record_saved(&self, id: String, saved: bool) -> BridgeResult<()> {
+        self.try_mutate("set_record_saved", |s| {
+            let records = Arc::make_mut(&mut s.records);
+            let row = records
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| not_found("Record"))?;
+            Arc::make_mut(row).saved = saved;
             Ok(())
         })
     }
     fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()> {
         self.try_mutate("annotate_record", |s| {
-            let row = s
-                .records
+            let records = Arc::make_mut(&mut s.records);
+            let row = records
                 .iter_mut()
                 .find(|r| r.id == id)
                 .ok_or_else(|| not_found("Record"))?;
-            row.annotation = Some(annotation);
+            Arc::make_mut(row).annotation = Some(annotation);
             Ok(())
         })
     }
@@ -1186,7 +1352,8 @@ impl UiBackendBridge for MockBridge {
     }
     fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot> {
         self.mutate("settings_update", |s| {
-            let target = &mut s.settings.settings;
+            let settings = Arc::make_mut(&mut s.settings);
+            let target = &mut settings.settings;
             if let Some(v) = update.capture_paused {
                 target.capture_paused = v;
             }
@@ -1211,7 +1378,7 @@ impl UiBackendBridge for MockBridge {
             if let Some(v) = update.export_include_metadata {
                 target.export_include_metadata = v;
             }
-            s.settings.clone()
+            settings.clone()
         })
     }
     fn settings_resolve_lan_device(&self, address: String, _allow: bool) -> BridgeResult<()> {
@@ -1221,7 +1388,10 @@ impl UiBackendBridge for MockBridge {
     }
     fn settings_forget_lan_device(&self, address: String) -> BridgeResult<()> {
         self.mutate("settings_forget_lan_device", |s| {
-            s.settings.settings.lan_devices.retain(|d| *d != address)
+            Arc::make_mut(&mut s.settings)
+                .settings
+                .lan_devices
+                .retain(|d| *d != address)
         })
     }
     fn save_rules(
@@ -1237,8 +1407,9 @@ impl UiBackendBridge for MockBridge {
                 ));
             }
             let other = |r: &Rule| r.kind() != kind_name(kind);
-            s.rules.retain(other);
-            s.rules.extend(rules);
+            let target = Arc::make_mut(&mut s.rules);
+            target.retain(other);
+            target.extend(rules);
             s.rules_revision += 1;
             Ok(s.rules_revision)
         })
@@ -1261,7 +1432,7 @@ impl UiBackendBridge for MockBridge {
         let summary = {
             let mut inner = self.inner.lock();
             let mut order = (inner.snapshot.rules.len() + 1) as f64;
-            for folder in &inner.snapshot.folders {
+            for folder in inner.snapshot.folders.iter() {
                 if folder.parent_id.is_none()
                     && let Some(o) = folder.order
                     && o.is_finite()
@@ -1269,7 +1440,7 @@ impl UiBackendBridge for MockBridge {
                     order = order.max(o);
                 }
             }
-            for rule in &inner.snapshot.rules {
+            for rule in inner.snapshot.rules.iter() {
                 if rule.folder_id.is_none()
                     && let Some(o) = rule.order
                     && o.is_finite()
@@ -1382,13 +1553,13 @@ impl UiBackendBridge for MockBridge {
                     });
                 }
             }
-            let mut combined = inner.snapshot.rules.clone();
+            let mut combined = (*inner.snapshot.rules).clone();
             combined.extend(imported.iter().cloned());
             streamglass_core::validate_rules(&combined, &inner.snapshot.folders)
                 .map_err(|e| BridgeError::Validation(e.to_string()))?;
             let ordered = streamglass_core::ordered_rules(&combined, &inner.snapshot.folders);
             inner.import_seq = seq;
-            inner.snapshot.rules = ordered;
+            inner.snapshot.rules = Arc::new(ordered);
             inner.snapshot.rules_revision += 1;
             inner.snapshot.revision += 1;
             let scripts = imported
@@ -1414,14 +1585,13 @@ impl UiBackendBridge for MockBridge {
                 expanded: input.expanded,
                 order: input.order,
             };
-            s.folders.push(folder.clone());
+            Arc::make_mut(&mut s.folders).push(folder.clone());
             folder
         })
     }
     fn rules_update_folder(&self, id: String, input: FolderMutation) -> BridgeResult<RuleFolder> {
         self.try_mutate("rules_update_folder", |s| {
-            let folder = s
-                .folders
+            let folder = Arc::make_mut(&mut s.folders)
                 .iter_mut()
                 .find(|f| f.id == id)
                 .ok_or_else(|| not_found("Folder"))?;
@@ -1441,7 +1611,9 @@ impl UiBackendBridge for MockBridge {
         })
     }
     fn rules_delete_folder(&self, id: String) -> BridgeResult<()> {
-        self.mutate("rules_delete_folder", |s| s.folders.retain(|f| f.id != id))
+        self.mutate("rules_delete_folder", |s| {
+            Arc::make_mut(&mut s.folders).retain(|f| f.id != id)
+        })
     }
     fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
         self.call("get_traffic_tools")?;
@@ -1453,13 +1625,13 @@ impl UiBackendBridge for MockBridge {
         _expected_revision: u64,
     ) -> BridgeResult<u64> {
         self.mutate("save_traffic_tools", |s| {
-            s.traffic_tools = config.summary();
+            s.traffic_tools = Arc::new(config.summary());
             s.traffic_tools_revision += 1;
             s.traffic_tools_revision
         })
     }
     fn save_scenarios(&self, scenarios: Vec<ScenarioConfig>) -> BridgeResult<()> {
-        self.mutate("save_scenarios", |s| s.scenarios = scenarios)
+        self.mutate("save_scenarios", |s| s.scenarios = Arc::new(scenarios))
     }
     fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>> {
         self.call("get_codecs")?;
@@ -1483,7 +1655,7 @@ impl UiBackendBridge for MockBridge {
         self.mutate("save_productivity", |s| {
             s.productivity.fields = config.fields.len();
             s.productivity.assertions = config.assertions.len();
-            s.saved_filters = config.views;
+            s.saved_filters = Arc::new(config.views);
             s.productivity.revision += 1;
             s.productivity.revision
         })
@@ -1697,6 +1869,22 @@ impl UiBackendBridge for MockBridge {
             bytes: Vec::new(),
         })
     }
+    fn export_bundle(&self, ids: Vec<String>) -> BridgeResult<ExportPayload> {
+        self.call("export_bundle")?;
+        let inner = self.inner.lock();
+        let records: Vec<CaptureRecord> = ids
+            .iter()
+            .filter_map(|id| inner.details.get(id).cloned())
+            .collect();
+        let include_metadata = inner.snapshot.settings.settings.export_include_metadata;
+        let bundle = streamglass_core::export_record_bundle(&records, include_metadata)
+            .map_err(|e| BridgeError::Validation(e.to_string()))?;
+        Ok(ExportPayload {
+            suggested_name: bundle.filename,
+            mime: "application/zip".into(),
+            bytes: bundle.bytes,
+        })
+    }
     fn export_all(&self) -> BridgeResult<ExportPayload> {
         self.call("export_all")?;
         Ok(ExportPayload {
@@ -1734,6 +1922,7 @@ fn kind_name(kind: RuleKind) -> &'static str {
 pub fn synthetic_row(id: &str, method: &str, url: &str, started_at: f64) -> StateRow {
     StateRow {
         id: id.to_string(),
+        seq: None,
         url: url.to_string(),
         method: method.to_string(),
         status_code: Some(200),
@@ -1753,6 +1942,7 @@ pub fn synthetic_row(id: &str, method: &str, url: &str, started_at: f64) -> Stat
         application: None,
         client_is_local: Some(true),
         pinned: false,
+        saved: false,
         annotation: None,
         tls_failure: None,
         device_id: None,
@@ -1776,14 +1966,14 @@ mod tests {
 
     fn mock() -> MockBridge {
         let snapshot = EngineSnapshot {
-            settings: SettingsSnapshot {
+            settings: Arc::new(SettingsSnapshot {
                 proxy_running: true,
                 ..Default::default()
-            },
-            records: vec![
+            }),
+            records: shared_rows([
                 synthetic_row("a", "GET", "https://api.example.com/v1/items", 2.0),
                 synthetic_row("b", "POST", "http://example.test/login", 1.0),
-            ],
+            ]),
             ..Default::default()
         };
         MockBridge::new(std::env::temp_dir()).with_snapshot(snapshot)
@@ -1795,7 +1985,7 @@ mod tests {
         for op in BRIDGE_OPERATIONS {
             assert!(seen.insert(*op), "duplicate {op}");
         }
-        assert_eq!(BRIDGE_OPERATIONS.len(), 74);
+        assert_eq!(BRIDGE_OPERATIONS.len(), 76);
     }
 
     #[test]
@@ -1883,6 +2073,85 @@ mod tests {
             bridge.save_rules(RuleKind::Breakpoints, Vec::new(), 99),
             Err(BridgeError::Conflict(_))
         ));
+    }
+
+    struct CountingWaker(AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn poll_wait(rx: &UiEventReceiver, waker: &Waker) -> Poll<()> {
+        let mut cx = Context::from_waker(waker);
+        Pin::new(&mut rx.wait()).poll(&mut cx)
+    }
+
+    #[test]
+    fn pump_wait_sleeps_until_the_engine_sends() {
+        let (sink, rx) = ui_event_channel();
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+
+        assert!(poll_wait(&rx, &waker).is_pending(), "idle: nothing to do");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "idle never self-wakes");
+
+        assert!(sink.send(UiEvent::ConnectionRestored));
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1, "send wakes the pump");
+        assert!(poll_wait(&rx, &waker).is_ready());
+        assert_eq!(rx.drain(), vec![UiEvent::ConnectionRestored]);
+        assert!(
+            poll_wait(&rx, &waker).is_pending(),
+            "the signal is consumed by the wait that observed it"
+        );
+    }
+
+    #[test]
+    fn pump_wait_does_not_lose_a_signal_sent_before_polling() {
+        let (sink, rx) = ui_event_channel();
+        let waker = Waker::from(Arc::new(CountingWaker(AtomicUsize::new(0))));
+        assert!(sink.send(UiEvent::ConnectionRestored));
+        assert!(sink.send(UiEvent::ConnectionLost("x".into())));
+        assert!(poll_wait(&rx, &waker).is_ready());
+        // Both queued events are still delivered by the single wake.
+        assert_eq!(rx.drain().len(), 2);
+        assert!(poll_wait(&rx, &waker).is_pending());
+    }
+
+    #[test]
+    fn pump_wait_wakes_when_the_last_sink_is_dropped() {
+        let (sink, rx) = ui_event_channel();
+        let clone = sink.clone();
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        assert!(poll_wait(&rx, &waker).is_pending());
+        drop(sink);
+        assert!(!rx.senders_gone(), "a clone is still alive");
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+        drop(clone);
+        assert!(rx.senders_gone());
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1, "disconnect wakes the pump");
+        assert!(poll_wait(&rx, &waker).is_ready());
+        assert!(rx.try_drain().is_none(), "disconnected and empty ends the pump");
+    }
+
+    #[test]
+    fn pump_wait_wakes_across_threads() {
+        let (sink, rx) = ui_event_channel();
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        assert!(poll_wait(&rx, &waker).is_pending());
+        let handle = std::thread::spawn(move || {
+            for _ in 0..50 {
+                assert!(sink.send(UiEvent::ConnectionRestored));
+            }
+        });
+        handle.join().unwrap();
+        assert!(counter.0.load(Ordering::SeqCst) >= 1);
+        assert!(poll_wait(&rx, &waker).is_ready());
+        // Burst of 50 identical sends coalesces to what the receiver keeps per drain.
+        assert!(!rx.drain().is_empty());
     }
 
     #[test]

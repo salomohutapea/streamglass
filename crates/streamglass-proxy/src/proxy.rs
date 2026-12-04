@@ -3,13 +3,13 @@
 //! large-body streaming previews, Network Conditioner delays/throttling,
 //! and wake/settings lifecycle hooks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -20,20 +20,21 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto as server_auto;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use rustls_pki_types::CertificateDer;
 use streamglass_core::lan_guard::{is_lan_client_addr, parse_address};
 use streamglass_core::storage::now_epoch_secs;
 use streamglass_core::{
-    AppAttributionResolver, AppAttributionResult, CaptureAnnotation, CaptureRecord, CoreError,
-    DecodedGateEdit, EngineState, FlowRuleContext, GateResolution, HmacApprovalStamp, HttpMessage,
-    LargeBodyDecision, MAX_BODY, MAX_PREVIEW, MAX_RECORDS, PauseAccumulator, RequestStageInput,
-    RequestStageOutcome, RuleRequest, RuleResponse, SSL_INTERRUPTION_REASON, ScriptExecutor,
-    SettingsUpdate, SettingsUpdateOutcome, SseDiagnostics, StreamPreviewAccumulator, TimingInput,
-    UrlParts, ValidatedReplayRequest, WAKE_RESET_REASON, compute_timings,
+    AppAttributionResolver, AppAttributionResult, AppliedRule, CaptureAnnotation, CaptureRecord,
+    ConfigSnapshot, CoreError, DecodedGateEdit, EngineState, FlowRuleContext, GateResolution,
+    HmacApprovalStamp, HttpMessage, LargeBodyDecision, MAX_BODY, MAX_PREVIEW, MAX_RECORDS,
+    PauseAccumulator, PublishedConfig, RequestStageInput, RequestStageOutcome, RuleRequest,
+    RuleResponse, SSL_INTERRUPTION_REASON, ScriptExecutor, SettingsUpdate, SettingsUpdateOutcome,
+    SseDiagnostics, StreamPreviewAccumulator, TimingBreakdown, TimingInput, UrlParts,
+    ValidatedReplayRequest, WAKE_RESET_REASON, build_message_value, compute_timings,
     decide_response_buffering, execute_request_stage, execute_response_headers_stage,
     execute_response_stage, format_url_parts, network_for, parse_url_parts,
-    pre_streaming_header_message, process_user_rules, restore_flow_on_pause,
+    pre_streaming_header_message, process_user_rules, restore_flow_on_pause, user_rules_match,
     validate_streamed_header_edit,
 };
 use streamglass_scripts::ScriptSandbox;
@@ -41,7 +42,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::ca::CertAuthority;
 use crate::events::{ProxyEvent, WakeResult};
@@ -55,8 +55,8 @@ use crate::sse_stream::{
     spawn_map_local_sse_stream, spawn_sse_forwarding_stream,
 };
 use crate::tls::{
-    TlsConfigBuilder, TlsFailureTracker, compile_tls_allowlist, is_host_allowlisted,
-    upstream_server_name,
+    TlsAllowlistCache, TlsConfigBuilder, TlsFailureTracker, compile_tls_allowlist,
+    is_host_allowlisted, upstream_server_name,
 };
 use crate::upstream_pool::{UpstreamKey, UpstreamPools, UpstreamSender};
 use crate::{ProxyError, SharedProxyState, ring_crypto_provider};
@@ -375,11 +375,41 @@ async fn hold_reply_for_attribution(
     result
 }
 
+/// Records captured on one connection, oldest first, with constant-time membership checks.
+#[derive(Default)]
+struct AttributedRecords {
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+}
+
+impl AttributedRecords {
+    /// Remember `id`, dropping the oldest entry when the connection already tracks the maximum.
+    fn insert(&mut self, id: &str) {
+        if self.seen.contains(id) {
+            return;
+        }
+        if self.order.len() >= MAX_RECORDS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.seen.remove(&oldest);
+        }
+        self.order.push_back(id.to_string());
+        self.seen.insert(id.to_string());
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.order.iter().cloned().collect()
+    }
+}
+
 /// Safe lock-based per-connection OS attribution entry.
 struct ConnAttribution {
     result: RwLock<AppAttributionResult>,
+    /// Bumped each time `result` is replaced, so a record that read the result before it
+    /// changed can tell it needs a backfill.
+    generation: AtomicU64,
     android_alias_routed: AtomicBool,
-    records: Mutex<Vec<String>>,
+    records: Mutex<AttributedRecords>,
     disconnected: AtomicBool,
     done: Notify,
     finished: AtomicBool,
@@ -389,7 +419,7 @@ struct AttributionManager {
     resolver: Option<Arc<dyn AppAttributionResolver>>,
     semaphore: Arc<Semaphore>,
     backlog: Arc<Semaphore>,
-    entries: Mutex<HashMap<String, Arc<ConnAttribution>>>,
+    entries: RwLock<HashMap<String, Arc<ConnAttribution>>>,
     shutdown_cancel: Mutex<CancellationToken>,
 }
 
@@ -399,7 +429,7 @@ impl AttributionManager {
             resolver,
             semaphore: Arc::new(Semaphore::new(16)),
             backlog: Arc::new(Semaphore::new(16 + 64)),
-            entries: Mutex::new(HashMap::new()),
+            entries: RwLock::new(HashMap::new()),
             shutdown_cancel: Mutex::new(CancellationToken::new()),
         }
     }
@@ -413,7 +443,7 @@ impl AttributionManager {
 
     fn cancel_all(&self) {
         self.shutdown_cancel.lock().cancel();
-        self.entries.lock().clear();
+        self.entries.write().clear();
     }
 
     fn start_lookup(
@@ -424,7 +454,7 @@ impl AttributionManager {
         client_port: u16,
         proxy_port: u16,
     ) -> Option<Arc<ConnAttribution>> {
-        if let Some(existing) = self.entries.lock().get(conn_id) {
+        if let Some(existing) = self.entries.read().get(conn_id) {
             return Some(Arc::clone(existing));
         }
         let resolver = self.resolver.as_ref()?.clone();
@@ -437,14 +467,15 @@ impl AttributionManager {
         };
         let entry = Arc::new(ConnAttribution {
             result: RwLock::new(AppAttributionResult::default()),
+            generation: AtomicU64::new(0),
             android_alias_routed: AtomicBool::new(false),
-            records: Mutex::new(Vec::new()),
+            records: Mutex::new(AttributedRecords::default()),
             disconnected: AtomicBool::new(false),
             done: Notify::new(),
             finished: AtomicBool::new(false),
         });
         {
-            let mut map = self.entries.lock();
+            let mut map = self.entries.write();
             if map.len() >= MAX_RECORDS
                 && let Some(first_key) = map.keys().next().cloned()
             {
@@ -489,55 +520,15 @@ impl AttributionManager {
                     resolved.device = Default::default();
                 }
                 *entry_bg.result.write() = resolved.clone();
+                entry_bg.generation.fetch_add(1, Ordering::AcqRel);
 
-                let record_ids: Vec<String> = entry_bg.records.lock().clone();
-                if !record_ids.is_empty() {
-                    let alias_routed = entry_bg.android_alias_routed.load(Ordering::Acquire);
-                    let mut updated = Vec::new();
-                    {
-                        let mut st = inner_bg.state.lock();
-                        for rid in record_ids {
-                            if let Some(mut rec) = st.records.get(&rid).cloned() {
-                                rec.client_is_local = resolved.client_is_local;
-                                rec.application = resolved.application.clone();
-                                rec.device_id = resolved.device.device_id.clone();
-                                rec.device_name = resolved.device.device_name.clone();
-                                rec.device_kind = resolved.device.device_kind.clone();
-                                if alias_routed
-                                    && rec.host.as_deref() == Some("10.0.2.2")
-                                    && rec.annotation.is_none()
-                                {
-                                    rec.annotation = Some(CaptureAnnotation {
-                                        note: ANDROID_ALIAS_ANNOTATION.to_string(),
-                                        color: String::new(),
-                                    });
-                                }
-                                let rec_id = rec.id.clone();
-                                let rec_state = rec.state.clone();
-                                if st.save_record(rec).is_ok() {
-                                    updated.push((rec_id, rec_state));
-                                }
-                            }
-                        }
-                        let rev = st.revision;
-                        drop(st);
-                        if !updated.is_empty() {
-                            for (id, state) in updated {
-                                let _ = inner_bg
-                                    .events_tx
-                                    .send(ProxyEvent::RecordUpdated { id, state });
-                            }
-                            let _ = inner_bg
-                                .events_tx
-                                .send(ProxyEvent::StateChanged { revision: rev });
-                        }
-                    }
-                }
+                let record_ids = entry_bg.records.lock().ids();
+                inner_bg.backfill_attribution(&entry_bg, &resolved, &record_ids);
             }
             entry_bg.finished.store(true, Ordering::Release);
             entry_bg.done.notify_waiters();
             if entry_bg.disconnected.load(Ordering::Acquire) {
-                let mut map = inner_bg.attribution.entries.lock();
+                let mut map = inner_bg.attribution.entries.write();
                 if let Some(curr) = map.get(&conn_id_bg)
                     && Arc::ptr_eq(curr, &entry_bg)
                 {
@@ -550,7 +541,7 @@ impl AttributionManager {
     }
 
     fn get(&self, conn_id: &str) -> Option<Arc<ConnAttribution>> {
-        self.entries.lock().get(conn_id).map(Arc::clone)
+        self.entries.read().get(conn_id).map(Arc::clone)
     }
 
     /// Wait, bounded by [`REPLY_ATTRIBUTION_HOLD`], for a pending lookup on `conn_id`.
@@ -572,7 +563,7 @@ impl AttributionManager {
     }
 
     fn mark_disconnected(&self, conn_id: &str) {
-        let mut map = self.entries.lock();
+        let mut map = self.entries.write();
         if let Some(entry) = map.get(conn_id) {
             entry.disconnected.store(true, Ordering::Release);
             if entry.finished.load(Ordering::Acquire) {
@@ -603,39 +594,8 @@ impl AttributionManager {
             entry.result.read().device.device_kind.as_deref() == Some("androidEmulator");
         if is_android_emu {
             entry.android_alias_routed.store(true, Ordering::Release);
-            let record_ids: Vec<String> = entry.records.lock().clone();
-            if !record_ids.is_empty() {
-                let mut updated = Vec::new();
-                let mut st = inner.state.lock();
-                for rid in record_ids {
-                    if let Some(mut rec) = st.records.get(&rid).cloned()
-                        && rec.host.as_deref() == Some("10.0.2.2")
-                        && rec.annotation.is_none()
-                    {
-                        rec.annotation = Some(CaptureAnnotation {
-                            note: ANDROID_ALIAS_ANNOTATION.to_string(),
-                            color: String::new(),
-                        });
-                        let rec_id = rec.id.clone();
-                        let rec_state = rec.state.clone();
-                        if st.save_record(rec).is_ok() {
-                            updated.push((rec_id, rec_state));
-                        }
-                    }
-                }
-                let rev = st.revision;
-                drop(st);
-                if !updated.is_empty() {
-                    for (id, state) in updated {
-                        let _ = inner
-                            .events_tx
-                            .send(ProxyEvent::RecordUpdated { id, state });
-                    }
-                    let _ = inner
-                        .events_tx
-                        .send(ProxyEvent::StateChanged { revision: rev });
-                }
-            }
+            let record_ids = entry.records.lock().ids();
+            inner.annotate_android_alias(&record_ids);
         }
         is_android_emu
     }
@@ -649,8 +609,11 @@ struct ListenerHandle {
 
 pub(crate) struct ProxyInner {
     state: SharedProxyState,
+    /// Lock-free pause switch and rule/tool/scenario snapshots read on every request.
+    published: Arc<PublishedConfig>,
     ca: Arc<CertAuthority>,
     tls: TlsConfigBuilder,
+    tls_allowlist: TlsAllowlistCache,
     tls_tracker: Arc<TlsFailureTracker>,
     gates: Arc<GateManager>,
     write_queue: RecordWriteQueue,
@@ -664,6 +627,10 @@ pub(crate) struct ProxyInner {
     listen_addr_cache: Mutex<Option<SocketAddr>>,
     flow_cancels: Mutex<HashMap<String, CancellationToken>>,
     upstream_pools: UpstreamPools,
+    /// Pending-record saves of flows that were handed to a background thread, by flow id.
+    deferred_saves: Mutex<HashMap<String, Arc<DeferredSave>>>,
+    /// Number of entries in `deferred_saves`, so the common case (none) skips the map lock.
+    deferred_save_count: AtomicUsize,
 }
 
 /// Full HTTP/1.1 + HTTP/2 forward & MITM proxy runtime.
@@ -714,10 +681,13 @@ impl ProxyRuntime {
         let write_queue = RecordWriteQueue::spawn(Arc::clone(&state), events_tx.clone());
         let replay_manager = Arc::new(ReplayManager::new(Arc::clone(&state), events_tx.clone()));
 
+        let published = Arc::clone(gates.published());
         let inner = Arc::new(ProxyInner {
             state,
+            published,
             ca,
             tls,
+            tls_allowlist: TlsAllowlistCache::default(),
             tls_tracker: Arc::new(TlsFailureTracker::new()),
             gates,
             write_queue,
@@ -731,6 +701,8 @@ impl ProxyRuntime {
             listen_addr_cache: Mutex::new(None),
             flow_cancels: Mutex::new(HashMap::new()),
             upstream_pools: UpstreamPools::default(),
+            deferred_saves: Mutex::new(HashMap::new()),
+            deferred_save_count: AtomicUsize::new(0),
         });
 
         Ok(Self { inner })
@@ -882,6 +854,7 @@ impl ProxyRuntime {
             self.inner.attribution.cancel_all();
         }
 
+        self.inner.drain_deferred_saves().await;
         self.inner.write_queue.flush().await;
         *self.inner.listen_addr_cache.lock() = None;
         self.inner.running.store(false, Ordering::Release);
@@ -1090,7 +1063,15 @@ impl ReplayDispatcher for InnerDispatcher {
                 is_streamed: false,
                 body_unavailable: false,
             };
-            let is_https = rule_req.scheme().eq_ignore_ascii_case("https");
+            let parts = parse_url_parts(&rule_req.url).unwrap_or(UrlParts {
+                scheme: "http".to_string(),
+                host: String::new(),
+                port: 80,
+                path: "/".to_string(),
+            });
+            let is_https = parts.scheme.eq_ignore_ascii_case("https");
+            let inner_finish = Arc::clone(&inner);
+            let flow_id_finish = flow_id.clone();
             let resp = execute_http_flow(
                 inner,
                 "replay",
@@ -1098,9 +1079,10 @@ impl ReplayDispatcher for InnerDispatcher {
                 "127.0.0.1".to_string(),
                 0,
                 is_https,
+                parts,
                 &mut rule_req,
                 None,
-                None,
+                UploadSource::InRuleRequest,
                 cancel.clone(),
                 Arc::new(Mutex::new(HashSet::new())),
             )
@@ -1118,6 +1100,12 @@ impl ReplayDispatcher for InnerDispatcher {
                 if let Err(err) = frame_res {
                     return Err(err.to_string());
                 }
+            }
+            if inner_finish.has_deferred_save(&flow_id_finish) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    inner_finish.finish_deferred_save(&flow_id_finish);
+                })
+                .await;
             }
             Ok(Some(status))
         })
@@ -1141,33 +1129,30 @@ impl ProxyInner {
             tok.cancel();
         }
         self.gates.cancel_record(flow_id, reason);
-        let saved = {
-            let mut guard = self.state.lock();
-            if let Some(mut rec) = guard.records.get(flow_id).cloned()
-                && rec.state != "interrupted"
-            {
-                rec.state = "error".to_string();
-                if rec.error.is_none() {
-                    rec.error = Some(reason.to_string());
+        if self.deferred_save_count.load(Ordering::Acquire) > 0 {
+            let map = self.deferred_saves.lock();
+            if let Some(deferred) = map.get(flow_id) {
+                let mut st = deferred.inner.lock();
+                if matches!(st.phase, DeferredPhase::AwaitingUpload(_)) {
+                    if st.cancel_error.is_none() {
+                        st.cancel_error = Some(reason.to_string());
+                    }
+                    return;
                 }
-                let rec_state = rec.state.clone();
-                if guard.save_record(rec).is_ok() {
-                    Some((rec_state, guard.revision))
-                } else {
-                    None
-                }
-            } else {
-                None
             }
-        };
-        if let Some((rec_state, rev)) = saved {
-            let _ = self.events_tx.send(ProxyEvent::RecordUpdated {
-                id: flow_id.to_string(),
-                state: rec_state,
-            });
-            let _ = self
-                .events_tx
-                .send(ProxyEvent::StateChanged { revision: rev });
+        }
+        let saved = self.update_record(flow_id, |rec| {
+            if rec.state == "interrupted" {
+                return false;
+            }
+            rec.state = "error".to_string();
+            if rec.error.is_none() {
+                rec.error = Some(reason.to_string());
+            }
+            true
+        });
+        if let Some(update) = saved {
+            self.announce(update);
         }
     }
 
@@ -1179,7 +1164,24 @@ impl ProxyInner {
         self.flow_cancels.lock().remove(flow_id);
     }
 
-    fn attribute_record(&self, conn_id: &str, record: &mut CaptureRecord) {
+    /// Lock-free pause switch: `(capture_paused, capture_epoch)`.
+    fn pause_and_epoch(&self) -> (bool, u64) {
+        self.published.pause_and_epoch()
+    }
+
+    /// Rules, traffic tools and scenarios as of now, as a shared snapshot.
+    fn config(&self) -> Arc<ConfigSnapshot> {
+        self.published.snapshot()
+    }
+
+    /// Fill in the client identity of `record` from the connection's attribution entry and
+    /// register the record with it. Returns the entry and the identity generation that was read,
+    /// so the caller can notice a lookup that finished before the record was saved.
+    fn attribute_record(
+        &self,
+        conn_id: &str,
+        record: &mut CaptureRecord,
+    ) -> Option<(Arc<ConnAttribution>, u64)> {
         record.application = None;
         record.client_is_local = None;
         record.device_id = None;
@@ -1187,6 +1189,7 @@ impl ProxyInner {
         record.device_kind = None;
 
         if let Some(entry) = self.attribution.get(conn_id) {
+            let generation = entry.generation.load(Ordering::Acquire);
             let val = entry.result.read().clone();
             record.client_is_local = val.client_is_local;
             if val.client_is_local == Some(true) {
@@ -1204,23 +1207,322 @@ impl ProxyInner {
                     color: String::new(),
                 });
             }
-            let mut recs = entry.records.lock();
-            if recs.len() >= MAX_RECORDS {
-                recs.remove(0);
-            }
-            if !recs.contains(&record.id) {
-                recs.push(record.id.clone());
-            }
+            entry.records.lock().insert(&record.id);
+            return Some((entry, generation));
         } else if let Some(resolver) = &self.attribution.resolver
             && !resolver.can_attribute_client(&record.device)
         {
             // LAN clients still need the explicit remote marker for device setup.
             record.client_is_local = Some(false);
         }
+        None
     }
 
-    fn save_record_now(&self, record: CaptureRecord) {
-        self.save_record_with_connection(record, None);
+    /// Read-modify-write one retained record.
+    ///
+    /// A record with small bodies is edited, serialized and saved under one engine lock
+    /// acquisition: serializing it takes microseconds, and the lock is taken once instead of
+    /// twice. A record with large bodies is not serialized under the lock.
+    ///
+    /// `apply` edits a copy of the stored record and returns whether to save it. The copy is
+    /// serialized with no lock held; if the stored record changed meanwhile (another save bumps
+    /// its revision), the edit is redone on the current record and serialized under the lock, so
+    /// no concurrent update is lost. Returns `None` when the record is gone, `apply` declined, or
+    /// the save failed.
+    fn update_record(
+        &self,
+        id: &str,
+        mut apply: impl FnMut(&mut CaptureRecord) -> bool,
+    ) -> Option<RecordUpdate> {
+        self.finish_deferred_save(id);
+        self.published.wait_for_write_capacity();
+        let (mut rec, seen_rev, persisted_events) = {
+            let mut st = self.state.lock();
+            let stored = st.records.get(id)?;
+            let mut rec = stored.clone();
+            let seen_rev = st.record_revs.get(id).copied();
+            let persisted_events = st.event_rows.get(id).map_or(0, |(count, _)| *count);
+            if is_inline_sized(stored) {
+                if !apply(&mut rec) {
+                    return None;
+                }
+                if !is_inline_sized(&rec) {
+                    // The edit brought in a large body: serialize it outside the lock.
+                    drop(st);
+                    return self.save_updated_record(id, rec, seen_rev, persisted_events, apply);
+                }
+                let state = rec.state.clone();
+                return match EngineState::prepare_record_from(rec, persisted_events) {
+                    Ok(prepared) => st.save_prepared(prepared).is_ok().then(|| RecordUpdate {
+                        id: id.to_string(),
+                        state,
+                        revision: st.revision,
+                    }),
+                    Err(_) => Self::resave_fresh(&mut st, id, apply),
+                };
+            }
+            (rec, seen_rev, persisted_events)
+        };
+        if !apply(&mut rec) {
+            return None;
+        }
+        self.save_updated_record(id, rec, seen_rev, persisted_events, apply)
+    }
+
+    /// Serialize the already edited `rec` with no lock held, then save it if the stored record
+    /// is still the revision it was copied from; otherwise redo the edit on the current record.
+    fn save_updated_record(
+        &self,
+        id: &str,
+        rec: CaptureRecord,
+        seen_rev: Option<u64>,
+        persisted_events: usize,
+        apply: impl FnMut(&mut CaptureRecord) -> bool,
+    ) -> Option<RecordUpdate> {
+        let state = rec.state.clone();
+        let prepared = EngineState::prepare_record_from(rec, persisted_events);
+
+        self.published.wait_for_write_capacity();
+        let mut st = self.state.lock();
+        if let Ok(prepared) = prepared
+            && st.record_revs.get(id).copied() == seen_rev
+        {
+            return st.save_prepared(prepared).is_ok().then(|| RecordUpdate {
+                id: id.to_string(),
+                state,
+                revision: st.revision,
+            });
+        }
+        Self::resave_fresh(&mut st, id, apply)
+    }
+
+    /// Redo the edit on the record as currently stored and save it, serializing under the lock.
+    fn resave_fresh(
+        st: &mut EngineState,
+        id: &str,
+        mut apply: impl FnMut(&mut CaptureRecord) -> bool,
+    ) -> Option<RecordUpdate> {
+        let mut fresh = st.records.get(id)?.clone();
+        if !apply(&mut fresh) {
+            return None;
+        }
+        let state = fresh.state.clone();
+        st.save_record(fresh).ok()?;
+        Some(RecordUpdate {
+            id: id.to_string(),
+            state,
+            revision: st.revision,
+        })
+    }
+
+    /// Tell subscribers that a saved record changed.
+    fn announce(&self, update: RecordUpdate) {
+        let _ = self.events_tx.send(ProxyEvent::RecordUpdated {
+            id: update.id,
+            state: update.state,
+        });
+        let _ = self.events_tx.send(ProxyEvent::StateChanged {
+            revision: update.revision,
+        });
+    }
+
+    /// [`Self::update_record`] followed by [`Self::announce`].
+    fn update_and_announce(
+        &self,
+        id: &str,
+        apply: impl FnMut(&mut CaptureRecord) -> bool,
+    ) -> bool {
+        match self.update_record(id, apply) {
+            Some(update) => {
+                self.announce(update);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Copy a resolved client identity onto the records saved before the lookup finished.
+    fn backfill_attribution(
+        &self,
+        entry: &ConnAttribution,
+        resolved: &AppAttributionResult,
+        record_ids: &[String],
+    ) {
+        if record_ids.is_empty() {
+            return;
+        }
+        let alias_routed = entry.android_alias_routed.load(Ordering::Acquire);
+        let mut last_revision = None;
+        for id in record_ids {
+            let update = self.update_record(id, |rec| {
+                rec.client_is_local = resolved.client_is_local;
+                rec.application = resolved.application.clone();
+                rec.device_id = resolved.device.device_id.clone();
+                rec.device_name = resolved.device.device_name.clone();
+                rec.device_kind = resolved.device.device_kind.clone();
+                if alias_routed && rec.host.as_deref() == Some("10.0.2.2") && rec.annotation.is_none()
+                {
+                    rec.annotation = Some(CaptureAnnotation {
+                        note: ANDROID_ALIAS_ANNOTATION.to_string(),
+                        color: String::new(),
+                    });
+                }
+                true
+            });
+            if let Some(update) = update {
+                last_revision = Some(update.revision);
+                let _ = self.events_tx.send(ProxyEvent::RecordUpdated {
+                    id: update.id,
+                    state: update.state,
+                });
+            }
+        }
+        if let Some(revision) = last_revision {
+            let _ = self.events_tx.send(ProxyEvent::StateChanged { revision });
+        }
+    }
+
+    /// Add the Android alias note to records already captured for an emulator connection.
+    fn annotate_android_alias(&self, record_ids: &[String]) {
+        let mut last_revision = None;
+        for id in record_ids {
+            let update = self.update_record(id, |rec| {
+                if rec.host.as_deref() != Some("10.0.2.2") || rec.annotation.is_some() {
+                    return false;
+                }
+                rec.annotation = Some(CaptureAnnotation {
+                    note: ANDROID_ALIAS_ANNOTATION.to_string(),
+                    color: String::new(),
+                });
+                true
+            });
+            if let Some(update) = update {
+                last_revision = Some(update.revision);
+                let _ = self.events_tx.send(ProxyEvent::RecordUpdated {
+                    id: update.id,
+                    state: update.state,
+                });
+            }
+        }
+        if let Some(revision) = last_revision {
+            let _ = self.events_tx.send(ProxyEvent::StateChanged { revision });
+        }
+    }
+
+    /// True when flow `id` has an active deferred save or completion entry.
+    fn has_deferred_save(&self, id: &str) -> bool {
+        self.deferred_save_count.load(Ordering::Acquire) > 0
+            && self.deferred_saves.lock().contains_key(id)
+    }
+
+    /// Register a streaming-tee upload slot for `id` before `send_upstream` starts.
+    /// The paired [`TeeUploadBody`] transitions this slot to [`DeferredPhase::QueuedPending`]
+    /// on EOF (or on early drop) and spawns the blocking save worker.
+    fn register_tee_upload(
+        self: &Arc<Self>,
+        id: &str,
+        pending: DeferredPendingRequest,
+    ) -> Arc<DeferredSave> {
+        let deferred = Arc::new(DeferredSave::new_awaiting_upload(pending));
+        let mut map = self.deferred_saves.lock();
+        if map
+            .insert(id.to_string(), Arc::clone(&deferred))
+            .is_none()
+        {
+            self.deferred_save_count.fetch_add(1, Ordering::AcqRel);
+        }
+        deferred
+    }
+
+    /// Save a buffered large request's pending record on a background thread.
+    fn defer_pending_save(self: &Arc<Self>, id: &str, payload: DeferredUploadPayload) {
+        let deferred = Arc::new(DeferredSave::new_pending(payload));
+        let id_owned = id.to_string();
+        {
+            let mut map = self.deferred_saves.lock();
+            if map.insert(id_owned.clone(), Arc::clone(&deferred)).is_none() {
+                self.deferred_save_count.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let inner = Arc::clone(self);
+        tokio::task::spawn_blocking(move || deferred.run(&inner, &id_owned));
+    }
+
+    /// Defer response completion for `id` off the async response path.
+    ///
+    /// If `id` already has a pending save (`AwaitingUpload`, `QueuedPending`, or `Running`), the
+    /// completion is attached to that [`DeferredSave`] so fast origins fold request and response
+    /// into a single `save_attributed_record` call. Otherwise a new background completion job is
+    /// spawned and tracked in `deferred_saves` so later updates and shutdown stay ordered.
+    fn defer_completion(self: &Arc<Self>, id: &str, completion: PendingCompletion) {
+        let mut map = self.deferred_saves.lock();
+        if let Some(existing) = map.get(id) {
+            let mut st = existing.inner.lock();
+            if !matches!(st.phase, DeferredPhase::Done) {
+                st.completion = Some(completion);
+                return;
+            }
+        }
+        let deferred = Arc::new(DeferredSave::new_completion(completion));
+        let id_owned = id.to_string();
+        if map.insert(id_owned.clone(), Arc::clone(&deferred)).is_none() {
+            self.deferred_save_count.fetch_add(1, Ordering::AcqRel);
+        }
+        drop(map);
+        let inner = Arc::clone(self);
+        tokio::task::spawn_blocking(move || deferred.run(&inner, &id_owned));
+    }
+
+    /// Make sure any queued or running deferred save/completion for flow `id` has completed.
+    fn finish_deferred_save(&self, id: &str) {
+        if self.deferred_save_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let deferred = self.deferred_saves.lock().get(id).cloned();
+        if let Some(deferred) = deferred {
+            deferred.run(self, id);
+        }
+    }
+
+    /// Drain every pending deferred save/completion before shutting down the proxy.
+    async fn drain_deferred_saves(self: &Arc<Self>) {
+        for _ in 0..4 {
+            if self.deferred_save_count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let pending: Vec<(String, Arc<DeferredSave>)> = self
+                .deferred_saves
+                .lock()
+                .iter()
+                .map(|(id, d)| (id.clone(), Arc::clone(d)))
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            for (_, deferred) in &pending {
+                let notified = deferred.upload_done.notified();
+                tokio::pin!(notified);
+                let awaiting = {
+                    let st = deferred.inner.lock();
+                    if matches!(st.phase, DeferredPhase::AwaitingUpload(_)) {
+                        notified.as_mut().enable();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if awaiting {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), notified).await;
+                }
+            }
+            let inner = Arc::clone(self);
+            let _ = tokio::task::spawn_blocking(move || {
+                for (id, deferred) in pending {
+                    deferred.run(&inner, &id);
+                }
+            })
+            .await;
+        }
     }
 
     fn save_record_for_connection(&self, conn_id: &str, record: CaptureRecord) {
@@ -1228,23 +1530,644 @@ impl ProxyInner {
     }
 
     fn save_record_with_connection(&self, mut record: CaptureRecord, conn_id: Option<&str>) {
+        // Attribution only touches the connection's entry, so it needs no engine lock; the record
+        // is registered with the entry before it exists in state. A lookup that finishes in
+        // between is caught below, after the record is saved.
+        let attribution = conn_id.and_then(|conn_id| self.attribute_record(conn_id, &mut record));
+        self.save_attributed_record(record, attribution, false);
+    }
+
+    /// Save an attributed record. `unsaved` marks a record announced with
+    /// [`PublishedConfig::register_unsaved`]: it is skipped when a clear or delete removed it
+    /// since, as that removal would have deleted it had it been saved at registration.
+    fn save_attributed_record(
+        &self,
+        record: CaptureRecord,
+        attribution: Option<(Arc<ConnAttribution>, u64)>,
+        unsaved: bool,
+    ) {
         let id = record.id.clone();
         let state = record.state.clone();
-        let mut guard = self.state.lock();
-        if let Some(conn_id) = conn_id {
-            // Register and persist the initial capture under the same state lock.
-            // An attribution result cannot backfill the capture before it exists.
-            self.attribute_record(conn_id, &mut record);
-        }
-        if guard.save_record(record).is_ok() {
-            let rev = guard.revision;
-            drop(guard);
-            let _ = self.events_tx.send(ProxyEvent::RecordUpdated { id, state });
-            let _ = self
-                .events_tx
-                .send(ProxyEvent::StateChanged { revision: rev });
+        let prepared = EngineState::prepare_record(record);
+        self.published.wait_for_write_capacity();
+        let revision = {
+            let mut guard = self.state.lock();
+            let removed = unsaved && self.published.settle_unsaved(&id);
+            let Ok(prepared) = prepared else {
+                return;
+            };
+            if removed || guard.save_prepared(prepared).is_err() {
+                return;
+            }
+            guard.revision
+        };
+        let _ = self.events_tx.send(ProxyEvent::RecordUpdated { id: id.clone(), state });
+        let _ = self.events_tx.send(ProxyEvent::StateChanged { revision });
+
+        if let Some((entry, generation)) = attribution {
+            if entry.generation.load(Ordering::Acquire) != generation {
+                let resolved = entry.result.read().clone();
+                self.backfill_attribution(&entry, &resolved, std::slice::from_ref(&id));
+            }
+            if entry.android_alias_routed.load(Ordering::Acquire) {
+                self.annotate_android_alias(std::slice::from_ref(&id));
+            }
         }
     }
+}
+
+/// A random (version 4) UUID string for a connection, flow or tunnel id.
+///
+/// Same distribution as `Uuid::new_v4()`, but the bytes come from the thread-local CSPRNG (seeded
+/// from the OS once per thread) instead of a `getentropy` system call per id.
+fn new_random_id() -> String {
+    use rand::Rng as _;
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+/// Request and response bodies from this size on have their capture work deferred off the
+/// forwarding path.
+const DEFER_PENDING_SAVE_MIN_BODY: usize = 16 * 1024;
+
+/// Buffered response completion handed off to a background worker (or folded into an in-flight
+/// pending save on fast origins).
+struct PendingCompletion {
+    status_code: u16,
+    headers: Vec<(String, String)>,
+    body: Bytes,
+    is_streamed: bool,
+    bypassed: bool,
+    timings: Option<TimingBreakdown>,
+    applied_rules: Vec<AppliedRule>,
+    logs: Vec<serde_json::Value>,
+}
+
+impl PendingCompletion {
+    fn build_response_message(&self) -> HttpMessage {
+        let mut msg = build_message_value(
+            self.headers.clone(),
+            Some(self.body.as_ref()),
+            self.is_streamed,
+            None,
+            Some(self.status_code),
+        );
+        if self.bypassed {
+            msg.body_unavailable = Some(true);
+            msg.body_unavailable_reason = Some(PAUSED_RESPONSE_REASON.to_string());
+        }
+        msg
+    }
+
+    fn apply_into_record(self, rec: &mut CaptureRecord, response_msg: HttpMessage) {
+        rec.state = "complete".to_string();
+        rec.status_code = Some(self.status_code);
+        rec.response = Some(response_msg);
+        rec.timings = self.timings;
+        if !self.applied_rules.is_empty() {
+            rec.applied_rules = Some(self.applied_rules);
+        }
+        if !self.logs.is_empty() {
+            rec.logs = Some(self.logs);
+        }
+    }
+}
+
+struct DeferredPendingRequest {
+    rec: CaptureRecord,
+    attribution: Option<(Arc<ConnAttribution>, u64)>,
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+}
+
+struct DeferredUploadPayload {
+    pending: DeferredPendingRequest,
+    body: Bytes,
+    is_streamed: bool,
+    body_unavailable: bool,
+}
+
+enum DeferredPhase {
+    /// Streaming-tee upload is still reading request body frames from the client.
+    AwaitingUpload(Option<DeferredPendingRequest>),
+    /// Pending-record save is queued and ready to run.
+    QueuedPending(Option<DeferredUploadPayload>),
+    /// Standalone deferred completion is queued (pending record was already saved).
+    QueuedCompletion,
+    /// A worker thread is actively executing pending save and/or completion.
+    Running(std::thread::ThreadId),
+    /// All queued work in this entry has finished.
+    Done,
+}
+
+struct DeferredInner {
+    phase: DeferredPhase,
+    completion: Option<PendingCompletion>,
+    cancel_error: Option<String>,
+    /// Captured request body bytes from [`TeeUploadBody`] for rare mid-flight response rules.
+    captured_body: Option<Bytes>,
+}
+
+/// Deferred pending-record save and/or response completion for one flow.
+///
+/// Lock ordering: always acquire `ProxyInner::deferred_saves` BEFORE `DeferredSave::inner`.
+struct DeferredSave {
+    inner: Mutex<DeferredInner>,
+    finished: Condvar,
+    upload_done: Notify,
+}
+
+struct DeferredFinishGuard<'a> {
+    deferred: &'a DeferredSave,
+    proxy: &'a ProxyInner,
+    id: &'a str,
+    armed: bool,
+}
+
+impl<'a> DeferredFinishGuard<'a> {
+    fn new(deferred: &'a DeferredSave, proxy: &'a ProxyInner, id: &'a str) -> Self {
+        Self {
+            deferred,
+            proxy,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for DeferredFinishGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut map = self.proxy.deferred_saves.lock();
+        let mut st = self.deferred.inner.lock();
+        st.phase = DeferredPhase::Done;
+        if map
+            .get(self.id)
+            .is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), self.deferred))
+        {
+            map.remove(self.id);
+            self.proxy
+                .deferred_save_count
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        drop(st);
+        drop(map);
+        self.deferred.finished.notify_all();
+    }
+}
+
+impl DeferredSave {
+    fn new_awaiting_upload(pending: DeferredPendingRequest) -> Self {
+        Self {
+            inner: Mutex::new(DeferredInner {
+                phase: DeferredPhase::AwaitingUpload(Some(pending)),
+                completion: None,
+                cancel_error: None,
+                captured_body: None,
+            }),
+            finished: Condvar::new(),
+            upload_done: Notify::new(),
+        }
+    }
+
+    fn new_pending(payload: DeferredUploadPayload) -> Self {
+        Self {
+            inner: Mutex::new(DeferredInner {
+                phase: DeferredPhase::QueuedPending(Some(payload)),
+                completion: None,
+                cancel_error: None,
+                captured_body: None,
+            }),
+            finished: Condvar::new(),
+            upload_done: Notify::new(),
+        }
+    }
+
+    fn new_completion(completion: PendingCompletion) -> Self {
+        Self {
+            inner: Mutex::new(DeferredInner {
+                phase: DeferredPhase::QueuedCompletion,
+                completion: Some(completion),
+                cancel_error: None,
+                captured_body: None,
+            }),
+            finished: Condvar::new(),
+            upload_done: Notify::new(),
+        }
+    }
+
+    /// Wait asynchronously until [`TeeUploadBody`] delivers the upload (if still streaming).
+    async fn wait_upload_settled(&self, cancel: &CancellationToken) {
+        loop {
+            let notified = self.upload_done.notified();
+            tokio::pin!(notified);
+            {
+                let st = self.inner.lock();
+                if !matches!(st.phase, DeferredPhase::AwaitingUpload(_)) {
+                    return;
+                }
+                notified.as_mut().enable();
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = cancel.cancelled() => return,
+            }
+        }
+    }
+
+    /// Return the captured request body bytes from a completed streaming-tee upload.
+    fn captured_body(&self) -> Option<Bytes> {
+        self.inner.lock().captured_body.clone()
+    }
+
+    /// Deliver uploaded bytes from [`TeeUploadBody`] and spawn the blocking save worker.
+    fn deliver_upload(
+        self: &Arc<Self>,
+        proxy: &Arc<ProxyInner>,
+        id: String,
+        body: Bytes,
+        is_streamed: bool,
+        body_unavailable: bool,
+    ) {
+        let should_spawn = {
+            let mut st = self.inner.lock();
+            let DeferredPhase::AwaitingUpload(pending_opt) = &mut st.phase else {
+                return;
+            };
+            let Some(pending) = pending_opt.take() else {
+                st.phase = DeferredPhase::Done;
+                self.finished.notify_all();
+                return;
+            };
+            if !body_unavailable {
+                st.captured_body = Some(body.clone());
+            }
+            st.phase = DeferredPhase::QueuedPending(Some(DeferredUploadPayload {
+                pending,
+                body,
+                is_streamed,
+                body_unavailable,
+            }));
+            true
+        };
+        self.upload_done.notify_waiters();
+        if should_spawn {
+            let deferred = Arc::clone(self);
+            let inner = Arc::clone(proxy);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || deferred.run(&inner, &id));
+            } else {
+                deferred.run(&inner, &id);
+            }
+        }
+    }
+
+    /// Run any queued work if it has not started, otherwise wait until the running thread finishes.
+    /// Returns immediately when called by the running thread itself or while still awaiting upload
+    /// network I/O (callers that need the upload first await [`Self::wait_upload_settled`]).
+    fn run(&self, proxy: &ProxyInner, id: &str) {
+        let me = std::thread::current().id();
+        let mut st = self.inner.lock();
+        loop {
+            match &mut st.phase {
+                DeferredPhase::Done | DeferredPhase::AwaitingUpload(_) => return,
+                DeferredPhase::Running(thread) if *thread == me => return,
+                DeferredPhase::Running(_) => self.finished.wait(&mut st),
+                DeferredPhase::QueuedPending(payload_opt) => {
+                    let Some(payload) = payload_opt.take() else {
+                        st.phase = DeferredPhase::Done;
+                        self.finished.notify_all();
+                        return;
+                    };
+                    st.phase = DeferredPhase::Running(me);
+                    drop(st);
+                    self.execute_pending_and_completions(proxy, id, payload);
+                    return;
+                }
+                DeferredPhase::QueuedCompletion => {
+                    let completion = st.completion.take();
+                    st.phase = DeferredPhase::Running(me);
+                    drop(st);
+                    self.execute_completion_loop(proxy, id, completion);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn execute_pending_and_completions(
+        &self,
+        proxy: &ProxyInner,
+        id: &str,
+        payload: DeferredUploadPayload,
+    ) {
+        let mut guard = DeferredFinishGuard::new(self, proxy, id);
+        let DeferredUploadPayload {
+            mut pending,
+            body,
+            is_streamed,
+            body_unavailable,
+        } = payload;
+
+        let raw = if body_unavailable && body.is_empty() {
+            None
+        } else {
+            Some(body.as_ref())
+        };
+        pending.rec.request = Some(build_message_value(
+            pending.headers,
+            raw,
+            is_streamed,
+            Some((&pending.url, &pending.method)),
+            None,
+        ));
+
+        // If response completion already arrived (fast origin), fold it directly into the first
+        // save so we avoid a second record clone, payload length recount, and snapshot update.
+        let merged_completion = self.inner.lock().completion.take();
+        if let Some(completion) = merged_completion {
+            let response_msg = completion.build_response_message();
+            completion.apply_into_record(&mut pending.rec, response_msg);
+            proxy.save_attributed_record(pending.rec, pending.attribution, true);
+        } else {
+            proxy.save_attributed_record(pending.rec, pending.attribution, true);
+        }
+
+        self.drain_remaining_and_finish(proxy, id, &mut guard);
+    }
+
+    fn execute_completion_loop(
+        &self,
+        proxy: &ProxyInner,
+        id: &str,
+        first_completion: Option<PendingCompletion>,
+    ) {
+        let mut guard = DeferredFinishGuard::new(self, proxy, id);
+        if let Some(completion) = first_completion {
+            apply_completion_update(proxy, id, completion);
+        }
+        self.drain_remaining_and_finish(proxy, id, &mut guard);
+    }
+
+    fn drain_remaining_and_finish(
+        &self,
+        proxy: &ProxyInner,
+        id: &str,
+        guard: &mut DeferredFinishGuard<'_>,
+    ) {
+        loop {
+            let (next_completion, next_cancel) = {
+                let mut map = proxy.deferred_saves.lock();
+                let mut st = self.inner.lock();
+                if let Some(completion) = st.completion.take() {
+                    (Some(completion), None)
+                } else if let Some(reason) = st.cancel_error.take() {
+                    (None, Some(reason))
+                } else {
+                    st.phase = DeferredPhase::Done;
+                    if map
+                        .get(id)
+                        .is_some_and(|e| std::ptr::eq(Arc::as_ptr(e), self))
+                    {
+                        map.remove(id);
+                        proxy.deferred_save_count.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    drop(st);
+                    drop(map);
+                    guard.disarm();
+                    self.finished.notify_all();
+                    return;
+                }
+            };
+
+            if let Some(completion) = next_completion {
+                apply_completion_update(proxy, id, completion);
+            } else if let Some(reason) = next_cancel {
+                let saved = proxy.update_record(id, |rec| {
+                    if rec.state == "interrupted" || rec.state == "complete" {
+                        return false;
+                    }
+                    rec.state = "error".to_string();
+                    if rec.error.is_none() {
+                        rec.error = Some(reason.clone());
+                    }
+                    true
+                });
+                if let Some(update) = saved {
+                    proxy.announce(update);
+                }
+            }
+        }
+    }
+}
+
+fn apply_completion_update(proxy: &ProxyInner, id: &str, completion: PendingCompletion) {
+    let mut prebuilt = Some(completion.build_response_message());
+    proxy.update_and_announce(id, |rec| {
+        rec.state = "complete".to_string();
+        rec.status_code = Some(completion.status_code);
+        rec.response = Some(
+            prebuilt
+                .take()
+                .unwrap_or_else(|| completion.build_response_message()),
+        );
+        rec.timings = completion.timings.clone();
+        if !completion.applied_rules.is_empty() {
+            rec.applied_rules = Some(completion.applied_rules.clone());
+        }
+        if !completion.logs.is_empty() {
+            rec.logs = Some(completion.logs.clone());
+        }
+        true
+    });
+}
+
+struct TeeCapture {
+    inner: Arc<ProxyInner>,
+    flow_id: String,
+    deferred: Arc<DeferredSave>,
+}
+
+/// Zero-spawn streaming request body that forwards [`Incoming`] frames directly to hyper's
+/// upstream writer while teeing up to [`MAX_BODY`] bytes into a [`DeferredSave`] slot.
+struct TeeUploadBody {
+    /// Wrapped in a `parking_lot::Mutex` solely so `TeeUploadBody: Sync` for `ProxyBoxBody`;
+    /// `poll_frame` uses `get_mut()` with zero locking overhead.
+    inner: Mutex<Incoming>,
+    expected_len: usize,
+    captured: Vec<u8>,
+    overflowed: bool,
+    delivered: bool,
+    capture: Option<TeeCapture>,
+}
+
+impl TeeUploadBody {
+    fn new(inner: Incoming, expected_len: usize, capture: Option<TeeCapture>) -> Self {
+        let cap = if capture.is_some() {
+            expected_len.min(MAX_BODY).min(BODY_PREALLOC_MAX)
+        } else {
+            0
+        };
+        Self {
+            inner: Mutex::new(inner),
+            expected_len,
+            captured: Vec::with_capacity(cap),
+            overflowed: false,
+            delivered: false,
+            capture,
+        }
+    }
+
+    fn deliver(&mut self, bytes: Bytes, is_streamed: bool, body_unavailable: bool) {
+        if self.delivered {
+            return;
+        }
+        self.delivered = true;
+        let Some(capture) = self.capture.take() else {
+            return;
+        };
+        capture.deferred.deliver_upload(
+            &capture.inner,
+            capture.flow_id,
+            bytes,
+            is_streamed,
+            body_unavailable,
+        );
+    }
+
+    fn finish_complete(&mut self) {
+        if self.delivered {
+            return;
+        }
+        if self.overflowed {
+            self.captured.clear();
+            self.deliver(Bytes::new(), true, true);
+        } else {
+            let bytes = Bytes::from(std::mem::take(&mut self.captured));
+            self.deliver(bytes, false, false);
+        }
+    }
+
+    fn finish_aborted(&mut self) {
+        if self.delivered {
+            return;
+        }
+        self.captured.clear();
+        self.deliver(Bytes::new(), self.overflowed, true);
+    }
+}
+
+impl Drop for TeeUploadBody {
+    fn drop(&mut self) {
+        if !self.delivered {
+            if !self.overflowed && self.captured.len() == self.expected_len {
+                self.finish_complete();
+            } else {
+                self.finish_aborted();
+            }
+        }
+    }
+}
+
+impl Body for TeeUploadBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.as_mut().get_mut();
+        let poll = Pin::new(this.inner.get_mut()).poll_frame(cx);
+        match poll {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(None) => {
+                this.finish_complete();
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Ready(Some(Err(err))) => {
+                this.finish_aborted();
+                std::task::Poll::Ready(Some(Err(std::io::Error::other(err.to_string()))))
+            }
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if this.capture.is_some()
+                    && !this.overflowed
+                    && let Some(data) = frame.data_ref()
+                {
+                    if this.captured.len().saturating_add(data.len()) <= MAX_BODY {
+                        this.captured.extend_from_slice(data);
+                    } else {
+                        this.overflowed = true;
+                        this.captured.clear();
+                    }
+                }
+                let end = this.inner.get_mut().is_end_stream();
+                if end || (!this.overflowed && this.captured.len() == this.expected_len) {
+                    this.finish_complete();
+                }
+                std::task::Poll::Ready(Some(Ok(frame)))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.lock().is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.lock().size_hint()
+    }
+}
+
+/// Request body source passed from [`handle_http_request`] into [`execute_http_flow`] and
+/// [`forward_to_upstream`].
+enum UploadSource {
+    /// Body bytes live in `rule_req.body` (rules active or replay).
+    InRuleRequest,
+    /// Buffered body on the no-rules path stored once as [`Bytes`] for O(1) sharing between
+    /// deferred capture and upstream forwarding.
+    SharedBuffered(Bytes),
+    /// Body exceeded [`MAX_BODY`]: forward prefix + remaining stream without retaining bytes.
+    OverflowStream(Vec<u8>, Incoming),
+    /// Streaming-tee upload awaiting registration in [`execute_http_flow`].
+    StreamingTee {
+        body: Incoming,
+        expected_len: usize,
+    },
+    /// Streaming-tee upload already bound to a [`DeferredSave`] slot (or uncaptured passthrough).
+    ReadyTee(TeeUploadBody),
+}
+
+/// Bodies and events up to which [`ProxyInner::update_record`] serializes under the engine lock.
+const INLINE_UPDATE_MAX_BODY_BYTES: usize = 32 * 1024;
+const INLINE_UPDATE_MAX_EVENTS: usize = 16;
+
+/// True when serializing `rec` is cheap enough to do while holding the engine lock.
+fn is_inline_sized(rec: &CaptureRecord) -> bool {
+    let message_bytes = |msg: &Option<HttpMessage>| {
+        msg.as_ref().map_or(0, |m| {
+            m.body.len() + m.body_base64.len() + m.body_preview.as_ref().map_or(0, String::len)
+        })
+    };
+    rec.events.len() <= INLINE_UPDATE_MAX_EVENTS
+        && message_bytes(&rec.request) + message_bytes(&rec.response) <= INLINE_UPDATE_MAX_BODY_BYTES
+}
+
+/// Result of [`ProxyInner::update_record`].
+struct RecordUpdate {
+    id: String,
+    state: String,
+    revision: u64,
 }
 
 async fn accept_loop(
@@ -1309,7 +2232,7 @@ async fn accept_loop(
             continue;
         }
 
-        let conn_id = Uuid::new_v4().to_string();
+        let conn_id = new_random_id();
         let (conn_cancel, conn_flows) = inner.conn_tracker.register(&conn_id);
         inner.upstream_pools.register(&conn_id);
         inner
@@ -1483,18 +2406,23 @@ async fn handle_connect_request(
         return Ok(plain_response(StatusCode::FORBIDDEN, &reason));
     }
 
-    let (paused, tls_domains) = {
+    let (paused, cached_patterns, tls_domains) = {
         let st = inner.state.lock();
-        (st.settings.capture_paused, st.settings.tls_domains.clone())
+        let cached = inner.tls_allowlist.lookup(&st.settings.tls_domains);
+        let domains = cached.is_none().then(|| st.settings.tls_domains.clone());
+        (st.settings.capture_paused, cached, domains)
     };
-    let patterns = compile_tls_allowlist(&tls_domains);
+    let patterns = match (cached_patterns, tls_domains) {
+        (Some(patterns), _) => patterns,
+        (None, domains) => inner.tls_allowlist.compile(domains.unwrap_or_default()),
+    };
     let inspect_tls = is_host_allowlisted(&patterns, &host, port);
 
     let authority = format_authority(&host, port);
     let tunnel_id = if paused {
         None
     } else {
-        let id = Uuid::new_v4().to_string();
+        let id = new_random_id();
         let rec = CaptureRecord {
             id: id.clone(),
             kind: "tunnel".to_string(),
@@ -1558,21 +2486,17 @@ async fn handle_connect_request(
                         &host_mitm,
                         now_epoch_secs(),
                     );
-                    let paused_now = inner_mitm.state.lock().settings.capture_paused;
+                    let (paused_now, _) = inner_mitm.pause_and_epoch();
                     if let Some(tid) = tunnel_id_mitm {
-                        let rec_opt = {
-                            let st = inner_mitm.state.lock();
-                            st.records.get(&tid).cloned()
-                        };
-                        if let Some(mut rec) = rec_opt {
-                            rec.tls_failure = Some(failure);
+                        inner_mitm.update_and_announce(&tid, |rec| {
+                            rec.tls_failure = Some(failure.clone());
                             rec.ssl_inspected = Some(true);
                             rec.state = "error".to_string();
-                            rec.error = Some(reason);
-                            inner_mitm.save_record_now(rec);
-                        }
+                            rec.error = Some(reason.clone());
+                            true
+                        });
                     } else if !paused_now {
-                        let tid = Uuid::new_v4().to_string();
+                        let tid = new_random_id();
                         let rec = CaptureRecord {
                             id: tid,
                             kind: "tunnel".to_string(),
@@ -1656,13 +2580,10 @@ async fn handle_connect_request(
             if requests_seen.load(Ordering::Acquire) == 0
                 && let Some(tid) = provisional_tunnel.lock().take()
             {
-                let rec_opt = {
-                    let st = inner_mitm.state.lock();
-                    st.records.get(&tid).cloned()
-                };
-                if let Some(mut rec) = rec_opt
-                    && !matches!(rec.state.as_str(), "error" | "interrupted")
-                {
+                inner_mitm.update_and_announce(&tid, |rec| {
+                    if matches!(rec.state.as_str(), "error" | "interrupted") {
+                        return false;
+                    }
                     rec.state = "complete".to_string();
                     rec.ssl_inspected = Some(true);
                     if rec.tls_failure.is_none() {
@@ -1670,8 +2591,8 @@ async fn handle_connect_request(
                             now_epoch_secs(),
                         ));
                     }
-                    inner_mitm.save_record_now(rec);
-                }
+                    true
+                });
             }
         });
 
@@ -1694,16 +2615,13 @@ async fn handle_connect_request(
         };
 
     if let Some(tid) = &tunnel_id {
-        let rec_opt = {
-            let st = inner.state.lock();
-            st.records.get(tid).cloned()
-        };
-        if let Some(mut rec) = rec_opt
-            && rec.state != "interrupted"
-        {
+        inner.update_and_announce(tid, |rec| {
+            if rec.state == "interrupted" {
+                return false;
+            }
             rec.state = "connected".to_string();
-            inner.save_record_now(rec);
-        }
+            true
+        });
     }
 
     let (interrupt_tx, mut interrupt_rx) = oneshot::channel::<()>();
@@ -1739,16 +2657,13 @@ async fn handle_connect_request(
         };
         inner_tunnel.tunnel_tracker.remove(&_conn_guard.conn_id);
         if !interrupted && let Some(tid) = tunnel_id {
-            let rec_opt = {
-                let st = inner_tunnel.state.lock();
-                st.records.get(&tid).cloned()
-            };
-            if let Some(mut rec) = rec_opt
-                && !matches!(rec.state.as_str(), "error" | "interrupted")
-            {
+            inner_tunnel.update_and_announce(&tid, |rec| {
+                if matches!(rec.state.as_str(), "error" | "interrupted") {
+                    return false;
+                }
                 rec.state = "complete".to_string();
-                inner_tunnel.save_record_now(rec);
-            }
+                true
+            });
         }
     });
 
@@ -1791,8 +2706,8 @@ async fn handle_http_request(
         ));
     }
 
-    let url = match build_normalized_url(&req, is_https, connect_target.as_ref()) {
-        Some(u) => u,
+    let (url, parts) = match build_normalized_url(&req, is_https, connect_target.as_ref()) {
+        Some(pair) => pair,
         None => {
             return Ok(plain_response(
                 StatusCode::BAD_REQUEST,
@@ -1800,12 +2715,6 @@ async fn handle_http_request(
             ));
         }
     };
-    let parts = parse_url_parts(&url).unwrap_or(UrlParts {
-        scheme: if is_https { "https" } else { "http" }.to_string(),
-        host: String::new(),
-        port: if is_https { 443 } else { 80 },
-        path: "/".to_string(),
-    });
 
     if let Err(reason) = check_lan_flow_async(&inner, &client_ip, &parts.host, parts.port).await {
         return Ok(plain_response(StatusCode::FORBIDDEN, &reason));
@@ -1829,8 +2738,8 @@ async fn handle_http_request(
     }
     let (_parts_head, body) = req.into_parts();
 
-    let paused = inner.state.lock().settings.capture_paused;
-    let flow_id = Uuid::new_v4().to_string();
+    let (paused, _) = inner.pause_and_epoch();
+    let flow_id = new_random_id();
 
     if paused {
         let mut rule_req = RuleRequest {
@@ -1861,6 +2770,7 @@ async fn handle_http_request(
             &client_ip,
             client_port,
             &rule_req,
+            &parts,
             passthrough_incoming_body(body),
             conn_cancel,
         )
@@ -1868,19 +2778,18 @@ async fn handle_http_request(
     }
 
     // Check upload cap when Map Local or Block is active (`service.py:981-992`)
+    let cfg = inner.config();
     {
-        let st = inner.state.lock();
         let ctx_tmp = FlowRuleContext::new(&flow_id, &client_ip);
         if let Some((status, msg)) = streamglass_core::check_request_upload_limit(
-            &st.traffic_tools.map_local_rules,
-            &st.traffic_tools.block_rules,
-            st.settings.capture_paused,
+            &cfg.traffic_tools.map_local_rules,
+            &cfg.traffic_tools.block_rules,
+            paused,
             &ctx_tmp,
             &method,
             &url,
             &headers,
         ) {
-            drop(st);
             let rec = CaptureRecord {
                 id: flow_id.clone(),
                 kind: "request".to_string(),
@@ -1911,24 +2820,52 @@ async fn handle_http_request(
         }
     }
 
-    let known_upload_len = headers
+    let has_transfer_encoding = headers
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok());
+        .any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
+    let known_upload_len = if has_transfer_encoding {
+        None
+    } else {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+    };
 
-    let (req_body_bytes, overflowed, overflow_rest) = if known_upload_len
-        .is_some_and(|l| l > MAX_BODY)
-    {
-        (Vec::new(), true, Some(body))
+    let use_streaming_tee = !paused
+        && !is_ws
+        && !cfg.may_change_flows()
+        && !cfg.traffic_tools.network.enabled
+        && !is_idempotent_method(&method)
+        && known_upload_len
+            .is_some_and(|l| (DEFER_PENDING_SAVE_MIN_BODY..=MAX_BODY).contains(&l));
+
+    let (body_vec, overflowed, upload_source) = if use_streaming_tee {
+        (
+            Vec::new(),
+            false,
+            UploadSource::StreamingTee {
+                body,
+                expected_len: known_upload_len.unwrap_or(0),
+            },
+        )
+    } else if known_upload_len.is_some_and(|l| l > MAX_BODY) {
+        (
+            Vec::new(),
+            true,
+            UploadSource::OverflowStream(Vec::new(), body),
+        )
     } else {
         let (collected, ov, rest) = collect_unknown_length_up_to_cap(body, MAX_BODY).await?;
         if ov {
-            let st = inner.state.lock();
+            // Rules may have changed while the upload was read, so look again.
+            let cfg = inner.config();
+            let (paused_now, _) = inner.pause_and_epoch();
             let ctx_tmp = FlowRuleContext::new(&flow_id, &client_ip);
-            let map_local_active = st.traffic_tools.map_local_rules.iter().any(|r| r.enabled);
+            let map_local_active = cfg.traffic_tools.map_local_rules.iter().any(|r| r.enabled);
             let block_needed = streamglass_core::needs_request_buffer(
-                &st.traffic_tools.block_rules,
-                st.settings.capture_paused,
+                &cfg.traffic_tools.block_rules,
+                paused_now,
                 &ctx_tmp,
                 &method,
                 &url,
@@ -1942,7 +2879,6 @@ async fn handle_http_request(
                 let msg = format!(
                     "{prefix} require request uploads of at most 8 MiB; no upstream request was sent."
                 );
-                drop(st);
                 let rec = CaptureRecord {
                     id: flow_id,
                     kind: "request".to_string(),
@@ -1968,9 +2904,15 @@ async fn handle_http_request(
                 inner.save_record_for_connection(conn_id, rec);
                 return Ok(plain_response(StatusCode::PAYLOAD_TOO_LARGE, &msg));
             }
-            (collected, true, Some(rest))
+            (Vec::new(), true, UploadSource::OverflowStream(collected, rest))
+        } else if !cfg.may_change_flows() {
+            (
+                Vec::new(),
+                false,
+                UploadSource::SharedBuffered(Bytes::from(collected)),
+            )
         } else {
-            (collected, false, None)
+            (collected, false, UploadSource::InRuleRequest)
         }
     };
 
@@ -1978,15 +2920,10 @@ async fn handle_http_request(
         url,
         method,
         headers,
-        body: if overflowed {
-            Vec::new()
-        } else {
-            req_body_bytes.clone()
-        },
+        body: body_vec,
         is_streamed: overflowed,
         body_unavailable: overflowed,
     };
-    let streamed_upload = overflow_rest.map(|rest| (req_body_bytes, rest));
 
     execute_http_flow(
         inner,
@@ -1995,9 +2932,10 @@ async fn handle_http_request(
         client_ip,
         client_port,
         is_https,
+        parts,
         &mut rule_req,
         client_upgrade,
-        streamed_upload,
+        upload_source,
         conn_cancel,
         conn_flows,
     )
@@ -2012,9 +2950,10 @@ async fn execute_http_flow(
     client_ip: String,
     client_port: u16,
     is_https: bool,
+    mut parts: UrlParts,
     rule_req: &mut RuleRequest,
     client_upgrade: Option<hyper::upgrade::OnUpgrade>,
-    streamed_upload: Option<(Vec<u8>, Incoming)>,
+    mut upload_source: UploadSource,
     conn_cancel: CancellationToken,
     conn_flows: Arc<Mutex<HashSet<String>>>,
 ) -> Result<Response<ProxyBoxBody>, std::io::Error> {
@@ -2034,23 +2973,16 @@ async fn execute_http_flow(
         ..Default::default()
     };
 
-    let (_, start_epoch) = inner.gates.current_pause_and_epoch();
+    let (_, start_epoch) = inner.pause_and_epoch();
     let mut ctx = FlowRuleContext::new(&flow_id, &client_ip);
 
     // Network Conditioner initial delayMs (`service.py:993-996`)
-    {
-        let (delay_ms, paused_now, epoch_now) = {
-            let st = inner.state.lock();
-            let d = network_for(
-                &st.traffic_tools.network,
-                st.settings.capture_paused,
-                &ctx,
-                &rule_req.host(),
-            )
+    let mut cfg = inner.config();
+    if cfg.traffic_tools.network.enabled {
+        let (paused_now, epoch_now) = inner.pause_and_epoch();
+        let delay_ms = network_for(&cfg.traffic_tools.network, paused_now, &ctx, &parts.host)
             .map(|n| n.delay_ms)
             .unwrap_or(0);
-            (d, st.settings.capture_paused, st.capture_epoch)
-        };
         if delay_ms > 0 && !paused_now {
             let mut pause_rx = inner.gates.subscribe_pause();
             if !cancellable_delay(
@@ -2064,6 +2996,7 @@ async fn execute_http_flow(
             {
                 ctx.passthrough = true;
             }
+            cfg = inner.config();
         }
     }
 
@@ -2075,21 +3008,50 @@ async fn execute_http_flow(
         ));
     }
 
-    let original_req_msg = rule_req.to_http_message();
-    let parts = parse_url_parts(&rule_req.url).unwrap_or(UrlParts {
-        scheme: if is_https { "https" } else { "http" }.to_string(),
-        host: String::new(),
-        port: if is_https { 443 } else { 80 },
-        path: "/".to_string(),
-    });
+    // If rules appeared mid-flight after `handle_http_request`, materialize the body before
+    // saving the pending record and running the request stage.
+    if cfg.may_change_flows() {
+        match std::mem::replace(&mut upload_source, UploadSource::InRuleRequest) {
+            UploadSource::SharedBuffered(bytes) => {
+                rule_req.body = bytes.to_vec();
+            }
+            UploadSource::StreamingTee { body, .. } => {
+                let (collected, ov, rest) =
+                    collect_unknown_length_up_to_cap(body, MAX_BODY).await?;
+                if ov {
+                    rule_req.is_streamed = true;
+                    rule_req.body_unavailable = true;
+                    upload_source = UploadSource::OverflowStream(collected, rest);
+                } else {
+                    rule_req.body = collected;
+                }
+            }
+            other => {
+                upload_source = other;
+            }
+        }
+    }
 
-    if !ctx.bypass_rules(inner.state.lock().settings.capture_paused) {
-        let rec = CaptureRecord {
+    let mut req_body_len = match &upload_source {
+        UploadSource::InRuleRequest => rule_req.body.len(),
+        UploadSource::SharedBuffered(b) => b.len(),
+        UploadSource::OverflowStream(prefix, _) => prefix.len(),
+        UploadSource::StreamingTee { expected_len, .. } => *expected_len,
+        UploadSource::ReadyTee(tee) => tee.expected_len,
+    };
+
+    let mut tee_deferred: Option<Arc<DeferredSave>> = None;
+    let mut has_deferred_save = false;
+
+    if !ctx.bypass_rules(inner.pause_and_epoch().0) {
+        // The request message (decode, preview, base64) is built once here. A later stage only
+        // rebuilds it if a rule actually changed the request.
+        let mut rec = CaptureRecord {
             id: flow_id.clone(),
             kind: "request".to_string(),
             is_encrypted: Some(false),
             ssl_inspected: Some(is_https),
-            host: Some(parts.host),
+            host: Some(parts.host.clone()),
             port: Some(parts.port),
             url: rule_req.url.clone(),
             method: rule_req.method.clone(),
@@ -2098,110 +3060,257 @@ async fn execute_http_flow(
             state: "pending".to_string(),
             event_count: 0,
             events: Vec::new(),
-            request: Some(original_req_msg),
+            request: None,
             ..Default::default()
         };
-        inner.save_record_for_connection(conn_id, rec);
+        match std::mem::replace(&mut upload_source, UploadSource::InRuleRequest) {
+            UploadSource::StreamingTee { body, expected_len } => {
+                // No rule can touch this upload: register the DeferredSave slot now (with
+                // attribution + unsaved tracking) and bind it to `TeeUploadBody` so EOF or drop
+                // always settles the record cleanly.
+                let attribution = inner.attribute_record(conn_id, &mut rec);
+                inner
+                    .published
+                    .register_unsaved(&flow_id, rec.effective_device());
+                let deferred = inner.register_tee_upload(
+                    &flow_id,
+                    DeferredPendingRequest {
+                        rec,
+                        attribution,
+                        url: rule_req.url.clone(),
+                        method: rule_req.method.clone(),
+                        headers: rule_req.headers.clone(),
+                    },
+                );
+                let tee = TeeUploadBody::new(
+                    body,
+                    expected_len,
+                    Some(TeeCapture {
+                        inner: Arc::clone(&inner),
+                        flow_id: flow_id.clone(),
+                        deferred: Arc::clone(&deferred),
+                    }),
+                );
+                upload_source = UploadSource::ReadyTee(tee);
+                tee_deferred = Some(deferred);
+                has_deferred_save = true;
+            }
+            UploadSource::SharedBuffered(shared) => {
+                if !cfg.may_change_flows() && shared.len() >= DEFER_PENDING_SAVE_MIN_BODY {
+                    let attribution = inner.attribute_record(conn_id, &mut rec);
+                    inner
+                        .published
+                        .register_unsaved(&flow_id, rec.effective_device());
+                    inner.defer_pending_save(
+                        &flow_id,
+                        DeferredUploadPayload {
+                            pending: DeferredPendingRequest {
+                                rec,
+                                attribution,
+                                url: rule_req.url.clone(),
+                                method: rule_req.method.clone(),
+                                headers: rule_req.headers.clone(),
+                            },
+                            body: shared.clone(),
+                            is_streamed: false,
+                            body_unavailable: false,
+                        },
+                    );
+                    has_deferred_save = true;
+                } else {
+                    rec.request = Some(build_message_value(
+                        rule_req.headers.clone(),
+                        Some(shared.as_ref()),
+                        false,
+                        Some((&rule_req.url, &rule_req.method)),
+                        None,
+                    ));
+                    inner.save_record_for_connection(conn_id, rec);
+                }
+                upload_source = UploadSource::SharedBuffered(shared);
+            }
+            other => {
+                upload_source = other;
+                if !cfg.may_change_flows() && rule_req.body.len() >= DEFER_PENDING_SAVE_MIN_BODY {
+                    let attribution = inner.attribute_record(conn_id, &mut rec);
+                    inner
+                        .published
+                        .register_unsaved(&flow_id, rec.effective_device());
+                    inner.defer_pending_save(
+                        &flow_id,
+                        DeferredUploadPayload {
+                            pending: DeferredPendingRequest {
+                                rec,
+                                attribution,
+                                url: rule_req.url.clone(),
+                                method: rule_req.method.clone(),
+                                headers: rule_req.headers.clone(),
+                            },
+                            body: Bytes::copy_from_slice(&rule_req.body),
+                            is_streamed: rule_req.is_streamed,
+                            body_unavailable: rule_req.body_unavailable,
+                        },
+                    );
+                    has_deferred_save = true;
+                } else {
+                    rec.request = Some(rule_req.to_http_message());
+                    inner.save_record_for_connection(conn_id, rec);
+                }
+            }
+        }
+    } else if matches!(upload_source, UploadSource::StreamingTee { .. })
+        && let UploadSource::StreamingTee { body, expected_len } =
+            std::mem::replace(&mut upload_source, UploadSource::InRuleRequest)
+    {
+        upload_source = UploadSource::ReadyTee(TeeUploadBody::new(body, expected_len, None));
     }
 
     let pauses = Arc::new(Mutex::new(PauseAccumulator::default()));
-    let (may_change, rules_snap, tools_snap, scenarios_snap, used_snap) = {
-        let st = inner.state.lock();
-        let has_tools = st.traffic_tools.map_local_rules.iter().any(|r| r.enabled)
-            || st.scenarios.iter().any(|s| s.enabled)
-            || !st.traffic_tools.map_remote_rules.is_empty()
-            || !st.traffic_tools.rewrite_rules.is_empty()
-            || !st.traffic_tools.block_rules.is_empty();
-        let mc = has_tools || !st.rules.is_empty();
-        (
-            mc,
-            st.rules.clone(),
-            st.traffic_tools.clone(),
-            st.scenarios.clone(),
-            st.scenario_used.clone(),
-        )
-    };
-
-    let gates_clone = Arc::clone(&inner.gates);
-    let pauses_clone = Arc::clone(&pauses);
-    let mut req_clone = rule_req.clone();
-    let mut ctx_clone = ctx.clone();
-    let mut used_clone = used_snap;
-
-    let stage_res = tokio::task::spawn_blocking(move || {
-        let mut resp_opt: Option<RuleResponse> = None;
-        let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
-        let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
-        let cfg = RequestStageInput {
-            rules: &rules_snap,
-            block_rules: &tools_snap.block_rules,
-            map_local_rules: &tools_snap.map_local_rules,
-            map_remote_rules: &tools_snap.map_remote_rules,
-            rewrite_rules: &tools_snap.rewrite_rules,
-            scenarios: &scenarios_snap,
-        };
-        let outcome = execute_request_stage(
-            &cfg,
-            &mut used_clone,
-            &|| gates_clone.current_pause_and_epoch(),
-            &mut ctx_clone,
-            &mut req_clone,
-            &mut resp_opt,
-            Some(script_exec),
-            Some(&gate_handler),
-        );
-        outcome.map(|o| (o, ctx_clone, req_clone, resp_opt, used_clone))
-    })
-    .await;
-
-    let (outcome, next_ctx, next_req, mut synthetic_resp, next_used) = match stage_res {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(err)) => {
-            let msg = err.to_string();
-            cancel_on_drop.disarm();
-            inner.cancel_flow(&flow_id, &msg);
-            return Err(std::io::Error::other(msg));
-        }
-        Err(join_err) => {
-            let msg = join_err.to_string();
-            cancel_on_drop.disarm();
-            inner.cancel_flow(&flow_id, &msg);
-            return Err(std::io::Error::other(msg));
-        }
-    };
-
-    ctx = next_ctx;
-    *rule_req = next_req;
+    // Rules may have been edited while the flow waited on a synchronous pending save.
+    if !matches!(upload_source, UploadSource::ReadyTee(_)) {
+        cfg = inner.config();
+    }
+    let may_change = !matches!(upload_source, UploadSource::ReadyTee(_)) && cfg.may_change_flows();
+    if may_change
+        && matches!(upload_source, UploadSource::SharedBuffered(_))
+        && let UploadSource::SharedBuffered(bytes) =
+            std::mem::replace(&mut upload_source, UploadSource::InRuleRequest)
     {
-        let (paused_now, epoch_now) = inner.gates.current_pause_and_epoch();
+        rule_req.body = bytes.to_vec();
+    }
+    // A flow no rule, tool, scenario or breakpoint can touch skips the request stage entirely.
+    let mut synthetic_resp: Option<RuleResponse> = None;
+    let mut outcome = RequestStageOutcome::ForwardUpstream;
+    let mut request_changed = false;
+    let orig_url_for_parts = may_change.then(|| rule_req.url.clone());
+    if may_change {
+        let before_stage = rule_req.clone();
+        let (paused_now, _) = inner.pause_and_epoch();
+        let used_snap = if cfg.scenarios.is_empty() {
+            HashSet::new()
+        } else {
+            inner.state.lock().scenario_used.clone()
+        };
+        let used_before = used_snap.len();
+        let needs_user_rules =
+            user_rules_match(&cfg.rules, paused_now, &ctx, "request", &rule_req.method, &rule_req.url);
+
+        let (stage_outcome, stage_resp, next_used) = if needs_user_rules {
+            // Scripts and breakpoint gates block, so they run off the async workers.
+            let gates_clone = Arc::clone(&inner.gates);
+            let pauses_clone = Arc::clone(&pauses);
+            let cfg_clone = Arc::clone(&cfg);
+            let mut req_clone = rule_req.clone();
+            let mut ctx_clone = ctx.clone();
+            let mut used_clone = used_snap;
+            let stage_res = tokio::task::spawn_blocking(move || {
+                let mut resp_opt: Option<RuleResponse> = None;
+                let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
+                let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
+                let stage_cfg = RequestStageInput {
+                    rules: &cfg_clone.rules,
+                    block_rules: &cfg_clone.traffic_tools.block_rules,
+                    map_local_rules: &cfg_clone.traffic_tools.map_local_rules,
+                    map_remote_rules: &cfg_clone.traffic_tools.map_remote_rules,
+                    rewrite_rules: &cfg_clone.traffic_tools.rewrite_rules,
+                    scenarios: &cfg_clone.scenarios,
+                };
+                let outcome = execute_request_stage(
+                    &stage_cfg,
+                    &mut used_clone,
+                    &|| gates_clone.current_pause_and_epoch(),
+                    &mut ctx_clone,
+                    &mut req_clone,
+                    &mut resp_opt,
+                    Some(script_exec),
+                    Some(&gate_handler),
+                );
+                outcome.map(|o| (o, ctx_clone, req_clone, resp_opt, used_clone))
+            })
+            .await;
+            match stage_res {
+                Ok(Ok((stage_outcome, next_ctx, next_req, stage_resp, next_used))) => {
+                    ctx = next_ctx;
+                    *rule_req = next_req;
+                    (stage_outcome, stage_resp, next_used)
+                }
+                Ok(Err(err)) => {
+                    let msg = err.to_string();
+                    cancel_on_drop.disarm();
+                    inner.cancel_flow(&flow_id, &msg);
+                    return Err(std::io::Error::other(msg));
+                }
+                Err(join_err) => {
+                    let msg = join_err.to_string();
+                    cancel_on_drop.disarm();
+                    inner.cancel_flow(&flow_id, &msg);
+                    return Err(std::io::Error::other(msg));
+                }
+            }
+        } else {
+            // Block, Map Local, Map Remote, Rewrite and scenario matching are plain CPU work,
+            // so they run in place on the flow's own request and context.
+            let mut next_used = used_snap;
+            let mut stage_resp: Option<RuleResponse> = None;
+            let stage_cfg = RequestStageInput {
+                rules: &cfg.rules,
+                block_rules: &cfg.traffic_tools.block_rules,
+                map_local_rules: &cfg.traffic_tools.map_local_rules,
+                map_remote_rules: &cfg.traffic_tools.map_remote_rules,
+                rewrite_rules: &cfg.traffic_tools.rewrite_rules,
+                scenarios: &cfg.scenarios,
+            };
+            let stage_outcome = match execute_request_stage(
+                &stage_cfg,
+                &mut next_used,
+                &|| inner.pause_and_epoch(),
+                &mut ctx,
+                rule_req,
+                &mut stage_resp,
+                None,
+                None,
+            ) {
+                Ok(o) => o,
+                Err(err) => {
+                    let msg = err.to_string();
+                    cancel_on_drop.disarm();
+                    inner.cancel_flow(&flow_id, &msg);
+                    return Err(std::io::Error::other(msg));
+                }
+            };
+            (stage_outcome, stage_resp, next_used)
+        };
+
+        request_changed = *rule_req != before_stage;
+        outcome = stage_outcome;
+        synthetic_resp = stage_resp;
+        if next_used.len() > used_before {
+            inner.state.lock().scenario_used.extend(next_used);
+        }
+    }
+
+    {
+        let (paused_now, epoch_now) = inner.pause_and_epoch();
         if paused_now || epoch_now != start_epoch {
             ctx.passthrough = true;
             if ctx.map_local_id.is_some() {
                 restore_flow_on_pause(&mut ctx, rule_req, &mut synthetic_resp);
             }
         }
-        let mut st = inner.state.lock();
-        st.scenario_used.extend(next_used);
     }
 
     if let RequestStageOutcome::CloseConnection(ref reason) = outcome
         && !ctx.passthrough
     {
-        {
-            let rec_opt = {
-                let st = inner.state.lock();
-                st.records.get(&flow_id).cloned()
-            };
-            if let Some(mut rec) = rec_opt {
-                if !ctx.applied_rules.is_empty() {
-                    rec.applied_rules = Some(ctx.applied_rules.clone());
-                }
-                if !ctx.logs.is_empty() {
-                    rec.logs = Some(ctx.logs.clone());
-                }
-                inner.save_record_now(rec);
+        inner.update_and_announce(&flow_id, |rec| {
+            if !ctx.applied_rules.is_empty() {
+                rec.applied_rules = Some(ctx.applied_rules.clone());
             }
-        }
+            if !ctx.logs.is_empty() {
+                rec.logs = Some(ctx.logs.clone());
+            }
+            true
+        });
         cancel_on_drop.disarm();
         inner.cancel_flow(&flow_id, reason);
         return Err(std::io::Error::new(
@@ -2213,23 +3322,31 @@ async fn execute_http_flow(
     let forwarded_at_s = now_epoch_secs();
     timing_input.forwarded_at_s = Some(forwarded_at_s);
 
-    if may_change && !ctx.bypass_rules(inner.state.lock().settings.capture_paused) {
-        let rec_opt = {
-            let st = inner.state.lock();
-            st.records.get(&flow_id).cloned()
-        };
-        if let Some(mut rec) = rec_opt {
-            rec.request = Some(rule_req.to_http_message());
-            rec.url = rule_req.url.clone();
-            rec.method = rule_req.method.clone();
+    if may_change
+        && !ctx.bypass_rules(inner.pause_and_epoch().0)
+        && (request_changed || !ctx.applied_rules.is_empty() || !ctx.logs.is_empty())
+    {
+        // Rebuild the request message only if a rule changed the request; the pending record
+        // already holds the message of the request as received.
+        let changed_msg = request_changed.then(|| rule_req.to_http_message());
+        let mut changed_msg = changed_msg;
+        inner.update_and_announce(&flow_id, |rec| {
+            if request_changed {
+                rec.request = Some(match changed_msg.take() {
+                    Some(msg) => msg,
+                    None => rule_req.to_http_message(),
+                });
+                rec.url = rule_req.url.clone();
+                rec.method = rule_req.method.clone();
+            }
             if !ctx.applied_rules.is_empty() {
                 rec.applied_rules = Some(ctx.applied_rules.clone());
             }
             if !ctx.logs.is_empty() {
                 rec.logs = Some(ctx.logs.clone());
             }
-            inner.save_record_now(rec);
-        }
+            true
+        });
     }
 
     // Synthetic response (Block respond, Map Local, scenario http-error-once)
@@ -2266,7 +3383,7 @@ async fn execute_http_flow(
     }
 
     if client_upgrade.is_some() && is_websocket_upgrade_headers(&rule_req.headers) {
-        let bypassed_ws = ctx.bypass_rules(inner.state.lock().settings.capture_paused);
+        let bypassed_ws = ctx.bypass_rules(inner.pause_and_epoch().0);
         cancel_on_drop.disarm();
         let result = forward_websocket_upgrade(
             Arc::clone(&inner),
@@ -2286,6 +3403,15 @@ async fn execute_http_flow(
         return result;
     }
 
+    if request_changed {
+        req_body_len = rule_req.body.len();
+    }
+    if orig_url_for_parts.as_deref().is_some_and(|orig| orig != rule_req.url) {
+        parts = parse_url_parts(&rule_req.url).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid request URL")
+        })?;
+    }
+
     let res = forward_to_upstream(
         Arc::clone(&inner),
         conn_id,
@@ -2294,7 +3420,11 @@ async fn execute_http_flow(
         client_port,
         &mut ctx,
         rule_req,
-        streamed_upload,
+        &parts,
+        upload_source,
+        tee_deferred,
+        has_deferred_save,
+        req_body_len,
         &mut timing_input,
         &pauses,
         start_epoch,
@@ -2323,17 +3453,11 @@ async fn handle_synthetic_response(
 ) -> Result<Option<Response<ProxyBoxBody>>, std::io::Error> {
     let headers_at_s = now_epoch_secs();
 
-    let (paused, rules_snap, rewrite_snap) = {
-        let st = inner.state.lock();
-        (
-            st.settings.capture_paused,
-            st.rules.clone(),
-            st.traffic_tools.rewrite_rules.clone(),
-        )
-    };
+    let (paused, _) = inner.pause_and_epoch();
+    let cfg = inner.config();
 
     let mut resp_opt = Some(resp);
-    execute_response_headers_stage(&rewrite_snap, paused, ctx, req, &mut resp_opt);
+    execute_response_headers_stage(&cfg.traffic_tools.rewrite_rules, paused, ctx, req, &mut resp_opt);
     let Some(mut resp) = resp_opt else {
         return Ok(None);
     };
@@ -2343,13 +3467,10 @@ async fn handle_synthetic_response(
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
 
     if is_sse {
-        {
-            let mut st = inner.state.lock();
-            if let Some(mut rec) = st.records.get(flow_id).cloned() {
-                rec.is_sse = Some(true);
-                let _ = st.save_record(rec);
-            }
-        }
+        inner.update_record(flow_id, |rec| {
+            rec.is_sse = Some(true);
+            true
+        });
         let gates_clone = Arc::clone(&inner.gates);
         let pauses_clone = Arc::clone(pauses);
         let req_clone = req.clone();
@@ -2358,7 +3479,7 @@ async fn handle_synthetic_response(
         let original_val = serde_json::to_value(&original_msg)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let resp_clone = resp.clone();
-        let rules_clone = rules_snap.clone();
+        let rules_clone = Arc::clone(&cfg.rules);
 
         let edited = tokio::task::spawn_blocking(move || {
             let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
@@ -2406,21 +3527,18 @@ async fn handle_synthetic_response(
         let sse_body_bytes = resp.body.take().unwrap_or_default();
 
         {
-            let rec_opt = {
-                let st = inner.state.lock();
-                st.records.get(flow_id).cloned()
-            };
-            if let Some(mut rec) = rec_opt {
+            let msg = resp.to_http_message();
+            inner.update_and_announce(flow_id, |rec| {
                 rec.state = "streaming".to_string();
                 rec.is_sse = Some(true);
                 rec.status_code = Some(resp.status_code);
-                rec.response = Some(resp.to_http_message());
+                rec.response = Some(msg.clone());
                 rec.sse_diagnostics = Some(SseDiagnostics {
                     headers_at: Some(headers_at_s),
                     ..Default::default()
                 });
-                inner.save_record_now(rec);
-            }
+                true
+            });
         }
 
         let stream_body = spawn_map_local_sse_stream(
@@ -2466,6 +3584,7 @@ async fn handle_synthetic_response(
         let req_clone = req.clone();
         let resp_clone = resp.clone();
         let mut ctx_clone = ctx.clone();
+        let rules_snap = Arc::clone(&cfg.rules);
 
         let edited = tokio::task::spawn_blocking(move || {
             let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
@@ -2522,25 +3641,20 @@ async fn handle_synthetic_response(
             body_unavailable_reason: Some(LARGE_MAP_LOCAL_REASON.to_string()),
             ..Default::default()
         };
-        {
-            let rec_opt = {
-                let st = inner.state.lock();
-                st.records.get(flow_id).cloned()
-            };
-            if let Some(mut rec) = rec_opt {
-                rec.state = "complete".to_string();
-                rec.status_code = Some(resp.status_code);
-                rec.response = Some(captured);
-                if !ctx.logs.is_empty() {
-                    rec.logs = Some(ctx.logs.clone());
-                }
-                inner.save_record_now(rec);
+        inner.update_and_announce(flow_id, |rec| {
+            rec.state = "complete".to_string();
+            rec.status_code = Some(resp.status_code);
+            rec.response = Some(captured.clone());
+            if !ctx.logs.is_empty() {
+                rec.logs = Some(ctx.logs.clone());
             }
-        }
+            true
+        });
+        let host = req.host();
         return Ok(Some(build_throttled_response(
             inner,
             ctx,
-            req,
+            &host,
             resp.status_code,
             &resp.headers,
             Bytes::from(raw_bytes),
@@ -2557,12 +3671,13 @@ async fn handle_synthetic_response(
     let mut req_clone = req.clone();
     let mut resp_opt = Some(resp);
 
+    let cfg_clone = Arc::clone(&cfg);
     let res = tokio::task::spawn_blocking(move || {
         let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
         let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
         let out = execute_response_stage(
-            &rules_snap,
-            &rewrite_snap,
+            &cfg_clone.rules,
+            &cfg_clone.traffic_tools.rewrite_rules,
             &|| gates_clone.current_pause_and_epoch(),
             &mut ctx_clone,
             &mut req_clone,
@@ -2588,29 +3703,27 @@ async fn handle_synthetic_response(
     };
 
     {
-        let rec_opt = {
-            let st = inner.state.lock();
-            st.records.get(flow_id).cloned()
-        };
-        if let Some(mut rec) = rec_opt {
+        let msg = resp.to_http_message();
+        inner.update_and_announce(flow_id, |rec| {
             rec.state = "complete".to_string();
             rec.status_code = Some(resp.status_code);
-            rec.response = Some(resp.to_http_message());
+            rec.response = Some(msg.clone());
             if !ctx.applied_rules.is_empty() {
                 rec.applied_rules = Some(ctx.applied_rules.clone());
             }
             if !ctx.logs.is_empty() {
                 rec.logs = Some(ctx.logs.clone());
             }
-            inner.save_record_now(rec);
-        }
+            true
+        });
     }
 
     let body_bytes = Bytes::from(resp.body.unwrap_or_default());
+    let host = req.host();
     Ok(Some(build_throttled_response(
         inner,
         ctx,
-        req,
+        &host,
         resp.status_code,
         &resp.headers,
         body_bytes,
@@ -2618,6 +3731,26 @@ async fn handle_synthetic_response(
         flow_cancel,
         Some(flow_handle),
     )))
+}
+
+async fn ensure_request_body_for_rules(
+    req: &mut RuleRequest,
+    tee_deferred: &Option<Arc<DeferredSave>>,
+    shared_req_body: &Option<Bytes>,
+    flow_cancel: &CancellationToken,
+) {
+    if let Some(deferred) = tee_deferred {
+        deferred.wait_upload_settled(flow_cancel).await;
+        if req.body.is_empty()
+            && let Some(bytes) = deferred.captured_body()
+        {
+            req.body = bytes.to_vec();
+        }
+    } else if req.body.is_empty()
+        && let Some(bytes) = shared_req_body
+    {
+        req.body = bytes.to_vec();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2629,65 +3762,97 @@ async fn forward_to_upstream(
     client_port: u16,
     ctx: &mut FlowRuleContext,
     req: &mut RuleRequest,
-    streamed_upload: Option<(Vec<u8>, Incoming)>,
+    parts: &UrlParts,
+    upload_source: UploadSource,
+    tee_deferred: Option<Arc<DeferredSave>>,
+    has_deferred_save: bool,
+    req_body_len: usize,
     timing_input: &mut TimingInput,
     pauses: &Arc<Mutex<PauseAccumulator>>,
     start_epoch: u64,
     flow_cancel: CancellationToken,
     flow_handle: Arc<ActiveFlowHandle>,
 ) -> Result<Response<ProxyBoxBody>, std::io::Error> {
-    let parts = parse_url_parts(&req.url).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid request URL")
-    })?;
-    let upload_kbps = {
-        let st = inner.state.lock();
-        network_for(
-            &st.traffic_tools.network,
-            st.settings.capture_paused,
-            ctx,
-            &parts.host,
-        )
-        .map(|n| n.upload_kbps)
-        .unwrap_or(0)
+    let (paused_up, epoch_up) = inner.pause_and_epoch();
+    let cfg_up = inner.config();
+    let upload_kbps = if cfg_up.traffic_tools.network.enabled {
+        network_for(&cfg_up.traffic_tools.network, paused_up, ctx, &parts.host)
+            .map(|n| n.upload_kbps)
+            .unwrap_or(0)
+    } else {
+        0
     };
-    let (paused_up, epoch_up) = inner.gates.current_pause_and_epoch();
     if paused_up || epoch_up != start_epoch {
         ctx.passthrough = true;
     }
     let bypassed_upload = ctx.bypass_rules(paused_up);
-    let buffered_upload = streamed_upload.is_none();
-    let req_body = match streamed_upload {
-        Some((prefix, rest)) => build_streamed_upload_body(
-            prefix,
-            rest,
-            upload_kbps,
-            bypassed_upload,
-            inner.gates.subscribe_pause(),
-            start_epoch,
-            flow_cancel.clone(),
-        ),
-        None => build_upload_body(
-            Bytes::from(req.body.clone()),
-            upload_kbps,
-            bypassed_upload,
-            inner.gates.subscribe_pause(),
-            start_epoch,
-            flow_cancel.clone(),
+
+    let (upload_bytes, shared_req_body, req_body, can_retry_buffered) = match upload_source {
+        UploadSource::InRuleRequest => {
+            // One copy of the buffered upload serves the first send and any retry (clones share it).
+            let b = Bytes::copy_from_slice(&req.body);
+            let body = build_upload_body(
+                b.clone(),
+                upload_kbps,
+                bypassed_upload,
+                &inner,
+                start_epoch,
+                flow_cancel.clone(),
+            );
+            (b, None, body, true)
+        }
+        UploadSource::SharedBuffered(b) => {
+            let body = build_upload_body(
+                b.clone(),
+                upload_kbps,
+                bypassed_upload,
+                &inner,
+                start_epoch,
+                flow_cancel.clone(),
+            );
+            (b.clone(), Some(b), body, true)
+        }
+        UploadSource::OverflowStream(prefix, rest) => {
+            let body = build_streamed_upload_body(
+                prefix,
+                rest,
+                upload_kbps,
+                bypassed_upload,
+                inner.gates.subscribe_pause(),
+                start_epoch,
+                flow_cancel.clone(),
+            );
+            (Bytes::new(), None, body, false)
+        }
+        UploadSource::StreamingTee { body, expected_len } => {
+            let tee = TeeUploadBody::new(body, expected_len, None);
+            (
+                Bytes::new(),
+                None,
+                http_body_util::BodyExt::boxed(tee),
+                false,
+            )
+        }
+        UploadSource::ReadyTee(tee) => (
+            Bytes::new(),
+            None,
+            http_body_util::BodyExt::boxed(tee),
+            false,
         ),
     };
     // A buffered body can be rebuilt, so an idempotent request that lands on a keep-alive
     // connection the server has just closed is retried once on a fresh connection.
     let rebuild_body = || {
         build_upload_body(
-            Bytes::from(req.body.clone()),
+            upload_bytes.clone(),
             upload_kbps,
             bypassed_upload,
-            inner.gates.subscribe_pause(),
+            &inner,
             start_epoch,
             flow_cancel.clone(),
         )
     };
-    let retry_body: Option<&(dyn Fn() -> ProxyBoxBody + Sync)> = (buffered_upload
+    let retry_body: Option<&(dyn Fn() -> ProxyBoxBody + Sync)> = (can_retry_buffered
         && is_idempotent_method(&req.method))
     .then_some(&rebuild_body as &(dyn Fn() -> ProxyBoxBody + Sync));
 
@@ -2697,7 +3862,7 @@ async fn forward_to_upstream(
         client_ip,
         client_port,
         req,
-        &parts,
+        parts,
         req_body,
         retry_body,
         Some(&mut *timing_input),
@@ -2714,13 +3879,10 @@ async fn forward_to_upstream(
                 &parts.host,
                 now_epoch_secs(),
             );
-            {
-                let mut st = inner.state.lock();
-                if let Some(mut rec) = st.records.get(flow_id).cloned() {
-                    rec.tls_failure = Some(failure);
-                    let _ = st.save_record(rec);
-                }
-            }
+            inner.update_record(flow_id, |rec| {
+                rec.tls_failure = Some(failure.clone());
+                true
+            });
             inner.cancel_flow(flow_id, &reason);
             return Ok(plain_response(StatusCode::BAD_GATEWAY, &reason));
         }
@@ -2741,39 +3903,38 @@ async fn forward_to_upstream(
         is_streamed: false,
     };
 
-    let (paused_hdr, rewrite_snap, rules_snap) = {
-        let st = inner.state.lock();
-        (
-            st.settings.capture_paused,
-            st.traffic_tools.rewrite_rules.clone(),
-            st.rules.clone(),
-        )
-    };
+    let (paused_hdr, _) = inner.pause_and_epoch();
+    let cfg = inner.config();
 
     let mut resp_opt = Some(rule_resp);
-    execute_response_headers_stage(&rewrite_snap, paused_hdr, ctx, req, &mut resp_opt);
+    execute_response_headers_stage(
+        &cfg.traffic_tools.rewrite_rules,
+        paused_hdr,
+        ctx,
+        req,
+        &mut resp_opt,
+    );
     rule_resp = resp_opt.unwrap();
 
-    let (paused_now, epoch_now) = inner.gates.current_pause_and_epoch();
+    let (paused_now, epoch_now) = inner.pause_and_epoch();
     if paused_now || epoch_now != start_epoch {
         ctx.passthrough = true;
     }
     if ctx.bypass_rules(paused_now) {
         ctx.response_processed = true;
+        if let Some(ref deferred) = tee_deferred {
+            deferred.wait_upload_settled(&flow_cancel).await;
+        }
         {
-            let rec_opt = {
-                let st = inner.state.lock();
-                st.records.get(flow_id).cloned()
-            };
-            if let Some(mut rec) = rec_opt {
-                let mut msg = rule_resp.to_http_message();
-                msg.body_unavailable = Some(true);
-                msg.body_unavailable_reason = Some(PAUSED_RESPONSE_REASON.to_string());
+            let mut msg = rule_resp.to_http_message();
+            msg.body_unavailable = Some(true);
+            msg.body_unavailable_reason = Some(PAUSED_RESPONSE_REASON.to_string());
+            inner.update_and_announce(flow_id, |rec| {
                 rec.state = "complete".to_string();
                 rec.status_code = Some(rule_resp.status_code);
-                rec.response = Some(msg);
-                inner.save_record_now(rec);
-            }
+                rec.response = Some(msg.clone());
+                true
+            });
         }
         return Ok(build_hyper_response(
             rule_resp.status_code,
@@ -2790,60 +3951,82 @@ async fn forward_to_upstream(
         && !matches!(rule_resp.status_code, 204 | 304)
         && !req.method.eq_ignore_ascii_case("HEAD")
     {
-        {
-            let mut st = inner.state.lock();
-            if let Some(mut rec) = st.records.get(flow_id).cloned() {
+        // Run response-stage user rules (headers only) before SSE streaming. Without a matching
+        // rule the stage is a no-op, so we avoid both the pre-rule record write and the blocking hop.
+        if user_rules_match(
+            &cfg.rules,
+            paused_now,
+            ctx,
+            "response",
+            &req.method,
+            &req.url,
+        ) {
+            ensure_request_body_for_rules(req, &tee_deferred, &shared_req_body, &flow_cancel).await;
+            inner.finish_deferred_save(flow_id);
+            inner.update_record(flow_id, |rec| {
                 rec.is_sse = Some(true);
-                let _ = st.save_record(rec);
-            }
-        }
-
-        // Run response-stage user rules (headers only) before SSE streaming
-        let orig_msg = rule_resp.to_http_message();
-        let orig_val =
-            serde_json::to_value(&orig_msg).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let gates_clone = Arc::clone(&inner.gates);
-        let pauses_clone = Arc::clone(pauses);
-        let req_clone = req.clone();
-        let resp_clone = rule_resp.clone();
-        let mut ctx_clone = ctx.clone();
-
-        let edited = tokio::task::spawn_blocking(move || {
-            let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
-            let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
-            let res = process_user_rules(
-                &rules_snap,
-                &|| gates_clone.current_pause_and_epoch(),
-                &mut ctx_clone,
-                "response",
-                &req_clone,
-                Some(&resp_clone),
-                orig_val.clone(),
-                Some(script_exec),
-                Some(&gate_handler),
-            );
-            res.map(|v| (v, ctx_clone))
-        })
-        .await
-        .map_err(|e| std::io::Error::other(e.to_string()))?
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-        *ctx = edited.1;
-        let (paused_sse, epoch_sse) = inner.gates.current_pause_and_epoch();
-        if paused_sse || epoch_sse != start_epoch {
-            ctx.passthrough = true;
-        }
-        if ctx.bypass_rules(paused_sse) {
-            ctx.response_processed = true;
-            return Ok(build_hyper_response(
-                rule_resp.status_code,
-                &rule_resp.headers,
-                passthrough_incoming_body_held(upstream_body, Some(flow_handle)),
-            ));
-        }
-        if edited.0 != serde_json::to_value(&orig_msg).unwrap_or_default() {
-            streamglass_core::apply_message_to_response(&mut rule_resp, &edited.0, true)
+                true
+            });
+            let orig_msg = rule_resp.to_http_message();
+            let orig_val = serde_json::to_value(&orig_msg)
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let gates_clone = Arc::clone(&inner.gates);
+            let pauses_clone = Arc::clone(pauses);
+            let req_clone = req.clone();
+            let resp_clone = rule_resp.clone();
+            let mut ctx_clone = ctx.clone();
+            let rules_snap = Arc::clone(&cfg.rules);
+
+            let edited = tokio::task::spawn_blocking(move || {
+                let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
+                let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
+                let res = process_user_rules(
+                    &rules_snap,
+                    &|| gates_clone.current_pause_and_epoch(),
+                    &mut ctx_clone,
+                    "response",
+                    &req_clone,
+                    Some(&resp_clone),
+                    orig_val.clone(),
+                    Some(script_exec),
+                    Some(&gate_handler),
+                );
+                res.map(|v| (v, ctx_clone))
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+            *ctx = edited.1;
+            let (paused_sse, epoch_sse) = inner.pause_and_epoch();
+            if paused_sse || epoch_sse != start_epoch {
+                ctx.passthrough = true;
+            }
+            if ctx.bypass_rules(paused_sse) {
+                ctx.response_processed = true;
+                return Ok(build_hyper_response(
+                    rule_resp.status_code,
+                    &rule_resp.headers,
+                    passthrough_incoming_body_held(upstream_body, Some(flow_handle)),
+                ));
+            }
+            if edited.0 != serde_json::to_value(&orig_msg).unwrap_or_default() {
+                streamglass_core::apply_message_to_response(&mut rule_resp, &edited.0, true)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+        } else {
+            let (paused_sse, epoch_sse) = inner.pause_and_epoch();
+            if paused_sse || epoch_sse != start_epoch {
+                ctx.passthrough = true;
+            }
+            if ctx.bypass_rules(paused_sse) {
+                ctx.response_processed = true;
+                return Ok(build_hyper_response(
+                    rule_resp.status_code,
+                    &rule_resp.headers,
+                    passthrough_incoming_body_held(upstream_body, Some(flow_handle)),
+                ));
+            }
         }
         ctx.response_processed = true;
 
@@ -2861,22 +4044,22 @@ async fn forward_to_upstream(
         });
         ctx.is_active_sse_stream = true;
 
+        if let Some(ref deferred) = tee_deferred {
+            deferred.wait_upload_settled(&flow_cancel).await;
+        }
         {
-            let rec_opt = {
-                let st = inner.state.lock();
-                st.records.get(flow_id).cloned()
-            };
-            if let Some(mut rec) = rec_opt {
+            let msg = rule_resp.to_http_message();
+            inner.update_and_announce(flow_id, |rec| {
                 rec.state = "streaming".to_string();
                 rec.is_sse = Some(true);
                 rec.status_code = Some(rule_resp.status_code);
-                rec.response = Some(rule_resp.to_http_message());
+                rec.response = Some(msg.clone());
                 rec.sse_diagnostics = Some(SseDiagnostics {
                     headers_at: Some(headers_at_s),
                     ..Default::default()
                 });
-                inner.save_record_now(rec);
-            }
+                true
+            });
         }
 
         let stream_body = spawn_sse_forwarding_stream(
@@ -2922,6 +4105,8 @@ async fn forward_to_upstream(
                 rule_resp,
                 Vec::new(),
                 upstream_body,
+                tee_deferred,
+                shared_req_body,
                 timing_input,
                 pauses,
                 start_epoch,
@@ -2942,6 +4127,8 @@ async fn forward_to_upstream(
                     rule_resp,
                     buffered,
                     body_rest,
+                    tee_deferred,
+                    shared_req_body,
                     timing_input,
                     pauses,
                     start_epoch,
@@ -2956,8 +4143,13 @@ async fn forward_to_upstream(
                     flow_id,
                     ctx,
                     req,
+                    parts,
                     rule_resp,
                     buffered,
+                    tee_deferred,
+                    shared_req_body,
+                    has_deferred_save,
+                    req_body_len,
                     timing_input,
                     pauses,
                     start_epoch,
@@ -2986,8 +4178,13 @@ async fn forward_to_upstream(
                 flow_id,
                 ctx,
                 req,
+                parts,
                 rule_resp,
                 body_bytes,
+                tee_deferred,
+                shared_req_body,
+                has_deferred_save,
+                req_body_len,
                 timing_input,
                 pauses,
                 start_epoch,
@@ -3008,6 +4205,8 @@ async fn stream_large_response(
     mut rule_resp: RuleResponse,
     initial_bytes: Vec<u8>,
     mut upstream_body: Incoming,
+    tee_deferred: Option<Arc<DeferredSave>>,
+    shared_req_body: Option<Bytes>,
     timing_input: &mut TimingInput,
     pauses: &Arc<Mutex<PauseAccumulator>>,
     start_epoch: u64,
@@ -3016,58 +4215,79 @@ async fn stream_large_response(
 ) -> Result<Response<ProxyBoxBody>, std::io::Error> {
     let orig_headers = rule_resp.headers.clone();
     let orig_status = rule_resp.status_code;
-    let pre_msg = pre_streaming_header_message(orig_headers.clone(), orig_status);
-    let pre_val =
-        serde_json::to_value(&pre_msg).map_err(|e| std::io::Error::other(e.to_string()))?;
+    let cfg = inner.config();
+    let (paused_before, _) = inner.pause_and_epoch();
 
-    let rules_snap = inner.state.lock().rules.clone();
-    let gates_clone = Arc::clone(&inner.gates);
-    let pauses_clone = Arc::clone(pauses);
-    let req_clone = req.clone();
-    let resp_clone = rule_resp.clone();
-    let mut ctx_clone = ctx.clone();
+    // Without a matching response rule the header stage is a no-op: skip the message build and
+    // the blocking hop. A matching rule sees the headers as before streaming starts.
+    if user_rules_match(
+        &cfg.rules,
+        paused_before,
+        ctx,
+        "response",
+        &req.method,
+        &req.url,
+    ) {
+        ensure_request_body_for_rules(req, &tee_deferred, &shared_req_body, &flow_cancel).await;
+        inner.finish_deferred_save(flow_id);
+        let pre_msg = pre_streaming_header_message(orig_headers.clone(), orig_status);
+        let pre_val =
+            serde_json::to_value(&pre_msg).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let rules_snap = Arc::clone(&cfg.rules);
+        let gates_clone = Arc::clone(&inner.gates);
+        let pauses_clone = Arc::clone(pauses);
+        let req_clone = req.clone();
+        let resp_clone = rule_resp.clone();
+        let mut ctx_clone = ctx.clone();
 
-    let edited = tokio::task::spawn_blocking(move || {
-        let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
-        let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
-        let res = process_user_rules(
-            &rules_snap,
-            &|| gates_clone.current_pause_and_epoch(),
-            &mut ctx_clone,
-            "response",
-            &req_clone,
-            Some(&resp_clone),
-            pre_val.clone(),
-            Some(script_exec),
-            Some(&gate_handler),
-        );
-        res.map(|v| (v, ctx_clone))
-    })
-    .await
-    .map_err(|e| std::io::Error::other(e.to_string()))?
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-    *ctx = edited.1;
-    let (paused_after, epoch_after) = inner.gates.current_pause_and_epoch();
-    if paused_after || epoch_after != start_epoch {
-        ctx.passthrough = true;
-    }
-    if !ctx.bypass_rules(paused_after)
-        && edited.0 != serde_json::to_value(&pre_msg).unwrap_or_default()
-    {
-        let candidate_msg: HttpMessage = serde_json::from_value(edited.0.clone())
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let has_body_edit = !candidate_msg.body.is_empty() || !candidate_msg.body_base64.is_empty();
-        let edited_status = candidate_msg.status_code.unwrap_or(orig_status);
-        validate_streamed_header_edit(
-            &orig_headers,
-            &candidate_msg.headers,
-            edited_status,
-            has_body_edit,
-        )
+        let edited = tokio::task::spawn_blocking(move || {
+            let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
+            let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
+            let res = process_user_rules(
+                &rules_snap,
+                &|| gates_clone.current_pause_and_epoch(),
+                &mut ctx_clone,
+                "response",
+                &req_clone,
+                Some(&resp_clone),
+                pre_val.clone(),
+                Some(script_exec),
+                Some(&gate_handler),
+            );
+            res.map(|v| (v, ctx_clone))
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-        streamglass_core::apply_message_to_response(&mut rule_resp, &edited.0, true)
+
+        *ctx = edited.1;
+        let (paused_after, epoch_after) = inner.pause_and_epoch();
+        if paused_after || epoch_after != start_epoch {
+            ctx.passthrough = true;
+        }
+        if !ctx.bypass_rules(paused_after)
+            && edited.0 != serde_json::to_value(&pre_msg).unwrap_or_default()
+        {
+            let candidate_msg: HttpMessage = serde_json::from_value(edited.0.clone())
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let has_body_edit =
+                !candidate_msg.body.is_empty() || !candidate_msg.body_base64.is_empty();
+            let edited_status = candidate_msg.status_code.unwrap_or(orig_status);
+            validate_streamed_header_edit(
+                &orig_headers,
+                &candidate_msg.headers,
+                edited_status,
+                has_body_edit,
+            )
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+            streamglass_core::apply_message_to_response(&mut rule_resp, &edited.0, true)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+    } else {
+        let (paused_after, epoch_after) = inner.pause_and_epoch();
+        if paused_after || epoch_after != start_epoch {
+            ctx.passthrough = true;
+        }
     }
     ctx.response_processed = true;
 
@@ -3077,28 +4297,29 @@ async fn stream_large_response(
                 && !k.eq_ignore_ascii_case("transfer-encoding")
         });
         drop(upstream_body);
+        if let Some(ref deferred) = tee_deferred {
+            deferred.wait_upload_settled(&flow_cancel).await;
+        }
         let ended_at = now_epoch_secs();
         timing_input.response_end_s = Some(ended_at);
         let p = *pauses.lock();
         timing_input.paused_request_ms = ctx.pauses.request_ms + p.request_ms;
         timing_input.paused_response_ms = ctx.pauses.response_ms + p.response_ms;
-        let rec_opt = {
-            let st = inner.state.lock();
-            st.records.get(flow_id).cloned()
-        };
-        if let Some(mut rec) = rec_opt {
+        let msg = rule_resp.to_http_message();
+        let timings = compute_timings(timing_input);
+        inner.update_and_announce(flow_id, |rec| {
             rec.state = "complete".to_string();
             rec.status_code = Some(rule_resp.status_code);
-            rec.response = Some(rule_resp.to_http_message());
-            rec.timings = Some(compute_timings(timing_input));
+            rec.response = Some(msg.clone());
+            rec.timings = Some(timings.clone());
             if !ctx.applied_rules.is_empty() {
                 rec.applied_rules = Some(ctx.applied_rules.clone());
             }
             if !ctx.logs.is_empty() {
                 rec.logs = Some(ctx.logs.clone());
             }
-            inner.save_record_now(rec);
-        }
+            true
+        });
         return Ok(build_hyper_response(
             rule_resp.status_code,
             &rule_resp.headers,
@@ -3122,22 +4343,27 @@ async fn stream_large_response(
         let mut pause_rx = inner_stream.gates.subscribe_pause();
 
         let download_kbps = {
-            let st = inner_stream.state.lock();
-            network_for(
-                &st.traffic_tools.network,
-                st.settings.capture_paused,
-                &ctx_owned,
-                &req_owned.host(),
-            )
-            .map(|n| n.download_kbps)
-            .unwrap_or(0)
+            let cfg = inner_stream.config();
+            let (paused, _) = inner_stream.pause_and_epoch();
+            if cfg.traffic_tools.network.enabled {
+                network_for(
+                    &cfg.traffic_tools.network,
+                    paused,
+                    &ctx_owned,
+                    &req_owned.host(),
+                )
+                .map(|n| n.download_kbps)
+                .unwrap_or(0)
+            } else {
+                0
+            }
         };
 
         if !initial_bytes.is_empty() {
             if let Some(w) = acc.observe_chunk(&initial_bytes) {
                 warning_text = Some(w.to_string());
             }
-            let (p_now, e_now) = inner_stream.gates.current_pause_and_epoch();
+            let (p_now, e_now) = inner_stream.pause_and_epoch();
             if p_now || e_now != start_epoch {
                 ctx_owned.passthrough = true;
             }
@@ -3184,7 +4410,7 @@ async fn stream_large_response(
                         if let Some(w) = acc.observe_chunk(&data) {
                             warning_text = Some(w.to_string());
                         }
-                        let (p_now, e_now) = inner_stream.gates.current_pause_and_epoch();
+                        let (p_now, e_now) = inner_stream.pause_and_epoch();
                         if p_now || e_now != start_epoch {
                             ctx_owned.passthrough = true;
                         }
@@ -3207,6 +4433,9 @@ async fn stream_large_response(
             }
         }
 
+        if let Some(ref deferred) = tee_deferred {
+            deferred.wait_upload_settled(&flow_cancel).await;
+        }
         let ended_at = now_epoch_secs();
         timing_owned.response_end_s = Some(ended_at);
         let p = *pauses_owned.lock();
@@ -3214,17 +4443,14 @@ async fn stream_large_response(
         timing_owned.paused_response_ms = ctx_owned.pauses.response_ms + p.response_ms;
 
         let finalized_msg = acc.finalize(resp_owned.headers.clone(), resp_owned.status_code);
-        let rec_opt = {
-            let st = inner_stream.state.lock();
-            st.records.get(&flow_id_owned).cloned()
-        };
-        if let Some(mut rec) = rec_opt {
+        let timings = compute_timings(&timing_owned);
+        inner_stream.update_and_announce(&flow_id_owned, |rec| {
             rec.state = "complete".to_string();
             rec.status_code = Some(resp_owned.status_code);
-            rec.response = Some(finalized_msg);
-            rec.timings = Some(compute_timings(&timing_owned));
-            if let Some(w) = warning_text {
-                rec.capture_warning = Some(w);
+            rec.response = Some(finalized_msg.clone());
+            rec.timings = Some(timings.clone());
+            if let Some(w) = &warning_text {
+                rec.capture_warning = Some(w.clone());
             }
             if !ctx_owned.applied_rules.is_empty() {
                 rec.applied_rules = Some(ctx_owned.applied_rules.clone());
@@ -3232,8 +4458,8 @@ async fn stream_large_response(
             if !ctx_owned.logs.is_empty() {
                 rec.logs = Some(ctx_owned.logs.clone());
             }
-            inner_stream.save_record_now(rec);
-        }
+            true
+        });
     });
 
     Ok(build_hyper_response(
@@ -3249,8 +4475,13 @@ async fn finish_buffered_response(
     flow_id: &str,
     ctx: &mut FlowRuleContext,
     req: &mut RuleRequest,
+    parts: &UrlParts,
     mut rule_resp: RuleResponse,
     body_bytes: Vec<u8>,
+    tee_deferred: Option<Arc<DeferredSave>>,
+    shared_req_body: Option<Bytes>,
+    has_deferred_save: bool,
+    req_body_len: usize,
     timing_input: &mut TimingInput,
     pauses: &Arc<Mutex<PauseAccumulator>>,
     start_epoch: u64,
@@ -3260,38 +4491,68 @@ async fn finish_buffered_response(
     rule_resp.body = Some(body_bytes);
     timing_input.response_end_s = Some(now_epoch_secs());
 
-    let (rules_snap, rewrite_snap) = {
-        let st = inner.state.lock();
-        (st.rules.clone(), st.traffic_tools.rewrite_rules.clone())
-    };
-    let gates_clone = Arc::clone(&inner.gates);
-    let pauses_clone = Arc::clone(pauses);
-    let mut ctx_clone = ctx.clone();
-    let mut req_clone = req.clone();
+    let cfg = inner.config();
+    let (paused_stage, _) = inner.pause_and_epoch();
     let mut resp_opt = Some(rule_resp);
 
-    let res = tokio::task::spawn_blocking(move || {
-        let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
-        let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
-        let out = execute_response_stage(
-            &rules_snap,
-            &rewrite_snap,
-            &|| gates_clone.current_pause_and_epoch(),
-            &mut ctx_clone,
-            &mut req_clone,
-            &mut resp_opt,
-            Some(script_exec),
-            Some(&gate_handler),
+    // Scripts, breakpoint gates and Rewrite body edits can block or take time, so they run on the
+    // blocking pool. A response no rule can touch runs the (then trivial) stage in place on the
+    // flow's own request, context and response instead of cloning them across threads.
+    let needs_blocking = !cfg.traffic_tools.rewrite_rules.is_empty()
+        || user_rules_match(
+            &cfg.rules,
+            paused_stage,
+            ctx,
+            "response",
+            &req.method,
+            &req.url,
         );
-        out.map(|()| (ctx_clone, req_clone, resp_opt))
-    })
-    .await
-    .map_err(|e| std::io::Error::other(e.to_string()))?
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    if needs_blocking {
+        ensure_request_body_for_rules(req, &tee_deferred, &shared_req_body, &flow_cancel).await;
+        inner.finish_deferred_save(flow_id);
+        let gates_clone = Arc::clone(&inner.gates);
+        let pauses_clone = Arc::clone(pauses);
+        let mut ctx_clone = ctx.clone();
+        let mut req_clone = req.clone();
+        let cfg_clone = Arc::clone(&cfg);
+        let mut resp_in = resp_opt.take();
 
-    *ctx = res.0;
-    *req = res.1;
-    let final_resp = res.2.unwrap_or_default();
+        let res = tokio::task::spawn_blocking(move || {
+            let gate_handler = gates_clone.flow_gate_handler(pauses_clone);
+            let script_exec: &dyn ScriptExecutor = gates_clone.script_bridge().as_ref();
+            let out = execute_response_stage(
+                &cfg_clone.rules,
+                &cfg_clone.traffic_tools.rewrite_rules,
+                &|| gates_clone.current_pause_and_epoch(),
+                &mut ctx_clone,
+                &mut req_clone,
+                &mut resp_in,
+                Some(script_exec),
+                Some(&gate_handler),
+            );
+            out.map(|()| (ctx_clone, req_clone, resp_in))
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        *ctx = res.0;
+        *req = res.1;
+        resp_opt = res.2;
+    } else {
+        execute_response_stage(
+            &cfg.rules,
+            &cfg.traffic_tools.rewrite_rules,
+            &|| inner.pause_and_epoch(),
+            ctx,
+            req,
+            &mut resp_opt,
+            None,
+            None,
+        )
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    }
+    let mut final_resp = resp_opt.unwrap_or_default();
 
     let p = *pauses.lock();
     timing_input.paused_request_ms = ctx.pauses.request_ms + p.request_ms;
@@ -3302,41 +4563,65 @@ async fn finish_buffered_response(
         Some(compute_timings(timing_input))
     };
 
-    let (paused_now, epoch_now) = inner.gates.current_pause_and_epoch();
+    let (paused_now, epoch_now) = inner.pause_and_epoch();
     if paused_now || epoch_now != start_epoch {
         ctx.passthrough = true;
     }
     let bypassed = ctx.bypass_rules(paused_now);
-    {
-        let rec_opt = {
-            let st = inner.state.lock();
-            st.records.get(flow_id).cloned()
+
+    let wire_bytes = Bytes::from(final_resp.body.take().unwrap_or_default());
+    let defer_completion = has_deferred_save
+        || req_body_len >= DEFER_PENDING_SAVE_MIN_BODY
+        || wire_bytes.len() >= DEFER_PENDING_SAVE_MIN_BODY;
+
+    if defer_completion {
+        let completion = PendingCompletion {
+            status_code: final_resp.status_code,
+            headers: final_resp.headers.clone(),
+            body: wire_bytes.clone(),
+            is_streamed: final_resp.is_streamed,
+            bypassed,
+            timings,
+            applied_rules: ctx.applied_rules.clone(),
+            logs: ctx.logs.clone(),
         };
-        if let Some(mut rec) = rec_opt {
-            let mut msg = final_resp.to_http_message();
+        inner.defer_completion(flow_id, completion);
+    } else {
+        // Small flows complete synchronously so callers observe the stored record immediately.
+        let build_message = || {
+            let mut msg = build_message_value(
+                final_resp.headers.clone(),
+                Some(wire_bytes.as_ref()),
+                final_resp.is_streamed,
+                None,
+                Some(final_resp.status_code),
+            );
             if bypassed {
                 msg.body_unavailable = Some(true);
                 msg.body_unavailable_reason = Some(PAUSED_RESPONSE_REASON.to_string());
             }
+            msg
+        };
+        let mut prebuilt = Some(build_message());
+        inner.update_and_announce(flow_id, |rec| {
             rec.state = "complete".to_string();
             rec.status_code = Some(final_resp.status_code);
-            rec.response = Some(msg);
-            rec.timings = timings;
+            rec.response = Some(prebuilt.take().unwrap_or_else(build_message));
+            rec.timings = timings.clone();
             if !ctx.applied_rules.is_empty() {
                 rec.applied_rules = Some(ctx.applied_rules.clone());
             }
             if !ctx.logs.is_empty() {
                 rec.logs = Some(ctx.logs.clone());
             }
-            inner.save_record_now(rec);
-        }
+            true
+        });
     }
 
-    let wire_bytes = Bytes::from(final_resp.body.unwrap_or_default());
     Ok(build_throttled_response(
         &inner,
         ctx,
-        req,
+        &parts.host,
         final_resp.status_code,
         &final_resp.headers,
         wire_bytes,
@@ -3455,11 +4740,7 @@ async fn forward_websocket_upgrade(
     let resp_headers = extract_headers(up_resp.headers());
 
     if !passthrough {
-        let rec_opt = {
-            let st = inner.state.lock();
-            st.records.get(&flow_id).cloned()
-        };
-        if let Some(mut rec) = rec_opt {
+        inner.update_and_announce(&flow_id, |rec| {
             rec.state = "complete".to_string();
             rec.status_code = Some(status.as_u16());
             rec.response = Some(HttpMessage {
@@ -3467,8 +4748,8 @@ async fn forward_websocket_upgrade(
                 status_code: Some(status.as_u16()),
                 ..Default::default()
             });
-            inner.save_record_now(rec);
-        }
+            true
+        });
     }
 
     if status == StatusCode::SWITCHING_PROTOCOLS
@@ -3503,25 +4784,24 @@ async fn forward_websocket_upgrade(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_passthrough_upstream_stream(
     inner: Arc<ProxyInner>,
     conn_id: &str,
     client_ip: &str,
     client_port: u16,
     req: &RuleRequest,
+    parts: &UrlParts,
     body: ProxyBoxBody,
     _conn_cancel: CancellationToken,
 ) -> Result<Response<ProxyBoxBody>, std::io::Error> {
-    let parts = parse_url_parts(&req.url).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid request URL")
-    })?;
     let resp = match send_upstream(
         &inner,
         conn_id,
         client_ip,
         client_port,
         req,
-        &parts,
+        parts,
         body,
         None,
         None,
@@ -3615,24 +4895,23 @@ async fn resolve_upstream_dial(
         .trim_end_matches(']')
         .to_string();
     let is_loopback = parse_address(client_ip).is_some_and(|ip| ip.is_loopback());
-    let proxy_port = {
-        let listen_port = inner
-            .listen_addr_cache
-            .lock()
-            .map(|a| a.port())
-            .unwrap_or(0);
-        let cfg_port = inner.state.lock().settings.proxy_port;
-        if cfg_port > 0 { cfg_port } else { listen_port }
-    };
-
-    if is_loopback
-        && dial_host == "10.0.2.2"
-        && inner
+    if is_loopback && dial_host == "10.0.2.2" {
+        let proxy_port = {
+            let listen_port = inner
+                .listen_addr_cache
+                .lock()
+                .map(|a| a.port())
+                .unwrap_or(0);
+            let cfg_port = inner.state.lock().settings.proxy_port;
+            if cfg_port > 0 { cfg_port } else { listen_port }
+        };
+        if inner
             .attribution
             .check_android_alias_route(inner, conn_id, client_ip, client_port, proxy_port)
             .await
-    {
-        dial_host = "127.0.0.1".to_string();
+        {
+            dial_host = "127.0.0.1".to_string();
+        }
     }
 
     if is_lan_client_addr(client_ip) {
@@ -3657,6 +4936,7 @@ async fn connect_upstream_dial(
     let stream = TcpStream::connect(addr_str)
         .await
         .map_err(|e| format!("Upstream connect failed ({addr_str}): {e}"))?;
+    let _ = stream.set_nodelay(true);
     let peer = stream
         .peer_addr()
         .map_err(|e| format!("Failed to read peer address: {e}"))?;
@@ -3919,20 +5199,17 @@ fn build_upstream_http_request(
     let mut builder = Request::builder().method(method).uri(uri);
     let mut has_host = false;
     for (k, v) in &req.headers {
-        let lower = k.to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "connection"
-                | "proxy-connection"
-                | "keep-alive"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-        ) {
+        if k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("proxy-connection")
+            || k.eq_ignore_ascii_case("keep-alive")
+            || k.eq_ignore_ascii_case("te")
+            || k.eq_ignore_ascii_case("trailer")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+            || k.eq_ignore_ascii_case("upgrade")
+        {
             continue;
         }
-        if lower == "host" {
+        if k.eq_ignore_ascii_case("host") {
             if is_h2 {
                 continue;
             }
@@ -3974,7 +5251,7 @@ fn build_upload_body(
     bytes: Bytes,
     upload_kbps: u64,
     bypassed: bool,
-    mut pause_rx: watch::Receiver<(bool, u64)>,
+    inner: &ProxyInner,
     start_epoch: u64,
     cancel: CancellationToken,
 ) -> ProxyBoxBody {
@@ -3984,6 +5261,7 @@ fn build_upload_body(
     if bypassed || upload_kbps == 0 {
         return full_box_body(bytes);
     }
+    let mut pause_rx = inner.gates.subscribe_pause();
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
         let _ = send_throttled_bytes(
@@ -4066,7 +5344,7 @@ fn build_streamed_upload_body(
 fn build_throttled_response(
     inner: &ProxyInner,
     ctx: &FlowRuleContext,
-    req: &RuleRequest,
+    host: &str,
     status_code: u16,
     headers: &[(String, String)],
     body_bytes: Bytes,
@@ -4074,13 +5352,17 @@ fn build_throttled_response(
     flow_cancel: CancellationToken,
     flow_handle: Option<Arc<ActiveFlowHandle>>,
 ) -> Response<ProxyBoxBody> {
-    let (download_kbps, bypassed) = {
-        let st = inner.state.lock();
-        let paused = st.settings.capture_paused;
-        let rate = network_for(&st.traffic_tools.network, paused, ctx, &req.host())
-            .map(|n| n.download_kbps)
-            .unwrap_or(0);
-        (rate, ctx.bypass_rules(paused))
+    let (paused, _) = inner.pause_and_epoch();
+    let bypassed = ctx.bypass_rules(paused);
+    let download_kbps = {
+        let cfg = inner.config();
+        if cfg.traffic_tools.network.enabled {
+            network_for(&cfg.traffic_tools.network, paused, ctx, host)
+                .map(|n| n.download_kbps)
+                .unwrap_or(0)
+        } else {
+            0
+        }
     };
 
     let body = if body_bytes.is_empty() || bypassed || download_kbps == 0 {
@@ -4176,13 +5458,13 @@ fn plain_response(status: StatusCode, text: &str) -> Response<ProxyBoxBody> {
 }
 
 fn extract_headers(map: &HeaderMap) -> Vec<(String, String)> {
-    map.iter()
-        .filter_map(|(k, v)| {
-            v.to_str()
-                .ok()
-                .map(|val| (k.as_str().to_string(), val.to_string()))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        if let Ok(val) = v.to_str() {
+            out.push((k.as_str().to_string(), val.to_string()));
+        }
+    }
+    out
 }
 
 fn parse_connect_authority(uri: &Uri) -> Option<(String, u16)> {
@@ -4216,7 +5498,7 @@ fn build_normalized_url(
     req: &Request<Incoming>,
     is_https: bool,
     connect_target: Option<&(String, u16)>,
-) -> Option<String> {
+) -> Option<(String, UrlParts)> {
     let uri = req.uri();
     let scheme = uri
         .scheme_str()
@@ -4243,7 +5525,8 @@ fn build_normalized_url(
         });
 
     let (host, port) = if let Some(auth) = authority_str {
-        if let Some(rest) = auth.strip_prefix('[') {
+        let host_port = auth.rsplit('@').next().unwrap_or(&auth);
+        if let Some(rest) = host_port.strip_prefix('[') {
             let end = rest.find(']')?;
             let h = rest[..end].to_string();
             let p = rest[end + 1..]
@@ -4251,12 +5534,12 @@ fn build_normalized_url(
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(default_port);
             (h, p)
-        } else if let Some((h, p_str)) = auth.rsplit_once(':')
+        } else if let Some((h, p_str)) = host_port.rsplit_once(':')
             && let Ok(p) = p_str.parse::<u16>()
         {
             (h.to_string(), p)
         } else {
-            (auth, default_port)
+            (host_port.to_string(), default_port)
         }
     } else if let Some((h, p)) = connect_target {
         (h.clone(), *p)
@@ -4264,16 +5547,23 @@ fn build_normalized_url(
         return None;
     };
 
-    let path = uri
+    let raw_path = uri
         .path_and_query()
-        .map(|pq| pq.as_str().to_string())
-        .unwrap_or_else(|| "/".to_string());
-    Some(format_url_parts(&UrlParts {
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let path = if raw_path.starts_with('/') {
+        raw_path.to_string()
+    } else {
+        "/".to_string()
+    };
+    let parts = UrlParts {
         scheme,
         host,
         port,
         path,
-    }))
+    };
+    let url = format_url_parts(&parts);
+    Some((url, parts))
 }
 
 fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
@@ -4289,11 +5579,22 @@ fn is_websocket_upgrade_headers(headers: &[(String, String)]) -> bool {
         .any(|(k, v)| k.eq_ignore_ascii_case("upgrade") && v.eq_ignore_ascii_case("websocket"))
 }
 
+/// Initial buffer size for collecting `body`: its announced length, bounded by `cap` and by
+/// [`BODY_PREALLOC_MAX`] so a peer that announces a huge length and never sends it cannot make
+/// the proxy reserve more than that.
+fn body_prealloc(body: &Incoming, cap: usize) -> Vec<u8> {
+    let hint = usize::try_from(Body::size_hint(body).lower()).unwrap_or(usize::MAX);
+    Vec::with_capacity(hint.min(cap).min(BODY_PREALLOC_MAX))
+}
+
+/// Upper bound of [`body_prealloc`].
+const BODY_PREALLOC_MAX: usize = 4 * 1024 * 1024;
+
 async fn collect_body_bounded(
     mut body: Incoming,
     cap: usize,
 ) -> Result<(Vec<u8>, bool), std::io::Error> {
-    let mut out = Vec::new();
+    let mut out = body_prealloc(&body, cap);
     while let Some(frame_res) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
     {
         let frame = frame_res.map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -4311,7 +5612,7 @@ async fn collect_unknown_length_up_to_cap(
     mut body: Incoming,
     cap: usize,
 ) -> Result<(Vec<u8>, bool, Incoming), std::io::Error> {
-    let mut out = Vec::new();
+    let mut out = body_prealloc(&body, cap);
     while let Some(frame_res) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await
     {
         let frame = frame_res.map_err(|e| std::io::Error::other(e.to_string()))?;

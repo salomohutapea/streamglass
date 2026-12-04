@@ -160,6 +160,7 @@ impl UiBackendBridge for HarnessBridge {
         fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize>;
         fn delete_records(&self, ids: Vec<String>) -> BridgeResult<usize>;
         fn pin_record(&self, id: String, pinned: bool) -> BridgeResult<()>;
+        fn set_record_saved(&self, id: String, saved: bool) -> BridgeResult<()>;
         fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()>;
         fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>>;
         fn get_record_analysis(&self, id: String) -> BridgeResult<Value>;
@@ -211,6 +212,7 @@ impl UiBackendBridge for HarnessBridge {
         fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
         fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload>;
         fn export_all(&self) -> BridgeResult<ExportPayload>;
+        fn export_bundle(&self, ids: Vec<String>) -> BridgeResult<ExportPayload>;
         fn curl_command(&self, id: String) -> BridgeResult<String>;
     }
 }
@@ -305,6 +307,7 @@ mod fixtures {
             T0 + 3600.0 + n as f64 * 7.37,
         );
         let (host, port) = host_port(url);
+        r.seq = Some(n as u64);
         r.status_code = status;
         r.device = dev.device.to_string();
         r.device_id = dev.id.map(String::from);
@@ -792,14 +795,14 @@ mod fixtures {
         EngineSnapshot {
             revision: 42,
             instance: "harness".into(),
-            settings: settings(),
-            records: rows(),
+            settings: std::sync::Arc::new(settings()),
+            records: streamglass_ui::shared_rows(rows()),
             lan_device_ttl_seconds: 3600,
             lan_addresses: vec!["192.168.1.20".into()],
-            rules,
+            rules: std::sync::Arc::new(rules),
             rules_revision: 3,
-            folders,
-            traffic_tools: tools.summary(),
+            folders: std::sync::Arc::new(folders),
+            traffic_tools: std::sync::Arc::new(tools.summary()),
             traffic_tools_revision: 2,
             productivity: streamglass_ui::bridge::ProductivitySummary {
                 revision: 4,
@@ -807,8 +810,8 @@ mod fixtures {
                 assertions: 2,
                 replay_running: false,
             },
-            saved_filters: productivity().views,
-            scenarios: scenarios(),
+            saved_filters: std::sync::Arc::new(productivity().views),
+            scenarios: std::sync::Arc::new(scenarios()),
             ..Default::default()
         }
     }
@@ -817,10 +820,10 @@ mod fixtures {
         EngineSnapshot {
             revision: 1,
             instance: "harness".into(),
-            settings: SettingsSnapshot {
+            settings: std::sync::Arc::new(SettingsSnapshot {
                 proxy_running: true,
                 ..Default::default()
-            },
+            }),
             ..Default::default()
         }
     }
@@ -1378,6 +1381,7 @@ impl Harness {
                 prefs.theme = mode;
                 prefs.onboarding_done = true;
                 prefs.apply_ssl_column_first_run();
+                prefs.apply_id_column_first_run();
                 let mut fresh = AppStore::new(prefs, Some(data_dir));
                 fresh.apply_snapshot(snapshot);
                 // Never let a queued route reach the window manager (it would open on-screen windows).
@@ -1896,7 +1900,9 @@ fn run_scenes(h: &mut Harness) {
         {
             let mut snapshot = pop();
             snapshot.pending = fixtures::pending_gates();
-            snapshot.settings.settings.capture_paused = false;
+            std::sync::Arc::make_mut(&mut snapshot.settings)
+                .settings
+                .capture_paused = false;
             snapshot
         },
         |_| {},

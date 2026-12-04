@@ -8,11 +8,69 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpui_kit::{App, AppContext as _, ClipboardItem, Context, Window};
+use gpui_kit::{App, AppContext as _, ClipboardItem, Context, SharedString, Window};
 
 use crate::bridge::{BridgeError, ExportKind, Toast, ToolId, UtilityWindowRoute};
 use crate::overlays::{ConfirmRequest, confirm};
-use crate::state::{AppStore, CaptureStatus, StoreEvent, is_tunnel};
+use crate::state::{AppStore, CaptureStatus, StoreEvent, TableSelection, is_tunnel};
+
+/// Drag payload carried when dragging one or more capture rows from the traffic table onto a
+/// sidebar library target (`Pinned` or `Saved`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DraggedCaptures {
+    pub ids: Vec<String>,
+    pub label: SharedString,
+}
+
+/// Resolve which capture IDs a drag starting on `row_id` carries: the current multi-selection
+/// when `row_id` is part of it, otherwise just `[row_id]`.
+pub(crate) fn drag_capture_ids(
+    row_id: &str,
+    selection: &TableSelection,
+    visible_rows: &[std::rc::Rc<streamglass_core::StateRow>],
+) -> Vec<String> {
+    if selection.selected_ids.len() > 1 && selection.selected_ids.contains(row_id) {
+        let ordered: Vec<String> = visible_rows
+            .iter()
+            .filter(|row| selection.selected_ids.contains(&row.id))
+            .map(|row| row.id.clone())
+            .collect();
+        if !ordered.is_empty() {
+            return ordered;
+        }
+    }
+    vec![row_id.to_string()]
+}
+
+/// Short label shown in the drag ghost while dragging table rows to the sidebar.
+pub(crate) fn drag_capture_label(row: &streamglass_core::StateRow, count: usize) -> SharedString {
+    if count > 1 {
+        return SharedString::from(format!("{count} requests"));
+    }
+    let method = row.method.trim();
+    let url_path = row
+        .url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|ix| &rest[ix..]))
+        .filter(|p| !p.is_empty());
+    let target = url_path
+        .or_else(|| row.host.as_deref().filter(|h| !h.is_empty()))
+        .unwrap_or(row.url.as_str());
+    let text = if method.is_empty() {
+        target.to_string()
+    } else {
+        format!("{method} {target}")
+    };
+    let mut clipped = String::new();
+    for (ix, ch) in text.chars().enumerate() {
+        if ix >= 40 {
+            clipped.push('…');
+            break;
+        }
+        clipped.push(ch);
+    }
+    SharedString::from(clipped)
+}
 
 // ---------------------------------------------------------------------------
 // Visual primitives
@@ -92,7 +150,7 @@ pub(crate) fn toggle_capture(cx: &mut App) {
         |bridge| bridge.toggle_capture(),
         |settings, cx| {
             update_store(cx, true, |s, _| {
-                s.snapshot.settings = settings;
+                s.snapshot.settings = std::sync::Arc::new(settings);
                 s.busy = false;
                 s.action_error = None;
             });
@@ -116,7 +174,7 @@ pub(crate) fn toggle_proxy(cx: &mut App) {
         |bridge| bridge.toggle_proxy(),
         |settings, cx| {
             update_store(cx, true, |s, _| {
-                s.snapshot.settings = settings;
+                s.snapshot.settings = std::sync::Arc::new(settings);
                 s.busy = false;
             });
         },
@@ -184,6 +242,32 @@ pub(crate) fn set_pinned(ids: Vec<String>, pinned: bool, cx: &mut App) {
     );
 }
 
+/// Context menu "Save to sidebar" / "Remove from Saved": optimistic row update, then the engine.
+pub(crate) fn set_saved(ids: Vec<String>, saved: bool, cx: &mut App) {
+    if ids.is_empty() {
+        return;
+    }
+    update_store(cx, false, |s, _| {
+        s.set_rows_saved(&ids, saved);
+        let count = ids.len();
+        let message = match (saved, count) {
+            (true, 1) => "Saved to the sidebar".to_string(),
+            (true, n) => format!("Saved {n} requests to the sidebar"),
+            (false, 1) => "Removed from Saved".to_string(),
+            (false, n) => format!("Removed {n} requests from Saved"),
+        };
+        s.push_toast(Toast::new(message), None);
+    });
+    bridge_task(
+        cx,
+        move |bridge| {
+            ids.into_iter()
+                .try_for_each(|id| bridge.set_record_saved(id, saved))
+        },
+        |_, _| {},
+    );
+}
+
 /// Bulk "Pin": pin every target unless all are pinned already (then unpin).
 pub(crate) fn bulk_pin_target(pinned: &[bool]) -> bool {
     !pinned.iter().all(|p| *p)
@@ -244,6 +328,14 @@ pub(crate) fn export_record(id: String, kind: ExportKind, cx: &mut App) {
         move |bridge| bridge.export_record(id, kind),
         save_payload,
     );
+}
+
+/// Context menu / inspector "Export all (.zip)": every export format of the targets in one ZIP.
+pub(crate) fn export_bundle(ids: Vec<String>, cx: &mut App) {
+    if ids.is_empty() {
+        return;
+    }
+    bridge_task(cx, move |bridge| bridge.export_bundle(ids), save_payload);
 }
 
 /// Toolbar "Export" (all captures).
@@ -351,7 +443,7 @@ pub(crate) fn enable_tls_inspection(host: String, cx: &mut App) {
         },
         move |settings, cx| {
             update_store(cx, true, |s, _| {
-                s.snapshot.settings = settings;
+                s.snapshot.settings = std::sync::Arc::new(settings);
                 s.busy = false;
                 s.push_toast(
                     Toast::new(format!("SSL inspection enabled for {host}")),
@@ -446,5 +538,22 @@ mod tests {
         assert!(tracker.set_hovered("b", false, None));
         assert!(!tracker.is_hovered("b"));
         assert!(tracker.is_collapsing("b"));
+    }
+
+    #[test]
+    fn drag_capture_ids_uses_multi_selection_only_when_row_is_selected() {
+        let rows = vec![
+            std::rc::Rc::new(synthetic_row("r1", "GET", "https://api.example.test/one", 1.0)),
+            std::rc::Rc::new(synthetic_row("r2", "POST", "https://api.example.test/two", 2.0)),
+            std::rc::Rc::new(synthetic_row("r3", "DELETE", "https://api.example.test/three", 3.0)),
+        ];
+        let mut selection = TableSelection::default();
+        selection.selected_ids.insert("r1".into());
+        selection.selected_ids.insert("r3".into());
+
+        assert_eq!(drag_capture_ids("r1", &selection, &rows), vec!["r1", "r3"]);
+        assert_eq!(drag_capture_ids("r2", &selection, &rows), vec!["r2"]);
+        assert_eq!(drag_capture_label(&rows[0], 1).as_ref(), "GET /one");
+        assert_eq!(drag_capture_label(&rows[0], 2).as_ref(), "2 requests");
     }
 }

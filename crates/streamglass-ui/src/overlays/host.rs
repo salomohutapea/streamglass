@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Global,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
-    SharedString, Styled as _, Subscription, Window, div,
+    SharedString, Styled as _, Subscription, Task, Window, div,
 };
 
 use super::command_palette::CommandPalette;
@@ -76,6 +76,8 @@ pub struct OverlayHost {
     /// Focus for keyboard handling of modal prompts (Esc denies, arrow keys step tours).
     pub(super) focus: FocusHandle,
     focused_for: Option<String>,
+    /// Approval-countdown ticker; alive only while MCP approvals are pending.
+    tick_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -96,17 +98,9 @@ impl OverlayHost {
                 this.walkthrough_step = 0;
             }
             this.focus_prompts(window, cx);
+            this.ensure_tick(cx);
             cx.notify();
         });
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(OVERLAY_TICK).await;
-                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
         toasts::check_for_updates(UpdateCheckMode::Cached, cx);
         let focus = cx.focus_handle();
         let first_launch = {
@@ -120,21 +114,43 @@ impl OverlayHost {
         } else {
             None
         };
-        Self {
+        let mut host = Self {
             palette: None,
             onboarding_step: 0,
             walkthrough_step: 0,
             overlay_epoch: 1,
             focus,
             focused_for,
+            tick_task: None,
             _subscriptions: vec![sub],
-        }
+        };
+        host.ensure_tick(cx);
+        host
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        if !crate::store(cx).read(cx).approvals.is_empty() {
-            cx.notify();
+    /// Run the 250 ms countdown refresh only while approvals are pending; it ends itself when
+    /// the last approval is resolved, so an idle host schedules no timers.
+    fn ensure_tick(&mut self, cx: &mut Context<Self>) {
+        if self.tick_task.is_some() || crate::store(cx).read(cx).approvals.is_empty() {
+            return;
         }
+        self.tick_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(OVERLAY_TICK).await;
+                let keep = this.update(cx, |this, cx| {
+                    let keep = !crate::store(cx).read(cx).approvals.is_empty();
+                    if keep {
+                        cx.notify();
+                    } else {
+                        this.tick_task = None;
+                    }
+                    keep
+                });
+                if !matches!(keep, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Focus the host when a new modal prompt or tour appears so its keys work.

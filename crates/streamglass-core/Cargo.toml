@@ -27,6 +27,7 @@ thiserror.workspace = true
 ipnet.workspace = true
 rand.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

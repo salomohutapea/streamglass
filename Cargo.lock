@@ -7353,6 +7353,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "uuid",
  "zstd",
 ]

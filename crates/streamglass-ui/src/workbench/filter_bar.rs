@@ -76,6 +76,7 @@ pub fn library_from_api(value: &str) -> Library {
     match value {
         "sse" => Library::Sse,
         "pinned" => Library::Pinned,
+        "saved" => Library::Saved,
         _ => Library::All,
     }
 }
@@ -85,6 +86,7 @@ pub fn library_as_api(library: Library) -> &'static str {
         Library::All => "all",
         Library::Sse => "sse",
         Library::Pinned => "pinned",
+        Library::Saved => "saved",
     }
 }
 
@@ -761,7 +763,7 @@ impl FilterBar {
             .text_size(px(11.))
             .text_color(palette.text_secondary.to_hsla())
             .dropdown_menu(move |mut menu, _, _| {
-                for view in &menu_views {
+                for view in menu_views.iter() {
                     let view = view.clone();
                     let checked = matching.as_deref() == Some(view.id.as_str());
                     menu = menu.item(

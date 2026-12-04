@@ -150,6 +150,16 @@ pub fn open_route(route: UtilityWindowRoute, cx: &mut App) {
         return;
     };
     let decision = store.read(cx).windows.decide(&route);
+    // A held request is waiting on the user: bring Streamglass forward even when another app
+    // (a simulator, an IDE) is frontmost, so the Breakpoints window actually receives focus.
+    if matches!(route, UtilityWindowRoute::Paused { .. })
+        && matches!(
+            decision,
+            WindowOpenDecision::Existing { focus: true, .. } | WindowOpenDecision::OpenNew { focus: true }
+        )
+    {
+        cx.activate(true);
+    }
     match decision {
         WindowOpenDecision::Existing { handle, focus } => route_existing(handle, route, focus, cx),
         WindowOpenDecision::OpenNew { focus } => {

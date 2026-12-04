@@ -198,7 +198,7 @@ fn device_label(record: &CaptureRecord, store: &AppStore) -> (String, String) {
     let name = record
         .device_name
         .clone()
-        .filter(|n| !n.is_empty())
+        .filter(|n| !n.is_empty() && !crate::state::is_loopback_device_id(n))
         .filter(|_| !store.prefs.device_labels.contains_key(&id));
     (
         id.clone(),

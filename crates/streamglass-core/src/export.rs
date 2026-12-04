@@ -37,6 +37,92 @@ pub fn parsed_or_raw(text: &str) -> Value {
     parse_json_text(text).unwrap_or_else(|| Value::String(text.to_string()))
 }
 
+/// Longest normalized endpoint kept in an export file name.
+const MAX_ENDPOINT_CHARS: usize = 80;
+
+/// Export file name `{ID}_{timestamp}_{normalizedEndpoint}_{kind}.{ext}`, for example
+/// `12_20261204-153012_v1-chat_request.json`. The ID is the record's request number; the
+/// timestamp is the capture start in local time.
+#[must_use]
+pub fn export_filename(item: &CaptureRecord, kind: &str, ext: &str) -> String {
+    format!("{}_{kind}.{ext}", export_stem(item))
+}
+
+/// `{ID}_{timestamp}_{normalizedEndpoint}`, shared by export files, bundle folders and names.
+#[must_use]
+pub fn export_stem(item: &CaptureRecord) -> String {
+    let id = item.seq.map_or_else(
+        || {
+            let short: String = item.id.chars().take(8).collect();
+            normalize_file_part(&short, "record")
+        },
+        |seq| seq.to_string(),
+    );
+    let url = item
+        .request
+        .as_ref()
+        .and_then(|req| req.url.as_deref())
+        .unwrap_or(&item.url);
+    format!(
+        "{id}_{}_{}",
+        export_timestamp(item.started_at),
+        normalized_endpoint(url)
+    )
+}
+
+fn export_timestamp(started_at: f64) -> String {
+    use chrono::TimeZone as _;
+
+    if !started_at.is_finite() {
+        return "unknown".to_string();
+    }
+    let secs = started_at.floor() as i64;
+    match chrono::Local.timestamp_opt(secs, 0) {
+        chrono::LocalResult::Single(time) | chrono::LocalResult::Ambiguous(time, _) => {
+            time.format("%Y%m%d-%H%M%S").to_string()
+        }
+        chrono::LocalResult::None => "unknown".to_string(),
+    }
+}
+
+/// URL path without query or fragment, with each run of characters outside `[A-Za-z0-9._]`
+/// replaced by `-` (`/v1/chat?x=1` becomes `v1-chat`). Falls back to the host for `/`.
+#[must_use]
+pub fn normalized_endpoint(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let endpoint = normalize_file_part(path, "");
+    if !endpoint.is_empty() {
+        return endpoint;
+    }
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    normalize_file_part(host, "root")
+}
+
+fn normalize_file_part(value: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(value.len().min(MAX_ENDPOINT_CHARS));
+    for ch in value.chars() {
+        if out.len() >= MAX_ENDPOINT_CHARS {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|c| c == '-' || c == '.');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn shlex_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
@@ -112,8 +198,95 @@ fn format_curl(item: &CaptureRecord) -> Result<ExportedRecord, CoreError> {
     Ok(ExportedRecord {
         text: format!("{prefix}{}", parts.join(" ")),
         content_type: "text/plain; charset=utf-8",
-        filename: format!("{}.sh", item.id),
+        filename: export_filename(item, "curl", "sh"),
         is_json: false,
+    })
+}
+
+/// A ZIP archive of every export format for one or more captures ("Export all").
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedBundle {
+    pub bytes: Vec<u8>,
+    pub filename: String,
+    /// Captures that contributed at least one file.
+    pub record_count: usize,
+}
+
+/// Bundle the cURL, request, response and (when the capture has any) SSE event exports of
+/// `items` into one ZIP. One capture puts its files at the archive root; several get a folder
+/// each, named like the files (`{ID}_{timestamp}_{endpoint}`). A format that cannot be exported
+/// (for example a body streamed without being retained) is listed in `NOT_EXPORTED.txt`
+/// instead of failing the whole bundle. Encrypted tunnels are skipped.
+pub fn export_record_bundle(
+    items: &[CaptureRecord],
+    include_metadata: bool,
+) -> Result<ExportedBundle, CoreError> {
+    let exportable: Vec<&CaptureRecord> = items.iter().filter(|r| r.kind != "tunnel").collect();
+    if exportable.is_empty() {
+        return Err(CoreError::Validation(
+            "SSL inspection is required to export HTTP contents from an encrypted tunnel"
+                .to_string(),
+        ));
+    }
+    let single = exportable.len() == 1;
+    let mut zip = crate::zip::ZipWriter::new();
+    let mut skipped = Vec::new();
+    let mut record_count = 0usize;
+    for item in &exportable {
+        let folder = if single {
+            String::new()
+        } else {
+            format!("{}/", export_stem(item))
+        };
+        let mut formats = vec!["curl", "request", "response"];
+        if !item.events.is_empty() || item.event_count > 0 {
+            formats.push("events");
+        }
+        let mut wrote = false;
+        for fmt in formats {
+            match export_record_data(item, fmt, include_metadata) {
+                Ok(exported) => {
+                    zip.add_file(
+                        &format!("{folder}{}", exported.filename),
+                        exported.text.as_bytes(),
+                    )?;
+                    wrote = true;
+                }
+                Err(CoreError::Validation(reason)) => {
+                    skipped.push(format!("{folder}{fmt}: {reason}"));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if wrote {
+            record_count += 1;
+        }
+    }
+    if !skipped.is_empty() {
+        let mut note = String::from("These exports were not included:\n\n");
+        for line in &skipped {
+            note.push_str(line);
+            note.push('\n');
+        }
+        zip.add_file("NOT_EXPORTED.txt", note.as_bytes())?;
+    }
+    let filename = if single {
+        format!("{}_all.zip", export_stem(exportable[0]))
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64());
+        format!(
+            "streamglass_{}-captures_{}.zip",
+            exportable.len(),
+            export_timestamp(now)
+        )
+    };
+    Ok(ExportedBundle {
+        bytes: zip.finish()?,
+        filename,
+        record_count,
     })
 }
 
@@ -179,7 +352,7 @@ pub fn export_record_data(
             return Ok(ExportedRecord {
                 text: serde_json::to_string_pretty(&events)?,
                 content_type: "application/json; charset=utf-8",
-                filename: format!("{}-events.json", item.id),
+                filename: export_filename(item, "event", "json"),
                 is_json: true,
             });
         }
@@ -191,7 +364,7 @@ pub fn export_record_data(
         return Ok(ExportedRecord {
             text: serde_json::to_string_pretty(&bodies)?,
             content_type: "application/json; charset=utf-8",
-            filename: format!("{}-events.json", item.id),
+            filename: export_filename(item, "event", "json"),
             is_json: true,
         });
     }
@@ -216,7 +389,7 @@ pub fn export_record_data(
         return Ok(ExportedRecord {
             text: serde_json::to_string_pretty(&val)?,
             content_type: "application/json; charset=utf-8",
-            filename: format!("{}-{fmt}.json", item.id),
+            filename: export_filename(item, fmt, "json"),
             is_json: true,
         });
     }
@@ -226,7 +399,7 @@ pub fn export_record_data(
         return Ok(ExportedRecord {
             text: serde_json::to_string_pretty(&parsed)?,
             content_type: "application/json; charset=utf-8",
-            filename: format!("{}-{fmt}.json", item.id),
+            filename: export_filename(item, fmt, "json"),
             is_json: true,
         });
     }
@@ -234,7 +407,7 @@ pub fn export_record_data(
     Ok(ExportedRecord {
         text: body.to_string(),
         content_type: "text/plain; charset=utf-8",
-        filename: format!("{}-{fmt}.txt", item.id),
+        filename: export_filename(item, fmt, "txt"),
         is_json: false,
     })
 }
@@ -250,6 +423,8 @@ mod tests {
     fn sample_record() -> CaptureRecord {
         CaptureRecord {
             id: "rec-1".into(),
+            seq: Some(7),
+            started_at: 1_700_000_000.0,
             kind: "request".into(),
             method: "POST".into(),
             url: "https://api.example.test/v1/chat".into(),
@@ -291,26 +466,97 @@ mod tests {
         }
     }
 
+    /// Expected name for `sample_record()`; the timestamp is local time, so compute it the same way.
+    fn name(kind: &str, ext: &str) -> String {
+        format!("7_{}_v1-chat_{kind}.{ext}", export_timestamp(1_700_000_000.0))
+    }
+
+    #[test]
+    fn export_names_use_request_number_time_and_endpoint() {
+        assert_eq!(normalized_endpoint("https://api.example.test/v1/chat?x=1#f"), "v1-chat");
+        assert_eq!(normalized_endpoint("https://api.example.test/"), "api.example.test");
+        assert_eq!(normalized_endpoint("http://user@host.test:8080"), "host.test-8080");
+        assert_eq!(normalized_endpoint("https://a.test/users/42/%20x"), "users-42-20x");
+        assert_eq!(normalized_endpoint(""), "root");
+        assert!(normalized_endpoint(&format!("https://a.test/{}", "a".repeat(200))).len() <= 80);
+        assert_eq!(export_timestamp(f64::NAN), "unknown");
+
+        let mut rec = sample_record();
+        rec.seq = None;
+        assert!(export_filename(&rec, "curl", "sh").starts_with("rec-1_"));
+    }
+
+    #[test]
+    fn bundle_zips_every_format_and_lists_what_it_could_not_export() {
+        let rec = sample_record();
+        let bundle = export_record_bundle(std::slice::from_ref(&rec), false).unwrap();
+        assert_eq!(bundle.record_count, 1);
+        assert_eq!(
+            bundle.filename,
+            format!("7_{}_v1-chat_all.zip", export_timestamp(1_700_000_000.0))
+        );
+        let names = zip_names(&bundle.bytes);
+        for (kind, ext) in [
+            ("curl", "sh"),
+            ("request", "json"),
+            ("response", "txt"),
+            ("event", "json"),
+        ] {
+            assert!(names.contains(&name(kind, ext)), "{names:?}");
+        }
+
+        // Two captures get a folder each; an unavailable body is listed, not fatal.
+        let mut other = sample_record();
+        other.id = "rec-2".into();
+        other.seq = Some(8);
+        other.events.clear();
+        other.response.as_mut().unwrap().body_unavailable = Some(true);
+        let mut tunnel = sample_record();
+        tunnel.kind = "tunnel".into();
+        let bundle = export_record_bundle(&[rec, other, tunnel], false).unwrap();
+        assert_eq!(bundle.record_count, 2);
+        let names = zip_names(&bundle.bytes);
+        assert!(names.iter().any(|n| n.starts_with("7_") && n.contains("/7_") && n.ends_with("_curl.sh")));
+        assert!(names.iter().any(|n| n.starts_with("8_") && n.ends_with("_request.json")));
+        assert!(!names.iter().any(|n| n.starts_with("8_") && n.contains("_response.")));
+        assert!(!names.iter().any(|n| n.starts_with("8_") && n.contains("_event.")));
+        assert!(names.contains(&"NOT_EXPORTED.txt".to_string()));
+    }
+
+    fn zip_names(bytes: &[u8]) -> Vec<String> {
+        // Walk local file headers (`PK\x03\x04`): name length at 26, extra at 28, data after.
+        let mut names = Vec::new();
+        let mut at = 0;
+        while at + 30 <= bytes.len() && bytes[at..at + 4] == [0x50, 0x4b, 0x03, 0x04] {
+            let size = u32::from_le_bytes(bytes[at + 18..at + 22].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes([bytes[at + 26], bytes[at + 27]]) as usize;
+            let extra = u16::from_le_bytes([bytes[at + 28], bytes[at + 29]]) as usize;
+            names.push(String::from_utf8(bytes[at + 30..at + 30 + name_len].to_vec()).unwrap());
+            at += 30 + name_len + extra + size;
+        }
+        names
+    }
+
     #[test]
     fn body_only_json_and_plain_text_exports() {
         let rec = sample_record();
 
         let req = export_record_data(&rec, "request", false).unwrap();
         assert!(req.is_json);
-        assert_eq!(req.filename, "rec-1-request.json");
+        assert_eq!(req.filename, name("request", "json"));
         assert_eq!(req.content_type, "application/json; charset=utf-8");
         let req_val: Value = serde_json::from_str(&req.text).unwrap();
         assert_eq!(req_val, json!({ "prompt": "hi", "count": 2 }));
 
         let resp = export_record_data(&rec, "response", false).unwrap();
         assert!(!resp.is_json);
-        assert_eq!(resp.filename, "rec-1-response.txt");
+        assert_eq!(resp.filename, name("response", "txt"));
         assert_eq!(resp.content_type, "text/plain; charset=utf-8");
         assert_eq!(resp.text, "plain response text");
 
         let events = export_record_data(&rec, "events", false).unwrap();
         assert!(events.is_json);
-        assert_eq!(events.filename, "rec-1-events.json");
+        assert_eq!(events.filename, name("event", "json"));
         let ev_val: Value = serde_json::from_str(&events.text).unwrap();
         assert_eq!(ev_val, json!([{ "token": "hello" }, "[DONE]"]));
     }
@@ -346,10 +592,10 @@ mod tests {
         let mut no_resp = sample_record();
         no_resp.response = None;
         let body_only = export_record_data(&no_resp, "response", false).unwrap();
-        assert_eq!(body_only.filename, "rec-1-response.txt");
+        assert_eq!(body_only.filename, name("response", "txt"));
         assert_eq!(body_only.text, "");
         let with_meta = export_record_data(&no_resp, "response", true).unwrap();
-        assert_eq!(with_meta.filename, "rec-1-response.json");
+        assert_eq!(with_meta.filename, name("response", "json"));
         assert_eq!(with_meta.text, "null");
     }
 
@@ -357,7 +603,7 @@ mod tests {
     fn curl_and_error_contracts() {
         let mut rec = sample_record();
         let curl = export_record_data(&rec, "curl", false).unwrap();
-        assert_eq!(curl.filename, "rec-1.sh");
+        assert_eq!(curl.filename, name("curl", "sh"));
         assert!(!curl.text.contains("Host:"));
         assert!(curl.text.contains("-H 'X-Custom: 1'"));
 

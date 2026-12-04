@@ -5502,7 +5502,7 @@ mod service {
         // records changed, and interleaved queries do not evict each other.
         let dir = TempDir::new("search-cache-direct");
         let state = search_fixture(&dir);
-        let order = state.record_order.clone();
+        let order = state.record_order.to_vec();
         let mut revs: HashMap<String, u64> = state.record_revs.clone();
         let mut cache = SearchCache::new(8);
         let run = |cache: &mut SearchCache, revs: &HashMap<String, u64>, rev: u64, q: &str| {
@@ -7902,7 +7902,8 @@ fn export_include_metadata_persists_and_controls_export_format() {
     );
     let body_resp =
         export_record_data(&rec, "response", engine.settings.export_include_metadata).unwrap();
-    assert_eq!(body_resp.filename, "rec-exp-response.txt");
+    assert!(body_resp.filename.starts_with("rec-exp_"));
+    assert!(body_resp.filename.ends_with("_v1_response.txt"));
     assert_eq!(body_resp.text, "not-json");
     let body_ev =
         export_record_data(&rec, "events", engine.settings.export_include_metadata).unwrap();

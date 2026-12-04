@@ -28,8 +28,8 @@ use crate::theme::{ActiveStreamglassTheme, StreamglassPalette};
 /// Longest side of the response image preview.
 const IMAGE_MAX: f32 = 320.0;
 
-#[derive(Clone, Copy)]
-enum MessageSide {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum MessageSide {
     Request,
     Response,
 }
@@ -139,7 +139,9 @@ impl InspectorPanel {
         let body: AnyElement = if self.record.is_some() && hydrated {
             viewer.clone().into_any_element()
         } else {
-            let label = if self.record.is_none() {
+            let label = if self.record.is_none() && self.load_error.is_some() {
+                "Unavailable"
+            } else if self.record.is_none() {
                 "Loading…"
             } else {
                 "No body"

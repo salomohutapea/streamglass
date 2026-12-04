@@ -22,7 +22,7 @@ use crate::actions::{
     ZoomReset,
 };
 use crate::bridge::{
-    SettingsSection, SetupPage, SharedBridge, ToolId, UiBackendBridge, UiEventReceiver,
+    SettingsSection, SetupPage, SharedBridge, ToolId, UiBackendBridge, UiEvent, UiEventReceiver,
     UtilityWindowRoute,
 };
 use crate::inspector::InspectorPanel;
@@ -34,7 +34,9 @@ use crate::theme::{self, ThemeMode, WindowKind};
 use crate::window_manager;
 use crate::workbench::WorkbenchRoot;
 
-/// How often the foreground drains engine events (one frame at 60 Hz).
+/// Coalescing window of the foreground event pump (one frame at 60 Hz). The pump sleeps until the
+/// engine sends something, then waits this long so a burst becomes a single store update; it
+/// never wakes on a timer while the engine is quiet.
 pub const EVENT_PUMP_INTERVAL: Duration = Duration::from_millis(16);
 
 /// Global handle to the engine bridge.
@@ -313,26 +315,29 @@ pub fn register_app_actions(cx: &mut App) {
     on_tool::<OpenCodecs>(cx, ToolId::Codecs);
 }
 
-/// Drain engine events on the foreground executor and fold them into the store.
+/// Wake-driven event pump: sleep until the engine sends an event, coalesce for one frame
+/// ([`EVENT_PUMP_INTERVAL`]), then drain and fold the whole batch into the store with at most one
+/// notification per batch. Idle cost is zero wakeups.
 fn spawn_event_pump(rx: UiEventReceiver, store: Entity<AppStore>, cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
+            rx.wait().await;
+            // Let a burst of pushes land so they coalesce into one update per frame.
             cx.background_executor().timer(EVENT_PUMP_INTERVAL).await;
             let Some(events) = rx.try_drain() else {
                 break;
             };
             if events.is_empty() {
+                if rx.senders_gone() {
+                    break;
+                }
                 continue;
             }
             cx.update(|cx| {
                 store.update(cx, |store, cx| {
-                    let mut emitted = Vec::new();
-                    for event in events {
-                        for store_event in store.apply_event(event) {
-                            if !emitted.contains(&store_event) {
-                                emitted.push(store_event);
-                            }
-                        }
+                    let emitted = fold_events(store, events);
+                    if emitted.is_empty() {
+                        return;
                     }
                     for store_event in emitted {
                         cx.emit(store_event);
@@ -343,6 +348,20 @@ fn spawn_event_pump(rx: UiEventReceiver, store: Entity<AppStore>, cx: &mut App) 
         }
     })
     .detach();
+}
+
+/// Apply a drained batch to the store, returning the de-duplicated store events to emit. An empty
+/// result means nothing observable changed, so no view needs to wake.
+pub(crate) fn fold_events(store: &mut AppStore, events: Vec<UiEvent>) -> Vec<StoreEvent> {
+    let mut emitted = Vec::new();
+    for event in events {
+        for store_event in store.apply_event(event) {
+            if !emitted.contains(&store_event) {
+                emitted.push(store_event);
+            }
+        }
+    }
+    emitted
 }
 
 /// Initialize Streamglass globals inside an already running GPUI app (after `gpui_kit::init`):
@@ -356,7 +375,9 @@ pub fn init_streamglass(bridge: SharedBridge, cx: &mut App) -> Entity<AppStore> 
     register_app_actions(cx);
 
     let mut initial = AppStore::new(prefs, Some(data_dir));
-    if initial.prefs.apply_ssl_column_first_run() {
+    let ssl_added = initial.prefs.apply_ssl_column_first_run();
+    let id_added = initial.prefs.apply_id_column_first_run();
+    if ssl_added || id_added {
         initial.save_prefs();
     }
     match bridge.snapshot() {
@@ -416,4 +437,69 @@ pub fn launch_desktop(bridge: Arc<dyn UiBackendBridge>) {
             }
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{EngineSnapshot, shared_rows, synthetic_row};
+
+    fn store_with_rows() -> AppStore {
+        let mut store = AppStore::default();
+        store.apply_snapshot(EngineSnapshot {
+            records: shared_rows([synthetic_row("a", "GET", "https://a.test/", 1.0)]),
+            ..EngineSnapshot::default()
+        });
+        store
+    }
+
+    #[test]
+    fn a_burst_of_noop_events_emits_nothing() {
+        let mut store = store_with_rows();
+        let same = store.snapshot.clone();
+        let events = vec![
+            UiEvent::RecordUpdated {
+                record_id: "a".into(),
+                revision: 3,
+            },
+            UiEvent::SseEventsAppended {
+                record_id: "a".into(),
+                event_count: 2,
+            },
+            UiEvent::StateUpdated(Box::new(same)),
+        ];
+        assert!(fold_events(&mut store, events).is_empty());
+    }
+
+    #[test]
+    fn a_batch_emits_each_store_event_once() {
+        let mut store = store_with_rows();
+        let mut changed = store.snapshot.clone();
+        {
+            let row = Arc::make_mut(&mut Arc::make_mut(&mut changed.records)[0]);
+            row.status_code = Some(500);
+            row.rev += 1;
+        }
+        let mut changed_again = changed.clone();
+        Arc::make_mut(&mut Arc::make_mut(&mut changed_again.records)[0]).rev += 1;
+        let emitted = fold_events(
+            &mut store,
+            vec![
+                UiEvent::StateUpdated(Box::new(changed)),
+                UiEvent::StateUpdated(Box::new(changed_again)),
+                UiEvent::ConnectionRestored,
+            ],
+        );
+        assert_eq!(
+            emitted.iter().filter(|e| **e == StoreEvent::Changed).count(),
+            1
+        );
+        assert_eq!(
+            emitted
+                .iter()
+                .filter(|e| **e == StoreEvent::MenuStateChanged)
+                .count(),
+            1
+        );
+    }
 }
