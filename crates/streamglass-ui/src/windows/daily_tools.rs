@@ -631,8 +631,8 @@ pub struct DailyToolsPanel {
     session_name: Entity<InputState>,
     browsing: Option<(String, Vec<Value>)>,
     // journeys
-    journey_paths: Entity<TextareaState>,
-    journey_headers: Entity<TextareaState>,
+    journey_paths: Entity<EditorState>,
+    journey_headers: Entity<EditorState>,
     journey_inventory: Entity<InputState>,
     journey_hydrated: bool,
     journey_value: Entity<InputState>,
@@ -707,13 +707,25 @@ impl DailyToolsPanel {
             session_name: ui::input(window, cx, "Session name", ""),
             browsing: None,
             journey_paths: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(3)
+                EditorState::new(window, cx)
+                    .line_number(true)
+                    .searchable(true)
+                    .replaceable(true)
+                    .soft_wrap(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
+                    .context_menu(true)
                     .placeholder("$.context.searchId")
             }),
             journey_headers: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(2)
+                EditorState::new(window, cx)
+                    .line_number(true)
+                    .searchable(true)
+                    .replaceable(true)
+                    .soft_wrap(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
+                    .context_menu(true)
                     .placeholder("x-request-id")
             }),
             journey_inventory: ui::input(window, cx, "Inventory path (optional)", ""),
@@ -772,12 +784,14 @@ impl DailyToolsPanel {
             parent_scroll: None,
             _subscriptions: vec![rerender, pick_sub, store_sub],
         };
-        this._subscriptions
-            .push(editor_support::observe_editor_search(
-                &this.field_script,
-                window,
-                cx,
-            ));
+        for editor in [
+            &this.journey_paths,
+            &this.journey_headers,
+            &this.field_script,
+        ] {
+            this._subscriptions
+                .push(editor_support::observe_editor_search(editor, window, cx));
+        }
         this.reload(window, cx);
         this
     }
@@ -1659,12 +1673,28 @@ impl DailyToolsPanel {
                 ui::card(&p)
                     .child(ui::field(
                         "Correlation JSONPaths (one per line)",
-                        Textarea::new(&self.journey_paths).h(px(64.0)),
+                        div().h(px(88.0)).flex_none().overflow_hidden().child(
+                            editor_support::wrap_editor(
+                                &self.journey_paths,
+                                Editor::new(&self.journey_paths)
+                                    .h(px(88.0))
+                                    .aria_label("Correlation JSONPaths"),
+                                self.parent_scroll.clone(),
+                            ),
+                        ),
                         &p,
                     ))
                     .child(ui::field(
                         "Correlation headers (one per line)",
-                        Textarea::new(&self.journey_headers).h(px(48.0)),
+                        div().h(px(72.0)).flex_none().overflow_hidden().child(
+                            editor_support::wrap_editor(
+                                &self.journey_headers,
+                                Editor::new(&self.journey_headers)
+                                    .h(px(72.0))
+                                    .aria_label("Correlation headers"),
+                                self.parent_scroll.clone(),
+                            ),
+                        ),
                         &p,
                     ))
                     .child(ui::field(

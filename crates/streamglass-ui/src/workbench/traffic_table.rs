@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -607,44 +608,22 @@ impl TrafficTable {
             .filter_map(|id| self.row(id))
             .cloned()
             .collect();
-        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
             let id = row.id.clone();
             let host = row
                 .host
                 .clone()
                 .or_else(|| parse_url(&row.url).map(|u| u.hostname))
                 .unwrap_or_default();
-            let export = |label: &'static str, glyph: IconName, kind: ExportKind| {
-                let id = id.clone();
-                PopupMenuItem::new(label)
-                    .icon(glyph)
-                    .disabled(!decrypted)
-                    .on_click(move |_, _, cx| common::export_record(id.clone(), kind, cx))
-            };
-            let tool = |label: &'static str, glyph: IconName, tool: ToolId, needs_content: bool| {
-                let id = id.clone();
-                PopupMenuItem::new(label)
-                    .icon(glyph)
-                    .disabled(needs_content && !decrypted)
-                    .on_click(move |_, _, cx| common::open_tool(tool, Some(id.clone()), cx))
-            };
-            let route = |label: &'static str,
-                         glyph: IconName,
-                         route: UtilityWindowRoute,
-                         needs_content: bool| {
-                PopupMenuItem::new(label)
-                    .icon(glyph)
-                    .disabled(needs_content && !decrypted)
-                    .on_click(move |_, _, cx| common::route(route.clone(), cx))
-            };
             let curl_rows: Vec<StateRow> = curl_rows.clone();
             let pin_ids = targets.clone();
             let save_ids = targets.clone();
             let bundle_ids = targets.clone();
             let delete_ids = targets.clone();
             let many = targets.len() > 1;
-            // A plain menu label does not wrap or clip, so a long URL ran past the menu. Show it
-            // on one line, clipped with an ellipsis inside the menu's text column.
+            // A plain menu label does not wrap or clip, so long URLs or hints ran past the menu.
+            // Keep the request line clipped with an ellipsis and wrap the encrypted notice inside
+            // the menu's text column.
             let request_line = SharedString::from(format!("{} {}", row.method, row.url));
             let mut menu = menu
                 .min_w(px(metrics::CONTEXT_MENU_WIDTH))
@@ -662,8 +641,36 @@ impl TrafficTable {
                     .disabled(true),
                 );
             if !decrypted {
-                menu = menu.label("Encrypted. Allowlist this host to inspect it.");
+                let hint_color = ActiveStreamglassTheme::palette(cx).muted.to_hsla();
+                let host = host.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::element(move |_, _| {
+                            div()
+                                .min_w_0()
+                                .max_w(px(metrics::CONTEXT_MENU_WIDTH - CONTEXT_MENU_TEXT_INSET))
+                                .whitespace_normal()
+                                .text_size(px(typography::COLUMN_HEADING))
+                                .text_color(hint_color)
+                                .child("Encrypted. Allowlist this host to inspect it.")
+                        })
+                        .disabled(true),
+                    )
+                    .item(
+                        PopupMenuItem::new(if inspected {
+                            "SSL inspection enabled"
+                        } else {
+                            "Enable SSL inspection…"
+                        })
+                        .icon(IconName::ShieldCheck)
+                        .disabled(busy || inspected || host.is_empty())
+                        .on_click(move |_, _, cx| common::enable_tls_inspection(host.clone(), cx)),
+                    );
             }
+            let replay_id = id.clone();
+            let detach_id = id.clone();
+            let export_id = id.clone();
+            let tools_id = id.clone();
             menu = menu
                 .item(
                     PopupMenuItem::new(if many {
@@ -675,32 +682,27 @@ impl TrafficTable {
                     .disabled(!decrypted)
                     .on_click(move |_, _, cx| copy_curl_rows(curl_rows.clone(), cx)),
                 )
-                .item(export("Export cURL", IconName::Terminal, ExportKind::Curl))
-                .item(export(
-                    "Export request",
-                    IconName::ArrowUpFromLine,
-                    ExportKind::Request,
-                ))
-                .item(export(
-                    "Export response",
-                    IconName::ArrowDownToLine,
-                    ExportKind::Response,
-                ))
-                .item(export(
-                    "Export SSE stream",
-                    IconName::Radio,
-                    ExportKind::SseEvents,
-                ))
                 .item(
-                    PopupMenuItem::new(if many {
-                        "Export all (.zip, selected)"
-                    } else {
-                        "Export all (.zip)"
-                    })
-                    .icon(IconName::FileArchive)
-                    .disabled(!decrypted)
-                    .on_click(move |_, _, cx| common::export_bundle(bundle_ids.clone(), cx)),
+                    PopupMenuItem::new("Edit and resend…")
+                        .icon(IconName::Send)
+                        .disabled(!decrypted)
+                        .on_click(move |_, _, cx| {
+                            common::open_tool(ToolId::Replay, Some(replay_id.clone()), cx)
+                        }),
                 )
+                .item(
+                    PopupMenuItem::new("Open in new window")
+                        .icon(IconName::ExternalLink)
+                        .on_click(move |_, _, cx| {
+                            common::route(
+                                UtilityWindowRoute::DetachedInspector {
+                                    record_id: detach_id.clone(),
+                                },
+                                cx,
+                            )
+                        }),
+                )
+                .separator()
                 .item(
                     PopupMenuItem::new(if row.saved {
                         "Remove from Saved"
@@ -728,79 +730,132 @@ impl TrafficTable {
                     .on_click(move |_, _, cx| common::set_pinned(pin_ids.clone(), !row.pinned, cx)),
                 )
                 .separator()
-                .item(route(
-                    "Open in new window",
-                    IconName::ExternalLink,
-                    UtilityWindowRoute::DetachedInspector {
-                        record_id: id.clone(),
+                .submenu_with_icon(
+                    Some(Icon::new(IconName::ArrowDownToLine)),
+                    "Export",
+                    window,
+                    cx,
+                    move |sub, _, _| {
+                        let export = |label: &'static str, glyph: IconName, kind: ExportKind| {
+                            let id = export_id.clone();
+                            PopupMenuItem::new(label)
+                                .icon(glyph)
+                                .disabled(!decrypted)
+                                .on_click(move |_, _, cx| {
+                                    common::export_record(id.clone(), kind, cx)
+                                })
+                        };
+                        let share_id = export_id.clone();
+                        let bundle_ids = bundle_ids.clone();
+                        sub.item(export("Export cURL", IconName::Terminal, ExportKind::Curl))
+                            .item(export(
+                                "Export request",
+                                IconName::ArrowUpFromLine,
+                                ExportKind::Request,
+                            ))
+                            .item(export(
+                                "Export response",
+                                IconName::ArrowDownToLine,
+                                ExportKind::Response,
+                            ))
+                            .item(export(
+                                "Export SSE stream",
+                                IconName::Radio,
+                                ExportKind::SseEvents,
+                            ))
+                            .item(
+                                PopupMenuItem::new(if many {
+                                    "Export all (.zip, selected)"
+                                } else {
+                                    "Export all (.zip)"
+                                })
+                                .icon(IconName::FileArchive)
+                                .disabled(!decrypted)
+                                .on_click(move |_, _, cx| {
+                                    common::export_bundle(bundle_ids.clone(), cx)
+                                }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Redacted export…")
+                                    .icon(IconName::Share2)
+                                    .disabled(!decrypted)
+                                    .on_click(move |_, _, cx| {
+                                        common::open_tool(ToolId::Share, Some(share_id.clone()), cx)
+                                    }),
+                            )
                     },
-                    false,
-                ))
-                .item(tool(
-                    "Note and highlight…",
-                    IconName::StickyNote,
-                    ToolId::Notes,
-                    false,
-                ))
-                .item(tool(
-                    "Add custom field…",
-                    IconName::Tags,
-                    ToolId::CustomFields,
-                    true,
-                ))
-                .item(tool(
-                    "Compare captures…",
-                    IconName::GitCompare,
-                    ToolId::Compare,
-                    false,
-                ))
-                .item(tool(
-                    "Edit and resend…",
-                    IconName::Send,
-                    ToolId::Replay,
-                    true,
-                ))
-                .item(tool(
-                    "Save as mock…",
-                    IconName::PackagePlus,
-                    ToolId::CreateMock,
-                    true,
-                ))
-                .item(tool(
-                    "Redacted export…",
-                    IconName::Share2,
-                    ToolId::Share,
-                    true,
-                ))
-                .item(route(
-                    "Add breakpoint…",
-                    IconName::ListFilter,
-                    UtilityWindowRoute::Breakpoints {
-                        record_id: Some(id.clone()),
+                )
+                .submenu_with_icon(
+                    Some(Icon::new(IconName::Toolbox)),
+                    "Tools & Rules",
+                    window,
+                    cx,
+                    move |sub, _, _| {
+                        let tool = |label: &'static str,
+                                    glyph: IconName,
+                                    tool: ToolId,
+                                    needs_content: bool| {
+                            let id = tools_id.clone();
+                            PopupMenuItem::new(label)
+                                .icon(glyph)
+                                .disabled(needs_content && !decrypted)
+                                .on_click(move |_, _, cx| {
+                                    common::open_tool(tool, Some(id.clone()), cx)
+                                })
+                        };
+                        let route = |label: &'static str,
+                                     glyph: IconName,
+                                     route: UtilityWindowRoute,
+                                     needs_content: bool| {
+                            PopupMenuItem::new(label)
+                                .icon(glyph)
+                                .disabled(needs_content && !decrypted)
+                                .on_click(move |_, _, cx| common::route(route.clone(), cx))
+                        };
+                        sub.item(tool(
+                            "Save as mock…",
+                            IconName::PackagePlus,
+                            ToolId::CreateMock,
+                            true,
+                        ))
+                        .item(route(
+                            "Add breakpoint…",
+                            IconName::ListFilter,
+                            UtilityWindowRoute::Breakpoints {
+                                record_id: Some(tools_id.clone()),
+                            },
+                            true,
+                        ))
+                        .item(route(
+                            "Create JavaScript rule…",
+                            IconName::CodeXml,
+                            UtilityWindowRoute::Scripts {
+                                record_id: Some(tools_id.clone()),
+                            },
+                            true,
+                        ))
+                        .separator()
+                        .item(tool(
+                            "Note and highlight…",
+                            IconName::StickyNote,
+                            ToolId::Notes,
+                            false,
+                        ))
+                        .item(tool(
+                            "Add custom field…",
+                            IconName::Tags,
+                            ToolId::CustomFields,
+                            true,
+                        ))
+                        .item(tool(
+                            "Compare captures…",
+                            IconName::GitCompare,
+                            ToolId::Compare,
+                            false,
+                        ))
                     },
-                    true,
-                ))
-                .item(route(
-                    "Create JavaScript rule…",
-                    IconName::CodeXml,
-                    UtilityWindowRoute::Scripts {
-                        record_id: Some(id.clone()),
-                    },
-                    true,
-                ));
-            if !decrypted {
-                let host = host.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(if inspected {
-                        "SSL inspection enabled"
-                    } else {
-                        "Enable SSL inspection…"
-                    })
-                    .icon(IconName::ShieldCheck)
-                    .disabled(busy || inspected || host.is_empty())
-                    .on_click(move |_, _, cx| common::enable_tls_inspection(host.clone(), cx)),
                 );
-            }
             menu.separator().item(
                 PopupMenuItem::new(if many {
                     format!("Delete {} requests", delete_ids.len())

@@ -319,7 +319,12 @@ impl ToolsWindow {
     ) -> bool {
         match panel_kind(tool) {
             ToolPanelKind::Traffic if self.traffic.is_none() => {
-                self.traffic = Some(cx.new(|cx| TrafficToolsPanel::new(tool, window, cx)));
+                let body_scroll = self.body_scroll.clone();
+                self.traffic = Some(cx.new(|cx| {
+                    let mut panel = TrafficToolsPanel::new(tool, window, cx);
+                    panel.set_parent_scroll(body_scroll);
+                    panel
+                }));
             }
             ToolPanelKind::Daily if self.daily.is_none() => {
                 let body_scroll = self.body_scroll.clone();

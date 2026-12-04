@@ -16,7 +16,6 @@ use std::time::Duration;
 use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TextSelection;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1557,24 +1556,30 @@ impl InspectorPanel {
             .id("insp-summary-url")
             .flex_1()
             .min_w_0()
-            .overflow_hidden()
+            .overflow_x_scroll()
             .whitespace_nowrap()
-            .text_ellipsis()
-            .font_family(ui::mono_font(cx))
-            .text_size(px(typography::CODE - 0.5))
-            .text_color(palette.text.to_hsla())
             .tooltip(move |window, cx| Tooltip::new(tooltip_url.clone()).build(window, cx))
-            .child(SharedString::from(full_url));
-        let copy_btn = Button::new("insp-summary-copy-url")
-            .icon(IconName::Copy)
-            .ghost()
-            .xsmall()
-            .cursor_pointer()
-            .tooltip("Copy URL")
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-                this.toast("Copied URL".into(), cx);
-            }));
+            .child(
+                ui::selectable_mono("insp-summary-url-text", full_url, cx)
+                    .whitespace_nowrap()
+                    .text_size(px(typography::CODE - 0.5))
+                    .text_color(palette.text.to_hsla()),
+            );
+        let copy_btn = header_button(
+            "insp-summary-copy-url",
+            IconName::Copy,
+            "Copy URL",
+            false,
+            false,
+            &self.header_hover,
+            &palette,
+            cx,
+        )
+        .tooltip(|window, cx| Tooltip::new("Copy URL").build(window, cx))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+            this.toast("Copied URL".into(), cx);
+        }));
         div()
             .flex_1()
             .min_w_0()
