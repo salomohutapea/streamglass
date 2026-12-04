@@ -920,7 +920,10 @@ async fn simulator_apps_keep_one_identity_across_reinstalls() {
     let first_app = first.resolver.resolve(client()).await.unwrap();
     assert_eq!(first_app.id, "app:ios-simulator:company.thebrowser.dia");
     let icon = first.resolver.resolve_icon(&first_app.id).await;
-    assert_eq!(icon.and_then(|r| r.icon), Some("data:image/png;base64,aGVsbG8=".into()));
+    assert_eq!(
+        icon.and_then(|r| r.icon),
+        Some("data:image/png;base64,aGVsbG8=".into())
+    );
 
     let second = AppFixture::new(AppFixtureOpts {
         executable: second_exe,
