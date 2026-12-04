@@ -8,7 +8,8 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div,
 };
 
 use crate::components::primitives;
@@ -386,6 +387,88 @@ pub fn table(columns: &[&str], rows: Vec<Vec<AnyElement>>, palette: &Streamglass
                 td
             }))
         }))
+}
+
+/// Full-pane table with a sticky column header row that stays pinned while rows scroll underneath.
+#[must_use]
+pub fn sticky_table(
+    scroll_id: &'static str,
+    scroll: &ScrollHandle,
+    columns: &[&str],
+    rows: Vec<Vec<AnyElement>>,
+    palette: &StreamglassPalette,
+) -> Div {
+    let col_count = columns.len();
+    let row_count = rows.len();
+    let is_two_col = col_count == 2;
+    let header = div()
+        .flex_none()
+        .flex()
+        .items_stretch()
+        .bg(palette.raised.to_hsla())
+        .border_b_1()
+        .border_color(palette.line.to_hsla())
+        .text_size(px(typography::COLUMN_HEADING))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.text_secondary.to_hsla())
+        .children(columns.iter().enumerate().map(|(ci, c)| {
+            let mut cell = div()
+                .min_w_0()
+                .px(px(10.0))
+                .py(px(5.0))
+                .child(SharedString::from((*c).to_string()));
+            if is_two_col && ci == 0 {
+                cell = cell.w(px(190.0)).flex_shrink_0();
+            } else {
+                cell = cell.flex_1();
+            }
+            if ci + 1 < col_count {
+                cell = cell
+                    .border_r_1()
+                    .border_color(palette.line_subtle.to_hsla());
+            }
+            cell
+        }));
+    let body = div()
+        .id(scroll_id)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .restrict_scroll_to_axis()
+        .track_scroll(scroll)
+        .child(div().flex().flex_col().w_full().pb(px(8.0)).children(
+            rows.into_iter().enumerate().map(|(ri, cells)| {
+                let cell_count = cells.len();
+                let mut row = div().flex().items_stretch().when(ri % 2 == 1, |d| {
+                    d.bg(palette.raised.opacity(0.28).to_hsla())
+                });
+                if ri + 1 < row_count {
+                    row = row.border_b_1().border_color(palette.line_subtle.to_hsla());
+                }
+                row.children(cells.into_iter().enumerate().map(|(ci, cell)| {
+                    let mut td = div().min_w_0().px(px(10.0)).py(px(4.5)).child(cell);
+                    if is_two_col && ci == 0 {
+                        td = td.w(px(190.0)).flex_shrink_0();
+                    } else {
+                        td = td.flex_1();
+                    }
+                    if ci + 1 < cell_count {
+                        td = td.border_r_1().border_color(palette.line_subtle.to_hsla());
+                    }
+                    td
+                }))
+            }),
+        ));
+    div()
+        .flex_1()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .bg(palette.panel.to_hsla())
+        .child(header)
+        .child(body)
 }
 
 /// Centered empty state (`.small-empty`): icon, optional heading, text.

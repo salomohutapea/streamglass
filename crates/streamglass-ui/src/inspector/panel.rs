@@ -1950,6 +1950,7 @@ impl InspectorPanel {
         );
 
         let is_full_bleed = match active {
+            RequestPaneTab::Headers | RequestPaneTab::Query | RequestPaneTab::Cookies => true,
             RequestPaneTab::Body => {
                 let has_form_or_mp = self
                     .cached_request_structure(record)
@@ -1962,16 +1963,17 @@ impl InspectorPanel {
             RequestPaneTab::Overview => Self::tab_index(InspectorTab::Overview),
             _ => Self::tab_index(InspectorTab::Request),
         };
+        let pane_scroll = self.scroll[scroll_idx].clone();
         let inner: AnyElement = match active {
             RequestPaneTab::Overview => div()
                 .p(px(10.0))
                 .pb(px(16.0))
                 .child(self.render_overview(record, cx))
                 .into_any_element(),
-            RequestPaneTab::Headers => self.render_request_headers(record, cx),
-            RequestPaneTab::Query => self.render_request_query(record, cx),
+            RequestPaneTab::Headers => self.render_request_headers(record, &pane_scroll, cx),
+            RequestPaneTab::Query => self.render_request_query(record, &pane_scroll, cx),
             RequestPaneTab::Body => self.render_request_body(record, cx),
-            RequestPaneTab::Cookies => self.render_request_cookies(record, cx),
+            RequestPaneTab::Cookies => self.render_request_cookies(record, &pane_scroll, cx),
             RequestPaneTab::Raw => self.render_request_raw(record, cx),
         };
         let content: AnyElement = if is_full_bleed {
@@ -2069,16 +2071,20 @@ impl InspectorPanel {
         );
 
         let has_image = self.image.as_ref().is_some_and(|i| i.preview.is_some());
-        let is_full_bleed = matches!(active, ResponsePaneTab::Body) && !has_image;
+        let is_full_bleed = matches!(
+            active,
+            ResponsePaneTab::Headers | ResponsePaneTab::SetCookie
+        ) || (matches!(active, ResponsePaneTab::Body) && !has_image);
         let scroll_idx = match active {
             ResponsePaneTab::Events => Self::tab_index(InspectorTab::Events),
             ResponsePaneTab::Console => Self::tab_index(InspectorTab::Console),
             _ => Self::tab_index(InspectorTab::Response),
         };
+        let pane_scroll = self.scroll[scroll_idx].clone();
         let inner: AnyElement = match active {
-            ResponsePaneTab::Headers => self.render_response_headers(record, cx),
+            ResponsePaneTab::Headers => self.render_response_headers(record, &pane_scroll, cx),
             ResponsePaneTab::Body => self.render_response_body(record, window, cx),
-            ResponsePaneTab::SetCookie => self.render_response_set_cookie(record, cx),
+            ResponsePaneTab::SetCookie => self.render_response_set_cookie(record, &pane_scroll, cx),
             ResponsePaneTab::Raw => self.render_response_raw(record, cx),
             ResponsePaneTab::Events => div()
                 .p(px(10.0))

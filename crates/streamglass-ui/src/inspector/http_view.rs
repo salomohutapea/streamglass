@@ -14,8 +14,9 @@ use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, FontWeight, IntoElement, ObjectFit,
-    ParentElement as _, SharedString, Styled as _, StyledImage as _, Window, div, img,
+    AnyElement, App, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ObjectFit, ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window, div, img,
 };
 use streamglass_core::CaptureRecord;
 
@@ -585,10 +586,11 @@ impl InspectorPanel {
         )
     }
 
-    /// Proxyman-style Request -> Headers tab: full-pane table-bordered Key/Value grid.
+    /// Proxyman-style Request -> Headers tab: sticky Key/Value table grid.
     pub(crate) fn render_request_headers(
         &self,
         record: &CaptureRecord,
+        scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
@@ -599,23 +601,21 @@ impl InspectorPanel {
         if headers.is_empty() {
             return ui::empty_pane_label("No Request Headers", &palette).into_any_element();
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
-            .child(ui::table(
-                &["Key", "Value"],
-                header_table_rows("req-hdr", headers, cx),
-                &palette,
-            ))
-            .into_any_element()
+        ui::sticky_table(
+            "req-hdr-scroll",
+            scroll,
+            &["Key", "Value"],
+            header_table_rows("req-hdr", headers, cx),
+            &palette,
+        )
+        .into_any_element()
     }
 
-    /// Proxyman-style Request -> Query tab: URL query parameter grid.
+    /// Proxyman-style Request -> Query tab: sticky URL query parameter grid.
     pub(crate) fn render_request_query(
         &self,
         record: &CaptureRecord,
+        scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
@@ -626,23 +626,21 @@ impl InspectorPanel {
         if query.is_empty() {
             return ui::empty_pane_label("No Query Parameters", &palette).into_any_element();
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
-            .child(ui::table(
-                &["Key", "Value"],
-                pair_rows("req-query-tab", &query, cx),
-                &palette,
-            ))
-            .into_any_element()
+        ui::sticky_table(
+            "req-query-scroll",
+            scroll,
+            &["Key", "Value"],
+            pair_rows("req-query-tab", &query, cx),
+            &palette,
+        )
+        .into_any_element()
     }
 
-    /// Proxyman-style Request -> Cookies tab: parsed Cookie header table.
+    /// Proxyman-style Request -> Cookies tab: sticky parsed Cookie header table.
     pub(crate) fn render_request_cookies(
         &self,
         record: &CaptureRecord,
+        scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
@@ -653,17 +651,14 @@ impl InspectorPanel {
         if cookies.is_empty() {
             return ui::empty_pane_label("No Cookies", &palette).into_any_element();
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
-            .child(ui::table(
-                &["Name", "Value"],
-                pair_rows("req-cookies-tab", &cookies, cx),
-                &palette,
-            ))
-            .into_any_element()
+        ui::sticky_table(
+            "req-cookies-scroll",
+            scroll,
+            &["Name", "Value"],
+            pair_rows("req-cookies-tab", &cookies, cx),
+            &palette,
+        )
+        .into_any_element()
     }
 
     /// Proxyman-style Request -> Body tab: flush full-pane body viewer, Form/Multipart
@@ -821,10 +816,11 @@ impl InspectorPanel {
         )
     }
 
-    /// Proxyman-style Response -> Headers tab: full-pane table-bordered Key/Value grid.
+    /// Proxyman-style Response -> Headers tab: sticky Key/Value table grid.
     pub(crate) fn render_response_headers(
         &self,
         record: &CaptureRecord,
+        scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
@@ -835,25 +831,23 @@ impl InspectorPanel {
         if headers.is_empty() {
             return ui::empty_pane_label("No Response Headers", &palette).into_any_element();
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(10.0))
-            .child(ui::table(
-                &["Key", "Value"],
-                header_table_rows("res-hdr", headers, cx),
-                &palette,
-            ))
-            .into_any_element()
+        ui::sticky_table(
+            "res-hdr-scroll",
+            scroll,
+            &["Key", "Value"],
+            header_table_rows("res-hdr", headers, cx),
+            &palette,
+        )
+        .into_any_element()
     }
 
-    /// Proxyman-style Response -> Set-Cookie tab: 2-column `Key | Value` table with bold
+    /// Proxyman-style Response -> Set-Cookie tab: sticky 2-column `Key | Value` header with bold
     /// cookie `name | value` rows followed by indented attribute rows (`HttpOnly`, `SameSite`,
     /// `Partitioned`, `Secure`, `Path`, `Domain`, `Expires`).
     pub(crate) fn render_response_set_cookie(
         &self,
         record: &CaptureRecord,
+        scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
@@ -871,6 +865,7 @@ impl InspectorPanel {
             return ui::empty_pane_label("No Set-Cookie Headers", &palette).into_any_element();
         }
         let header = div()
+            .flex_none()
             .flex()
             .items_stretch()
             .bg(palette.raised.to_hsla())
@@ -963,11 +958,30 @@ impl InspectorPanel {
         });
 
         div()
+            .flex_1()
+            .size_full()
+            .min_h_0()
             .flex()
             .flex_col()
-            .w_full()
             .child(header)
-            .children(groups)
+            .child(
+                div()
+                    .id("res-set-cookie-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .pb(px(8.0))
+                            .children(groups),
+                    ),
+            )
             .into_any_element()
     }
 
