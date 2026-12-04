@@ -1167,34 +1167,6 @@ impl InspectorPanel {
         )
     }
 
-    /// Compact inline "Decode" button for the Response pane header bar.
-    pub(crate) fn render_decode_header_button(
-        &self,
-        record: &CaptureRecord,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let has_response = record.response.is_some();
-        if !has_response {
-            return None;
-        }
-        let busy = self.decode.busy;
-        let record_id = record.id.clone();
-        Some(
-            Button::new("decode-response-inline")
-                .label("Decode")
-                .icon(IconName::KeyRound)
-                .ghost()
-                .xsmall()
-                .loading(busy)
-                .disabled(busy)
-                .when(!busy, |b| b.cursor_pointer())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.decode_response(record_id.clone(), has_response, window, cx)
-                }))
-                .into_any_element(),
-        )
-    }
-
     pub(crate) fn render_request(
         &mut self,
         record: &CaptureRecord,

@@ -21,9 +21,9 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, DragMoveEvent,
-    ElementId, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, Stateful,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, DispatchPhase, Div,
+    DragMoveEvent, ElementId, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, ScrollEvent, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, anchored, canvas,
     deferred, div, point,
 };
@@ -380,6 +380,8 @@ pub struct InspectorPanel {
     right_split_ratio: f32,
     right_split_dragging: bool,
     scroll: [ScrollHandle; 5],
+    request_tabs_scroll: ScrollHandle,
+    response_tabs_scroll: ScrollHandle,
     pub(super) request_mode: BodyMode,
     pub(super) response_mode: BodyMode,
     /// Disclosures the user opened (closed by default).
@@ -491,6 +493,8 @@ impl InspectorPanel {
             right_split_ratio: BELOW_SPLIT_DEFAULT,
             right_split_dragging: false,
             scroll,
+            request_tabs_scroll: ScrollHandle::new(),
+            response_tabs_scroll: ScrollHandle::new(),
             request_mode: BodyMode::Structured,
             response_mode: BodyMode::Structured,
             open: HashSet::new(),
@@ -1623,11 +1627,14 @@ impl InspectorPanel {
         strips
     }
 
-    /// Render a Proxyman-style pane header bar: bold `Request` / `Response` title + inline
-    /// parameter tabs with optional count badges and optional right-edge trailing controls.
+    /// Render a Proxyman-style pane header bar: pinned bold `Request` / `Response` title +
+    /// horizontally scrollable inline parameter tabs (trackpad swipe or mouse wheel) + optional
+    /// right-edge trailing badge.
     fn render_pane_header_bar(
         &self,
         title: &'static str,
+        tabs_scroll_id: &'static str,
+        tabs_scroll: ScrollHandle,
         tabs: Vec<PaneTabSpec>,
         trailing: Option<AnyElement>,
         cx: &mut Context<Self>,
@@ -1637,6 +1644,39 @@ impl InspectorPanel {
         let text_color = palette.text.to_hsla();
         let muted = palette.muted.to_hsla();
         let hover_bg = palette.hover.to_hsla();
+        let wheel_scroll = tabs_scroll.clone();
+        let horizontal_wheel_overlay = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let scroll = wheel_scroll.clone();
+                window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                        return;
+                    }
+                    let delta = event.delta.pixel_delta(window.line_height());
+                    let dx = f32::from(delta.x);
+                    let dy = f32::from(delta.y);
+                    // Translate vertical wheel scrolling over the tab strip into horizontal pan;
+                    // horizontal trackpad swipes are already handled natively by overflow_x_scroll.
+                    if dy.abs() <= dx.abs() || dy.abs() <= f32::EPSILON {
+                        return;
+                    }
+                    let max_x = f32::from(scroll.max_offset().x).max(0.0);
+                    if max_x <= 0.0 {
+                        return;
+                    }
+                    let cur = scroll.offset();
+                    let next_x = (f32::from(cur.x) + dy).clamp(-max_x, 0.0);
+                    if (next_x - f32::from(cur.x)).abs() > 0.01 {
+                        scroll.set_offset(point(gpui_kit::px(next_x), cur.y));
+                        window.refresh();
+                        cx.stop_propagation();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_full();
         div()
             .h(px(30.0))
             .flex_none()
@@ -1675,52 +1715,79 @@ impl InspectorPanel {
                             .mr(px(2.0))
                             .bg(palette.line.to_hsla()),
                     )
-                    .children(tabs.into_iter().map(move |spec| {
-                        let PaneTabSpec {
-                            id,
-                            label,
-                            count,
-                            active,
-                            on_select,
-                        } = spec;
+                    .child(
                         div()
-                            .id(id)
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
                             .h_full()
-                            .px(px(6.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
-                            .border_b_2()
-                            .border_color(if active {
-                                accent
-                            } else {
-                                gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active { accent } else { muted })
-                            .when(!active, |d| {
-                                d.hover(move |s| s.text_color(text_color).bg(hover_bg))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_select(this, window, cx);
-                            }))
-                            .child(label)
-                            .when_some(count.filter(|c| *c > 0), |d, c| {
-                                d.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(if active { accent } else { muted })
-                                        .child(c.to_string()),
-                                )
-                            })
-                    })),
+                            .overflow_hidden()
+                            .child(horizontal_wheel_overlay)
+                            .child(
+                                div()
+                                    .id(tabs_scroll_id)
+                                    .w_full()
+                                    .min_w_0()
+                                    .h_full()
+                                    .overflow_x_scroll()
+                                    .track_scroll(&tabs_scroll)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .children(tabs.into_iter().map(move |spec| {
+                                        let PaneTabSpec {
+                                            id,
+                                            label,
+                                            count,
+                                            active,
+                                            on_select,
+                                        } = spec;
+                                        div()
+                                            .id(id)
+                                            .h_full()
+                                            .px(px(6.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .cursor_pointer()
+                                            .border_b_2()
+                                            .border_color(if active {
+                                                accent
+                                            } else {
+                                                gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active { accent } else { muted })
+                                            .when(!active, |d| {
+                                                d.hover(move |s| {
+                                                    s.text_color(text_color).bg(hover_bg)
+                                                })
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                on_select(this, window, cx);
+                                            }))
+                                            .child(label)
+                                            .when_some(count.filter(|c| *c > 0), |d, c| {
+                                                d.child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(if active {
+                                                            accent
+                                                        } else {
+                                                            muted
+                                                        })
+                                                        .child(c.to_string()),
+                                                )
+                                            })
+                                    })),
+                            ),
+                    ),
             )
             .children(trailing)
             .into_any_element()
@@ -1856,7 +1923,14 @@ impl InspectorPanel {
                 }
             })
             .collect();
-        let header = self.render_pane_header_bar("Request", tabs, None, cx);
+        let header = self.render_pane_header_bar(
+            "Request",
+            "insp-req-tabs-scroll",
+            self.request_tabs_scroll.clone(),
+            tabs,
+            None,
+            cx,
+        );
 
         let is_full_bleed = match active {
             RequestPaneTab::Body => {
@@ -1953,9 +2027,6 @@ impl InspectorPanel {
                 }
             })
             .collect();
-        let decode_btn = (active == ResponsePaneTab::Body)
-            .then(|| self.render_decode_header_button(record, cx))
-            .flatten();
         let format_badge = response_format_badge(record).map(|fmt| {
             div()
                 .flex_shrink_0()
@@ -1971,17 +2042,14 @@ impl InspectorPanel {
                 .child(fmt)
                 .into_any_element()
         });
-        let trailing = (decode_btn.is_some() || format_badge.is_some()).then(|| {
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .children(decode_btn)
-                .children(format_badge)
-                .into_any_element()
-        });
-        let header = self.render_pane_header_bar("Response", tabs, trailing, cx);
+        let header = self.render_pane_header_bar(
+            "Response",
+            "insp-res-tabs-scroll",
+            self.response_tabs_scroll.clone(),
+            tabs,
+            format_badge,
+            cx,
+        );
 
         let has_image = self.image.as_ref().is_some_and(|i| i.preview.is_some());
         let is_full_bleed = matches!(active, ResponsePaneTab::Body) && !has_image;
