@@ -678,6 +678,8 @@ pub struct DailyToolsPanel {
     // notes
     notes_query: Entity<InputState>,
     note_text: Entity<TextareaState>,
+    capture_picker_scroll: ScrollHandle,
+    path_picker_scroll: ScrollHandle,
     parent_scroll: Option<ScrollHandle>,
     _subscriptions: Vec<Subscription>,
 }
@@ -781,6 +783,8 @@ impl DailyToolsPanel {
             rename: ui::input(window, cx, "New name", ""),
             notes_query,
             note_text: cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("Note")),
+            capture_picker_scroll: ScrollHandle::new(),
+            path_picker_scroll: ScrollHandle::new(),
             parent_scroll: None,
             _subscriptions: vec![rerender, pick_sub, store_sub],
         };
@@ -1005,7 +1009,9 @@ impl DailyToolsPanel {
             .flex_col()
             .gap(px(1.0))
             .max_h(px(190.0))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.capture_picker_scroll);
         if rows.is_empty() {
             list = list.child(tool_empty(IconName::Search, "No captures", &p));
         }
@@ -1087,7 +1093,10 @@ impl DailyToolsPanel {
                             })),
                     ),
             )
-            .child(list)
+            .child(ui::nested_scroll_box(
+                self.capture_picker_scroll.clone(),
+                list,
+            ))
             .into_any_element()
     }
 
@@ -1161,7 +1170,9 @@ impl DailyToolsPanel {
             .flex()
             .flex_col()
             .max_h(px(170.0))
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.path_picker_scroll);
         if leaves.is_empty() {
             list = list.child(tool_empty(
                 IconName::Search,
@@ -1222,7 +1233,7 @@ impl DailyToolsPanel {
                     cx,
                 ),
             )
-            .child(list)
+            .child(ui::nested_scroll_box(self.path_picker_scroll.clone(), list))
             .into_any_element()
     }
 

@@ -11,8 +11,9 @@ use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, ParentElement as _,
-    SharedString, Stateful, Styled as _, Window, div,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase, Div, Entity,
+    IntoElement, ParentElement as _, ScrollEvent, ScrollHandle, SharedString, Stateful,
+    Styled as _, Window, canvas, div, point,
 };
 
 use crate::bridge::{BridgeResult, UiBackendBridge};
@@ -315,9 +316,78 @@ pub fn copy_text(text: impl Into<String>, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
 }
 
+/// Decide whether an inner scrollable container should consume a vertical wheel event (`Some(next_y)`)
+/// or let it bubble to the enclosing scroll view (`None`) because it doesn't overflow or is already
+/// at the top/bottom edge in the requested scroll direction.
+#[must_use]
+pub fn nested_scroll_consume(scroll_y: f32, max_offset_y: f32, delta_y: f32) -> Option<f32> {
+    if max_offset_y <= 0.5 || delta_y.abs() <= f32::EPSILON {
+        return None;
+    }
+    let scrolling_up = delta_y > 0.0;
+    let scrolling_down = delta_y < 0.0;
+    let can_scroll_up = scroll_y < -0.5;
+    let can_scroll_down = scroll_y > -max_offset_y + 0.5;
+    if (scrolling_up && can_scroll_up) || (scrolling_down && can_scroll_down) {
+        Some((scroll_y + delta_y).clamp(-max_offset_y, 0.0))
+    } else {
+        None
+    }
+}
+
+/// Wrap an inner vertically scrollable element (which must call `.track_scroll(&scroll)`) so wheel
+/// events scroll the inner list first without moving the enclosing page, and chain to the enclosing
+/// page only once the inner list hits its top or bottom bound.
+pub fn nested_scroll_box(scroll: ScrollHandle, content: impl IntoElement) -> Div {
+    let overlay = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let scroll = scroll.clone();
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(window.line_height());
+                let dx = f32::from(delta.x);
+                let dy = f32::from(delta.y);
+                if dy.abs() < dx.abs() {
+                    return;
+                }
+                let cur = scroll.offset();
+                let max_y = f32::from(scroll.max_offset().y).max(0.0);
+                if let Some(next_y) = nested_scroll_consume(f32::from(cur.y), max_y, dy) {
+                    scroll.set_offset(point(cur.x, gpui_kit::px(next_y)));
+                    window.refresh();
+                    cx.stop_propagation();
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full();
+    div().relative().child(overlay).child(content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_scroll_consumes_until_bounds_then_chains() {
+        // Non-overflowing container lets outer page scroll immediately.
+        assert_eq!(nested_scroll_consume(0.0, 0.0, -24.0), None);
+        // At top: scrolling up chains to outer page, scrolling down consumes locally.
+        assert_eq!(nested_scroll_consume(0.0, 200.0, 24.0), None);
+        assert_eq!(nested_scroll_consume(0.0, 200.0, -24.0), Some(-24.0));
+        // Mid-scroll: both directions stay inside the inner list.
+        assert_eq!(nested_scroll_consume(-80.0, 200.0, -30.0), Some(-110.0));
+        assert_eq!(nested_scroll_consume(-80.0, 200.0, 30.0), Some(-50.0));
+        // Reaching bottom clamps cleanly, then next downward event chains out.
+        assert_eq!(nested_scroll_consume(-190.0, 200.0, -30.0), Some(-200.0));
+        assert_eq!(nested_scroll_consume(-200.0, 200.0, -30.0), None);
+        // Reversing upward from bottom scrolls inner list first.
+        assert_eq!(nested_scroll_consume(-200.0, 200.0, 25.0), Some(-175.0));
+    }
 
     #[test]
     fn base64_matches_rfc4648_vectors() {

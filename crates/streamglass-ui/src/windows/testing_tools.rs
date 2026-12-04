@@ -627,6 +627,7 @@ pub struct TestingToolsPanel {
     c_decode: Entity<EditorState>,
     c_encode: Entity<EditorState>,
     c_key: Entity<InputState>,
+    picker_scroll: ScrollHandle,
     parent_scroll: Option<ScrollHandle>,
     _subscriptions: Vec<Subscription>,
 }
@@ -772,6 +773,7 @@ impl TestingToolsPanel {
                     .placeholder("Session key (empty clears)")
                     .masked(true)
             }),
+            picker_scroll: ScrollHandle::new(),
             parent_scroll: None,
             _subscriptions: subs,
         };
@@ -1341,6 +1343,8 @@ impl TestingToolsPanel {
             .id(SharedString::from(format!("pick-{pick:?}")))
             .max_h(px(170.0))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.picker_scroll)
             .flex()
             .flex_col()
             .rounded(px(6.0))
@@ -1449,7 +1453,7 @@ impl TestingToolsPanel {
                 .flex_col()
                 .gap(px(4.0))
                 .child(controls)
-                .child(list),
+                .child(ui::nested_scroll_box(self.picker_scroll.clone(), list)),
             &p,
         )
         .into_any_element()

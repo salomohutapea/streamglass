@@ -828,6 +828,7 @@ pub struct ComparePanel {
     /// Capture list visibility; `None` = open until both sides are chosen (Electron's compact
     /// `Choose capture` / `Pick A and B` toggle).
     list_open: Option<bool>,
+    capture_list_scroll: ScrollHandle,
     parent_scroll: Option<ScrollHandle>,
     _subscriptions: Vec<Subscription>,
 }
@@ -883,6 +884,7 @@ impl ComparePanel {
             error: String::new(),
             picking_right: false,
             list_open: None,
+            capture_list_scroll: ScrollHandle::new(),
             parent_scroll: None,
             _subscriptions: subscriptions,
         }
@@ -1105,6 +1107,8 @@ impl ComparePanel {
             .id("compare-capture-list")
             .max_h(px(180.0))
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .track_scroll(&self.capture_list_scroll)
             .flex()
             .flex_col()
             .rounded(px(6.0))
@@ -1170,7 +1174,7 @@ impl ComparePanel {
                     )),
             );
         }
-        list
+        ui::nested_scroll_box(self.capture_list_scroll.clone(), list)
     }
 }
 
