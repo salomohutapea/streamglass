@@ -8,7 +8,7 @@ use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Context, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div,
+    Subscription, Task, Window, deferred, div,
 };
 
 use super::common;
@@ -98,6 +98,9 @@ pub struct WorkbenchRoot {
     toast_ticker: Option<Task<()>>,
     _subscription: Subscription,
     _toast_observer: Subscription,
+    /// Whether the update banner was showing at the last store change; flipping re-renders the
+    /// root because the banner sits in layout flow between the toolbar and the body.
+    banner_shown: bool,
 }
 
 impl WorkbenchRoot {
@@ -115,9 +118,15 @@ impl WorkbenchRoot {
         let table = cx.new(|cx| TrafficTable::new(window, cx));
         // Toast pushes notify the store; start the expiry ticker on demand instead of waking
         // four times a second forever.
-        let toast_observer = cx.observe(&store, |this: &mut Self, _, cx| {
+        let toast_observer = cx.observe(&store, |this: &mut Self, store, cx| {
             this.ensure_toast_ticker(cx);
+            let shown = store.read(cx).visible_update().is_some();
+            if shown != this.banner_shown {
+                this.banner_shown = shown;
+                cx.notify();
+            }
         });
+        let banner_shown = store.read(cx).visible_update().is_some();
         let focus = cx.focus_handle();
         table.update(cx, |t, cx| t.focus(window, cx));
         Self {
@@ -134,6 +143,7 @@ impl WorkbenchRoot {
             toast_ticker: None,
             _subscription: subscription,
             _toast_observer: toast_observer,
+            banner_shown,
         }
     }
 
@@ -213,11 +223,25 @@ impl WorkbenchRoot {
         self.store.read(cx).selection.focused_id.clone()
     }
 
+    /// File ▸ Export Selected: the multi-row selection (one ZIP) or the focused row.
     fn export_focused(&mut self, kind: ExportKind, cx: &mut Context<Self>) {
-        let row = self.store.read(cx).selected_row().cloned();
-        if let Some(row) = row.filter(|r| common::can_copy_curl(Some(r), false)) {
-            common::export_record(row.id, kind, cx);
-        }
+        let ids: Vec<String> = {
+            let s = self.store.read(cx);
+            if s.selection.bulk_count() >= 2 {
+                s.filtered_and_sorted_records()
+                    .into_iter()
+                    .filter(|r| s.selection.selected_ids.contains(&r.id))
+                    .filter(|r| common::can_copy_curl(Some(r), false))
+                    .map(|r| r.id.clone())
+                    .collect()
+            } else {
+                s.selected_row()
+                    .filter(|r| common::can_copy_curl(Some(r), false))
+                    .map(|r| vec![r.id.clone()])
+                    .unwrap_or_default()
+            }
+        };
+        common::export_targets(ids, kind, cx);
     }
 
     fn set_tab(&mut self, tab: InspectorTab, cx: &mut Context<Self>) {
@@ -638,9 +662,17 @@ impl Render for WorkbenchRoot {
                 }
             }))
             .child(self.toolbar.clone())
+            // In flow, not an overlay: it pushes the workbench down so nothing hides beneath it
+            // and pointer events can't reach the filter bar it would otherwise cover.
+            .children(crate::overlays::toasts::update_banner("main-update", cx))
             .child(body)
             .child(footer)
-            .children(self.overlay_host.clone())
+            .when(layout.hidden, |el| {
+                el.child(components::glass_park_scope("insp"))
+            })
+            .when_some(self.overlay_host.clone(), |el, host| {
+                el.child(deferred(host).with_priority(0))
+            })
     }
 }
 

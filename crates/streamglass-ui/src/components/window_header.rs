@@ -186,16 +186,11 @@ pub fn prevent_window_drag<E: InteractiveElement>(element: E) -> E {
     element.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
 }
 
-/// A header-height drag region: `WindowControlArea::Drag`, double-click zoom and the press →
-/// move arming. Style it further (flex, padding, background) as needed.
+/// Mark a `Stateful<Div>` inside a header as draggable and double-click-zoomable via
+/// [`WindowDragRegistry`]. Interactive children inside it can still call [`prevent_window_drag`].
 #[must_use]
-pub fn window_drag_bar(id: impl Into<ElementId>, height: f32) -> Stateful<Div> {
-    div()
-        .id(id)
-        // Header strips hold the macOS traffic lights, which do not zoom.
-        .h(fixed_px(height))
-        .w_full()
-        .flex_none()
+pub fn allow_window_drag(element: Stateful<Div>) -> Stateful<Div> {
+    element
         .window_control_area(WindowControlArea::Drag)
         .on_double_click(|_, window, _| window.titlebar_double_click())
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -205,6 +200,20 @@ pub fn window_drag_bar(id: impl Into<ElementId>, height: f32) -> Stateful<Div> {
             WindowDragRegistry::release(window, cx)
         })
         .on_mouse_move(|event, window, cx| WindowDragRegistry::moved(event, window, cx))
+}
+
+/// A header-height drag region: `WindowControlArea::Drag`, double-click zoom and the press →
+/// move arming. Style it further (flex, padding, background) as needed.
+#[must_use]
+pub fn window_drag_bar(id: impl Into<ElementId>, height: f32) -> Stateful<Div> {
+    allow_window_drag(
+        div()
+            .id(id)
+            // Header strips hold the macOS traffic lights, which do not zoom.
+            .h(fixed_px(height))
+            .w_full()
+            .flex_none(),
+    )
 }
 
 /// Hook the window's root container so a press that starts in a header keeps moving the window

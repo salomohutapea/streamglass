@@ -1,5 +1,17 @@
 {
   "packages": {
+    "accesskit@0.24.1": [
+      {
+        "name": "LICENSE-APACHE",
+        "text": "85ad950cce8752f7",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-APACHE"
+      },
+      {
+        "name": "LICENSE-MIT",
+        "text": "30fefc3a7d6a0041",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT"
+      }
+    ],
     "accesskit@0.25.2": [
       {
         "name": "LICENSE-APACHE",
@@ -12,6 +24,18 @@
         "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT"
       }
     ],
+    "accesskit_consumer@0.38.0": [
+      {
+        "name": "LICENSE-APACHE",
+        "text": "85ad950cce8752f7",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE"
+      },
+      {
+        "name": "LICENSE-MIT",
+        "text": "30fefc3a7d6a0041",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT"
+      }
+    ],
     "accesskit_consumer@0.39.2": [
       {
         "name": "LICENSE-APACHE",
@@ -22,6 +46,18 @@
         "name": "LICENSE-MIT",
         "text": "30fefc3a7d6a0041",
         "url": "https://raw.githubusercontent.com/AccessKit/accesskit/f3026222559c7f5f46d8f25cb7404de68eb149f0/LICENSE-MIT"
+      }
+    ],
+    "accesskit_macos@0.26.3": [
+      {
+        "name": "LICENSE-APACHE",
+        "text": "85ad950cce8752f7",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE"
+      },
+      {
+        "name": "LICENSE-MIT",
+        "text": "30fefc3a7d6a0041",
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT"
       }
     ],
     "accesskit_macos@0.27.2": [

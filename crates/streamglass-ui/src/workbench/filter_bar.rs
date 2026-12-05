@@ -31,7 +31,9 @@ use super::common::{self, TooltipText as _, icon};
 use super::toolbar::{close_filter, search_filter_active};
 use crate::actions::{AddFilterCondition, DismissFilter, contexts};
 use crate::bridge::ToolId;
-use crate::components::{fade_slide_down, schedule_collapse_cleanup};
+use crate::components::{
+    GlassSpec, fade_slide_down, glass, glass_capsule, glass_scope_begin, glass_scope_sweep,
+};
 use crate::prefs::InspectorPosition;
 use crate::state::{
     ActiveOverlay, AppStore, ContentType, ExtraCondition, Joiner, Library, MAX_EXTRA_CONDITIONS,
@@ -334,7 +336,7 @@ impl FilterBar {
             conditions: Vec::new(),
             quick_scroll: ScrollHandle::new(),
             last_quick_max_x: 0.0,
-            hover: common::HoverExpandTracker::default(),
+            hover: common::HoverExpandTracker::calm(),
             search_task: None,
             last_revision,
             scheduled: None,
@@ -877,76 +879,101 @@ impl FilterBar {
                     .min_w(px(metrics::FILTER_END_MIN_WIDTH))
                     .max_w(px(metrics::FILTER_END_MAX_WIDTH + 80.))
                     .child(saved)
-                    .child(
-                        div()
-                            .id("columns-button")
+                    .child({
+                        let glass_active = glass::is_active(cx);
+                        let columns_fg = if glass_active {
+                            palette.text
+                        } else {
+                            palette.text_secondary
+                        };
+                        let dark = ActiveStreamglassTheme::mode(cx).is_dark();
+                        let hover_bg = if glass_active {
+                            palette
+                                .text
+                                .opacity(if dark { 0.09 } else { 0.07 })
+                                .to_hsla()
+                        } else {
+                            palette.hover.to_hsla()
+                        };
+                        let tools_group = div()
                             .flex()
                             .flex_none()
                             .items_center()
-                            .justify_center()
-                            .h(px(26.))
-                            .min_w(px(26.))
-                            .px(px(6.))
-                            .rounded(px(radii::BUTTON))
-                            .cursor_pointer()
-                            .text_color(palette.text_secondary.to_hsla())
-                            .when(self.hover.is_hovered("columns"), |el| {
-                                el.bg(palette.hover.to_hsla())
-                            })
-                            .hover(|s| s.bg(palette.hover.to_hsla()))
-                            .tooltip_text("Choose table columns")
-                            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
-                                // Pointer position feeds the stationary-cursor reflow guard.
-                                if this.hover.set_hovered(
-                                    "columns",
-                                    *hovered,
-                                    Some(window.mouse_position()),
-                                ) {
-                                    cx.notify();
-                                    if this.hover.collapsing_count() > 0 {
-                                        schedule_collapse_cleanup(cx, |this: &mut FilterBar| {
-                                            &mut this.hover
-                                        });
-                                    }
-                                }
-                            }))
-                            .on_click(|_, _, cx| super::traffic_table::open_column_menu(None, cx))
-                            .child(icon(IconName::Columns3, 14., palette.text_secondary))
-                            .children(self.hover.render_label(
-                                "columns",
-                                "Columns",
-                                5.0,
-                                11.0,
-                                FontWeight::MEDIUM,
-                            )),
-                    )
-                    .when(inspector_hidden, |el| {
-                        el.child(
-                            div()
-                                .id("show-inspector")
-                                .size(px(metrics::ICON_BUTTON))
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(radii::BUTTON))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.hover.to_hsla()))
-                                .tooltip_text("Show inspector")
-                                .on_click(|_, _, cx| {
-                                    common::update_store(cx, true, |s, _| {
-                                        s.set_inspector_hidden(false)
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded_full()
+                            .child(
+                                div()
+                                    .id("columns-button")
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(26.))
+                                    .min_w(px(26.))
+                                    .px(px(6.))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_color(columns_fg.to_hsla())
+                                    .when(self.hover.is_hovered("columns"), |el| el.bg(hover_bg))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .tooltip_text("Choose table columns")
+                                    .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                                        // Pointer position feeds the stationary-cursor reflow guard.
+                                        crate::components::apply_hover(
+                                            this,
+                                            cx,
+                                            |this: &mut FilterBar| &mut this.hover,
+                                            "columns",
+                                            *hovered,
+                                            Some(window.mouse_position()),
+                                        );
+                                    }))
+                                    .on_click(|_, _, cx| {
+                                        super::traffic_table::open_column_menu(None, cx)
                                     })
-                                })
-                                .child(icon(
-                                    if inspector_position == InspectorPosition::Below {
-                                        IconName::PanelBottom
-                                    } else {
-                                        IconName::PanelRight
-                                    },
-                                    14.,
-                                    palette.text_secondary,
-                                )),
+                                    .child(icon(IconName::Columns3, 14., columns_fg))
+                                    .children(self.hover.render_label(
+                                        "columns",
+                                        "Columns",
+                                        5.0,
+                                        11.0,
+                                        FontWeight::MEDIUM,
+                                    )),
+                            )
+                            .when(inspector_hidden, |el| {
+                                el.child(
+                                    div()
+                                        .id("show-inspector")
+                                        .size(px(metrics::ICON_BUTTON))
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .tooltip_text("Show inspector")
+                                        .on_click(|_, _, cx| {
+                                            common::update_store(cx, true, |s, _| {
+                                                s.set_inspector_hidden(false)
+                                            })
+                                        })
+                                        .child(icon(
+                                            if inspector_position == InspectorPosition::Below {
+                                                IconName::PanelBottom
+                                            } else {
+                                                IconName::PanelRight
+                                            },
+                                            14.,
+                                            palette.text_secondary,
+                                        )),
+                                )
+                            });
+                        glass_capsule(
+                            "fb-cap-tools",
+                            GlassSpec::chrome_pill("fb", Color::TRANSPARENT, None),
+                            tools_group,
                         )
                     }),
             )
@@ -1419,6 +1446,7 @@ impl Render for FilterBar {
             .flex_none()
             .w_full()
             .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            .child(glass_scope_begin("fb"))
             .children(self.render_domain_chip(&palette, cx))
             .child(self.render_quick_filters(&palette, cx))
             // Smooth reveal (reduced-motion safe) when the ⌘F bar opens.
@@ -1434,6 +1462,7 @@ impl Render for FilterBar {
             .child(crate::overlays::walkthrough::walkthrough_target(
                 crate::overlays::walkthrough::targets::FILTERS,
             ))
+            .child(glass_scope_sweep("fb"))
     }
 }
 

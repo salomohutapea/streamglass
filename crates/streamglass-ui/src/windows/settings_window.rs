@@ -1013,6 +1013,7 @@ impl SettingsWindow {
         let p = ui::palette(cx);
         let store = crate::store(cx).read(cx);
         let theme = store.prefs.theme;
+        let glass_chrome = store.prefs.glass_chrome;
         let zoom = store.prefs.ui_zoom_factor();
         let zoom_step =
             |id: &'static str, label: &'static str, change: crate::prefs::ZoomChange| {
@@ -1063,6 +1064,56 @@ impl SettingsWindow {
                     ))
                     .child(zoom_step("zoom-in", "+", crate::prefs::ZoomChange::In))
                     .child(ui::muted(format!("{:.0}%", zoom * 100.0), &p)),
+                &p,
+            ))
+            .child(ui::field(
+                "Liquid Glass chrome",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("glass-chrome-on")
+                                    .label("On")
+                                    .small()
+                                    .selected(glass_chrome)
+                                    .cursor_pointer()
+                                    .on_click(|_, _, cx| {
+                                        let store = crate::store(cx);
+                                        store.update(cx, |s, cx| {
+                                            s.set_glass_chrome(true);
+                                            cx.emit(crate::state::StoreEvent::Changed);
+                                            cx.notify();
+                                        });
+                                        cx.refresh_windows();
+                                    }),
+                            )
+                            .child(
+                                Button::new("glass-chrome-off")
+                                    .label("Off")
+                                    .small()
+                                    .selected(!glass_chrome)
+                                    .cursor_pointer()
+                                    .on_click(|_, _, cx| {
+                                        let store = crate::store(cx);
+                                        store.update(cx, |s, cx| {
+                                            s.set_glass_chrome(false);
+                                            cx.emit(crate::state::StoreEvent::Changed);
+                                            cx.notify();
+                                        });
+                                        crate::components::glass::park_all_windows(cx);
+                                        cx.refresh_windows();
+                                    }),
+                            ),
+                    )
+                    .child(ui::muted(
+                        "Uses macOS Liquid Glass / translucency on toolbar capsules and floating surfaces; falls back automatically under Reduce Transparency.",
+                        &p,
+                    )),
                 &p,
             ))
             .into_any_element()

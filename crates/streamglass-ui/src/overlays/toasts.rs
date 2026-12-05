@@ -21,7 +21,10 @@ use gpui_kit::{
 
 use super::OverlayHost;
 use crate::bridge::ToastIcon;
-use crate::components::motion;
+use crate::components::{
+    GlassLayer, GlassRadius, GlassSpec, GlassStyle, glass, glass_capsule, glass_scope_begin,
+    glass_scope_sweep, motion,
+};
 use crate::theme::motion as motion_theme;
 use crate::theme::{BannerTone, metrics, radii, typography};
 use crate::windows::ui;
@@ -131,6 +134,7 @@ pub fn update_banner(id: &'static str, cx: &App) -> Option<AnyElement> {
 impl OverlayHost {
     pub(super) fn render_toasts(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
+        let glass_active = glass::is_active(cx);
         let toasts = crate::store(cx).read(cx).toasts.clone();
         // Sit above the 26px status bar so its pills (network conditioning, …) stay visible.
         let mut stack = div()
@@ -140,14 +144,16 @@ impl OverlayHost {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .items_end();
-        for entry in toasts {
+            .items_end()
+            .child(glass_scope_begin("ov-toast"));
+        for (idx, entry) in toasts.into_iter().enumerate() {
             let (id, delete_tick) = (entry.id, entry.delete_tick);
             let (glyph, tone) = match entry.toast.icon {
                 ToastIcon::Deleted => (IconName::Trash, p.danger),
                 ToastIcon::Copied => (IconName::Check, p.q_ok),
                 ToastIcon::Shield => (IconName::ShieldCheck, p.accent),
             };
+            let use_glass_slot = idx < 4;
             let toast = div()
                 .id(SharedString::from(format!("toast-{id}")))
                 .max_w(px(metrics::TOAST_MAX_WIDTH))
@@ -157,10 +163,13 @@ impl OverlayHost {
                 .px(px(12.0))
                 .py(px(11.0))
                 .rounded(px(radii::TOAST))
-                .border_1()
-                .border_color(p.line.to_hsla())
-                .bg(p.raised.to_hsla())
-                .shadow_md()
+                .when(!use_glass_slot, |d| {
+                    d.border_1()
+                        .border_color(p.line.to_hsla())
+                        .bg(p.raised.to_hsla())
+                        .shadow_md()
+                })
+                .when(use_glass_slot && !glass_active, |d| d.shadow_md())
                 .occlude()
                 .on_hover(move |hovered, _, cx| {
                     let hovered = *hovered;
@@ -224,15 +233,34 @@ impl OverlayHost {
                             }
                         }),
                 );
+            let toast: AnyElement = if use_glass_slot {
+                glass_capsule(
+                    SharedString::from(format!("ov-toast-{idx}")),
+                    GlassSpec {
+                        style: GlassStyle::Regular,
+                        radius: GlassRadius::Fixed(radii::TOAST),
+                        tint: Some(p.raised.opacity(0.45)),
+                        layer: GlassLayer::Overlay,
+                        scope: "ov-toast",
+                        fallback_bg: p.raised,
+                        fallback_border: Some(p.line),
+                    },
+                    toast,
+                )
+            } else {
+                toast.into_any_element()
+            };
             // Reduced-motion-safe entrance (final frame only when the OS asks for less motion).
             stack = stack.child(motion::fade_slide_up(
-                toast,
+                div().child(toast),
                 SharedString::from(format!("toast-in-{id}")),
                 8.0,
                 motion_theme::TOAST_IN_MS,
             ));
         }
-        stack.into_any_element()
+        stack
+            .child(glass_scope_sweep("ov-toast"))
+            .into_any_element()
     }
 }
 

@@ -1,5 +1,28 @@
 # Changelog
 
+## [2.0.1] - 2026-12-05
+
+### Added
+
+- Liquid Glass chrome on macOS: toolbar button groups, the capture pill, status capsule, inspector header buttons, the filter bar Columns button, the floating hover sidebar, the command palette and toasts use native `NSGlassEffectView` (macOS 26 and later) or `NSVisualEffectView` through gpui-kit's `gpui-fast` window composition. Settings → Appearance → Liquid Glass chrome turns it off, and Reduce Transparency falls back to flat fills.
+- Selection menu: with two or more rows selected, a panel in the table's bottom-left corner offers Copy as cURL, Pin, Save, Export (hover for formats) and Delete.
+- Exporting several captures produces one file: Everything (.zip), or a ZIP of a single format (cURL, requests, responses or SSE streams). The row context menu and File ▸ Export Selected export the whole selection the same way.
+- The SSE inspector's list and detail panes can be resized by dragging the line between them (double-click resets).
+
+### Changed
+
+- The SSE inspector is laid out like DevTools' EventStream view: a one-line stream summary, one compact row per event with a gap bar, and a detail pane that follows the newest event until a row is picked. The separate timeline table and stat tiles are gone.
+- The inspector header's Right / Below / Window buttons are one Layout menu. Below 520px the header uses two rows so the URL gets its own line, shortened from the middle when it doesn't fit.
+- New installs start with the inspector below the table.
+- Toolbar expand-on-hover labels use calmer timing (140ms intent, 260ms in / 200ms out, sibling handoff), and icons on glass use the primary text color.
+- The inspector header matches the filter bar height and aligns its trailing edge with the toolbar.
+
+### Fixed
+
+- The update banner sits in the layout instead of over it, so it no longer hides the filter bar or passes clicks to controls beneath it.
+- The empty traffic table's "Ready when you are" card fits short tables instead of drawing over the column headers and filter bar.
+- The hover sidebar no longer turns gray while another window has focus.
+
 ## [2.0.0] - 2026-12-04
 
 ### Added

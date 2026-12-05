@@ -2927,11 +2927,11 @@ dependencies = [
  "gpui-component",
  "gpui-fast",
  "gpui-fast-platform",
+ "gpui-fast-web",
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-macros",
  "gpui-pre-platform",
- "gpui-pre-web",
 ]
 
 [[package]]
@@ -2941,7 +2941,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "43d918654cdd31b25a23a0a200239dafb8e5fbdb96da7299eecafc18ddbe5506"
 dependencies = [
  "anyhow",
- "gpui-pre",
+ "gpui-fast",
  "gpui-pre-reqwest",
  "log",
  "rust-embed",
@@ -7273,7 +7273,7 @@ checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "streamglass-api"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -7302,7 +7302,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-app"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -7332,7 +7332,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7360,7 +7360,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-mcp"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7391,7 +7391,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-platform"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7419,7 +7419,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-proxy"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7455,7 +7455,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-scripts"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "rquickjs",
  "serde",
@@ -7466,12 +7466,17 @@ dependencies = [
 
 [[package]]
 name = "streamglass-ui"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "anyhow",
  "chrono",
  "gpui-kit",
  "image",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "objc2-quartz-core 0.3.2",
  "parking_lot 0.13.0",
  "qrcode",
  "serde",

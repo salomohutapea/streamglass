@@ -19,6 +19,34 @@ serde_json.workspace = true
 parking_lot.workspace = true
 chrono.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+  "NSAccessibility",
+  "NSAppearance",
+  "NSColor",
+  "NSResponder",
+  "NSView",
+  "NSVisualEffectView",
+  "NSWorkspace",
+  "objc2-core-foundation",
+  "objc2-quartz-core",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+  "NSArray",
+  "NSGeometry",
+  "NSObjCRuntime",
+  "NSObject",
+  "NSString",
+  "objc2-core-foundation",
+  "std",
+] }
+objc2-quartz-core = { version = "0.3.2", default-features = false, features = [
+  "CALayer",
+  "objc2-core-foundation",
+] }
+
 [dev-dependencies]
 uuid.workspace = true
 

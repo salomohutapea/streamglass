@@ -6,8 +6,8 @@
 //! [`crate::request_route`]. The only writes are the TLS allowlist quick actions (validated by the
 //! engine via `settings_update`) and user-confirmed file exports.
 
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,15 +35,16 @@ use super::{json_format, overview, sse_view, ui};
 use crate::actions::{self, contexts};
 use crate::bridge::{ExportKind, SettingsSection, SetupPage, Toast, UtilityWindowRoute};
 use crate::components::{
-    HoverExpandTracker, expand_icon_button, motion as ui_motion, schedule_collapse_cleanup,
-    window_drag_root, window_header_frame,
+    GlassSpec, HoverExpandTracker, expand_icon_button, expand_icon_button_glass, glass,
+    glass_capsule, glass_scope_begin, glass_scope_sweep, motion as ui_motion, window_drag_root,
+    window_header_frame,
 };
 use crate::menu::MenuWindowRole;
 use crate::overlays::walkthrough;
 use crate::prefs::InspectorPosition;
 use crate::state::{AppStore, InspectorTab, StoreEvent, row_device_id};
 use crate::theme::{
-    ActiveStreamglassTheme, StreamglassPalette, ThemeMode, metrics, motion as theme_motion,
+    ActiveStreamglassTheme, Color, StreamglassPalette, ThemeMode, metrics, motion as theme_motion,
     typography,
 };
 
@@ -147,10 +148,14 @@ impl ResponsePaneTab {
 #[derive(Clone, Copy)]
 struct BelowSplitDrag;
 
+/// Drag payload of the SSE list / detail splitter.
+#[derive(Clone, Copy)]
+pub(super) struct SseDetailDrag;
+
 #[derive(Clone, Copy)]
 struct RightSplitDrag;
 
-struct BelowSplitGhost;
+pub(super) struct BelowSplitGhost;
 
 impl Render for BelowSplitGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -286,18 +291,23 @@ pub(super) struct DecodeState {
     pub(super) _task: Option<Task<()>>,
 }
 
-/// `SseEventList` state: how many of the newest events show, and which rows are expanded.
-/// Only expanded rows own an editor; collapsing drops it, so long streams never leak editors.
+/// SSE tab state: how many of the newest events are listed, which event the detail pane shows
+/// (`None` follows the newest), and the one read-only viewer behind the detail pane.
 pub(super) struct SseListState {
     pub(super) shown: usize,
-    pub(super) expanded: BTreeMap<usize, Entity<CodeViewer>>,
+    pub(super) selected: Option<usize>,
+    /// Event index currently loaded into `detail`.
+    pub(super) detail_index: Option<usize>,
+    pub(super) detail: Option<Entity<CodeViewer>>,
 }
 
 impl Default for SseListState {
     fn default() -> Self {
         Self {
             shown: sse_view::PAGE,
-            expanded: BTreeMap::new(),
+            selected: None,
+            detail_index: None,
+            detail: None,
         }
     }
 }
@@ -378,6 +388,9 @@ pub struct InspectorPanel {
     below_split_dragging: bool,
     right_split_ratio: f32,
     right_split_dragging: bool,
+    /// Height of the SSE detail pane after a drag; `None` splits evenly. Kept across records.
+    pub(super) sse_detail_height: Option<f32>,
+    pub(super) sse_detail_dragging: bool,
     scroll: [ScrollHandle; 5],
     request_tabs_scroll: ScrollHandle,
     response_tabs_scroll: ScrollHandle,
@@ -397,6 +410,8 @@ pub struct InspectorPanel {
     pub(super) sse_list: SseListState,
     pub(super) decode: DecodeState,
     export_open: bool,
+    /// Layout menu (Right / Below / Open in window) under the header's layout button.
+    layout_open: bool,
     pub(super) busy: bool,
     pub(super) image: Option<CachedImage>,
     pub(super) request_structure: Option<(String, RequestStructure)>,
@@ -491,6 +506,8 @@ impl InspectorPanel {
             below_split_dragging: false,
             right_split_ratio: BELOW_SPLIT_DEFAULT,
             right_split_dragging: false,
+            sse_detail_height: None,
+            sse_detail_dragging: false,
             scroll,
             request_tabs_scroll: ScrollHandle::new(),
             response_tabs_scroll: ScrollHandle::new(),
@@ -508,6 +525,7 @@ impl InspectorPanel {
             sse_list: SseListState::default(),
             decode: DecodeState::default(),
             export_open: false,
+            layout_open: false,
             busy: false,
             image: None,
             request_structure: None,
@@ -515,7 +533,7 @@ impl InspectorPanel {
             panel_origin_x: None,
             panel_height: None,
             panel_origin_y: None,
-            header_hover: HoverExpandTracker::default(),
+            header_hover: HoverExpandTracker::calm(),
             record_epoch: 0,
             tab_epoch: 0,
             last_sync: None,
@@ -735,7 +753,7 @@ impl InspectorPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let header_h = metrics::PANE_TITLE_HEIGHT;
+        let header_h = self.header_height();
         let Some(total_h) = self
             .panel_height
             .map(|h| (h - header_h).max(0.0))
@@ -1281,6 +1299,7 @@ impl InspectorPanel {
     fn render_header(
         &mut self,
         record: Option<&CaptureRecord>,
+        window_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
@@ -1294,60 +1313,131 @@ impl InspectorPanel {
         let exportable = record.is_some_and(|r| !r.is_encrypted.unwrap_or(false));
         let mut buttons: Vec<AnyElement> = Vec::new();
         if !detached {
+            let current = if hidden { None } else { Some(layout_position) };
+            let open = self.layout_open;
+            let menu = open.then(|| {
+                let items: [(&'static str, IconName, &'static str, bool, bool); 3] = [
+                    (
+                        "layout-right",
+                        IconName::PanelRight,
+                        "Right",
+                        current == Some(InspectorPosition::Right),
+                        true,
+                    ),
+                    (
+                        "layout-below",
+                        IconName::PanelBottom,
+                        "Below",
+                        current == Some(InspectorPosition::Below),
+                        true,
+                    ),
+                    (
+                        "layout-window",
+                        IconName::ExternalLink,
+                        "Open in window",
+                        false,
+                        selected,
+                    ),
+                ];
+                deferred(
+                    anchored().snap_to_window_with_margin(px(8.0)).child(
+                        div()
+                            .id("inspector-layout-menu")
+                            .mt(px(28.0))
+                            .w(px(170.0))
+                            .p(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(palette.line.to_hsla())
+                            .bg(palette.raised.to_hsla())
+                            .shadow_md()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.layout_open = false;
+                                cx.notify();
+                            }))
+                            .children(items.into_iter().map(
+                                |(id, icon, label, checked, enabled)| {
+                                    let fg = if enabled { palette.text } else { palette.muted };
+                                    div()
+                                        .id(id)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(5.0))
+                                        .text_color(fg.to_hsla())
+                                        .child(ui::icon(icon, 13.0, fg))
+                                        .child(div().flex_1().child(label))
+                                        .when(checked, |d| {
+                                            d.child(ui::icon(IconName::Check, 12.0, palette.text))
+                                        })
+                                        .when(enabled, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(palette.hover.to_hsla()))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.layout_open = false;
+                                                    // Re-choosing the active position would hide
+                                                    // the inspector; a menu pick shouldn't.
+                                                    if checked {
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    match id {
+                                                        "layout-right" => this.choose_position(
+                                                            InspectorPosition::Right,
+                                                            cx,
+                                                        ),
+                                                        "layout-below" => this.choose_position(
+                                                            InspectorPosition::Below,
+                                                            cx,
+                                                        ),
+                                                        _ => this.detach(cx),
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                        })
+                                },
+                            )),
+                    ),
+                )
+                .with_priority(1)
+            });
+            let (icon, tip) = match layout_position {
+                InspectorPosition::Below => (IconName::PanelBottom, "Inspector layout: below"),
+                InspectorPosition::Right => (IconName::PanelRight, "Inspector layout: right"),
+            };
+            let chevron = if glass::is_active(cx) {
+                palette.text
+            } else {
+                palette.text_secondary
+            };
             buttons.push(
-                header_button(
-                    "inspector-right",
-                    IconName::PanelRight,
-                    "Right",
-                    !hidden && layout_position == InspectorPosition::Right,
-                    false,
-                    &self.header_hover,
-                    &palette,
-                    cx,
-                )
-                .tooltip(|window, cx| Tooltip::new("Inspector on right").build(window, cx))
-                .on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.choose_position(InspectorPosition::Right, cx)
-                    }),
-                )
-                .into_any_element(),
-            );
-            buttons.push(
-                header_button(
-                    "inspector-below",
-                    IconName::PanelBottom,
-                    "Below",
-                    !hidden && layout_position == InspectorPosition::Below,
-                    false,
-                    &self.header_hover,
-                    &palette,
-                    cx,
-                )
-                .tooltip(|window, cx| Tooltip::new("Inspector below").build(window, cx))
-                .on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.choose_position(InspectorPosition::Below, cx)
-                    }),
-                )
-                .into_any_element(),
-            );
-            buttons.push(
-                header_button(
-                    "inspector-detach",
-                    IconName::ExternalLink,
-                    "Window",
-                    false,
-                    !selected,
-                    &self.header_hover,
-                    &palette,
-                    cx,
-                )
-                .tooltip(|window, cx| Tooltip::new("Detach inspector").build(window, cx))
-                .when(selected, |b| {
-                    b.on_click(cx.listener(|this, _, _, cx| this.detach(cx)))
-                })
-                .into_any_element(),
+                div()
+                    .relative()
+                    .child(
+                        header_button(
+                            "inspector-layout",
+                            icon,
+                            "Layout",
+                            open,
+                            false,
+                            &self.header_hover,
+                            &palette,
+                            cx,
+                        )
+                        .child(ui::icon(IconName::ChevronDown, 10.0, chevron))
+                        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.layout_open = !this.layout_open;
+                            this.export_open = false;
+                            cx.notify();
+                        })),
+                    )
+                    .children(menu)
+                    .into_any_element(),
             );
         }
         if !tunnel {
@@ -1421,6 +1511,7 @@ impl InspectorPanel {
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.export_open = !this.export_open;
+                            this.layout_open = false;
                             cx.notify();
                         })),
                     )
@@ -1428,6 +1519,7 @@ impl InspectorPanel {
                     .into_any_element(),
             );
         }
+        let two_row = record.is_some() && self.two_row_header();
         let left_slot: AnyElement = if detached {
             div()
                 .min_w_0()
@@ -1439,7 +1531,11 @@ impl InspectorPanel {
                 .child("Inspector")
                 .into_any_element()
         } else if let Some(record) = record {
-            self.render_one_line_summary_items(record, cx)
+            if two_row {
+                self.render_summary_pills(record, cx)
+            } else {
+                self.render_one_line_summary_items(record, cx)
+            }
         } else {
             div()
                 .min_w_0()
@@ -1465,7 +1561,9 @@ impl InspectorPanel {
         } else {
             div()
                 .id("inspector-pane-header")
-                .h(px(34.0))
+                // Same height as the filter bar so the two header rows line up across the split
+                // and the glass button group gets 6px above and below.
+                .h(px(PANE_HEADER_HEIGHT))
                 .min_w_0()
                 .overflow_hidden()
                 .flex_shrink_0()
@@ -1474,20 +1572,135 @@ impl InspectorPanel {
                 .justify_between()
                 .gap(px(8.0))
                 .pl(px(10.0))
-                .pr(px(8.0))
+                .pr(px(crate::workbench::toolbar::ToolbarLayout::for_width(
+                    window_width,
+                )
+                .trailing_inset()))
                 .bg(palette.raised.opacity(0.35).to_hsla())
                 .border_b_1()
                 .border_color(palette.line.to_hsla())
         };
-        header
-            .child(left_slot)
+        let header = header.child(left_slot).child(glass_capsule(
+            "insp-cap-actions",
+            GlassSpec::chrome_pill("insp", Color::TRANSPARENT, None),
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(2.0))
+                .p(px(2.0))
+                .rounded_full()
+                .children(buttons),
+        ));
+        match record.filter(|_| two_row) {
+            // Narrow pane: badges and actions on the 44px row, the URL on its own strip below.
+            Some(record) => div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .min_w_0()
+                .child(header.border_b_0())
+                .child(self.render_url_strip(record, cx))
+                .into_any_element(),
+            None => header.into_any_element(),
+        }
+    }
+
+    /// Below this docked pane width the header splits into two rows so the URL gets a full line.
+    fn two_row_header(&self) -> bool {
+        !self.is_detached() && self.panel_width.is_some_and(|w| w < TWO_ROW_HEADER_BELOW)
+    }
+
+    /// Height of the docked header, including the URL strip in two-row mode.
+    fn header_height(&self) -> f32 {
+        if self.record_id.is_some() && self.two_row_header() {
+            PANE_HEADER_HEIGHT + URL_STRIP_HEIGHT
+        } else {
+            PANE_HEADER_HEIGHT
+        }
+    }
+
+    /// Method and status badges only (two-row header, first row).
+    fn render_summary_pills(&self, record: &CaptureRecord, cx: &mut Context<Self>) -> AnyElement {
+        let (method_pill, status_pill) = self.summary_pills(record, cx);
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .overflow_hidden()
+            .child(method_pill)
+            .child(status_pill)
+            .into_any_element()
+    }
+
+    /// The URL on its own line, shortened from the middle when it can't fit, with a copy button.
+    fn render_url_strip(&self, record: &CaptureRecord, cx: &mut Context<Self>) -> AnyElement {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let font_size = typography::CODE - 0.5;
+        let width = self.panel_width.unwrap_or(TWO_ROW_HEADER_BELOW);
+        // Mono advance is ~0.6em; reserve padding, gap and the copy button.
+        let max_chars = ((width - 20.0 - 8.0 - 22.0) / (font_size * 0.6))
+            .floor()
+            .max(8.0) as usize;
+        let full_url = record.url.clone();
+        let shown = shorten_url_middle(&full_url, max_chars);
+        let (copy_url, tooltip_url) = (full_url.clone(), full_url.clone());
+        let text: AnyElement = if shown == full_url {
+            ui::selectable_mono("insp-strip-url-text", full_url, cx)
+                .whitespace_nowrap()
+                .text_size(px(font_size))
+                .text_color(palette.text.to_hsla())
+                .into_any_element()
+        } else {
+            div()
+                .font_family(ui::mono_font(cx))
+                .whitespace_nowrap()
+                .text_size(px(font_size))
+                .text_color(palette.text.to_hsla())
+                .child(SharedString::from(shown))
+                .into_any_element()
+        };
+        div()
+            .id("insp-url-strip")
+            .h(px(URL_STRIP_HEIGHT))
+            .flex_shrink_0()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(10.0))
+            .bg(palette.raised.opacity(0.35).to_hsla())
+            .border_t_1()
+            .border_b_1()
+            .border_color(palette.line.to_hsla())
             .child(
                 div()
-                    .flex()
+                    .id("insp-strip-url")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .tooltip(move |window, cx| Tooltip::new(tooltip_url.clone()).build(window, cx))
+                    .child(text),
+            )
+            .child(
+                div()
+                    .id("insp-strip-copy-url")
+                    .size(px(22.0))
                     .flex_shrink_0()
+                    .flex()
                     .items_center()
-                    .gap(px(2.0))
-                    .children(buttons),
+                    .justify_center()
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.hover.to_hsla()))
+                    .child(ui::icon(IconName::Copy, 12.0, palette.text_secondary))
+                    .tooltip(|window, cx| Tooltip::new("Copy URL").build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        this.toast("Copied URL".into(), cx);
+                    })),
             )
             .into_any_element()
     }
@@ -1498,6 +1711,17 @@ impl InspectorPanel {
         record: &CaptureRecord,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let (method_pill, status_pill) = self.summary_pills(record, cx);
+        self.one_line_summary(record, method_pill, status_pill, &palette, cx)
+    }
+
+    /// The `[METHOD]` and `[200 OK]` badges.
+    fn summary_pills(
+        &self,
+        record: &CaptureRecord,
+        cx: &mut Context<Self>,
+    ) -> (Stateful<Div>, Stateful<Div>) {
         let palette = ActiveStreamglassTheme::palette(cx);
         let tunnel = record.kind == "tunnel";
         let status_label = if tunnel {
@@ -1549,6 +1773,17 @@ impl InspectorPanel {
                 d.child(ui::icon(IconName::LockKeyhole, 10.5, status_color))
             })
             .child(SharedString::from(status_label));
+        (method_pill, status_pill)
+    }
+
+    fn one_line_summary(
+        &self,
+        record: &CaptureRecord,
+        method_pill: Stateful<Div>,
+        status_pill: Stateful<Div>,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let full_url = record.url.clone();
         let copy_url = full_url.clone();
         let tooltip_url = full_url.clone();
@@ -1565,21 +1800,25 @@ impl InspectorPanel {
                     .text_size(px(typography::CODE - 0.5))
                     .text_color(palette.text.to_hsla()),
             );
-        let copy_btn = header_button(
-            "insp-summary-copy-url",
-            IconName::Copy,
-            "Copy URL",
-            false,
-            false,
-            &self.header_hover,
-            &palette,
-            cx,
-        )
-        .tooltip(|window, cx| Tooltip::new("Copy URL").build(window, cx))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
-            this.toast("Copied URL".into(), cx);
-        }));
+        let copy_btn = glass_capsule(
+            "insp-copy-url",
+            GlassSpec::chrome_pill("insp", Color::TRANSPARENT, None),
+            header_button(
+                "insp-summary-copy-url",
+                IconName::Copy,
+                "Copy URL",
+                false,
+                false,
+                &self.header_hover,
+                palette,
+                cx,
+            )
+            .tooltip(|window, cx| Tooltip::new("Copy URL").build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                this.toast("Copied URL".into(), cx);
+            })),
+        );
         div()
             .flex_1()
             .min_w_0()
@@ -1885,7 +2124,7 @@ impl InspectorPanel {
                 InspectorTab::Overview => self.render_overview(record, cx),
                 InspectorTab::Request => self.render_request(record, cx),
                 InspectorTab::Response => self.render_response(record, window, cx),
-                InspectorTab::Events => self.render_events(record, cx),
+                InspectorTab::Events => self.render_events(record, false, window, cx),
                 InspectorTab::Console => self.render_console(record, cx),
             });
         }
@@ -2078,7 +2317,7 @@ impl InspectorPanel {
         let has_image = self.image.as_ref().is_some_and(|i| i.preview.is_some());
         let is_full_bleed = matches!(
             active,
-            ResponsePaneTab::Headers | ResponsePaneTab::SetCookie
+            ResponsePaneTab::Headers | ResponsePaneTab::SetCookie | ResponsePaneTab::Events
         ) || (matches!(active, ResponsePaneTab::Body) && !has_image);
         let scroll_idx = match active {
             ResponsePaneTab::Events => Self::tab_index(InspectorTab::Events),
@@ -2091,11 +2330,7 @@ impl InspectorPanel {
             ResponsePaneTab::Body => self.render_response_body(record, window, cx),
             ResponsePaneTab::SetCookie => self.render_response_set_cookie(record, &pane_scroll, cx),
             ResponsePaneTab::Raw => self.render_response_raw(record, cx),
-            ResponsePaneTab::Events => div()
-                .p(px(10.0))
-                .pb(px(16.0))
-                .child(self.render_events(record, cx))
-                .into_any_element(),
+            ResponsePaneTab::Events => self.render_events(record, true, window, cx),
             ResponsePaneTab::Console => div()
                 .p(px(10.0))
                 .pb(px(16.0))
@@ -2247,7 +2482,7 @@ impl InspectorPanel {
                     .into_any_element(),
             );
         } else {
-            let header_h = 34.0;
+            let header_h = self.header_height();
             let mut top_pane = div()
                 .min_h_0()
                 .w_full()
@@ -2422,6 +2657,45 @@ impl InspectorPanel {
 }
 
 /// Header icon button whose label expands on hover (`IconButton` + animated `.tool-label`).
+/// Height of the docked inspector header; matches the filter bar (44px).
+const PANE_HEADER_HEIGHT: f32 = 44.0;
+/// URL strip under the header in two-row mode.
+const URL_STRIP_HEIGHT: f32 = 30.0;
+/// Docked inspector width below which the header uses two rows.
+const TWO_ROW_HEADER_BELOW: f32 = 520.0;
+
+/// Shortens `url` to at most `max_chars` characters: first drop the scheme, then keep the host
+/// and as many trailing path segments as fit (`host/…/a/b`), and finally cut characters from the
+/// middle. Returns `url` unchanged when it already fits.
+fn shorten_url_middle(url: &str, max_chars: usize) -> String {
+    let len = |s: &str| s.chars().count();
+    if len(url) <= max_chars {
+        return url.to_string();
+    }
+    let bare = url.split_once("://").map_or(url, |(_, rest)| rest);
+    if len(bare) <= max_chars {
+        return bare.to_string();
+    }
+    if let Some((host, path)) = bare.split_once('/') {
+        let segments: Vec<&str> = path.split('/').collect();
+        for keep in (1..segments.len()).rev() {
+            let tail = segments[segments.len() - keep..].join("/");
+            let candidate = format!("{host}/…/{tail}");
+            if len(&candidate) <= max_chars {
+                return candidate;
+            }
+        }
+    }
+    let chars: Vec<char> = bare.chars().collect();
+    let keep = max_chars.saturating_sub(1);
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn header_button(
     id: &'static str,
@@ -2433,27 +2707,34 @@ fn header_button(
     palette: &StreamglassPalette,
     cx: &mut Context<InspectorPanel>,
 ) -> Stateful<Div> {
+    let glass_active = glass::is_active(cx);
+    // On glass, idle icons use the primary text colour (see the toolbar's `tool_button`).
     let color = if disabled {
         palette.muted.opacity(0.5)
-    } else if active {
+    } else if active || glass_active {
         palette.text
     } else {
         palette.text_secondary
     };
     let hovered = hover.is_hovered(id) && !disabled;
-    expand_icon_button(id, icon, color, active, hovered, disabled, palette)
+    let dark = ActiveStreamglassTheme::mode(cx).is_dark();
+    let button = if glass_active {
+        expand_icon_button_glass(id, icon, color, active, hovered, disabled, dark, palette)
+    } else {
+        expand_icon_button(id, icon, color, active, hovered, disabled, palette)
+    };
+    button
         .text_size(px(11.0))
         .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
             let want = *hovered && !disabled;
-            if this
-                .header_hover
-                .set_hovered(id, want, Some(window.mouse_position()))
-            {
-                if this.header_hover.collapsing_count() > 0 {
-                    schedule_collapse_cleanup(cx, |view| &mut view.header_hover);
-                }
-                cx.notify();
-            }
+            crate::components::apply_hover(
+                this,
+                cx,
+                |view: &mut InspectorPanel| &mut view.header_hover,
+                id,
+                want,
+                Some(window.mouse_position()),
+            );
         }))
         .children(
             (!disabled)
@@ -2500,7 +2781,8 @@ impl Render for InspectorPanel {
         let palette = ActiveStreamglassTheme::palette(cx);
         let entity = cx.entity();
         let record = self.display_record(cx);
-        let header = self.render_header(record.as_deref(), cx);
+        let window_width = crate::zoom::logical(window.viewport_size().width);
+        let header = self.render_header(record.as_deref(), window_width, cx);
         let horizontal = self.is_horizontal_split(cx);
         let body: Vec<AnyElement> = match &record {
             Some(record) if record.kind != "tunnel" => {
@@ -2589,6 +2871,7 @@ impl Render for InspectorPanel {
                 .absolute()
                 .size_full(),
             )
+            .child(glass_scope_begin("insp"))
             .child(header)
             .children(body)
             .when(!self.is_detached(), |el| {
@@ -2596,6 +2879,7 @@ impl Render for InspectorPanel {
                     walkthrough::targets::INSPECTOR,
                 ))
             })
+            .child(glass_scope_sweep("insp"))
     }
 }
 
@@ -2659,6 +2943,19 @@ impl Render for DetachedInspectorWindow {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shorten_url_middle_keeps_host_and_tail() {
+        use super::shorten_url_middle as f;
+        let url = "https://api.example.com/v2/bookings/8812/payments";
+        assert_eq!(f(url, 80), url);
+        assert_eq!(f(url, 42), "api.example.com/v2/bookings/8812/payments");
+        assert_eq!(f(url, 34), "api.example.com/…/8812/payments");
+        assert_eq!(f(url, 26), "api.example.com/…/payments");
+        let cut = f(url, 12);
+        assert_eq!(cut.chars().count(), 12);
+        assert!(cut.starts_with("api.e") && cut.ends_with("ents") && cut.contains('…'));
+    }
+
     use super::*;
 
     #[test]

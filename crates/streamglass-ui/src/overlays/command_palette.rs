@@ -19,6 +19,10 @@ use gpui_kit::{
 
 use crate::actions::{self, contexts};
 use crate::bridge::{SettingsSection, SetupPage, ToolId, UtilityWindowRoute};
+use crate::components::{
+    GlassLayer, GlassRadius, GlassSpec, GlassStyle, glass, glass_capsule, glass_scope_begin,
+    glass_scope_sweep,
+};
 use crate::state::ActiveOverlay;
 use crate::theme::{ThemeMode, metrics, motion, radii, typography};
 use crate::windows::{daily_tools, ui};
@@ -677,6 +681,26 @@ impl Render for CommandPalette {
         let top = viewport.height * metrics::PALETTE_TOP_VH;
         let max_width = viewport.width - px(metrics::OVERLAY_VIEWPORT_GUTTER);
         let width = px(metrics::PALETTE_WIDTH).min(max_width);
+        let glass_active = glass::is_active(cx);
+        let card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .rounded(px(radii::DIALOG))
+            .overflow_hidden()
+            .occlude()
+            .child(
+                div()
+                    .h(px(metrics::PALETTE_INPUT_HEIGHT))
+                    .px(px(14.0))
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(p.line.to_hsla())
+                    .text_size(px(typography::PALETTE_INPUT))
+                    .child(Input::new(&self.input).appearance(false)),
+            )
+            .child(list);
         div()
             .key_context(contexts::COMMAND_PALETTE)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -704,27 +728,22 @@ impl Render for CommandPalette {
             .top(top)
             .left((viewport.width - width) / 2.0)
             .w(width)
-            .flex()
-            .flex_col()
-            .rounded(px(radii::DIALOG))
-            .border_1()
-            .border_color(p.line_strong.to_hsla())
-            .bg(p.panel.to_hsla())
-            .shadow_lg()
-            .overflow_hidden()
-            .occlude()
-            .child(
-                div()
-                    .h(px(metrics::PALETTE_INPUT_HEIGHT))
-                    .px(px(14.0))
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(p.line.to_hsla())
-                    .text_size(px(typography::PALETTE_INPUT))
-                    .child(Input::new(&self.input).appearance(false)),
-            )
-            .child(list)
+            .when(!glass_active, |d| d.shadow_lg().rounded(px(radii::DIALOG)))
+            .child(glass_scope_begin("ov-palette"))
+            .child(glass_capsule(
+                "ov-command-palette",
+                GlassSpec {
+                    style: GlassStyle::Regular,
+                    radius: GlassRadius::Fixed(radii::DIALOG),
+                    tint: Some(p.panel.opacity(0.55)),
+                    layer: GlassLayer::Overlay,
+                    scope: "ov-palette",
+                    fallback_bg: p.panel,
+                    fallback_border: Some(p.line_strong),
+                },
+                card,
+            ))
+            .child(glass_scope_sweep("ov-palette"))
             .with_animation(
                 anim_id,
                 Animation::new(Duration::from_millis(motion::DIALOG_IN_MS))

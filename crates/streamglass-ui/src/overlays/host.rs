@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use crate::zoom::{fixed_px, px};
+use crate::zoom::px;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Global,
@@ -297,15 +297,10 @@ impl Render for OverlayHost {
         div()
             .absolute()
             .inset_0()
-            .children(toasts::update_banner("main-update", cx).map(|b| {
-                div()
-                    .absolute()
-                    .top(fixed_px(metrics::TOOLBAR_HEIGHT))
-                    .left_0()
-                    .right_0()
-                    .child(b)
-            }))
             .children(modal)
+            .when(overlay != ActiveOverlay::CommandPalette, |d| {
+                d.child(crate::components::glass_park_scope("ov-palette"))
+            })
             .children(prompt)
             .child(self.render_toasts(cx))
     }

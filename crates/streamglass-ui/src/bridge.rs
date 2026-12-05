@@ -251,6 +251,20 @@ pub enum ExportKind {
     Fixture,
 }
 
+impl ExportKind {
+    /// Engine format name for the formats a bundle can hold (`None` for Redacted / Fixture).
+    #[must_use]
+    pub fn bundle_format(self) -> Option<&'static str> {
+        match self {
+            Self::Curl => Some("curl"),
+            Self::Request => Some("request"),
+            Self::Response => Some("response"),
+            Self::SseEvents => Some("events"),
+            Self::Redacted | Self::Fixture => None,
+        }
+    }
+}
+
 /// File content produced by the engine; the UI chooses the path with `cx.prompt_for_new_path`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -983,9 +997,13 @@ pub trait UiBackendBridge: Send + Sync {
     // --- export --------------------------------------------------------------------
     fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload>;
     fn export_all(&self) -> BridgeResult<ExportPayload>;
-    /// "Export all" for the given captures: one ZIP with their cURL, request, response and
-    /// (when present) SSE event exports.
-    fn export_bundle(&self, ids: Vec<String>) -> BridgeResult<ExportPayload>;
+    /// One ZIP for the given captures. With `kind` `None` it holds their cURL, request, response
+    /// and (when present) SSE event exports ("Export all"); with a kind, only that format.
+    fn export_bundle(
+        &self,
+        ids: Vec<String>,
+        kind: Option<ExportKind>,
+    ) -> BridgeResult<ExportPayload>;
     /// cURL command text for Cmd+C / "Export cURL".
     fn curl_command(&self, id: String) -> BridgeResult<String>;
 }
@@ -1869,16 +1887,28 @@ impl UiBackendBridge for MockBridge {
             bytes: Vec::new(),
         })
     }
-    fn export_bundle(&self, ids: Vec<String>) -> BridgeResult<ExportPayload> {
+    fn export_bundle(
+        &self,
+        ids: Vec<String>,
+        kind: Option<ExportKind>,
+    ) -> BridgeResult<ExportPayload> {
         self.call("export_bundle")?;
+        let only =
+            match kind {
+                Some(kind) => Some(kind.bundle_format().ok_or_else(|| {
+                    BridgeError::Validation("This format can't be bundled".into())
+                })?),
+                None => None,
+            };
         let inner = self.inner.lock();
         let records: Vec<CaptureRecord> = ids
             .iter()
             .filter_map(|id| inner.details.get(id).cloned())
             .collect();
         let include_metadata = inner.snapshot.settings.settings.export_include_metadata;
-        let bundle = streamglass_core::export_record_bundle(&records, include_metadata)
-            .map_err(|e| BridgeError::Validation(e.to_string()))?;
+        let bundle =
+            streamglass_core::export_record_bundle_formats(&records, only, include_metadata)
+                .map_err(|e| BridgeError::Validation(e.to_string()))?;
         Ok(ExportPayload {
             suggested_name: bundle.filename,
             mime: "application/zip".into(),

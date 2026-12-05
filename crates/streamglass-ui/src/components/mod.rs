@@ -15,6 +15,7 @@
 pub(crate) mod brand;
 pub mod dialog;
 pub mod editor_support;
+pub mod glass;
 pub mod hover_button;
 pub mod motion;
 pub mod primitives;
@@ -26,9 +27,14 @@ pub use dialog::{
     close_current_window, close_window, confirm_dialog_body, done_button, primary_button,
     secondary_button,
 };
+pub use glass::{
+    GlassLayer, GlassRadius, GlassSpec, GlassStyle, glass_capsule, glass_park_scope,
+    glass_scope_begin, glass_scope_sweep,
+};
 pub use hover_button::{
-    COLLAPSE_CLEANUP_MS, CURSOR_EPSILON_PX, EXPAND_IN_MS, EXPAND_OUT_MS, HoverExpandTracker,
-    HoverUpdate, SETTLE_WINDOW_MS, expand_icon_button, schedule_collapse_cleanup,
+    COLLAPSE_CLEANUP_MS, CURSOR_EPSILON_PX, EXPAND_IN_MS, EXPAND_OUT_MS, HANDOFF_MS,
+    HoverExpandTracker, HoverUpdate, INTENT_MS, SETTLE_WINDOW_MS, apply_hover, expand_icon_button,
+    expand_icon_button_glass, schedule_collapse_cleanup,
 };
 pub use motion::{fade_in, fade_slide_down, fade_slide_right, fade_slide_up, pulse_ring};
 pub use primitives::{
@@ -37,6 +43,7 @@ pub use primitives::{
 };
 pub use splitter::{Splitter, SplitterAxis, SplitterState};
 pub use window_header::{
-    WindowDragRegistry, WindowDragState, aux_window_header, aux_window_header_with_right,
-    prevent_window_drag, window_drag_bar, window_drag_root, window_header_frame,
+    WindowDragRegistry, WindowDragState, allow_window_drag, aux_window_header,
+    aux_window_header_with_right, prevent_window_drag, window_drag_bar, window_drag_root,
+    window_header_frame,
 };

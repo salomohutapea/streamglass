@@ -3711,6 +3711,11 @@ impl AppStore {
         self.save_prefs();
     }
 
+    pub fn set_glass_chrome(&mut self, enabled: bool) {
+        self.prefs.glass_chrome = enabled;
+        self.save_prefs();
+    }
+
     pub fn toggle_sidebar_pinned(&mut self) {
         self.prefs.sidebar_pinned = !self.prefs.sidebar_pinned;
         self.save_prefs();
@@ -4421,6 +4426,7 @@ mod tests {
         store.apply_event(UiEvent::ConnectionLost("refused".into()));
         assert_eq!(store.capture_status(), CaptureStatus::Disconnected);
 
+        store.prefs.inspector_position = InspectorPosition::Right;
         let layout = store.inspector_layout(800.0, 700.0);
         assert_eq!(layout.position, InspectorPosition::Below);
         assert!(layout.right_disabled);

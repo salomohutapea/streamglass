@@ -335,7 +335,25 @@ pub(crate) fn export_bundle(ids: Vec<String>, cx: &mut App) {
     if ids.is_empty() {
         return;
     }
-    bridge_task(cx, move |bridge| bridge.export_bundle(ids), save_payload);
+    bridge_task(
+        cx,
+        move |bridge| bridge.export_bundle(ids, None),
+        save_payload,
+    );
+}
+
+/// One export format for the targets: a single file for one capture, one ZIP for several, so a
+/// multi-row selection is a single save prompt.
+pub(crate) fn export_targets(ids: Vec<String>, kind: ExportKind, cx: &mut App) {
+    match ids.as_slice() {
+        [] => {}
+        [id] => export_record(id.clone(), kind, cx),
+        _ => bridge_task(
+            cx,
+            move |bridge| bridge.export_bundle(ids, Some(kind)),
+            save_payload,
+        ),
+    }
 }
 
 /// Toolbar "Export" (all captures).
@@ -371,13 +389,6 @@ pub(crate) fn import_rule_paths(paths: Vec<PathBuf>, cx: &mut App) {
             });
         },
     );
-}
-
-/// Bulk "Export": every target, one save prompt each (engine formats a request export).
-pub(crate) fn export_many(ids: Vec<String>, cx: &mut App) {
-    for id in ids {
-        export_record(id, ExportKind::Request, cx);
-    }
 }
 
 /// Toolbar "Clear" / Capture ▸ Clear: confirm, then delete everything (or one device's records).
