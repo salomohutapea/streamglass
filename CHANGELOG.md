@@ -11,7 +11,7 @@
 
 ### Changed
 
-- The SSE inspector is laid out like DevTools' EventStream view: a one-line stream summary, one compact row per event with a gap bar, and a detail pane that follows the newest event until a row is picked. The separate timeline table and stat tiles are gone.
+- The SSE inspector is laid out like DevTools' EventStream view: one compact row per event with its receive time, and a detail pane that follows the newest event until a row is picked. Stream status and timing (headers, first event, duration, gap statistics) moved to Overview ▸ SSE stream; the separate timeline table and stat tiles are gone.
 - The inspector header's Right / Below / Window buttons are one Layout menu. Below 520px the header uses two rows so the URL gets its own line, shortened from the middle when it doesn't fit.
 - New installs start with the inspector below the table.
 - Toolbar expand-on-hover labels use calmer timing (140ms intent, 260ms in / 200ms out, sibling handoff), and icons on glass use the primary text color.

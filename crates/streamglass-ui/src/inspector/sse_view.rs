@@ -1,9 +1,9 @@
 //! SSE tab, laid out like DevTools' EventStream view.
 //!
-//! A one-line summary (status with a live pulse, counts, first event, duration or time since the
-//! last event, gap statistics) sits above a compact list of the newest [`PAGE`] events with
-//! "Earlier (N)" pagination. Each row is one line: sequence, type, a data preview, the gap to the
-//! previous event as a bar, the receive time and a delivery dot. Below the list, a detail pane
+//! A compact list of the newest [`PAGE`] events with "Earlier (N)" pagination: one line per event
+//! with sequence, type, a data preview, the receive time and a delivery dot. Stream status and
+//! timing (headers, first event, duration, gap statistics) live in Overview ▸ SSE stream
+//! ([`InspectorPanel::render_sse_timing`]). Below the list, a detail pane
 //! shows the selected event (or the newest one while nothing is pinned) in one read-only
 //! [`CodeViewer`], so long streams never create an editor per row.
 
@@ -23,7 +23,7 @@ use gpui_kit::{
 use streamglass_core::{CaptureRecord, SseEvent, SseStatus, StateRow};
 
 use super::panel::{BelowSplitGhost, SseDetailDrag};
-use super::waterfall::{self, GapInput, format_ms};
+use super::waterfall::{self, format_ms};
 use super::{CodeViewer, InspectorPanel, ui};
 use crate::state::{InspectorTab, format_request_time, started_at_ms};
 use crate::theme::{ActiveStreamglassTheme, Color, StreamglassPalette, typography};
@@ -171,16 +171,6 @@ pub fn group_thousands(value: u64) -> String {
     out
 }
 
-fn gap_inputs(events: &[SseEvent]) -> Vec<GapInput> {
-    events
-        .iter()
-        .map(|e| GapInput {
-            received_at: e.received_at,
-            gap_ms: e.gap_ms,
-        })
-        .collect()
-}
-
 fn now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -231,8 +221,6 @@ pub fn row_preview(event: &SseEvent) -> String {
 pub const ROW_PREVIEW: usize = 240;
 /// Height of one event row.
 const ROW_H: f32 = 26.0;
-/// Width of the Gap column (bar + value).
-const GAP_W: f32 = 84.0;
 /// Width of the Time column.
 const TIME_W: f32 = 92.0;
 /// Below this content width the Time column is hidden.
@@ -265,7 +253,6 @@ impl InspectorPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
-        let summary = self.render_sse_summary(record, cx);
         let warning = record.capture_warning.clone().map(|w| {
             div()
                 .flex_none()
@@ -281,7 +268,6 @@ impl InspectorPanel {
             .flex()
             .flex_col()
             .when(fill, |d| d.size_full().min_h_0())
-            .child(summary)
             .children(warning);
         if record.events.is_empty() {
             self.sse_list.detail = None;
@@ -390,10 +376,20 @@ impl InspectorPanel {
             .into_any_element()
     }
 
-    /// Status, counts, timing and gap statistics on one wrapping line.
-    fn render_sse_summary(&self, record: &CaptureRecord, cx: &mut Context<Self>) -> AnyElement {
+    /// Overview ▸ SSE stream for an SSE capture: how the stream ended, counts, and its timing
+    /// (headers, first event, duration or time since the last event, gaps between events).
+    /// `None` for non-SSE captures.
+    pub(crate) fn render_sse_timing(
+        &self,
+        record: &CaptureRecord,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let row = self.row(self.store.read(cx));
+        if !(record.is_sse_record() || row.is_some_and(|r| r.is_sse)) {
+            return None;
+        }
         let palette = ActiveStreamglassTheme::palette(cx);
-        let status = status(self.row(self.store.read(cx)), record);
+        let status = status(row, record);
         let (label, tone, description) = status_info(status);
         let live = matches!(tone, Tone::Pending | Tone::Live);
         let default = Default::default();
@@ -422,81 +418,109 @@ impl InspectorPanel {
             .gap_stats
             .as_ref()
             .filter(|s| s.count > 0)
-            .map(|s| (s.avg_ms, s.p95_ms, s.max_ms))
+            .map(|s| (s.min_ms, s.avg_ms, s.p95_ms, s.max_ms))
             .or_else(|| {
                 let retained: Vec<f64> = events.iter().filter_map(|e| e.gap_ms).collect();
-                waterfall::gap_summary(&retained).map(|s| (s.avg_ms, s.p95_ms, s.max_ms))
+                waterfall::gap_summary(&retained).map(|s| (s.min_ms, s.avg_ms, s.p95_ms, s.max_ms))
             });
-        let idle = (live && status != SseStatus::Connecting)
-            .then(|| at(d.last_event_at).or(at(d.headers_at)))
-            .flatten()
-            .map(|last| format!("{} ago", format_ms((now_ms() - last).max(0.0))));
 
-        let mut items: Vec<(&'static str, &'static str, String)> =
-            vec![("sse-sum-events", "Events", group_thousands(count))];
+        let status_row = ui::dl_row_element(
+            ui::selectable_text("sse-tm-status-k", "Stream").into_any_element(),
+            div()
+                .id("sse-status")
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tone.color(&palette).to_hsla())
+                .tooltip(move |window, cx| Tooltip::new(description).build(window, cx))
+                .child(status_dot(tone, &palette))
+                .child(ui::selectable_text("sse-pill-label", label))
+                .into_any_element(),
+            &palette,
+        );
+        let mut rows = vec![status_row];
+        if let Some(detail) = detail {
+            rows.push(ui::selectable_dl_row(
+                "sse-tm-detail",
+                "End detail",
+                detail,
+                &palette,
+            ));
+        }
+        rows.push(ui::selectable_dl_row(
+            "sse-tm-events",
+            "Events",
+            group_thousands(count),
+            &palette,
+        ));
         if let Some(bytes) = d.event_bytes {
-            items.push(("sse-sum-bytes", "Bytes", group_thousands(bytes)));
+            rows.push(ui::selectable_dl_row(
+                "sse-tm-bytes",
+                "Event bytes",
+                group_thousands(bytes),
+                &palette,
+            ));
+        }
+        if let Some(headers) = since_start(at(d.headers_at)) {
+            rows.push(ui::selectable_dl_row(
+                "sse-tm-headers",
+                "Headers",
+                headers,
+                &palette,
+            ));
         }
         if let Some(first) = since_start(at(d.first_event_at)) {
-            items.push(("sse-sum-first", "First event", first));
+            rows.push(ui::selectable_dl_row(
+                "sse-tm-first",
+                "First event",
+                first,
+                &palette,
+            ));
         }
         if live {
-            if let Some(idle) = idle {
-                items.push(("sse-sum-idle", "Last event", idle));
+            let last = (status != SseStatus::Connecting)
+                .then(|| at(d.last_event_at).or(at(d.headers_at)))
+                .flatten();
+            if let Some(last) = last {
+                rows.push(ui::selectable_dl_row(
+                    "sse-tm-idle",
+                    "Last event",
+                    format!("{} ago", format_ms((now_ms() - last).max(0.0))),
+                    &palette,
+                ));
             }
         } else if let Some(total) = since_start(ended) {
-            items.push(("sse-sum-total", "Duration", total));
+            rows.push(ui::selectable_dl_row(
+                "sse-tm-total",
+                "Duration",
+                total,
+                &palette,
+            ));
         }
-        if let Some((avg, p95, max)) = stats {
-            items.push((
-                "sse-sum-gap",
-                "Gap",
+        if let Some((min, avg, p95, max)) = stats {
+            rows.push(ui::selectable_dl_row(
+                "sse-tm-gap",
+                "Gap between events",
                 format!(
-                    "avg {} · p95 {} · max {}",
+                    "min {} · avg {} · p95 {} · max {}",
+                    format_ms(min),
                     format_ms(avg),
                     format_ms(p95),
                     format_ms(max)
                 ),
+                &palette,
             ));
         }
-        let status_chip = div()
-            .id("sse-status")
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(tone.color(&palette).to_hsla())
-            .tooltip(move |window, cx| Tooltip::new(description).build(window, cx))
-            .child(status_dot(tone, &palette))
-            .child(ui::selectable_text("sse-pill-label", label));
-        div()
-            .id("sse-summary")
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_x(px(14.0))
-            .gap_y(px(4.0))
-            .px(px(10.0))
-            .py(px(7.0))
-            .border_b_1()
-            .border_color(palette.line.to_hsla())
-            .text_size(px(11.0))
-            .child(status_chip)
-            .children(detail.map(|t| {
-                ui::selectable_muted("sse-detail", t, &palette)
-                    .text_size(px(11.0))
-                    .max_w_full()
-            }))
-            .children(items.into_iter().map(|(id, key, value)| {
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(5.0))
-                    .child(ui::muted(key, &palette).text_size(px(11.0)))
-                    .child(ui::selectable_mono(id, value, cx).text_size(px(11.0)))
-            }))
-            .into_any_element()
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(ui::h3("SSE stream", &palette))
+                .child(ui::dl_boxed(rows, &palette))
+                .into_any_element(),
+        )
     }
 
     fn select_event(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -519,20 +543,6 @@ impl InspectorPanel {
         let palette = ActiveStreamglassTheme::palette(cx);
         let events = &record.events;
         let narrow = self.panel_width.is_some_and(|w| w - 20.0 <= NARROW_W);
-        let headers_at = record
-            .sse_diagnostics
-            .as_ref()
-            .and_then(|d| d.headers_at)
-            .and_then(started_at_ms);
-        let gaps = waterfall::event_gaps(&gap_inputs(events), headers_at);
-        let finite: Vec<f64> = gaps
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|g| g.is_finite())
-            .collect();
-        let limit = waterfall::long_gap_threshold(&finite);
-        let max_gap = finite.iter().copied().fold(0.0_f64, f64::max);
         let first = events.len().saturating_sub(self.sse_list.shown);
         if self
             .sse_list
@@ -560,14 +570,6 @@ impl InspectorPanel {
             .text_color(palette.text_secondary.to_hsla())
             .child(div().w(px(34.0)).flex_none().child("#"))
             .child(div().flex_1().min_w_0().child("Type · data"))
-            .child(
-                div()
-                    .w(px(GAP_W))
-                    .flex_none()
-                    .flex()
-                    .justify_end()
-                    .child("Gap"),
-            )
             .when(!narrow, |d| {
                 d.child(
                     div()
@@ -599,7 +601,6 @@ impl InspectorPanel {
             .map(|(offset, event)| {
                 let index = first + offset;
                 let selected = index == shown_index;
-                let gap = gaps.get(index).copied().flatten().filter(|g| g.is_finite());
                 let state = delivery(event);
                 let dot = match state {
                     "Forwarded" => palette.q_ok,
@@ -607,44 +608,6 @@ impl InspectorPanel {
                     _ => palette.muted,
                 };
                 let sequence = sequence_number_with_flags(event, index, all_zero, zero_indexed);
-                let gap_cell = div()
-                    .w(px(GAP_W))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.0))
-                    .children(gap.map(|g| {
-                        let long = g > limit;
-                        let color = if long {
-                            palette.event_gap_long
-                        } else {
-                            palette.accent
-                        };
-                        let width = if max_gap > 0.0 {
-                            (28.0 * g / max_gap).max(2.0) as f32
-                        } else {
-                            2.0
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .w(px(width))
-                                    .h(px(5.0))
-                                    .rounded(px(3.0))
-                                    .bg(color.opacity(0.7).to_hsla()),
-                            )
-                            .child(ui::mono(format_ms(g), cx).text_size(px(10.5)).text_color(
-                                if long {
-                                    palette.event_gap_long.to_hsla()
-                                } else {
-                                    palette.text_secondary.to_hsla()
-                                },
-                            ))
-                    }));
                 div()
                     .id(SharedString::from(format!("event-row-{index}")))
                     .flex()
@@ -703,7 +666,6 @@ impl InspectorPanel {
                                     .text_color(palette.text_secondary.to_hsla()),
                             ),
                     )
-                    .child(gap_cell)
                     .when(!narrow, |d| {
                         d.child(
                             ui::mono(
@@ -790,13 +752,7 @@ impl InspectorPanel {
         let zero_indexed = !all_zero && events.first().is_some_and(|e| e.sequence == 0);
         let sequence = sequence_number_with_flags(event, index, all_zero, zero_indexed);
         let size = event.data.as_deref().map_or(0, str::len) as u64;
-        let offset = match (
-            event.received_at.and_then(started_at_ms),
-            started_at_ms(record.started_at),
-        ) {
-            (Some(r), Some(s)) => Some(format!("+{}", format_ms((r - s).max(0.0)))),
-            _ => None,
-        };
+        let received = event.received_at.map(format_request_time);
         let state = delivery(event);
         let state_color = match state {
             "Forwarded" => palette.q_ok,
@@ -826,7 +782,7 @@ impl InspectorPanel {
                     ))),
             )
             .child(ui::mono(format!("{} B", group_thousands(size)), cx).text_size(px(10.5)))
-            .children(offset.map(|o| ui::mono(o, cx).text_size(px(10.5))))
+            .children(received.map(|t| ui::mono(t, cx).text_size(px(10.5))))
             .child(
                 div()
                     .flex()
