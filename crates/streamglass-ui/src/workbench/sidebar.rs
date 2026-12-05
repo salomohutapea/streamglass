@@ -35,7 +35,10 @@ use gpui_kit::{
 use super::common::{self, TooltipText as _, icon};
 use crate::actions::{ClearSidebarFilter, OpenConnectDevice, contexts};
 use crate::bridge::{SettingsSection, UtilityWindowRoute};
-use crate::components::fade_slide_down;
+use crate::components::{
+    GlassLayer, GlassRadius, GlassSpec, GlassStyle, fade_slide_down, glass, glass_capsule,
+    glass_scope_begin, glass_scope_sweep,
+};
 use crate::overlays::walkthrough::{targets, walkthrough_holds_sidebar, walkthrough_target};
 use crate::prefs::{DEVICE_LABEL_NAME_MAX, DeviceIcon, DeviceLabel, FavoriteKind};
 use crate::state::{
@@ -209,6 +212,8 @@ pub struct Sidebar {
     domain_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
     app_icon_cache: HashMap<String, (String, Arc<gpui_kit::Image>)>,
     _subscriptions: Vec<Subscription>,
+    /// Re-renders on window focus changes (glass is only used while the window is key).
+    activation: Option<Subscription>,
 }
 
 impl Sidebar {
@@ -264,6 +269,7 @@ impl Sidebar {
             domain_menu: None,
             app_icon_cache: HashMap::new(),
             _subscriptions: subscriptions,
+            activation: None,
         }
     }
 
@@ -1687,6 +1693,7 @@ impl Sidebar {
     fn render_footer(
         &self,
         palette: &StreamglassPalette,
+        glass_active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (query_empty, tls_count) = {
@@ -1704,7 +1711,8 @@ impl Sidebar {
             .p(px(8.))
             .border_t_1()
             .border_color(palette.line_subtle.to_hsla())
-            .bg(palette.sidebar.to_hsla())
+            // On the glass hover panel the footer stays clear so the material runs to the bottom.
+            .when(!glass_active, |d| d.bg(palette.sidebar.to_hsla()))
             .child(
                 div()
                     .id("sidebar-filter")
@@ -1720,7 +1728,12 @@ impl Sidebar {
                     .rounded_full()
                     .border_1()
                     .border_color(palette.line.to_hsla())
-                    .bg(palette.input.to_hsla())
+                    .bg(if glass_active {
+                        palette.input.opacity(0.55)
+                    } else {
+                        palette.input
+                    }
+                    .to_hsla())
                     .child(icon(IconName::ListFilter, 13., palette.muted))
                     .child(
                         div()
@@ -1781,6 +1794,7 @@ impl Sidebar {
         &mut self,
         width: f32,
         palette: &StreamglassPalette,
+        glass_active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pinned = self.store.read(cx).prefs.sidebar_pinned;
@@ -1819,7 +1833,7 @@ impl Sidebar {
             .h_full()
             .flex()
             .flex_col()
-            .bg(palette.sidebar.to_hsla())
+            .when(!glass_active, |d| d.bg(palette.sidebar.to_hsla()))
             .text_size(px(typography::BASE))
             .child(
                 div()
@@ -1869,7 +1883,7 @@ impl Sidebar {
                     .pb(px(8.))
                     .children(body),
             )
-            .child(self.render_footer(palette, cx))
+            .child(self.render_footer(palette, glass_active, cx))
     }
 
     /// One 32px rail icon (`nav-row` collapsed): selected rows keep the live highlight.
@@ -2226,8 +2240,11 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// How far the hover panel's glass extends past the window's left edge (hides its left corners).
+const HOVER_GLASS_BLEED: f32 = 16.0;
+
 impl Render for Sidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
         let (pinned, width) = {
             let s = self.store.read(cx);
@@ -2243,50 +2260,123 @@ impl Render for Sidebar {
             )
             .with_priority(2)
         });
+        // AppKit renders glass in a non-key window with a lighter inactive look, which turned the
+        // whole sidebar gray whenever another window had focus. So the hover panel uses glass
+        // only while this window is key, and the flat fill otherwise.
+        if self.activation.is_none() {
+            self.activation = Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
+        }
+        let glass_active = glass::is_active(cx) && window.is_window_active();
         let root = div()
             .id("sidebar")
             .relative()
             .h_full()
             .flex_none()
             .text_color(palette.text.to_hsla())
-            .children(menu);
+            .children(menu)
+            .child(glass_scope_begin("sb"));
         if pinned || held {
+            // The pinned sidebar stays a flat panel; only the floating hover panel uses glass.
+            let panel = self.render_panel(width, &palette, false, cx);
             root.w(px(width))
-                .child(self.render_panel(width, &palette, cx))
+                .child(panel)
+                .child(glass_scope_sweep("sb"))
         } else if self.rail_hovered {
-            let shadow = common::menu_shadow(palette.menu_shadow);
             let panel = self
-                .render_panel(metrics::SIDEBAR_HOVER_WIDTH, &palette, cx)
+                .render_panel(metrics::SIDEBAR_HOVER_WIDTH, &palette, glass_active, cx)
                 .into_any_element();
+            let rail = self.render_rail(&palette, cx).into_any_element();
+            if glass_active {
+                root.w(px(metrics::SIDEBAR_RAIL_WIDTH))
+                    .child(rail)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .w(px(metrics::SIDEBAR_HOVER_WIDTH))
+                            .overflow_hidden()
+                            .child(glass_capsule(
+                                "sb-hover",
+                                GlassSpec {
+                                    style: GlassStyle::Sidebar,
+                                    radius: GlassRadius::Fixed(10.0),
+                                    tint: Some(palette.sidebar.opacity(0.58)),
+                                    layer: GlassLayer::Chrome,
+                                    scope: "sb",
+                                    fallback_bg: palette.sidebar,
+                                    fallback_border: None,
+                                },
+                                // The glass starts `HOVER_GLASS_BLEED` left of the window edge and
+                                // the wrapper clips it, so only the right-hand corners are rounded.
+                                // It tracks the wrapper's animated width so the right corners stay
+                                // round while the panel slides open.
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(-HOVER_GLASS_BLEED))
+                                    .right_0()
+                                    .pl(px(HOVER_GLASS_BLEED))
+                                    .overflow_hidden()
+                                    .occlude()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(px(metrics::SIDEBAR_HOVER_WIDTH))
+                                            .child(panel),
+                                    ),
+                            ))
+                            .with_animation(
+                                "sidebar-hover-expand",
+                                Animation::new(Duration::from_millis(motion::SIDEBAR_MS))
+                                    .with_easing(ease_out_quint()),
+                                |el, d| {
+                                    let w = metrics::SIDEBAR_RAIL_WIDTH
+                                        + (metrics::SIDEBAR_HOVER_WIDTH
+                                            - metrics::SIDEBAR_RAIL_WIDTH)
+                                            * d;
+                                    el.w(px(w)).opacity(0.6 + 0.4 * d)
+                                },
+                            ),
+                    )
+                    .child(glass_scope_sweep("sb"))
+            } else {
+                let shadow = common::menu_shadow(palette.menu_shadow);
+                root.w(px(metrics::SIDEBAR_RAIL_WIDTH))
+                    .child(rail)
+                    .child(deferred(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .h_full()
+                            .w(px(metrics::SIDEBAR_HOVER_WIDTH))
+                            .overflow_hidden()
+                            .shadow(shadow)
+                            .occlude()
+                            .child(panel)
+                            .with_animation(
+                                "sidebar-hover-expand",
+                                Animation::new(Duration::from_millis(motion::SIDEBAR_MS))
+                                    .with_easing(ease_out_quint()),
+                                |el, d| {
+                                    let w = metrics::SIDEBAR_RAIL_WIDTH
+                                        + (metrics::SIDEBAR_HOVER_WIDTH
+                                            - metrics::SIDEBAR_RAIL_WIDTH)
+                                            * d;
+                                    el.w(px(w)).opacity(0.6 + 0.4 * d)
+                                },
+                            ),
+                    ))
+                    .child(glass_scope_sweep("sb"))
+            }
+        } else {
             let rail = self.render_rail(&palette, cx).into_any_element();
             root.w(px(metrics::SIDEBAR_RAIL_WIDTH))
                 .child(rail)
-                .child(deferred(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h_full()
-                        .w(px(metrics::SIDEBAR_HOVER_WIDTH))
-                        .overflow_hidden()
-                        .shadow(shadow)
-                        .occlude()
-                        .child(panel)
-                        .with_animation(
-                            "sidebar-hover-expand",
-                            Animation::new(Duration::from_millis(motion::SIDEBAR_MS))
-                                .with_easing(ease_out_quint()),
-                            |el, d| {
-                                let w = metrics::SIDEBAR_RAIL_WIDTH
-                                    + (metrics::SIDEBAR_HOVER_WIDTH - metrics::SIDEBAR_RAIL_WIDTH)
-                                        * d;
-                                el.w(px(w)).opacity(0.6 + 0.4 * d)
-                            },
-                        ),
-                ))
-        } else {
-            let rail = self.render_rail(&palette, cx).into_any_element();
-            root.w(px(metrics::SIDEBAR_RAIL_WIDTH)).child(rail)
+                .child(glass_scope_sweep("sb"))
         }
     }
 }

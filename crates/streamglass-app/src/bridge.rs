@@ -933,7 +933,18 @@ impl UiBackendBridge for RealEngineBridge {
         })
     }
 
-    fn export_bundle(&self, ids: Vec<String>) -> BridgeResult<ExportPayload> {
+    fn export_bundle(
+        &self,
+        ids: Vec<String>,
+        kind: Option<ExportKind>,
+    ) -> BridgeResult<ExportPayload> {
+        let only =
+            match kind {
+                Some(kind) => Some(kind.bundle_format().ok_or_else(|| {
+                    BridgeError::Validation("This format can't be bundled".into())
+                })?),
+                None => None,
+            };
         // Clone under the lock, then format and compress without it.
         let (records, include_metadata) = {
             let guard = self.runtime.state().lock();
@@ -946,8 +957,9 @@ impl UiBackendBridge for RealEngineBridge {
         if records.is_empty() {
             return Err(BridgeError::NotFound("Record not found".into()));
         }
-        let bundle = streamglass_core::export_record_bundle(&records, include_metadata)
-            .map_err(map_core_err)?;
+        let bundle =
+            streamglass_core::export_record_bundle_formats(&records, only, include_metadata)
+                .map_err(map_core_err)?;
         Ok(ExportPayload {
             suggested_name: bundle.filename,
             mime: "application/zip".into(),

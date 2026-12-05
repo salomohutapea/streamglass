@@ -72,6 +72,8 @@ pub const KEY_UPDATE_DISMISSED: &str = "streamglass.update.dismissed";
 pub const KEY_UI_ZOOM: &str = "uiZoom";
 /// First-run ID column flag key (Rust app only; not an Electron `localStorage` key).
 pub const KEY_ID_COLUMN: &str = "streamglass.idColumn.v1";
+/// macOS Liquid Glass / translucency chrome toggle key (Rust app only).
+pub const KEY_GLASS_CHROME: &str = "streamglass.appearance.glassChrome.v1";
 
 /// The 18 renderer `localStorage` keys, in spec §L order.
 pub const LOCAL_STORAGE_KEYS: [&str; 18] = [
@@ -288,8 +290,9 @@ pub fn clamp_column_width(width: f64) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InspectorPosition {
-    #[default]
     Right,
+    /// Fresh installs start with the inspector below the table.
+    #[default]
     Below,
 }
 
@@ -525,6 +528,16 @@ pub struct UiPreferences {
     /// Interface zoom level (Electron `ui-zoom.json`), -2..=2 in 0.5 steps, default 0.
     #[serde(rename = "uiZoom")]
     pub ui_zoom: f32,
+    /// macOS Liquid Glass chrome toggle, default `true`.
+    #[serde(
+        rename = "streamglass.appearance.glassChrome.v1",
+        default = "default_true"
+    )]
+    pub glass_chrome: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for UiPreferences {
@@ -536,7 +549,7 @@ impl Default for UiPreferences {
             sidebar_sections: SidebarSections::default(),
             favorites: Favorites::default(),
             hidden_domains: Vec::new(),
-            inspector_position: InspectorPosition::Right,
+            inspector_position: InspectorPosition::Below,
             inspector_width: metrics::INSPECTOR_WIDTH_DEFAULT,
             inspector_height: metrics::INSPECTOR_HEIGHT_DEFAULT,
             inspector_hidden: false,
@@ -550,6 +563,7 @@ impl Default for UiPreferences {
             onboarding_done: false,
             update_dismissed: None,
             ui_zoom: 0.0,
+            glass_chrome: true,
         }
     }
 }
@@ -646,6 +660,9 @@ impl UiPreferences {
         if let Some(v) = field::<f64>(object, KEY_UI_ZOOM) {
             prefs.ui_zoom = v as f32;
         }
+        if let Some(v) = field(object, KEY_GLASS_CHROME) {
+            prefs.glass_chrome = v;
+        }
         prefs.sanitize();
         prefs
     }
@@ -685,10 +702,10 @@ impl UiPreferences {
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
         }
-        prefs.inspector_position = if get(KEY_INSPECTOR_POSITION) == Some("below") {
-            InspectorPosition::Below
-        } else {
+        prefs.inspector_position = if get(KEY_INSPECTOR_POSITION) == Some("right") {
             InspectorPosition::Right
+        } else {
+            InspectorPosition::Below
         };
         // `Number(x) || default`: NaN and 0 fall back.
         let number_or = |key: &str, default: f32| {
@@ -1319,7 +1336,7 @@ mod tests {
         );
         assert!(p.favorites.is_empty());
         assert!(p.hidden_domains.is_empty());
-        assert_eq!(p.inspector_position, InspectorPosition::Right);
+        assert_eq!(p.inspector_position, InspectorPosition::Below);
         assert_eq!(p.inspector_width, 440.0);
         assert_eq!(p.inspector_height, 320.0);
         assert!(!p.inspector_hidden);
@@ -1345,9 +1362,10 @@ mod tests {
         }
         assert!(object.contains_key(KEY_UI_ZOOM));
         assert!(object.contains_key(KEY_ID_COLUMN));
-        assert_eq!(object.len(), 20);
+        assert!(object.contains_key(KEY_GLASS_CHROME));
+        assert_eq!(object.len(), 21);
         assert_eq!(object[KEY_THEME], "dark");
-        assert_eq!(object[KEY_INSPECTOR_POSITION], "right");
+        assert_eq!(object[KEY_INSPECTOR_POSITION], "below");
     }
 
     #[test]
@@ -1623,5 +1641,20 @@ mod tests {
         assert_eq!(zoom_raw.get("level").and_then(Value::as_f64), Some(-0.5));
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn glass_chrome_defaults_true_round_trips_and_falls_back_leniently() {
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.glass_chrome);
+
+        prefs.glass_chrome = false;
+        let round_trip = UiPreferences::from_json_value(&prefs.to_json_value());
+        assert!(!round_trip.glass_chrome);
+
+        let hostile = UiPreferences::from_json_value(&serde_json::json!({
+            KEY_GLASS_CHROME: "invalid"
+        }));
+        assert!(hostile.glass_chrome);
     }
 }

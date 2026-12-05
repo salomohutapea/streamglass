@@ -188,12 +188,14 @@ pub fn request_route(route: UtilityWindowRoute, cx: &mut App) {
 /// Switch the theme everywhere and persist it.
 pub fn set_theme(mode: ThemeMode, cx: &mut App) {
     theme::apply_streamglass_theme(mode, None, cx);
+    crate::components::glass::sync_appearance_all_windows(mode, cx);
     let store = store(cx);
     store.update(cx, |store, cx| {
         store.set_theme(mode);
         cx.emit(StoreEvent::MenuStateChanged);
         cx.notify();
     });
+    cx.refresh_windows();
     refresh_menus(cx);
 }
 

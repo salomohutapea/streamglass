@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/streamglass-*"]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -18,9 +18,9 @@ streamglass-mcp = { path = "crates/streamglass-mcp" }
 streamglass-platform = { path = "crates/streamglass-platform" }
 streamglass-ui = { path = "crates/streamglass-ui" }
 
-# --- UI (single facade; pins gpui-pre / gpui-base / gpui-component / assets as one matched set)
+# --- UI (single facade; pins gpui-fast / gpui-base / gpui-component / assets as one matched set)
 gpui-kit = { version = "=0.12.0", default-features = false, features = [
-  "gpui-pre",
+  "gpui-fast",
   "component",
   "assets",
   "tree-sitter",

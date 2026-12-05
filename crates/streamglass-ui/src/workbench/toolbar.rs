@@ -27,7 +27,8 @@ use crate::actions::{
 };
 use crate::bridge::{SettingsSection, UtilityWindowRoute};
 use crate::components::{
-    expand_icon_button, prevent_window_drag, schedule_collapse_cleanup, window_header_frame,
+    GlassSpec, allow_window_drag, expand_icon_button, expand_icon_button_glass, glass,
+    glass_capsule, glass_scope_begin, glass_scope_sweep, prevent_window_drag, window_header_frame,
 };
 use crate::overlays::walkthrough::{targets, walkthrough_target};
 use crate::state::{AppStore, CaptureStatus, StoreEvent};
@@ -57,6 +58,13 @@ impl ToolbarLayout {
             status_state_only: width <= metrics::HIDE_TOUR_THEME_AT,
             show_first_capsule: width > metrics::HIDE_FIRST_CAPSULE_AT,
         }
+    }
+
+    /// Right padding of the toolbar. Panes whose header reaches the window's right edge (the
+    /// docked inspector) use the same inset so their trailing buttons line up with the toolbar's.
+    #[must_use]
+    pub fn trailing_inset(&self) -> f32 {
+        if self.compact { 10. } else { 14. }
     }
 }
 
@@ -96,7 +104,7 @@ impl Toolbar {
         });
         Self {
             store,
-            hover: common::HoverExpandTracker::default(),
+            hover: common::HoverExpandTracker::calm(),
             _subscription: subscription,
         }
     }
@@ -110,15 +118,14 @@ impl Toolbar {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .hover
-            .set_hovered(id, hovered, Some(window.mouse_position()))
-        {
-            cx.notify();
-            if self.hover.collapsing_count() > 0 {
-                schedule_collapse_cleanup(cx, |this: &mut Self| &mut this.hover);
-            }
-        }
+        crate::components::apply_hover(
+            self,
+            cx,
+            |this: &mut Self| &mut this.hover,
+            id,
+            hovered,
+            Some(window.mouse_position()),
+        );
     }
 
     /// One `tool-button` (28px, min width 30, icon 16px, label revealed on hover).
@@ -137,15 +144,26 @@ impl Toolbar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let hovered = self.hover.is_hovered(id) && !disabled;
+        let glass_active = glass::is_active(cx);
+        // On glass, idle icons use the primary text colour: the secondary gray reads muddy once the
+        // material sits behind it.
         let color = if disabled {
             palette.muted.opacity(0.5)
         } else if active {
             palette.accent
+        } else if glass_active {
+            palette.text
         } else {
             palette.text_secondary
         };
-        // `expand_icon_button` already opts the button out of window dragging.
-        expand_icon_button(id, glyph, color, active, hovered, disabled, palette)
+        let dark = ActiveStreamglassTheme::mode(cx).is_dark();
+        // `expand_icon_button*` already opts the button out of window dragging.
+        let button = if glass_active {
+            expand_icon_button_glass(id, glyph, color, active, hovered, disabled, dark, palette)
+        } else {
+            expand_icon_button(id, glyph, color, active, hovered, disabled, palette)
+        };
+        button
             .tooltip_text(label)
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 this.set_hovered(id, *hovered && !disabled, window, cx);
@@ -175,17 +193,22 @@ impl Toolbar {
             })
     }
 
-    fn capsule(palette: &StreamglassPalette) -> gpui_kit::Div {
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded_full()
-            .border_1()
-            .border_color(palette.line_strong.to_hsla())
-            .bg(palette.raised.to_hsla())
+    fn capsule(
+        slot_key: &'static str,
+        palette: &StreamglassPalette,
+        inner: gpui_kit::Div,
+    ) -> gpui_kit::AnyElement {
+        glass_capsule(
+            slot_key,
+            GlassSpec::chrome_pill("tb", palette.raised, Some(palette.line_strong)),
+            inner
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .p(px(3.))
+                .rounded_full(),
+        )
     }
 }
 
@@ -227,6 +250,8 @@ impl Render for Toolbar {
         let disconnected = status == CaptureStatus::Disconnected;
         let playing = status == CaptureStatus::Recording;
 
+        let glass_active = glass::is_active(cx);
+        let dark = theme == ThemeMode::Dark;
         // --- left group -------------------------------------------------------------------
         let capture_disabled = busy || disconnected;
         let capture_hovered = self.hover.is_hovered("capture") && !capture_disabled;
@@ -237,7 +262,7 @@ impl Render for Toolbar {
         } else {
             palette.q_get
         };
-        let capture = prevent_window_drag(div().id("capture"))
+        let capture_inner = prevent_window_drag(div().id("capture"))
             .relative()
             .h(px(metrics::CAPTURE_BUTTON_SIZE))
             .min_w(px(metrics::CAPTURE_BUTTON_SIZE))
@@ -247,14 +272,16 @@ impl Render for Toolbar {
             .items_center()
             .justify_center()
             .rounded_full()
-            .border_1()
-            .border_color(palette.line.to_hsla())
-            .bg(if capture_hovered {
-                palette.hover
-            } else {
-                palette.raised
-            }
-            .to_hsla())
+            .when(capture_hovered, |el| {
+                el.bg(if glass_active {
+                    palette
+                        .text
+                        .opacity(if dark { 0.09 } else { 0.07 })
+                        .to_hsla()
+                } else {
+                    palette.hover.to_hsla()
+                })
+            })
             .text_color(capture_color.to_hsla())
             .tooltip_text(format!("{} (⌘⇧P)", status.capture_button_aria()))
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
@@ -283,6 +310,12 @@ impl Render for Toolbar {
                 ))
             })
             .child(walkthrough_target(targets::CAPTURE));
+        let capture = glass_capsule(
+            "tb-capture",
+            GlassSpec::chrome_pill("tb", palette.raised, Some(palette.line))
+                .tint((!playing && !capture_disabled).then(|| palette.q_get.opacity(0.18))),
+            capture_inner,
+        );
 
         let left = div()
             .flex_1()
@@ -291,8 +324,10 @@ impl Render for Toolbar {
             .gap(px(if layout.compact { 6. } else { 8. }))
             .child(capture)
             .when(layout.show_first_capsule, |el| {
-                el.child(
-                    Self::capsule(&palette)
+                el.child(Self::capsule(
+                    "tb-cap-records",
+                    &palette,
+                    div()
                         .child(self.tool_button(
                             "export-all",
                             "Export all captures",
@@ -317,7 +352,7 @@ impl Render for Toolbar {
                             |window, cx| common::confirm_clear_captures(None, window, cx),
                             cx,
                         )),
-                )
+                ))
             });
 
         // --- center: status capsule ------------------------------------------------------
@@ -339,140 +374,155 @@ impl Render for Toolbar {
         };
         let mono = common::mono_font(cx);
         let state_disabled = busy || disconnected;
-        let status_capsule = div()
-            .id("status-capsule")
-            .relative()
-            .h(px(metrics::STATUS_CAPSULE_HEIGHT))
-            .max_w(px(metrics::STATUS_CAPSULE_MAX_WIDTH))
-            .flex_shrink(1.)
-            .min_w_0()
-            .pl(px(14.))
-            .pr(px(if offline || paused > 0 || filter_active { 6. } else { 14. }))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded_full()
-            .border_1()
-            .border_color(palette.line_strong.to_hsla())
-            .bg(palette.raised.to_hsla())
-            .overflow_hidden()
-            .tooltip_text(status_aria_label(status, &address, offline))
-            .child(
-                // 9px dot; recording adds an animated pulse ring of `--q-get` at 22%.
-                div()
-                    .relative()
-                    .flex_none()
-                    .size(px(metrics::STATUS_DOT + if playing { 6. } else { 0. }))
-                    .rounded_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(playing, |el| {
-                        // Pulses only while the app is in the foreground; otherwise a static ring.
-                        el.child(crate::components::motion::pulse(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded_full()
-                                .bg(palette.recording_ring().to_hsla()),
-                            "tb-rec-ring",
-                            Animation::new(Duration::from_millis(motion::SSE_PULSE_MS))
-                                .with_easing(pulsating_between(0.25, 1.0)),
-                            0.6,
-                            |ring, delta| ring.opacity(delta),
-                        ))
-                    })
-                    .child(div().size(px(metrics::STATUS_DOT)).rounded_full().bg(dot.to_hsla())),
-            )
-            .when(brand_shown, |el| {
-                el.child(crate::components::brand::logo(16.0)).child(
+        let status_capsule = glass_capsule(
+            "tb-status",
+            GlassSpec::chrome_pill("tb", palette.raised, Some(palette.line_strong)),
+            allow_window_drag(div().id("status-capsule"))
+                .relative()
+                .h(px(metrics::STATUS_CAPSULE_HEIGHT))
+                .max_w(px(metrics::STATUS_CAPSULE_MAX_WIDTH))
+                .flex_shrink(1.)
+                .min_w_0()
+                .pl(px(14.))
+                .pr(px(if offline || paused > 0 || filter_active {
+                    6.
+                } else {
+                    14.
+                }))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded_full()
+                .overflow_hidden()
+                .tooltip_text(status_aria_label(status, &address, offline))
+                .child(
+                    // 9px dot; recording adds an animated pulse ring of `--q-get` at 22%.
                     div()
+                        .relative()
                         .flex_none()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text.to_hsla())
-                        .child(SharedString::from("Streamglass")),
-                )
-            })
-            .when(address_shown, |el| {
-                // Only the interactive address opts out of dragging; the labels, separators and
-                // empty padding of the capsule keep dragging the window.
-                el.child(sep()).child(
-                    prevent_window_drag(div().id("status-address"))
-                        .flex_none()
-                        .cursor_pointer()
-                        .font_family(mono.clone())
-                        .text_size(px(typography::STATUS_ADDRESS))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text.to_hsla())
-                        .tooltip_text("Proxy address. Open Proxy settings")
-                        .on_click(|_, _, cx| {
-                            common::route(UtilityWindowRoute::Settings { section: Some(SettingsSection::Proxy) }, cx)
+                        .size(px(metrics::STATUS_DOT + if playing { 6. } else { 0. }))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(playing, |el| {
+                            // Pulses only while the app is in the foreground; otherwise a static ring.
+                            el.child(crate::components::motion::pulse(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .rounded_full()
+                                    .bg(palette.recording_ring().to_hsla()),
+                                "tb-rec-ring",
+                                Animation::new(Duration::from_millis(motion::SSE_PULSE_MS))
+                                    .with_easing(pulsating_between(0.25, 1.0)),
+                                0.6,
+                                |ring, delta| ring.opacity(delta),
+                            ))
                         })
-                        .child(SharedString::from(address.clone())),
+                        .child(div().size(px(metrics::STATUS_DOT)).rounded_full().bg(dot.to_hsla())),
                 )
-            })
-            // No orphan `|`: only when something (brand or address) precedes the state label.
-            .when(brand_shown || address_shown, |el| el.child(sep()))
-            .child(
-                prevent_window_drag(div().id("status-state"))
-                    .flex_none()
-                    .text_color(state_color.to_hsla())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .rounded(px(4.))
-                    .px(px(4.))
-                    .when(!state_disabled, |el| {
-                        el.cursor_pointer()
-                            .hover(|s| s.bg(palette.hover.to_hsla()))
-                            .on_click(|_, _, cx| common::toggle_capture(cx))
-                    })
-                    .child(SharedString::from(status.label())),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .ml_auto()
-                    .when(offline, |el| {
-                        el.child(prevent_window_drag(badge("badge-offline", palette.q_warn, &palette)).child(icon(
-                            IconName::WifiOff,
-                            12.,
-                            palette.q_warn,
-                        ))
-                        .child(SharedString::from("No network"))
-                        .tooltip_text("This Mac has no Wi-Fi or Ethernet connection. Phones can't reach the proxy; apps on this Mac still use 127.0.0.1."))
-                    })
-                    .when(paused > 0, |el| {
-                        el.child(
-                            prevent_window_drag(badge("badge-paused", palette.q_warn, &palette))
-                                .cursor_pointer()
-                                .on_click(|_, window, cx| window.dispatch_action(OpenBreakpoints.boxed_clone(), cx))
-                                .child(SharedString::from(format!("{paused} paused"))),
-                        )
-                    })
-                    .when(filter_active, |el| {
-                        el.child(
-                            prevent_window_drag(badge("badge-filtered", palette.accent, &palette))
+                .when(brand_shown, |el| {
+                    el.child(crate::components::brand::logo(16.0)).child(
+                        div()
+                            .flex_none()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text.to_hsla())
+                            .child(SharedString::from("Streamglass")),
+                    )
+                })
+                .when(address_shown, |el| {
+                    // Only the interactive address opts out of dragging; the labels, separators and
+                    // empty padding of the capsule keep dragging the window.
+                    el.child(sep()).child(
+                        prevent_window_drag(div().id("status-address"))
+                            .flex_none()
+                            .cursor_pointer()
+                            .font_family(mono.clone())
+                            .text_size(px(typography::STATUS_ADDRESS))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text.to_hsla())
+                            .tooltip_text("Proxy address. Open Proxy settings")
+                            .on_click(|_, _, cx| {
+                                common::route(
+                                    UtilityWindowRoute::Settings {
+                                        section: Some(SettingsSection::Proxy),
+                                    },
+                                    cx,
+                                )
+                            })
+                            .child(SharedString::from(address.clone())),
+                    )
+                })
+                // No orphan `|`: only when something (brand or address) precedes the state label.
+                .when(brand_shown || address_shown, |el| el.child(sep()))
+                .child(
+                    prevent_window_drag(div().id("status-state"))
+                        .flex_none()
+                        .text_color(state_color.to_hsla())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .rounded(px(4.))
+                        .px(px(4.))
+                        .when(!state_disabled, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(palette.hover.to_hsla()))
+                                .on_click(|_, _, cx| common::toggle_capture(cx))
+                        })
+                        .child(SharedString::from(status.label())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .ml_auto()
+                        .when(offline, |el| {
+                            el.child(
+                                prevent_window_drag(badge("badge-offline", palette.q_warn, &palette))
+                                    .child(icon(IconName::WifiOff, 12., palette.q_warn))
+                                    .child(SharedString::from("No network"))
+                                    .tooltip_text("This Mac has no Wi-Fi or Ethernet connection. Phones can't reach the proxy; apps on this Mac still use 127.0.0.1."),
+                            )
+                        })
+                        .when(paused > 0, |el| {
+                            el.child(
+                                prevent_window_drag(badge("badge-paused", palette.q_warn, &palette))
+                                    .cursor_pointer()
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(OpenBreakpoints.boxed_clone(), cx)
+                                    })
+                                    .child(SharedString::from(format!("{paused} paused"))),
+                            )
+                        })
+                        .when(filter_active, |el| {
+                            el.child(
+                                prevent_window_drag(badge(
+                                    "badge-filtered",
+                                    palette.accent,
+                                    &palette,
+                                ))
                                 .cursor_pointer()
                                 .tooltip_text("A filter is hiding some requests")
                                 .on_click(|_, window, cx| toggle_filter(window, cx))
                                 .child(SharedString::from("Filtered")),
-                        )
-                    }),
-            )
-            .child(walkthrough_target(targets::ADDRESS));
+                            )
+                        }),
+                )
+                .child(walkthrough_target(targets::ADDRESS)),
+        );
 
         // --- right group ------------------------------------------------------------------
-        let dark = theme == ThemeMode::Dark;
         let right = div()
             .flex_1()
             .flex()
             .items_center()
             .justify_end()
             .gap(px(if layout.compact { 6. } else { 8. }))
-            .child(
-                Self::capsule(&palette)
+            .child(Self::capsule(
+                "tb-cap-search",
+                &palette,
+                div()
                     .child(self.tool_button(
                         "filter",
                         "Filter requests (⌘F)",
@@ -497,9 +547,11 @@ impl Render for Toolbar {
                         dispatch(OpenCommandPalette),
                         cx,
                     )),
-            )
-            .child(
-                Self::capsule(&palette)
+            ))
+            .child(Self::capsule(
+                "tb-cap-rules",
+                &palette,
+                div()
                     .relative()
                     .child(self.tool_button(
                         "breakpoints",
@@ -538,9 +590,11 @@ impl Render for Toolbar {
                         cx,
                     ))
                     .child(walkthrough_target(targets::RULES)),
-            )
-            .child(
-                Self::capsule(&palette)
+            ))
+            .child(Self::capsule(
+                "tb-cap-app",
+                &palette,
+                div()
                     .relative()
                     .child(self.tool_button(
                         "settings",
@@ -585,7 +639,7 @@ impl Render for Toolbar {
                         ))
                     })
                     .child(walkthrough_target(targets::MORE)),
-            );
+            ));
 
         // The ENTIRE 52px header (`window_header_frame`), including the empty padding below the
         // `streamglass | IP | Recording` capsule and its non-interactive labels, starts a window
@@ -598,10 +652,12 @@ impl Render for Toolbar {
             } else {
                 metrics::TITLEBAR_INSET_LEFT
             }))
-            .pr(px(if layout.compact { 10. } else { 14. }))
+            .pr(px(layout.trailing_inset()))
+            .child(glass_scope_begin("tb"))
             .child(left)
             .child(status_capsule)
             .child(right)
+            .child(glass_scope_sweep("tb"))
     }
 }
 

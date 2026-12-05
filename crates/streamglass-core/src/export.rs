@@ -222,6 +222,24 @@ pub fn export_record_bundle(
     items: &[CaptureRecord],
     include_metadata: bool,
 ) -> Result<ExportedBundle, CoreError> {
+    export_record_bundle_formats(items, None, include_metadata)
+}
+
+/// Like [`export_record_bundle`], but with `only` set to one format (`curl`, `request`,
+/// `response` or `events`) the ZIP holds just that format for every capture. Used to export a
+/// multi-row selection in one file.
+pub fn export_record_bundle_formats(
+    items: &[CaptureRecord],
+    only: Option<&str>,
+    include_metadata: bool,
+) -> Result<ExportedBundle, CoreError> {
+    if let Some(fmt) = only
+        && !matches!(fmt, "curl" | "request" | "response" | "events")
+    {
+        return Err(CoreError::Validation(format!(
+            "Unknown export format: {fmt}"
+        )));
+    }
     let exportable: Vec<&CaptureRecord> = items.iter().filter(|r| r.kind != "tunnel").collect();
     if exportable.is_empty() {
         return Err(CoreError::Validation(
@@ -239,10 +257,21 @@ pub fn export_record_bundle(
         } else {
             format!("{}/", export_stem(item))
         };
-        let mut formats = vec!["curl", "request", "response"];
-        if !item.events.is_empty() || item.event_count > 0 {
-            formats.push("events");
-        }
+        let has_events = !item.events.is_empty() || item.event_count > 0;
+        let formats: Vec<&str> = match only {
+            Some("events") if !has_events => {
+                skipped.push(format!("{folder}events: No SSE events"));
+                Vec::new()
+            }
+            Some(fmt) => vec![fmt],
+            None => {
+                let mut all = vec!["curl", "request", "response"];
+                if has_events {
+                    all.push("events");
+                }
+                all
+            }
+        };
         let mut wrote = false;
         for fmt in formats {
             match export_record_data(item, fmt, include_metadata) {
@@ -271,14 +300,16 @@ pub fn export_record_bundle(
         }
         zip.add_file("NOT_EXPORTED.txt", note.as_bytes())?;
     }
+    let label = only.unwrap_or("all");
     let filename = if single {
-        format!("{}_all.zip", export_stem(exportable[0]))
+        format!("{}_{label}.zip", export_stem(exportable[0]))
     } else {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |d| d.as_secs_f64());
+        let suffix = only.map(|f| format!("_{f}")).unwrap_or_default();
         format!(
-            "streamglass_{}-captures_{}.zip",
+            "streamglass_{}-captures{suffix}_{}.zip",
             exportable.len(),
             export_timestamp(now)
         )
@@ -499,6 +530,30 @@ mod tests {
         let mut rec = sample_record();
         rec.seq = None;
         assert!(export_filename(&rec, "curl", "sh").starts_with("rec-1_"));
+    }
+
+    #[test]
+    fn bundle_can_hold_one_format() {
+        let rec = sample_record();
+        let mut other = sample_record();
+        other.id = "rec-2".into();
+        other.seq = Some(8);
+        other.events.clear();
+        other.event_count = 0;
+        let bundle =
+            export_record_bundle_formats(&[rec.clone(), other.clone()], Some("curl"), false)
+                .unwrap();
+        assert_eq!(bundle.record_count, 2);
+        assert!(bundle.filename.contains("-captures_curl_"));
+        let names = zip_names(&bundle.bytes);
+        assert_eq!(names.iter().filter(|n| n.ends_with("_curl.sh")).count(), 2);
+        assert!(!names.iter().any(|n| n.ends_with(".json")));
+
+        // Events only: the capture without events is listed, not fatal.
+        let bundle = export_record_bundle_formats(&[rec, other], Some("events"), false).unwrap();
+        assert_eq!(bundle.record_count, 1);
+        assert!(zip_names(&bundle.bytes).contains(&"NOT_EXPORTED.txt".to_string()));
+        assert!(export_record_bundle_formats(&[sample_record()], Some("x"), false).is_err());
     }
 
     #[test]

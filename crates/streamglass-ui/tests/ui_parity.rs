@@ -459,16 +459,14 @@ fn timing_waterfall_segments_are_proportional_and_skip_invalid_values() {
 #[test]
 fn sse_pagination_matches_the_renderer_constants() {
     assert_eq!(sse_view::PAGE, 500, "SSE PAGE parity");
-    assert_eq!(sse_view::PREVIEW, 600);
-    assert_eq!(sse_view::LATEST, 100);
     assert_eq!(sse_view::group_thousands(12_345), "12,345");
     assert_eq!(sse_view::group_thousands(999), "999");
 
     let long = sse_event(&"x".repeat(700), 1);
-    let preview = sse_view::preview(&long);
-    assert_eq!(preview.chars().count(), sse_view::PREVIEW + 1);
+    let preview = sse_view::row_preview(&long);
+    assert_eq!(preview.chars().count(), sse_view::ROW_PREVIEW + 1);
     assert!(preview.ends_with('…'));
-    assert_eq!(sse_view::preview(&sse_event("short", 2)), "short");
+    assert_eq!(sse_view::row_preview(&sse_event("short", 2)), "short");
     assert_eq!(sse_view::delivery(&long), "Forwarded");
 
     let (label, _, description) = sse_view::status_info(SseStatus::ServerClosed);
@@ -1818,7 +1816,7 @@ fn eighteen_preference_keys_round_trip_with_renderer_defaults() {
     assert_eq!(defaults.theme, ThemeMode::Dark);
     assert!(defaults.sidebar_pinned);
     assert_eq!(defaults.sidebar_width, 216.0);
-    assert_eq!(defaults.inspector_position, InspectorPosition::Right);
+    assert_eq!(defaults.inspector_position, InspectorPosition::Below);
     assert_eq!(
         (defaults.inspector_width, defaults.inspector_height),
         (440.0, 320.0)
@@ -1848,7 +1846,13 @@ fn eighteen_preference_keys_round_trip_with_renderer_defaults() {
         "uiZoom replaces Electron's ui-zoom.json"
     );
     assert!(object.contains_key(prefs::KEY_ID_COLUMN));
-    assert_eq!(object.len(), 20, "18 localStorage keys + uiZoom + idColumn");
+    assert!(object.contains_key(prefs::KEY_GLASS_CHROME));
+    assert!(defaults.glass_chrome);
+    assert_eq!(
+        object.len(),
+        21,
+        "18 localStorage keys + uiZoom + idColumn + glassChrome"
+    );
     assert_eq!(UiPreferences::from_json_value(&value), defaults);
 }
 

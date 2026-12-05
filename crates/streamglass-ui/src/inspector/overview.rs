@@ -614,6 +614,7 @@ impl InspectorPanel {
         if !waterfall.is_empty() {
             children.push(waterfall.into_any_element());
         }
+        children.extend(self.render_sse_timing(record, cx));
 
         // Applied rules.
         if let Some(rules) = record.applied_rules.as_ref().filter(|r| !r.is_empty()) {

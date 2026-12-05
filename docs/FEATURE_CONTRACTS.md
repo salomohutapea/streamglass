@@ -192,12 +192,30 @@ narrow panes; the content-type quick-filter strip remains a single row.
 
 ## Inspector orientation transition
 
-The Right/Below buttons and equivalent menu commands share one position handler.
+The header's Layout menu (Right, Below, Open in window) and the equivalent menu commands share one position handler.
 Manual changes may use native view-transition snapshots, without replacing the
 live pane nodes or changing selected capture, body/editor data, forwarding or
 listener state. The sidebar/toolbar are not animated. A superseded queued callback
 must not overwrite the latest orientation request. Skipped/unsupported transitions
 fall back to the requested position; reduced motion removes the spatial animation.
+
+## Inspector header
+
+Fresh installs start with the inspector below the table (`inspectorPosition` defaults to `below`); a saved choice is kept. The docked header is 44px tall, matching the filter bar. On the left it shows method and status badges, the URL and Copy URL. On the right is a glass group with two buttons: Layout, which shows the current position and opens the Right / Below / Open in window menu, and Export. When the docked pane is narrower than 520px, the header splits into two rows. The 44px row keeps the badges and buttons, and a 30px strip below it holds the URL and a small copy button. If the URL doesn't fit on that strip, it's shortened from the middle: the scheme goes first, then middle path segments become `…` so the host and the end of the path stay visible. The tooltip shows the full URL and Copy URL copies the full URL. The detached inspector window keeps its single-row summary strip.
+
+## Selection menu
+
+While two or more rows are selected, a menu panel sits in the bottom-left corner of the traffic table. It offers the parts of the row context menu that work on several rows: Copy as cURL (⌘C), Pin or Unpin, Save to sidebar or Remove from Saved, Export, and Delete N requests (⌫, with undo). The header shows "N selected" and an × that clears the selection, as does Esc. Hovering (or clicking) Export opens a flyout to its right with Everything (.zip), cURL, Requests, Responses and SSE streams; it closes 160ms after the pointer leaves both, so the pointer can cross from the item to the flyout. It's a plain panel, not glass.
+
+Exporting several rows always produces one file. Everything is the existing all-formats ZIP. A single format is a ZIP of that format for each capture (`export_record_bundle_formats`); encrypted tunnels are skipped, and a capture that can't produce the format (for example no SSE events) is listed in `NOT_EXPORTED.txt` instead. The row context menu's Export submenu and File ▸ Export Selected follow the same rule, and one row still exports as a plain file. Redacted export stays single-row.
+
+## Table empty state
+
+The empty-state card in the traffic table fits the height of the table body. With 250px or more it shows the icon, title, description and button. From 150px it drops the icon, and below that it shows only the title and button. It's clipped to the table body, so it never draws over the column header or filter bar.
+
+## Update banner
+
+The main window's update banner sits in the layout between the toolbar and the workbench and pushes the workbench down. It isn't drawn as an overlay, so it never covers the filter bar or lets the pointer reach controls underneath it.
 Narrow windows still force below placement and keep the stored wide-window
 preference. Resizing splitters is immediate and does not start this animation.
 
@@ -218,6 +236,16 @@ focus, or an active pin), retaining their layout space to avoid label movement.
 ## Window zoom and settings routing
 
 In the GPUI app, UI zoom is shared across windows (`crates/streamglass-ui/src/prefs.rs`, persisted in `ui-preferences.json` and synced with `ui-zoom.json`). View → Zoom In / Zoom Out / Actual Size (⌘+ or ⌘=, ⌘-, ⌘0) and Settings → Appearance → Interface zoom step the level from -2 to 2 in 0.5 steps (factor `1.2^level`, 48% to 144%). `crates/streamglass-ui/src/zoom.rs` applies it: UI code states sizes in design pixels through `zoom::px`, which multiplies by the factor, and the gpui-kit theme's rem size is rebuilt from the same factor. Window header strips, the toolbar height and the traffic-light inset stay fixed (`zoom::fixed_px`) because macOS draws the traffic lights. Screen measurements (window size, pointer positions, measured bounds) are converted back with `zoom::logical` before they feed design-pixel sizes; scroll offsets and painted canvases stay in screen pixels.
+
+## Liquid Glass chrome
+
+The GPUI app builds on gpui-kit's `gpui-fast` backend so it can use window composition. `crates/streamglass-ui/src/components/glass.rs` places native material views between GPUI's base surface and a foreground GPUI surface. These are `NSGlassEffectView` on macOS 26 and later, and `NSVisualEffectView` on earlier macOS. The glass refracts the app's own content, and GPUI still draws icons, labels and hitboxes above it in the same Core Animation commit. Each toolbar button group is one glass capsule. Glass also backs the capture pill, status capsule, inspector header buttons and Copy URL (single-row header), the filter bar Columns button, the floating hover sidebar panel, the command palette and toasts. Traffic rows, chips, editors, form cards and the Tools navigation stay plain GPUI. AppKit draws glass in a non-key window with a lighter inactive look, which turned the sidebar gray whenever another window had focus. So the hover sidebar uses glass only while its window is key, and switches to the flat fill otherwise. The pinned sidebar is always a flat panel. The hover panel's glass starts past the window's left edge and is clipped there, so only its right-hand corners are rounded. Native glass is clipped to its visible area rather than resized to it, so a clipped edge stays straight. The native host view ignores pointer and accessibility hit tests, so input and VoiceOver stay with GPUI. Overlays render above every glass surface.
+
+Glass surfaces don't animate on hover or press. GPUI owns mouse input, so the native view never receives events, and custom imitations didn't look native. `effectIsInteractive` is still set on control capsules (macOS 27) in case AppKit starts delivering interaction to it. Icons on glass buttons use the primary text colour instead of the secondary gray, so they stay legible over the material.
+
+The expandable icon buttons use "calm" timing (`HoverExpandTracker::calm` in `crates/streamglass-ui/src/components/hover_button.rs`). The first label of a visit waits 140ms for hover intent, so sweeping the pointer across the toolbar expands nothing. It then expands over 260ms and collapses over 200ms with an ease-out-cubic curve. While a label is open, or within 300ms after one closes, moving to a neighbour swaps right away.
+
+Glass is on by default. Settings → Appearance → Liquid Glass chrome turns it off (`glass_chrome` in `ui-preferences.json`). The app also falls back to the flat GPUI fills, with the same layout, when macOS Reduce Transparency is on, off macOS, or under the `screenshot-harness` feature, so screenshots stay deterministic. Material views follow the in-app theme (`NSAppearance` Aqua / DarkAqua), not the system appearance.
 
 Settings and Connect a device each open in their own native window, one instance
 each, like Tools (`WindowRegistry` in `crates/streamglass-ui/src/state.rs` and `crates/streamglass-ui/src/window_manager.rs`). Opening again focuses the window and

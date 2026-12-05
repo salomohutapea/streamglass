@@ -437,6 +437,7 @@ fn try_close_paused(window: &mut Window, cx: &mut App) -> bool {
 /// Remove a closing/closed window handle from [`crate::state::WindowRegistry`] and refresh the
 /// focused menu role. Idempotent if the handle was already unregistered.
 pub fn unregister_window(handle: AnyWindowHandle, cx: &mut App) {
+    crate::components::glass::unregister_window(handle.window_id(), cx);
     let Some(store) = cx.try_global::<GlobalAppStore>().map(|g| g.0.clone()) else {
         return;
     };

@@ -10,8 +10,9 @@
 //!   `palette.traffic_selection` fill (§M.10), alternate rows counted from the end, note highlight,
 //!   500ms new-row flash, plain colored method/status text (no pills, like Electron), a 2px left
 //!   accent bar on selected rows, SSE live pulse dot, hover pin/delete actions.
-//! - Row context menu (right-click, ⇧F10) and the bulk bar (≥2 rows: Pin, Export, Delete with
-//!   undo, Clear selection).
+//! - Row context menu (right-click, ⇧F10) and the selection menu: with ≥2 rows selected, a
+//!   panel in the bottom-left corner offers the multi-row subset of the row menu (Copy as cURL,
+//!   Pin, Save, Export ▸ one ZIP, Delete with undo) plus a clear button.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -40,6 +41,7 @@ use crate::actions::{
     SelectPrevRow, Undo, UndoDelete, contexts,
 };
 use crate::bridge::{ExportKind, ToolId, UtilityWindowRoute};
+use crate::components::{glass_scope_begin, glass_scope_sweep};
 use crate::prefs::ColumnId;
 use crate::state::{
     ActiveOverlay, AppStore, ColumnConfig, NavKey, SelectionInput, SortDirection, SslState,
@@ -50,6 +52,7 @@ use crate::theme::{
     ActiveStreamglassTheme, Color, RowHighlight, SseDotTone, StreamglassPalette, metrics, motion,
     radii, typography,
 };
+use gpui_kit::component::tooltip::Tooltip;
 
 /// Electron `th{height:29px}`: the column heading row.
 const HEADER_HEIGHT: f32 = 29.0;
@@ -59,6 +62,37 @@ const ROW_HEIGHT: f32 = 28.0;
 const EMPTY_BOTTOM_PAD: f32 = 55.0;
 /// Electron `.empty-state p{max-width:280px}`.
 const EMPTY_TEXT_MAX_WIDTH: f32 = 280.0;
+/// Selection menu width, and the width of its rows (minus 5px padding and 1px border each side).
+const BULK_MENU_W: f32 = 232.0;
+const BULK_MENU_INNER_W: f32 = BULK_MENU_W - 12.0;
+/// How long the Export flyout stays open after the pointer leaves it or its item.
+const EXPORT_FLYOUT_CLOSE_MS: u64 = 160;
+/// Space between the selection menu and its Export flyout.
+const BULK_FLYOUT_GAP: f32 = 6.0;
+
+/// How much of the empty-state card fits in the table body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyDensity {
+    /// Icon, title, description and button.
+    Full,
+    /// Title, description and button.
+    Compact,
+    /// Title and button.
+    Minimal,
+}
+
+impl EmptyDensity {
+    /// Picks the density for `height` logical pixels below the column header.
+    fn for_height(height: f32) -> Self {
+        if height >= 250. {
+            Self::Full
+        } else if height >= 150. {
+            Self::Compact
+        } else {
+            Self::Minimal
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested)
@@ -336,6 +370,11 @@ pub struct TrafficTable {
     reorder_target: Option<ColumnId>,
     column_menu: Option<Point<Pixels>>,
     row_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
+    /// Export formats expanded inside the selection menu.
+    bulk_export_open: bool,
+    /// Pointer over the Export item / its flyout; the flyout closes shortly after both are left.
+    bulk_export_hover: [bool; 2],
+    bulk_export_gen: u64,
     _subscription: Subscription,
 }
 
@@ -371,6 +410,9 @@ impl TrafficTable {
             reorder_target: None,
             column_menu: None,
             row_menu: None,
+            bulk_export_open: false,
+            bulk_export_hover: [false; 2],
+            bulk_export_gen: 0,
             _subscription: subscription,
         };
         this.rebuild_rows(cx);
@@ -434,6 +476,36 @@ impl TrafficTable {
             }
             let _ = this.update(cx, |this, _| this.flash_task = None);
         }));
+    }
+
+    /// Hover-open the selection menu's Export flyout. Leaving waits briefly so the pointer can
+    /// cross from the item to the flyout (index 0 = item, 1 = flyout).
+    fn set_export_hover(&mut self, part: usize, hovered: bool, cx: &mut Context<Self>) {
+        self.bulk_export_hover[part] = hovered;
+        self.bulk_export_gen = self.bulk_export_gen.wrapping_add(1);
+        if hovered {
+            if !self.bulk_export_open {
+                self.bulk_export_open = true;
+                cx.notify();
+            }
+            return;
+        }
+        let generation = self.bulk_export_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(EXPORT_FLYOUT_CLOSE_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.bulk_export_gen == generation
+                    && !this.bulk_export_hover.iter().any(|h| *h)
+                    && this.bulk_export_open
+                {
+                    this.bulk_export_open = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn default_menu_origin(&self, window: &Window) -> Point<Pixels> {
@@ -672,6 +744,7 @@ impl TrafficTable {
             let bp_id = id.clone();
             let script_id = id.clone();
             let export_id = id.clone();
+            let export_ids = targets.clone();
             let tools_id = id.clone();
             menu = menu
                 .item(
@@ -765,14 +838,17 @@ impl TrafficTable {
                     window,
                     cx,
                     move |sub, _, _| {
+                        // Several selected rows export as one ZIP per format.
                         let export = |label: &'static str, glyph: IconName, kind: ExportKind| {
-                            let id = export_id.clone();
-                            PopupMenuItem::new(label)
-                                .icon(glyph)
-                                .disabled(!decrypted)
-                                .on_click(move |_, _, cx| {
-                                    common::export_record(id.clone(), kind, cx)
-                                })
+                            let ids = export_ids.clone();
+                            PopupMenuItem::new(if many {
+                                format!("{label} (.zip, selected)")
+                            } else {
+                                label.to_string()
+                            })
+                            .icon(glyph)
+                            .disabled(!decrypted)
+                            .on_click(move |_, _, cx| common::export_targets(ids.clone(), kind, cx))
                         };
                         let share_id = export_id.clone();
                         let bundle_ids = bundle_ids.clone();
@@ -808,7 +884,7 @@ impl TrafficTable {
                             .item(
                                 PopupMenuItem::new("Redacted export…")
                                     .icon(IconName::Share2)
-                                    .disabled(!decrypted)
+                                    .disabled(!decrypted || many)
                                     .on_click(move |_, _, cx| {
                                         common::open_tool(ToolId::Share, Some(share_id.clone()), cx)
                                     }),
@@ -1315,81 +1391,275 @@ impl TrafficTable {
             .into_any_element()
     }
 
-    fn render_bulk_bar(
+    /// Selection menu: the multi-row subset of the row context menu, docked in the bottom-right
+    /// corner while two or more rows are selected.
+    fn render_bulk_menu(
         &self,
         count: usize,
         palette: &StreamglassPalette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let button = |id: &'static str, label: &'static str, glyph: IconName, tone: Color| {
+    ) -> AnyElement {
+        let targets = self.targets(cx);
+        let rows: Vec<&StateRow> = targets.iter().filter_map(|id| self.row(id)).collect();
+        let pin = common::bulk_pin_target(&rows.iter().map(|r| r.pinned).collect::<Vec<_>>());
+        let save = !rows.iter().all(|r| r.saved);
+        let decrypted = rows.iter().any(|r| row_decrypted(r));
+        let has_events = rows.iter().any(|r| r.is_sse || r.event_count > 0);
+        let export_open = self.bulk_export_open;
+        let item = |id: &'static str,
+                    glyph: IconName,
+                    label: SharedString,
+                    hint: Option<&'static str>,
+                    tone: Color,
+                    enabled: bool| {
+            let fg = if enabled { tone } else { palette.muted };
             div()
                 .id(id)
                 .flex()
                 .items_center()
-                .gap(px(5.))
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(radii::BUTTON))
-                .cursor_pointer()
-                .text_color(tone.to_hsla())
-                .hover(|s| s.bg(palette.hover.to_hsla()))
-                .child(icon(glyph, 13., tone))
-                .child(SharedString::from(label))
+                .gap(px(8.))
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .text_color(fg.to_hsla())
+                .when(enabled, |d| {
+                    d.cursor_pointer().hover(|s| s.bg(palette.hover.to_hsla()))
+                })
+                .child(icon(glyph, 13., fg))
+                .child(div().flex_1().min_w_0().child(label))
+                .children(hint.map(|h| {
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .text_color(palette.muted.to_hsla())
+                        .child(h)
+                }))
         };
-        div()
-            .id("bulk-bar")
+        let export_item =
+            |id: &'static str, glyph: IconName, label: &'static str, kind, on: bool| {
+                let ids = targets.clone();
+                item(id, glyph, label.into(), None, palette.text, on && decrypted)
+                    .when(on && decrypted, |d| {
+                        d.on_click(move |_, _, cx| common::export_targets(ids.clone(), kind, cx))
+                    })
+            };
+        let separator = || {
+            div()
+                .my(px(4.))
+                .mx(px(2.))
+                .h(px(1.))
+                .bg(palette.line_subtle.to_hsla())
+        };
+        let (pin_ids, save_ids, bundle_ids) = (targets.clone(), targets.clone(), targets.clone());
+        let panel = div()
+            .id("bulk-menu")
             .key_context(contexts::TRAFFIC_TABLE)
+            .occlude()
+            .w(px(BULK_MENU_W))
+            .p(px(5.))
             .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4.))
-            .h(px(30.))
-            .px(px(10.))
-            .border_b_1()
-            .border_color(palette.selection_border.to_hsla())
-            .bg(palette.selection.to_hsla())
-            .text_size(px(11.))
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(palette.line.to_hsla())
+            .bg(palette.raised.to_hsla())
+            .shadow_lg()
+            .text_size(px(typography::BASE))
             .child(
-                // Actions sit right after the count (left-aligned) so the Columns popover at the
-                // right edge never covers them.
                 div()
-                    .flex_none()
-                    .mr(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.selection_text.to_hsla())
-                    .child(SharedString::from(format!("{count} selected"))),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .pl(px(8.))
+                    .pr(px(2.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text.to_hsla())
+                            .child(SharedString::from(format!("{count} selected"))),
+                    )
+                    .child(
+                        div()
+                            .id("bulk-clear")
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.hover.to_hsla()))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Clear selection (Esc)").build(window, cx)
+                            })
+                            .child(icon(IconName::X, 12., palette.text_secondary))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.select(SelectionInput::ClearMulti, cx);
+                            })),
+                    ),
             )
+            .child(separator())
             .child(
-                button("bulk-pin", "Pin", IconName::Pin, palette.selection_text)
-                    .on_click(cx.listener(|this, _, _, cx| this.pin_targets(cx))),
-            )
-            .child(
-                button(
-                    "bulk-export",
-                    "Export",
-                    IconName::ArrowUpFromLine,
-                    palette.selection_text,
+                item(
+                    "bulk-curl",
+                    IconName::Copy,
+                    "Copy as cURL".into(),
+                    Some("⌘C"),
+                    palette.text,
+                    decrypted,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let targets = this.targets(cx);
-                    common::export_many(targets, cx);
-                })),
+                .when(decrypted, |d| {
+                    d.on_click(cx.listener(|this, _, _, cx| this.copy_curl_targets(cx)))
+                }),
             )
             .child(
-                button("bulk-delete", "Delete", IconName::Trash, palette.danger)
-                    .on_click(cx.listener(|this, _, _, cx| this.delete_targets(cx))),
-            )
-            .child(
-                button(
-                    "bulk-clear",
-                    "Clear selection",
-                    IconName::X,
-                    palette.selection_muted,
+                item(
+                    "bulk-pin",
+                    if pin { IconName::Pin } else { IconName::PinOff },
+                    if pin {
+                        "Pin requests"
+                    } else {
+                        "Unpin requests"
+                    }
+                    .into(),
+                    None,
+                    palette.text,
+                    true,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.select(SelectionInput::ClearMulti, cx);
-                })),
+                .on_click(move |_, _, cx| common::set_pinned(pin_ids.clone(), pin, cx)),
             )
+            .child(
+                item(
+                    "bulk-save",
+                    if save {
+                        IconName::BookmarkPlus
+                    } else {
+                        IconName::BookmarkMinus
+                    },
+                    if save {
+                        "Save to sidebar"
+                    } else {
+                        "Remove from Saved"
+                    }
+                    .into(),
+                    None,
+                    palette.text,
+                    true,
+                )
+                .on_click(move |_, _, cx| common::set_saved(save_ids.clone(), save, cx)),
+            )
+            .child({
+                let flyout = (export_open && decrypted).then(|| {
+                    div()
+                        .id("bulk-export-flyout")
+                        .occlude()
+                        .absolute()
+                        // Past the menu's padding and border, plus a small gap; the close
+                        // delay covers the pointer crossing it.
+                        .left(px(BULK_MENU_INNER_W + 6. + BULK_FLYOUT_GAP))
+                        .bottom(px(-6.))
+                        .w(px(180.))
+                        .p(px(5.))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(palette.line.to_hsla())
+                        .bg(palette.raised.to_hsla())
+                        .shadow_lg()
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.set_export_hover(1, *hovered, cx);
+                        }))
+                        .child(
+                            item(
+                                "bulk-export-all",
+                                IconName::FileArchive,
+                                "Everything (.zip)".into(),
+                                None,
+                                palette.text,
+                                true,
+                            )
+                            .on_click(move |_, _, cx| {
+                                common::export_bundle(bundle_ids.clone(), cx)
+                            }),
+                        )
+                        .child(separator())
+                        .child(export_item(
+                            "bulk-export-curl",
+                            IconName::Terminal,
+                            "cURL",
+                            ExportKind::Curl,
+                            true,
+                        ))
+                        .child(export_item(
+                            "bulk-export-request",
+                            IconName::ArrowUpFromLine,
+                            "Requests",
+                            ExportKind::Request,
+                            true,
+                        ))
+                        .child(export_item(
+                            "bulk-export-response",
+                            IconName::ArrowDownToLine,
+                            "Responses",
+                            ExportKind::Response,
+                            true,
+                        ))
+                        .child(export_item(
+                            "bulk-export-sse",
+                            IconName::Radio,
+                            "SSE streams",
+                            ExportKind::SseEvents,
+                            has_events,
+                        ))
+                });
+                div()
+                    .relative()
+                    .child(
+                        item(
+                            "bulk-export",
+                            IconName::ArrowDownToLine,
+                            "Export".into(),
+                            None,
+                            palette.text,
+                            decrypted,
+                        )
+                        .when(export_open && decrypted, |d| d.bg(palette.hover.to_hsla()))
+                        .child(icon(IconName::ChevronRight, 12., palette.muted))
+                        .when(decrypted, |d| {
+                            d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_export_hover(0, *hovered, cx);
+                            }))
+                            .on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.bulk_export_open = !this.bulk_export_open;
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    )
+                    .children(flyout)
+            })
+            .child(separator())
+            .child(
+                item(
+                    "bulk-delete",
+                    IconName::Trash,
+                    format!("Delete {count} requests").into(),
+                    Some("⌫"),
+                    palette.danger,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.delete_targets(cx))),
+            );
+        // Docked bottom-left; the Export flyout opens to its right, over the table.
+        div()
+            .absolute()
+            .left(px(14.))
+            .bottom(px(14.))
+            .child(panel)
+            .into_any_element()
     }
 
     fn render_column_menu(
@@ -1507,6 +1777,13 @@ impl TrafficTable {
                 "Connect a device to see HTTP requests, HTTPS connections, and live event streams.",
             )
         };
+        // Fit the card to the pane: a short table (inspector docked below, small window) drops
+        // the icon, then the description, instead of spilling over the header and filter bar.
+        let avail = self
+            .bounds
+            .map_or(f32::MAX, |b| zoom::logical(b.size.height) - HEADER_HEIGHT);
+        let density = EmptyDensity::for_height(avail);
+        let full = density == EmptyDensity::Full;
         div()
             .id("traffic-empty")
             .absolute()
@@ -1514,35 +1791,45 @@ impl TrafficTable {
             .right(px(15.))
             .top(px(HEADER_HEIGHT))
             .bottom_0()
-            .pb(px(EMPTY_BOTTOM_PAD))
+            .overflow_hidden()
+            .when(full, |d| d.pb(px(EMPTY_BOTTOM_PAD)))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(12.))
+            .gap(px(if full { 12. } else { 8. }))
             .text_center()
             .text_color(palette.muted.to_hsla())
-            .child(icon(IconName::Activity, 30., palette.muted))
+            .when(full, |d| {
+                d.child(icon(IconName::Activity, 30., palette.muted))
+            })
             .child(
                 div()
-                    .text_size(px(typography::H1))
+                    .text_size(px(if full {
+                        typography::H1
+                    } else {
+                        typography::BASE + 3.
+                    }))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.text.to_hsla())
                     .child(SharedString::from(title)),
             )
-            .child(
-                div()
-                    .max_w(px(EMPTY_TEXT_MAX_WIDTH))
-                    .text_size(px(typography::BASE))
-                    .text_center()
-                    .child(SharedString::from(body)),
-            )
+            .when(density != EmptyDensity::Minimal, |d| {
+                d.child(
+                    div()
+                        .max_w(px(EMPTY_TEXT_MAX_WIDTH))
+                        .text_size(px(typography::BASE))
+                        .text_center()
+                        .child(SharedString::from(body)),
+                )
+            })
             .when(!filtered && s.snapshot.records.is_empty(), |el| {
                 el.child(
                     div()
                         .id("empty-connect-device")
-                        .mt(px(7.))
+                        .when(full, |d| d.mt(px(7.)))
                         .h(px(28.))
+                        .flex_none()
                         .px(px(14.))
                         .flex()
                         .items_center()
@@ -1805,13 +2092,16 @@ impl Render for TrafficTable {
                 s.filters.search.warning.clone(),
             )
         };
+        if bulk < 2 {
+            self.bulk_export_open = false;
+            self.bulk_export_hover = [false; 2];
+        }
+        let bulk_menu = (bulk >= 2).then(|| self.render_bulk_menu(bulk, &palette, cx));
         let content_width =
             columns.iter().map(|c| self.live_width(c)).sum::<f32>() + metrics::ACTIONS_COLUMN_WIDTH;
         let header = self
             .render_header(&columns, &palette, cx)
             .into_any_element();
-        let bulk_bar =
-            (bulk >= 2).then(|| self.render_bulk_bar(bulk, &palette, cx).into_any_element());
         let empty = self.rows.is_empty();
         let count = self.rows.len();
         let menu = self.row_menu.as_ref().map(|(menu, position, _)| {
@@ -1995,6 +2285,7 @@ impl Render for TrafficTable {
                 }),
             )
             .on_drop(cx.listener(|this, _: &ResizeDrag, _, cx| this.finish_resize(cx)))
+            .child(glass_scope_begin("tbl"))
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -2013,7 +2304,6 @@ impl Render for TrafficTable {
             .child(crate::overlays::walkthrough::walkthrough_target(
                 crate::overlays::walkthrough::targets::TABLE,
             ))
-            .children(bulk_bar)
             .when_some(warning, |el, warning| {
                 el.child(
                     div()
@@ -2058,10 +2348,12 @@ impl Render for TrafficTable {
                             ),
                     )
                     .children(empty_state)
-                    .children(hthumb),
+                    .children(hthumb)
+                    .children(bulk_menu),
             )
             .children(menu)
             .children(column_menu)
+            .child(glass_scope_sweep("tbl"))
     }
 }
 
@@ -2132,6 +2424,14 @@ impl FlashSet {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn empty_state_density_follows_height() {
+        use super::EmptyDensity;
+        assert_eq!(EmptyDensity::for_height(400.), EmptyDensity::Full);
+        assert_eq!(EmptyDensity::for_height(200.), EmptyDensity::Compact);
+        assert_eq!(EmptyDensity::for_height(120.), EmptyDensity::Minimal);
+    }
+
     use super::*;
     use crate::bridge::synthetic_row;
 

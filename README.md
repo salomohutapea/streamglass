@@ -115,7 +115,7 @@ Start with [workflows](docs/WORKFLOWS.md) for capture and breakpoints, [testing 
 | Guide | Covers |
 | --- | --- |
 | [Workflows](docs/WORKFLOWS.md) | Search, breakpoints, JavaScript hooks, JSON editing, exports, and capture limits |
-| [Testing tools](docs/TESTING_TOOLS.md) | SSE timeline, scenarios, comparison, replay, mocks, redaction, workspaces, and codecs |
+| [Testing tools](docs/TESTING_TOOLS.md) | SSE inspector, scenarios, comparison, replay, mocks, redaction, workspaces, and codecs |
 | [Daily debugging](docs/DAILY_TOOLS.md) | Saved sessions, journey waterfall, custom fields, assertions, repeated replay, saved filters, and notes |
 | [Device setup](docs/DEVICES.md) | Mac networks, simulators, Android, physical iOS, trust, LAN approval, and restoration |
 | [MCP](docs/MCP.md) | Client configuration, tools, authentication, approvals, and streaming notifications |

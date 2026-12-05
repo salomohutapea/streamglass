@@ -212,7 +212,7 @@ impl UiBackendBridge for HarnessBridge {
         fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
         fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload>;
         fn export_all(&self) -> BridgeResult<ExportPayload>;
-        fn export_bundle(&self, ids: Vec<String>) -> BridgeResult<ExportPayload>;
+        fn export_bundle(&self, ids: Vec<String>, kind: Option<ExportKind>) -> BridgeResult<ExportPayload>;
         fn curl_command(&self, id: String) -> BridgeResult<String>;
     }
 }

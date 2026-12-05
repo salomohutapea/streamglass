@@ -1,7 +1,11 @@
 //! Oscillation-proof expand-on-hover icon buttons.
 //!
-//! Toolbar/inspector icon buttons reveal a text label on hover (200ms expand-in) and collapse it
-//! again on leave (160ms expand-out). The label changes the button's width, which shifts its
+//! Toolbar/inspector icon buttons reveal a text label on hover and collapse it again on leave.
+//! Views use the "calm" timing ([`HoverExpandTracker::calm`]): the label waits [`INTENT_MS`] so a
+//! pointer sweeping across the toolbar does not set off every button, then expands over
+//! [`EXPAND_IN_MS`] and collapses over [`EXPAND_OUT_MS`] with an ease-out-cubic curve. Once a
+//! label is open (or was closed less than [`HANDOFF_MS`] ago), moving to a neighbour swaps
+//! immediately. The label changes the button's width, which shifts its
 //! neighbours *under a stationary cursor*:
 //!
 //! ```text
@@ -26,7 +30,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, FontWeight,
     InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point, SharedString,
-    Stateful, Styled as _, div, ease_out_quint,
+    Stateful, Styled as _, div,
 };
 
 use super::primitives::icon;
@@ -34,13 +38,25 @@ use super::window_header::prevent_window_drag;
 use crate::theme::{Color, StreamglassPalette, metrics};
 
 /// Label expand-in duration.
-pub const EXPAND_IN_MS: u64 = 200;
+pub const EXPAND_IN_MS: u64 = 260;
 /// Label expand-out (collapse) duration; a collapsing entry older than this is finished.
-pub const EXPAND_OUT_MS: u64 = 160;
+pub const EXPAND_OUT_MS: u64 = 200;
 /// Delay after which [`schedule_collapse_cleanup`] prunes finished collapse nodes.
-pub const COLLAPSE_CLEANUP_MS: u64 = 170;
+pub const COLLAPSE_CLEANUP_MS: u64 = 210;
 /// How long after a switch a spurious reflow `hover = true` bounce is still suppressed.
-pub const SETTLE_WINDOW_MS: u64 = 280;
+/// Covers the whole expand-in so the reflow it causes cannot bounce.
+pub const SETTLE_WINDOW_MS: u64 = 340;
+/// Hover-intent delay before the first label of a visit expands.
+pub const INTENT_MS: u64 = 140;
+/// After a label closes, a hover within this window expands immediately (sibling handoff).
+pub const HANDOFF_MS: u64 = 300;
+
+/// Ease-out-cubic: softer than ease-out-quint, which lands most of the motion in the first ~60ms.
+#[must_use]
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
 /// Pointer travel (px) below which the cursor counts as "has not moved".
 pub const CURSOR_EPSILON_PX: f32 = 4.0;
 
@@ -53,6 +69,9 @@ pub enum HoverUpdate {
     Unchanged,
     /// A layout-shift bounce under a stationary cursor was suppressed.
     IgnoredReflow,
+    /// The hover is waiting out the intent delay; call [`HoverExpandTracker::promote_pending`]
+    /// after [`INTENT_MS`] (see [`apply_hover`]).
+    Pending,
 }
 
 impl HoverUpdate {
@@ -84,6 +103,12 @@ pub struct HoverExpandTracker {
     last_switch_pos: Option<Point<Pixels>>,
     /// The button that lost hover in the last applied change (guards its reflow bounce).
     last_left: Option<&'static str>,
+    /// Hover-intent delay for the first label of a visit (`None` = expand immediately).
+    intent: Option<Duration>,
+    /// A hover waiting out [`Self::intent`].
+    pending: Option<&'static str>,
+    /// Bumped whenever `pending` changes so a stale promotion timer is ignored.
+    pending_gen: u64,
 }
 
 fn distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
@@ -93,6 +118,43 @@ fn distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
 }
 
 impl HoverExpandTracker {
+    /// The tracker views use: [`INTENT_MS`] hover intent plus sibling handoff.
+    #[must_use]
+    pub fn calm() -> Self {
+        Self {
+            intent: Some(Duration::from_millis(INTENT_MS)),
+            ..Self::default()
+        }
+    }
+
+    /// Generation of the current pending hover (pass to [`Self::promote_pending`]).
+    #[must_use]
+    pub fn pending_gen(&self) -> u64 {
+        self.pending_gen
+    }
+
+    /// A label is open, or one closed less than [`HANDOFF_MS`] ago.
+    fn is_awake(&self, now: Instant) -> bool {
+        self.hovered.is_some()
+            || self.last_switch_at.is_some_and(|at| {
+                now.saturating_duration_since(at) <= Duration::from_millis(HANDOFF_MS)
+            })
+    }
+
+    /// Expand the pending hover once its intent delay has elapsed. `gen` must match
+    /// [`Self::pending_gen`] from when the timer started, so a hover that already left is ignored.
+    pub fn promote_pending(&mut self, generation: u64, now: Instant) -> HoverUpdate {
+        if generation != self.pending_gen {
+            return HoverUpdate::Unchanged;
+        }
+        let Some(id) = self.pending.take() else {
+            return HoverUpdate::Unchanged;
+        };
+        self.prune(now);
+        self.hover_now(id, None, now);
+        HoverUpdate::Changed
+    }
+
     /// Wall-clock adapter for [`Self::set_hovered_at`]; returns `true` when the view must refresh.
     pub fn set_hovered(
         &mut self,
@@ -118,6 +180,14 @@ impl HoverExpandTracker {
             if self.hovered == Some(id) {
                 return Self::update(pruned);
             }
+            if self.intent.is_some() && !self.is_awake(now) {
+                if self.pending == Some(id) {
+                    return Self::update(pruned);
+                }
+                self.pending = Some(id);
+                self.pending_gen = self.pending_gen.wrapping_add(1);
+                return HoverUpdate::Pending;
+            }
             if self.is_reflow_bounce(id, cursor_pos, now) {
                 return if pruned {
                     HoverUpdate::Changed
@@ -125,26 +195,41 @@ impl HoverExpandTracker {
                     HoverUpdate::IgnoredReflow
                 };
             }
-            self.seq = self.seq.wrapping_add(1);
-            if let Some(previous) = self.hovered.take() {
-                self.start_collapse(previous, now);
-                self.last_left = Some(previous);
-            }
-            self.collapsing.retain(|entry| entry.id != id);
-            self.hovered = Some(id);
-            self.hovered_anim = self.seq;
+            self.hover_now(id, cursor_pos, now);
+            HoverUpdate::Changed
         } else if self.hovered == Some(id) {
             self.seq = self.seq.wrapping_add(1);
             self.hovered = None;
             self.start_collapse(id, now);
             self.last_left = Some(id);
+            self.last_switch_at = Some(now);
+            self.last_switch_pos = cursor_pos;
+            HoverUpdate::Changed
         } else {
-            return Self::update(pruned);
+            if self.pending == Some(id) {
+                self.pending = None;
+                self.pending_gen = self.pending_gen.wrapping_add(1);
+            }
+            Self::update(pruned)
         }
+    }
 
+    /// Make `id` the expanded button now, collapsing the previous one.
+    fn hover_now(&mut self, id: &'static str, cursor_pos: Option<Point<Pixels>>, now: Instant) {
+        if self.pending.is_some() {
+            self.pending = None;
+            self.pending_gen = self.pending_gen.wrapping_add(1);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        if let Some(previous) = self.hovered.take() {
+            self.start_collapse(previous, now);
+            self.last_left = Some(previous);
+        }
+        self.collapsing.retain(|entry| entry.id != id);
+        self.hovered = Some(id);
+        self.hovered_anim = self.seq;
         self.last_switch_at = Some(now);
         self.last_switch_pos = cursor_pos;
-        HoverUpdate::Changed
     }
 
     fn update(pruned: bool) -> HoverUpdate {
@@ -236,7 +321,7 @@ impl HoverExpandTracker {
                     .with_animation(
                         ElementId::NamedInteger("expand-in".into(), self.hovered_anim),
                         Animation::new(Duration::from_millis(EXPAND_IN_MS))
-                            .with_easing(ease_out_quint()),
+                            .with_easing(ease_out_cubic),
                         move |el, d| el.max_w(px(max_w * d)).ml(px(gap * d)).opacity(d),
                     )
                     .into_any_element(),
@@ -253,7 +338,7 @@ impl HoverExpandTracker {
                 .with_animation(
                     ElementId::NamedInteger("expand-out".into(), entry.anim_id),
                     Animation::new(Duration::from_millis(EXPAND_OUT_MS))
-                        .with_easing(ease_out_quint()),
+                        .with_easing(ease_out_cubic),
                     move |el, d| {
                         let r = (1.0 - d.max(started)).max(0.0);
                         el.max_w(px(max_w * r)).ml(px(gap * r)).opacity(r)
@@ -284,6 +369,51 @@ pub fn schedule_collapse_cleanup<V: 'static>(
     .detach();
 }
 
+/// Route a hover change for `id` through `tracker` and do the follow-up work: re-render on a
+/// change, schedule collapse cleanup, and, when the hover is waiting out the intent delay,
+/// promote it after [`INTENT_MS`] unless the pointer has left by then.
+pub fn apply_hover<V: 'static>(
+    view: &mut V,
+    cx: &mut Context<V>,
+    tracker: fn(&mut V) -> &mut HoverExpandTracker,
+    id: &'static str,
+    hovered: bool,
+    cursor_pos: Option<Point<Pixels>>,
+) {
+    match tracker(view).set_hovered_at(id, hovered, cursor_pos, Instant::now()) {
+        HoverUpdate::Changed => after_change(view, cx, tracker),
+        HoverUpdate::Pending => {
+            let generation = tracker(view).pending_gen();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(INTENT_MS))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if tracker(view)
+                        .promote_pending(generation, Instant::now())
+                        .changed()
+                    {
+                        after_change(view, cx, tracker);
+                    }
+                });
+            })
+            .detach();
+        }
+        HoverUpdate::Unchanged | HoverUpdate::IgnoredReflow => {}
+    }
+}
+
+fn after_change<V: 'static>(
+    view: &mut V,
+    cx: &mut Context<V>,
+    tracker: fn(&mut V) -> &mut HoverExpandTracker,
+) {
+    cx.notify();
+    if tracker(view).collapsing_count() > 0 {
+        schedule_collapse_cleanup(cx, tracker);
+    }
+}
+
 /// Shared look of a 28px pill icon button whose label expands on hover (`tool-button`).
 ///
 /// Callers add `.on_hover(…)` (forwarding to [`HoverExpandTracker::set_hovered`] with
@@ -299,6 +429,51 @@ pub fn expand_icon_button(
     disabled: bool,
     palette: &StreamglassPalette,
 ) -> Stateful<Div> {
+    build_expand_icon_button(
+        id,
+        glyph,
+        color,
+        active,
+        hovered,
+        disabled,
+        palette.hover,
+        palette.selection,
+    )
+}
+
+/// Variant of [`expand_icon_button`] for buttons hosted inside a macOS Liquid Glass capsule.
+/// Keeps the idle fill transparent so the underlying `NSGlassEffectView` shows through, and uses
+/// translucent hover/active pills on the foreground surface.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn expand_icon_button_glass(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    color: Color,
+    active: bool,
+    hovered: bool,
+    disabled: bool,
+    dark: bool,
+    palette: &StreamglassPalette,
+) -> Stateful<Div> {
+    let hover_bg = palette.text.opacity(if dark { 0.09 } else { 0.07 });
+    let active_bg = palette.accent.opacity(if dark { 0.22 } else { 0.18 });
+    build_expand_icon_button(
+        id, glyph, color, active, hovered, disabled, hover_bg, active_bg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_expand_icon_button(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    color: Color,
+    active: bool,
+    hovered: bool,
+    disabled: bool,
+    hover_bg: Color,
+    active_bg: Color,
+) -> Stateful<Div> {
     let button = div()
         .id(id)
         .relative()
@@ -311,9 +486,9 @@ pub fn expand_icon_button(
         .rounded_full()
         .text_color(color.to_hsla());
     let button = if active {
-        button.bg(palette.selection.to_hsla())
+        button.bg(active_bg.to_hsla())
     } else if hovered && !disabled {
-        button.bg(palette.hover.to_hsla())
+        button.bg(hover_bg.to_hsla())
     } else {
         button
     };
@@ -335,6 +510,68 @@ mod tests {
 
     fn ms(base: Instant, millis: u64) -> Instant {
         base + Duration::from_millis(millis)
+    }
+
+    #[test]
+    fn calm_first_hover_waits_for_intent_then_expands() {
+        let t0 = Instant::now();
+        let mut tracker = HoverExpandTracker::calm();
+        assert_eq!(
+            tracker.set_hovered_at("tools", true, at(10.0, 10.0), t0),
+            HoverUpdate::Pending
+        );
+        assert!(!tracker.is_hovered("tools"));
+        let generation = tracker.pending_gen();
+        assert_eq!(
+            tracker.promote_pending(generation, ms(t0, INTENT_MS)),
+            HoverUpdate::Changed
+        );
+        assert!(tracker.is_hovered("tools"));
+    }
+
+    #[test]
+    fn calm_sweep_that_leaves_before_intent_expands_nothing() {
+        let t0 = Instant::now();
+        let mut tracker = HoverExpandTracker::calm();
+        tracker.set_hovered_at("breakpoints", true, at(10.0, 10.0), t0);
+        let stale = tracker.pending_gen();
+        tracker.set_hovered_at("breakpoints", false, at(40.0, 10.0), ms(t0, 40));
+        assert_eq!(
+            tracker.promote_pending(stale, ms(t0, INTENT_MS)),
+            HoverUpdate::Unchanged
+        );
+        assert!(!tracker.is_hovered("breakpoints"));
+    }
+
+    #[test]
+    fn calm_neighbour_hands_off_immediately_while_awake() {
+        let t0 = Instant::now();
+        let mut tracker = HoverExpandTracker::calm();
+        tracker.set_hovered_at("scripts", true, at(10.0, 10.0), t0);
+        let generation = tracker.pending_gen();
+        tracker.promote_pending(generation, ms(t0, INTENT_MS));
+        let t1 = ms(t0, 400);
+        tracker.set_hovered_at("scripts", false, at(50.0, 10.0), t1);
+        assert_eq!(
+            tracker.set_hovered_at("tools", true, at(50.0, 10.0), ms(t1, 10)),
+            HoverUpdate::Changed
+        );
+        assert!(tracker.is_hovered("tools"));
+    }
+
+    #[test]
+    fn calm_waits_again_after_the_handoff_window() {
+        let t0 = Instant::now();
+        let mut tracker = HoverExpandTracker::calm();
+        tracker.set_hovered_at("scripts", true, at(10.0, 10.0), t0);
+        let generation = tracker.pending_gen();
+        tracker.promote_pending(generation, ms(t0, INTENT_MS));
+        let t1 = ms(t0, 400);
+        tracker.set_hovered_at("scripts", false, at(300.0, 10.0), t1);
+        assert_eq!(
+            tracker.set_hovered_at("tools", true, at(60.0, 10.0), ms(t1, HANDOFF_MS + 50)),
+            HoverUpdate::Pending
+        );
     }
 
     #[test]
