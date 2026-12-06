@@ -12,19 +12,21 @@ use gpui_kit::component::input::{
 use gpui_kit::{Action, App, Menu, MenuItem, OsAction, SystemMenuType};
 
 use crate::actions::{
-    BringAllToFront, ClearCaptures, ClearDeviceCaptures, CloseWindow, DeleteSelected,
+    BringAllToFront, ClearCaptures, ClearDeviceCaptures, CloseWindow, CopyAsCurl, DeleteSelected,
     DetachInspector, ExportAll, ExportCurl, ExportRequest, ExportResponse, ExportSseEvents,
-    FocusSearch, Hide, HideOthers, InspectConsole, InspectEvents, InspectOverview, InspectRequest,
-    InspectResponse, InspectorPositionBelow, InspectorPositionRight, Minimize,
-    NewBreakpointFromSelection, NewScriptFromSelection, OpenAbout, OpenAgentSettings,
-    OpenAssertions, OpenBlock, OpenBreakpoints, OpenCodecs, OpenCommandPalette, OpenCompare,
-    OpenConnectDevice, OpenCreateMock, OpenCustomFields, OpenJourneys, OpenMapLocal, OpenMapRemote,
-    OpenNetworkConditioner, OpenNotes, OpenRepeat, OpenReplay, OpenRewrite, OpenSavedFilters,
-    OpenSavedSessions, OpenScenarios, OpenScripts, OpenSettings, OpenShare, OpenShortcutSheet,
-    OpenWorkspaces, Quit, SetupAndroidDevice, SetupAndroidEmulator, SetupIosDevice,
-    SetupIosSimulator, SetupThisMac, ShowAll, ThemeDark, ThemeLight, ToggleCapture,
-    ToggleFullScreen, ToggleProxy, ViewAllRequests, ViewSseRequests, WindowZoom, ZoomIn, ZoomOut,
-    ZoomReset,
+    FocusSearch, FocusSidebarFilter, Hide, HideOthers, InspectConsole, InspectEvents,
+    InspectNextTab, InspectOverview, InspectPrevTab, InspectRequest, InspectResponse,
+    InspectorPositionBelow, InspectorPositionRight, Minimize, NewBreakpointFromSelection,
+    NewScriptFromSelection, OpenAbout, OpenAgentSettings, OpenAssertions, OpenBlock,
+    OpenBreakpoints, OpenCodecs, OpenCommandPalette, OpenCompare, OpenConnectDevice,
+    OpenCreateMock, OpenCustomFields, OpenJourneys, OpenMapLocal, OpenMapRemote,
+    OpenNetworkConditioner, OpenNotes, OpenPausedBreakpoints, OpenRepeat, OpenReplay, OpenRewrite,
+    OpenSavedFilters, OpenSavedSessions, OpenScenarios, OpenScripts, OpenSettings, OpenShare,
+    OpenShortcutSheet, OpenWorkspaces, Quit, SetupAndroidDevice, SetupAndroidEmulator,
+    SetupIosDevice, SetupIosSimulator, SetupThisMac, ShowAll, ShowWalkthrough, ShowWelcomeTour,
+    ThemeDark, ThemeLight, ToggleCapture, ToggleFullScreen, ToggleInspector, ToggleProxy,
+    ToggleSidebar, ViewAllRequests, ViewPinnedRequests, ViewSseRequests, WindowZoom, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 use crate::state::{self, AppStore, InspectorTab, Library};
 use crate::theme::ThemeMode;
@@ -220,7 +222,7 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
         Menu::new("File").items([
             item("Connect Device…", OpenConnectDevice, ready),
             MenuItem::separator(),
-            item("Saved Capture Sessions…", OpenSavedSessions, ready),
+            item("Saved Capture Sessions", OpenSavedSessions, ready),
             MenuItem::separator(),
             MenuItem::submenu(Menu::new("Export Selected").items([
                 item("cURL…", ExportCurl, inspectable),
@@ -250,6 +252,7 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::os_action("Cut", InputCut, OsAction::Cut),
             MenuItem::os_action("Copy", InputCopy, OsAction::Copy),
+            item("Copy as cURL", CopyAsCurl, inspectable),
             MenuItem::os_action("Paste", InputPaste, OsAction::Paste),
             MenuItem::os_action("Select All", InputSelectAll, OsAction::SelectAll),
         ]),
@@ -301,6 +304,9 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
                 tab(InspectorTab::Console),
             ),
             MenuItem::separator(),
+            item("Previous Tab", InspectPrevTab, selected),
+            item("Next Tab", InspectNextTab, selected),
+            MenuItem::separator(),
             item(
                 "Detach Inspector",
                 DetachInspector,
@@ -308,14 +314,15 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
             ),
         ]),
         Menu::new("Rules").items([
-            item("Breakpoint Rules…", OpenBreakpoints, ready),
+            item("Breakpoint Rules", OpenBreakpoints, ready),
             item(
                 "New Breakpoint from Selected Request…",
                 NewBreakpointFromSelection,
                 inspectable,
             ),
+            item("Paused Breakpoints", OpenPausedBreakpoints, ready),
             MenuItem::separator(),
-            item("JavaScript Rules…", OpenScripts, ready),
+            item("JavaScript Rules", OpenScripts, ready),
             item(
                 "New JavaScript Rule from Selected Request…",
                 NewScriptFromSelection,
@@ -323,22 +330,22 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
             ),
         ]),
         Menu::new("Tools").items([
-            item("Map Local…", OpenMapLocal, ready),
-            item("Map Remote…", OpenMapRemote, ready),
-            item("Rewrite…", OpenRewrite, ready),
-            item("Block…", OpenBlock, ready),
-            item("Network Conditioner…", OpenNetworkConditioner, ready),
+            item("Map Local", OpenMapLocal, ready),
+            item("Map Remote", OpenMapRemote, ready),
+            item("Rewrite", OpenRewrite, ready),
+            item("Block", OpenBlock, ready),
+            item("Network Conditioner", OpenNetworkConditioner, ready),
             MenuItem::separator(),
-            item("Search Journeys…", OpenJourneys, ready),
-            item("Custom Fields…", OpenCustomFields, ready),
-            item("Capture Assertions…", OpenAssertions, ready),
-            item("Repeated Replay…", OpenRepeat, ready),
-            item("Saved Filters…", OpenSavedFilters, ready),
-            item("Notes and Highlights…", OpenNotes, ready),
+            item("Search Journeys", OpenJourneys, ready),
+            item("Custom Fields", OpenCustomFields, ready),
+            item("Capture Assertions", OpenAssertions, ready),
+            item("Repeated Replay", OpenRepeat, ready),
+            item("Saved Filters", OpenSavedFilters, ready),
+            item("Notes and Highlights", OpenNotes, ready),
             MenuItem::separator(),
             item("Compare Captures…", OpenCompare, ready && state.has_records),
             item("Edit and Resend…", OpenReplay, ready),
-            item("Test Scenarios…", OpenScenarios, ready),
+            item("Test Scenarios", OpenScenarios, ready),
             item(
                 "Save Capture as Mock…",
                 OpenCreateMock,
@@ -346,8 +353,8 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
             ),
             item("Redacted Export…", OpenShare, inspectable),
             MenuItem::separator(),
-            item("Configuration Workspaces…", OpenWorkspaces, ready),
-            item("Body Codecs…", OpenCodecs, ready),
+            item("Configuration Workspaces", OpenWorkspaces, ready),
+            item("Body Codecs", OpenCodecs, ready),
             item("Agent (MCP) Setup…", OpenAgentSettings, ready),
         ]),
         Menu::new("Certificate / Setup").items([
@@ -358,6 +365,8 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
             item("Android Device…", SetupAndroidDevice, ready),
         ]),
         Menu::new("View").items([
+            item("Toggle Sidebar", ToggleSidebar, library),
+            item("Toggle Inspector", ToggleInspector, ready && library),
             item(
                 "Inspector on Right",
                 InspectorPositionRight,
@@ -377,8 +386,10 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
                 library,
                 state.has_state() && state.sse_view,
             ),
+            item("Pinned Requests", ViewPinnedRequests, library),
             MenuItem::separator(),
             item("Find in Captured Traffic…", FocusSearch, library),
+            item("Filter Sidebar…", FocusSidebarFilter, library),
             item("Command Palette…", OpenCommandPalette, ready),
             MenuItem::separator(),
             check(
@@ -406,7 +417,12 @@ pub fn build_native_menus(state: &MenuState) -> Vec<Menu> {
             MenuItem::separator(),
             MenuItem::action("Bring All to Front", BringAllToFront),
         ]),
-        Menu::new("Help").items([item("Keyboard Shortcuts", OpenShortcutSheet, ready)]),
+        Menu::new("Help").items([
+            item("Keyboard Shortcuts", OpenShortcutSheet, ready),
+            MenuItem::separator(),
+            item("Welcome Tour", ShowWelcomeTour, ready),
+            item("Interactive Walkthrough", ShowWalkthrough, ready),
+        ]),
     ]
 }
 
@@ -672,5 +688,69 @@ mod tests {
         assert!(!MenuState::from_store(&store, MenuWindowRole::Main).modal);
         store.overlay = ActiveOverlay::CommandPalette;
         assert!(MenuState::from_store(&store, MenuWindowRole::Main).modal);
+    }
+
+    #[test]
+    fn added_workflow_items_follow_capability_rules() {
+        let none = build_native_menus(&MenuState::default());
+        for action in [
+            "streamglass::CopyAsCurl",
+            "streamglass::OpenPausedBreakpoints",
+            "streamglass::ToggleSidebar",
+            "streamglass::ToggleInspector",
+            "streamglass::ViewPinnedRequests",
+            "streamglass::FocusSidebarFilter",
+            "streamglass::ShowWelcomeTour",
+            "streamglass::ShowWalkthrough",
+        ] {
+            assert!(
+                find(&none, action).expect(action).is_disabled(),
+                "{action} must be disabled without a window"
+            );
+        }
+
+        let main = build_native_menus(&ready_main());
+        assert!(
+            find(&main, "streamglass::CopyAsCurl")
+                .unwrap()
+                .is_disabled(),
+            "Copy as cURL requires an inspectable selection"
+        );
+        for action in [
+            "streamglass::OpenPausedBreakpoints",
+            "streamglass::ToggleSidebar",
+            "streamglass::ToggleInspector",
+            "streamglass::ViewPinnedRequests",
+            "streamglass::FocusSidebarFilter",
+            "streamglass::ShowWelcomeTour",
+            "streamglass::ShowWalkthrough",
+        ] {
+            assert!(
+                !find(&main, action).expect(action).is_disabled(),
+                "{action} should be enabled on ready main window"
+            );
+        }
+
+        let detached = build_native_menus(&MenuState {
+            role: MenuWindowRole::Detached,
+            selected: true,
+            inspectable: true,
+            ..ready_main()
+        });
+        assert!(
+            !find(&detached, "streamglass::CopyAsCurl")
+                .unwrap()
+                .is_disabled()
+        );
+        assert!(
+            find(&detached, "streamglass::ToggleSidebar")
+                .unwrap()
+                .is_disabled()
+        );
+        assert!(
+            find(&detached, "streamglass::ViewPinnedRequests")
+                .unwrap()
+                .is_disabled()
+        );
     }
 }

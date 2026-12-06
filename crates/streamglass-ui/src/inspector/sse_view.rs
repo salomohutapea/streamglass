@@ -1,9 +1,10 @@
 //! SSE tab, laid out like DevTools' EventStream view.
 //!
 //! A compact list of the newest [`PAGE`] events with "Earlier (N)" pagination: one line per event
-//! with sequence, type, a data preview, the receive time and a delivery dot. Stream status and
-//! timing (headers, first event, duration, gap statistics) live in Overview ▸ SSE stream
-//! ([`InspectorPanel::render_sse_timing`]). Below the list, a detail pane
+//! with sequence, type badge, a data preview, the gap since the previous event, the receive time
+//! and a delivery dot. A slim status strip (state, event count, last-event age or duration) tops
+//! the tab; the full timing breakdown (headers, first event, gap statistics) lives in Overview ▸
+//! SSE stream ([`InspectorPanel::render_sse_timing`]). Below the list, a detail pane
 //! shows the selected event (or the newest one while nothing is pinned) in one read-only
 //! [`CodeViewer`], so long streams never create an editor per row.
 
@@ -23,10 +24,13 @@ use gpui_kit::{
 use streamglass_core::{CaptureRecord, SseEvent, SseStatus, StateRow};
 
 use super::panel::{BelowSplitGhost, SseDetailDrag};
-use super::waterfall::{self, format_ms};
+use super::waterfall::{self, GapInput, format_ms};
 use super::{CodeViewer, InspectorPanel, ui};
 use crate::state::{InspectorTab, format_request_time, started_at_ms};
-use crate::theme::{ActiveStreamglassTheme, Color, StreamglassPalette, typography};
+use crate::theme::{
+    ActiveStreamglassTheme, Color, StreamglassPalette, metrics, motion as theme_motion, radii,
+    space, typography,
+};
 
 /// Events per page of the list (newest first page, "Earlier" adds another).
 pub const PAGE: usize = 500;
@@ -177,24 +181,113 @@ fn now_ms() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
-/// Status dot; live tones pulse.
-fn status_dot(tone: Tone, palette: &StreamglassPalette) -> AnyElement {
-    let dot = div()
-        .size(px(7.0))
-        .flex_shrink_0()
-        .rounded_full()
-        .bg(tone.color(palette).to_hsla());
-    if matches!(tone, Tone::Live | Tone::Pending) {
-        crate::components::motion::pulse(
-            dot,
-            "sse-live-pulse",
-            Animation::new(Duration::from_millis(1600)).with_easing(pulsating_between(0.35, 1.0)),
+/// Status dot; live streams emit an expanding pulse ring, pending streams breathe softly.
+fn status_dot(tone: Tone, pulse_id: &'static str, palette: &StreamglassPalette) -> AnyElement {
+    let color = tone.color(palette);
+    match tone {
+        Tone::Live => div()
+            .relative()
+            .size(px(8.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(crate::components::motion::pulse_ring(color, pulse_id, 4.0))
+            .child(div().size(px(7.0)).rounded_full().bg(color.to_hsla()))
+            .into_any_element(),
+        Tone::Pending => crate::components::motion::pulse(
+            div()
+                .size(px(8.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .border_1()
+                .border_color(color.to_hsla()),
+            pulse_id,
+            Animation::new(Duration::from_millis(theme_motion::SSE_PULSE_MS))
+                .with_easing(pulsating_between(0.35, 1.0)),
             0.7,
             |dot, delta| dot.opacity(delta),
+        ),
+        Tone::Done | Tone::Warn | Tone::Bad => div()
+            .size(px(7.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(color.to_hsla())
+            .into_any_element(),
+    }
+}
+
+/// Compact styled badge for an SSE event type (`message`, `error`, or custom event name).
+fn event_type_badge(
+    event_type: &str,
+    selected: bool,
+    palette: &StreamglassPalette,
+) -> gpui_kit::Div {
+    let lower = event_type.to_ascii_lowercase();
+    let is_default = lower == "message";
+    let is_error = lower.contains("error");
+    let (fg, bg, border) = if is_error {
+        (
+            palette.danger,
+            palette.danger.mix(palette.bg, 14.0),
+            palette.danger.mix(palette.line, 38.0),
+        )
+    } else if !is_default {
+        (
+            palette.accent,
+            palette.accent.mix(palette.bg, 14.0),
+            palette.accent.mix(palette.line, 38.0),
+        )
+    } else if selected {
+        (
+            palette.selection_text,
+            palette.selection_hover.opacity(0.65),
+            palette.selection_border.opacity(0.55),
         )
     } else {
-        dot.into_any_element()
-    }
+        (palette.text_secondary, palette.raised, palette.line)
+    };
+    div()
+        .flex_none()
+        .max_w(px(140.0))
+        .overflow_hidden()
+        .text_ellipsis()
+        .px(px(space::SM))
+        .py(px(1.0)) // optical fit inside 26px row
+        .rounded(px(radii::BADGE))
+        .border_1()
+        .border_color(border.to_hsla())
+        .bg(bg.to_hsla())
+        .text_size(px(10.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg.to_hsla())
+        .child(SharedString::from(event_type.to_string()))
+}
+
+/// Compute per-event gaps and the 3x-median long-gap threshold for `record`.
+fn compute_event_gaps(record: &CaptureRecord) -> (Vec<Option<f64>>, f64) {
+    let inputs: Vec<GapInput> = record
+        .events
+        .iter()
+        .map(|e| GapInput {
+            received_at: e.received_at,
+            gap_ms: e.gap_ms,
+        })
+        .collect();
+    let headers_at_ms = record
+        .sse_diagnostics
+        .as_ref()
+        .and_then(|d| d.headers_at)
+        .and_then(started_at_ms);
+    let gaps = waterfall::event_gaps(&inputs, headers_at_ms);
+    let finite: Vec<f64> = gaps
+        .iter()
+        .copied()
+        .flatten()
+        .filter(|g| g.is_finite())
+        .collect();
+    let threshold = waterfall::long_gap_threshold(&finite);
+    (gaps, threshold)
 }
 
 /// One-line preview for a list row: whitespace collapsed, cut at [`ROW_PREVIEW`] characters.
@@ -221,10 +314,16 @@ pub fn row_preview(event: &SseEvent) -> String {
 pub const ROW_PREVIEW: usize = 240;
 /// Height of one event row.
 const ROW_H: f32 = 26.0;
+/// Width of the sequence `#` column.
+const SEQ_W: f32 = 42.0;
+/// Width of the Gap (`+Δ`) column when wide enough.
+const GAP_W: f32 = 68.0;
 /// Width of the Time column.
 const TIME_W: f32 = 92.0;
 /// Below this content width the Time column is hidden.
 const NARROW_W: f32 = 420.0;
+/// Above this content width the Gap column is also shown alongside Time.
+const WIDE_W: f32 = 540.0;
 /// Smallest SSE detail pane (meta line + the viewer's 140px minimum).
 const DETAIL_MIN_H: f32 = 170.0;
 /// Space kept for the list (header row + a few rows) when dragging the detail pane up.
@@ -253,13 +352,92 @@ impl InspectorPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
+        let row = self.row(self.store.read(cx));
+        let is_sse = record.is_sse_record() || row.is_some_and(|r| r.is_sse);
+        let stream_status = status(row, record);
+        let (status_label, status_tone, status_desc) = status_info(stream_status);
+        let live = is_sse && !stream_status.is_ended();
+
+        let status_strip = is_sse.then(|| {
+            let default = Default::default();
+            let d = record.sse_diagnostics.as_ref().unwrap_or(&default);
+            let count = if d.event_count > 0 {
+                d.event_count
+            } else if record.event_count > 0 {
+                record.event_count
+            } else {
+                record.events.len() as u64
+            };
+            let count_label = if count == 1 {
+                "1 event".to_string()
+            } else {
+                format!("{} events", group_thousands(count))
+            };
+            let at = |value: Option<f64>| value.and_then(started_at_ms);
+            let timing_note = if live {
+                (stream_status != SseStatus::Connecting)
+                    .then(|| at(d.last_event_at).or(at(d.headers_at)))
+                    .flatten()
+                    .map(|last| format!("Last event {} ago", format_ms((now_ms() - last).max(0.0))))
+            } else {
+                match (
+                    at(d.ended_at.or(record.ended_at)),
+                    started_at_ms(record.started_at),
+                ) {
+                    (Some(end), Some(start)) => {
+                        Some(format!("Duration {}", format_ms((end - start).max(0.0))))
+                    }
+                    _ => None,
+                }
+            };
+            div()
+                .flex_none()
+                .h(px(28.0))
+                .px(px(space::LG))
+                .flex()
+                .items_center()
+                .gap(px(space::MD))
+                .bg(palette.raised.opacity(0.35).to_hsla())
+                .border_b_1()
+                .border_color(palette.line_subtle.to_hsla())
+                .text_size(px(11.0))
+                .child(
+                    div()
+                        .id("sse-tab-status")
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(status_tone.color(&palette).to_hsla())
+                        .tooltip(move |window, cx| Tooltip::new(status_desc).build(window, cx))
+                        .child(status_dot(status_tone, "sse-tab-live-pulse", &palette))
+                        .child(status_label),
+                )
+                .child(
+                    div()
+                        .text_color(palette.muted.to_hsla())
+                        .child(SharedString::from(count_label)),
+                )
+                .child(div().flex_1())
+                .children(timing_note.map(|note| {
+                    ui::mono(note, cx)
+                        .text_size(px(10.5))
+                        .text_color(palette.muted.to_hsla())
+                }))
+        });
+
         let warning = record.capture_warning.clone().map(|w| {
             div()
                 .flex_none()
-                .px(px(10.0))
-                .py(px(5.0))
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .px(px(space::LG))
+                .py(px(space::SM))
+                .bg(palette.q_warn.mix(palette.bg, 8.0).to_hsla())
                 .border_b_1()
                 .border_color(palette.line_subtle.to_hsla())
+                .child(ui::icon(IconName::TriangleAlert, 12.0, palette.q_warn))
                 .child(ui::selectable_muted("sse-capture-warning", w, &palette).text_size(px(11.0)))
         });
         let fields = self.render_custom_fields(InspectorTab::Events, cx);
@@ -268,34 +446,69 @@ impl InspectorPanel {
             .flex()
             .flex_col()
             .when(fill, |d| d.size_full().min_h_0())
+            .children(status_strip)
             .children(warning);
         if record.events.is_empty() {
             self.sse_list.detail = None;
             self.sse_list.detail_index = None;
-            let live = is_live(self.row(self.store.read(cx)), record);
+            let empty_el: AnyElement = if live {
+                div()
+                    .flex_1()
+                    .min_h(px(120.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::SM))
+                    .px(px(space::XL))
+                    .py(px(space::XXXL))
+                    .text_center()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(status_dot(status_tone, "sse-empty-live-pulse", &palette))
+                            .child(
+                                div()
+                                    .text_size(px(typography::BASE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text.to_hsla())
+                                    .child("Waiting for SSE events…"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(280.0))
+                            .text_size(px(11.0))
+                            .text_color(palette.muted.to_hsla())
+                            .child("Events will appear here as the server streams them."),
+                    )
+                    .into_any_element()
+            } else {
+                ui::empty_state(
+                    IconName::Radio,
+                    Some("No SSE events"),
+                    "No server-sent events were captured in this request.",
+                    &palette,
+                )
+                .into_any_element()
+            };
             return root
                 .child(
                     div()
                         .when(fill, |d| d.flex_1().min_h_0())
-                        .p(px(10.0))
+                        .p(px(space::LG))
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
-                        .child(ui::empty_state(
-                            IconName::Radio,
-                            None,
-                            if live {
-                                "No events yet."
-                            } else {
-                                "No SSE events in this request."
-                            },
-                            &palette,
-                        ))
+                        .gap(px(space::MD))
+                        .child(empty_el)
                         .children(fields),
                 )
                 .into_any_element();
         }
-        let list = self.render_event_list(record, fill, fields, cx);
+        let (gaps, long_threshold) = compute_event_gaps(record);
+        let list = self.render_event_list(record, &gaps, long_threshold, fill, fields, cx);
         // The splitter only works when the tab fills the pane: in a scrolling pane the list has a
         // fixed height, so there is nothing to trade space with.
         let splitter = if fill {
@@ -306,7 +519,7 @@ impl InspectorPanel {
                 .bg(palette.line.to_hsla())
                 .into_any_element()
         };
-        let detail = self.render_event_detail(record, fill, window, cx);
+        let detail = self.render_event_detail(record, &gaps, long_threshold, fill, window, cx);
         root.on_drag_move(cx.listener(Self::on_detail_drag_move))
             .on_drop(cx.listener(|this, _: &SseDetailDrag, _, cx| {
                 this.sse_detail_dragging = false;
@@ -430,11 +643,11 @@ impl InspectorPanel {
                 .id("sse-status")
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(space::SM))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(tone.color(&palette).to_hsla())
                 .tooltip(move |window, cx| Tooltip::new(description).build(window, cx))
-                .child(status_dot(tone, &palette))
+                .child(status_dot(tone, "sse-overview-live-pulse", &palette))
                 .child(ui::selectable_text("sse-pill-label", label))
                 .into_any_element(),
             &palette,
@@ -516,7 +729,7 @@ impl InspectorPanel {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(space::MD))
                 .child(ui::h3("SSE stream", &palette))
                 .child(ui::dl_boxed(rows, &palette))
                 .into_any_element(),
@@ -536,6 +749,8 @@ impl InspectorPanel {
     fn render_event_list(
         &mut self,
         record: &CaptureRecord,
+        gaps: &[Option<f64>],
+        long_threshold: f64,
         fill: bool,
         trailing: Option<AnyElement>,
         cx: &mut Context<Self>,
@@ -543,6 +758,7 @@ impl InspectorPanel {
         let palette = ActiveStreamglassTheme::palette(cx);
         let events = &record.events;
         let narrow = self.panel_width.is_some_and(|w| w - 20.0 <= NARROW_W);
+        let wide = self.panel_width.is_none_or(|w| w - 20.0 >= WIDE_W);
         let first = events.len().saturating_sub(self.sse_list.shown);
         if self
             .sse_list
@@ -555,21 +771,44 @@ impl InspectorPanel {
         let following = self.sse_list.selected.is_none();
         let all_zero = events.iter().all(|e| e.sequence == 0);
         let zero_indexed = !all_zero && events.first().is_some_and(|e| e.sequence == 0);
+        let show_gap = wide
+            && !narrow
+            && gaps[first..]
+                .iter()
+                .any(|g| g.is_some_and(|ms| ms.is_finite()));
 
         let header_row = div()
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .h(px(24.0))
-            .px(px(10.0))
+            .gap(px(space::MD))
+            .h(px(metrics::COLUMN_HEADING_HEIGHT))
+            .px(px(space::LG))
             .border_b_1()
             .border_color(palette.line.to_hsla())
-            .bg(palette.raised.opacity(0.35).to_hsla())
+            .bg(palette.raised.to_hsla())
             .text_size(px(typography::COLUMN_HEADING))
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette.text_secondary.to_hsla())
-            .child(div().w(px(34.0)).flex_none().child("#"))
+            .child(
+                div()
+                    .w(px(SEQ_W))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .child("#"),
+            )
             .child(div().flex_1().min_w_0().child("Type · data"))
+            .when(show_gap, |d| {
+                d.child(
+                    div()
+                        .w(px(GAP_W))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .child("Gap"),
+                )
+            })
             .when(!narrow, |d| {
                 d.child(
                     div()
@@ -580,21 +819,31 @@ impl InspectorPanel {
                         .child("Time"),
                 )
             })
-            .child(div().w(px(10.0)).flex_none());
+            .child(div().w(px(12.0)).flex_none());
 
         let earlier = (first > 0).then(|| {
-            div().px(px(10.0)).py(px(4.0)).child(
-                Button::new("events-earlier")
-                    .label(format!("Earlier ({first})"))
-                    .ghost()
-                    .small()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sse_list.shown += PAGE;
-                        cx.notify();
-                    })),
-            )
+            div()
+                .flex_none()
+                .px(px(space::LG))
+                .py(px(space::XS))
+                .bg(palette.raised.opacity(0.25).to_hsla())
+                .border_b_1()
+                .border_color(palette.line_subtle.to_hsla())
+                .child(
+                    Button::new("events-earlier")
+                        .icon(IconName::ArrowUp)
+                        .label(format!("Earlier ({first})"))
+                        .ghost()
+                        .xsmall()
+                        .cursor_pointer()
+                        .tooltip("Load earlier events from this stream")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sse_list.shown += PAGE;
+                            cx.notify();
+                        })),
+                )
         });
+        let row_hover = palette.hover.opacity(0.55).to_hsla();
         let rows: Vec<AnyElement> = events[first..]
             .iter()
             .enumerate()
@@ -608,14 +857,50 @@ impl InspectorPanel {
                     _ => palette.muted,
                 };
                 let sequence = sequence_number_with_flags(event, index, all_zero, zero_indexed);
+                let event_type = event.event.as_deref().unwrap_or("message");
+                let preview = row_preview(event);
+                let gap = gaps.get(index).copied().flatten().filter(|g| g.is_finite());
+                let is_long_gap = gap.is_some_and(|g| g > long_threshold);
+                let accent_bar = if selected {
+                    if following {
+                        palette.accent.opacity(0.55)
+                    } else {
+                        palette.accent
+                    }
+                } else {
+                    Color::TRANSPARENT
+                };
+                let seq_color = if selected && !following {
+                    palette.selection_muted
+                } else {
+                    palette.muted
+                };
+                let preview_color = if preview.is_empty() {
+                    palette.muted
+                } else if selected && !following {
+                    palette.selection_text
+                } else {
+                    palette.text_secondary
+                };
+                let time_color = if selected && !following {
+                    palette.selection_muted
+                } else {
+                    palette.muted
+                };
+                let preview_text = if preview.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    preview
+                };
                 div()
                     .id(SharedString::from(format!("event-row-{index}")))
+                    .relative()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(space::MD))
                     .h(px(ROW_H))
                     .flex_none()
-                    .px(px(10.0))
+                    .px(px(space::LG))
                     .border_b_1()
                     .border_color(palette.line_subtle.to_hsla())
                     .cursor_pointer()
@@ -626,14 +911,29 @@ impl InspectorPanel {
                             palette.traffic_selection.to_hsla()
                         })
                     })
-                    .when(!selected, |d| d.hover(|s| s.bg(palette.hover.to_hsla())))
+                    .when(!selected && offset % 2 == 1, |d| {
+                        d.bg(palette.raised.opacity(0.20).to_hsla())
+                    })
+                    .when(!selected, |d| d.hover(move |s| s.bg(row_hover)))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_event(index, cx)))
+                    // 2px inset left accent indicator matching `--traffic-selection`.
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .w(px(2.0))
+                            .bg(accent_bar.to_hsla()),
+                    )
                     .child(
                         ui::mono(sequence.to_string(), cx)
-                            .w(px(34.0))
+                            .w(px(SEQ_W))
                             .flex_none()
+                            .flex()
+                            .justify_end()
                             .text_size(px(10.5))
-                            .text_color(palette.muted.to_hsla()),
+                            .text_color(seq_color.to_hsla()),
                     )
                     .child(
                         div()
@@ -641,31 +941,69 @@ impl InspectorPanel {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::MD))
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .child(event_type_badge(
+                                event_type,
+                                selected && !following,
+                                &palette,
+                            ))
                             .child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(140.0))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(11.5))
-                                    .child(SharedString::from(
-                                        event.event.clone().unwrap_or_else(|| "message".into()),
-                                    )),
-                            )
-                            .child(
-                                ui::mono(row_preview(event), cx)
+                                ui::mono(preview_text, cx)
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .text_size(px(11.0))
-                                    .text_color(palette.text_secondary.to_hsla()),
+                                    .text_color(preview_color.to_hsla()),
                             ),
                     )
+                    .when(show_gap, |d| {
+                        let gap_cell: AnyElement = match gap {
+                            Some(ms) if is_long_gap => div()
+                                .id(SharedString::from(format!("sse-gap-{index}")))
+                                .w(px(GAP_W))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(space::XXS))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Long gap (>3× median between events)")
+                                        .build(window, cx)
+                                })
+                                .child(ui::icon(
+                                    IconName::TriangleAlert,
+                                    10.0,
+                                    palette.event_gap_long,
+                                ))
+                                .child(
+                                    ui::mono(format!("+{}", format_ms(ms)), cx)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(palette.event_gap_long.to_hsla()),
+                                )
+                                .into_any_element(),
+                            Some(ms) => ui::mono(format!("+{}", format_ms(ms)), cx)
+                                .w(px(GAP_W))
+                                .flex_none()
+                                .flex()
+                                .justify_end()
+                                .text_size(px(10.5))
+                                .text_color(time_color.to_hsla())
+                                .into_any_element(),
+                            None => ui::mono("—", cx)
+                                .w(px(GAP_W))
+                                .flex_none()
+                                .flex()
+                                .justify_end()
+                                .text_size(px(10.5))
+                                .text_color(palette.muted.opacity(0.6).to_hsla())
+                                .into_any_element(),
+                        };
+                        d.child(gap_cell)
+                    })
                     .when(!narrow, |d| {
                         d.child(
                             ui::mono(
@@ -679,13 +1017,13 @@ impl InspectorPanel {
                             .flex()
                             .justify_end()
                             .text_size(px(10.5))
-                            .text_color(palette.muted.to_hsla()),
+                            .text_color(time_color.to_hsla()),
                         )
                     })
                     .child(
                         div()
                             .id(SharedString::from(format!("sse-del-state-{index}")))
-                            .w(px(10.0))
+                            .w(px(12.0))
                             .flex_none()
                             .flex()
                             .justify_center()
@@ -706,12 +1044,12 @@ impl InspectorPanel {
             .when(!fill, |d| d.max_h(px(300.0)))
             .children(earlier)
             .children(rows)
-            .children(trailing.map(|t| div().p(px(10.0)).child(t)));
+            .children(trailing.map(|t| div().p(px(space::LG)).child(t)));
         div()
             .min_w_0()
             .flex()
             .flex_col()
-            .when(fill, |d| d.flex_1().min_h(px(96.0)))
+            .when(fill, |d| d.flex_1().min_h(px(LIST_MIN_H)))
             .child(header_row)
             .child(body)
             .into_any_element()
@@ -721,6 +1059,8 @@ impl InspectorPanel {
     fn render_event_detail(
         &mut self,
         record: &CaptureRecord,
+        gaps: &[Option<f64>],
+        long_threshold: f64,
         fill: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -743,6 +1083,7 @@ impl InspectorPanel {
             let data = event.data.clone();
             viewer.update(cx, |v, cx| {
                 v.set_fill_pane(true);
+                v.set_show_copy(false);
                 v.show_body(data.as_deref(), false, None, window, cx);
             });
             self.sse_list.detail_index = Some(index);
@@ -751,8 +1092,12 @@ impl InspectorPanel {
         let all_zero = events.iter().all(|e| e.sequence == 0);
         let zero_indexed = !all_zero && events.first().is_some_and(|e| e.sequence == 0);
         let sequence = sequence_number_with_flags(event, index, all_zero, zero_indexed);
+        let event_type = event.event.as_deref().unwrap_or("message");
         let size = event.data.as_deref().map_or(0, str::len) as u64;
         let received = event.received_at.map(format_request_time);
+        let event_id = event.id.clone().filter(|id| !id.is_empty());
+        let gap = gaps.get(index).copied().flatten().filter(|g| g.is_finite());
+        let is_long_gap = gap.is_some_and(|g| g > long_threshold);
         let state = delivery(event);
         let state_color = match state {
             "Forwarded" => palette.q_ok,
@@ -764,30 +1109,76 @@ impl InspectorPanel {
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(12.0))
-            .h(px(28.0))
-            .px(px(10.0))
+            .gap(px(space::MD))
+            .h(px(30.0))
+            .px(px(space::LG))
+            .bg(palette.raised.opacity(0.45).to_hsla())
             .border_b_1()
             .border_color(palette.line_subtle.to_hsla())
             .text_size(px(11.0))
             .text_color(palette.text_secondary.to_hsla())
+            .overflow_hidden()
             .child(
                 div()
                     .flex_none()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.text.to_hsla())
-                    .child(SharedString::from(format!(
-                        "#{sequence} {}",
-                        event.event.clone().unwrap_or_else(|| "message".into())
-                    ))),
-            )
-            .child(ui::mono(format!("{} B", group_thousands(size)), cx).text_size(px(10.5)))
-            .children(received.map(|t| ui::mono(t, cx).text_size(px(10.5))))
-            .child(
-                div()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(space::SM))
+                    .child(
+                        ui::mono(format!("#{sequence}"), cx)
+                            .text_size(px(10.5))
+                            .text_color(palette.muted.to_hsla()),
+                    )
+                    .child(event_type_badge(event_type, false, &palette)),
+            )
+            .child(ui::mono(format!("{} B", group_thousands(size)), cx).text_size(px(10.5)))
+            .children(event_id.map(|id| {
+                ui::mono(format!("id: {id}"), cx)
+                    .max_w(px(120.0))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(10.5))
+                    .text_color(palette.muted.to_hsla())
+            }))
+            .children(gap.map(|ms| {
+                if is_long_gap {
+                    div()
+                        .id("sse-detail-gap")
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XXS))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Long gap (>3× median between events)").build(window, cx)
+                        })
+                        .child(ui::icon(
+                            IconName::TriangleAlert,
+                            10.0,
+                            palette.event_gap_long,
+                        ))
+                        .child(
+                            ui::mono(format!("+{}", format_ms(ms)), cx)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.event_gap_long.to_hsla()),
+                        )
+                        .into_any_element()
+                } else {
+                    ui::mono(format!("+{}", format_ms(ms)), cx)
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .text_color(palette.muted.to_hsla())
+                        .into_any_element()
+                }
+            }))
+            .children(received.map(|t| ui::mono(t, cx).flex_none().text_size(px(10.5))))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::XS))
                     .text_color(state_color.to_hsla())
                     .child(div().size(px(6.0)).rounded_full().bg(state_color.to_hsla()))
                     .child(state),
@@ -797,10 +1188,15 @@ impl InspectorPanel {
                 d.child(
                     div()
                         .id("sse-detail-latest")
-                        .px(px(6.0))
-                        .rounded(px(4.0))
+                        .flex_none()
+                        .px(px(space::SM))
+                        .py(px(1.0)) // optical fit inside 30px bar
+                        .rounded(px(radii::BADGE))
+                        .border_1()
+                        .border_color(palette.line.to_hsla())
                         .bg(palette.raised.to_hsla())
                         .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.muted.to_hsla())
                         .tooltip(|window, cx| {
                             Tooltip::new("Showing the newest event. Click a row to pin one.")
@@ -809,12 +1205,28 @@ impl InspectorPanel {
                         .child("Latest"),
                 )
             })
+            .when(!following, |d| {
+                d.child(
+                    Button::new("sse-follow-latest")
+                        .label("Follow latest")
+                        .ghost()
+                        .xsmall()
+                        .cursor_pointer()
+                        .tooltip("Resume following the newest event")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sse_list.selected = None;
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Button::new("sse-detail-copy")
+                    .icon(IconName::Copy)
                     .label("Copy")
                     .ghost()
                     .xsmall()
                     .cursor_pointer()
+                    .tooltip("Copy event data")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
                         this.toast("Copied event data".into(), cx);

@@ -46,6 +46,8 @@ gpui_kit::actions!(
         InspectResponse,
         InspectEvents,
         InspectConsole,
+        InspectPrevTab,
+        InspectNextTab,
         DetachInspector,
         // --- Rules ---
         OpenBreakpoints,
@@ -220,6 +222,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-d", OpenConnectDevice, None),
         KeyBinding::new("cmd-shift-s", OpenSavedSessions, None),
+        KeyBinding::new("cmd-shift-b", OpenBreakpoints, None),
         KeyBinding::new("cmd-shift-p", ToggleCapture, None),
         KeyBinding::new("cmd-shift-k", ToggleProxy, None),
         KeyBinding::new("cmd-1", InspectOverview, None),
@@ -227,6 +230,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-3", InspectResponse, None),
         KeyBinding::new("cmd-4", InspectEvents, None),
         KeyBinding::new("cmd-5", InspectConsole, None),
+        KeyBinding::new("cmd-[", InspectPrevTab, None),
+        KeyBinding::new("cmd-]", InspectNextTab, None),
         KeyBinding::new("cmd-shift-i", DetachInspector, None),
         KeyBinding::new("cmd-f", FocusSearch, Some(WORKBENCH)),
         KeyBinding::new("cmd-k", OpenCommandPalette, None),
@@ -235,23 +240,38 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-+", ZoomIn, None),
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("cmd-0", ZoomReset, None),
-        // Renderer shortcuts
+        // Workbench shortcuts (contextual so they never shadow Input or CODE_EDITOR)
         KeyBinding::new("cmd-shift-f", FocusSidebarFilter, Some(WORKBENCH)),
+        KeyBinding::new("cmd-l", ClearCaptures, Some(WORKBENCH)),
+        KeyBinding::new("cmd-r", OpenReplay, Some(WORKBENCH)),
+        // Bound before TRAFFIC_TABLE's `cmd-c` so the native Edit menu displays ⇧⌘C without
+        // colliding with Edit ▸ Copy (⌘C).
+        KeyBinding::new("cmd-shift-c", CopyAsCurl, Some(WORKBENCH)),
+        KeyBinding::new("cmd-z", UndoDelete, Some(WORKBENCH)),
+        KeyBinding::new("alt-cmd-s", ToggleSidebar, Some(WORKBENCH)),
+        KeyBinding::new("alt-cmd-i", ToggleInspector, Some(WORKBENCH)),
         // Traffic table (App.tsx:458-466)
         KeyBinding::new("down", SelectNextRow, Some(TRAFFIC_TABLE)),
         KeyBinding::new("up", SelectPrevRow, Some(TRAFFIC_TABLE)),
+        KeyBinding::new("cmd-up", SelectFirstRow, Some(TRAFFIC_TABLE)),
+        KeyBinding::new("cmd-down", SelectLastRow, Some(TRAFFIC_TABLE)),
         KeyBinding::new("home", SelectFirstRow, Some(TRAFFIC_TABLE)),
         KeyBinding::new("end", SelectLastRow, Some(TRAFFIC_TABLE)),
         KeyBinding::new("shift-down", ExtendSelectionDown, Some(TRAFFIC_TABLE)),
         KeyBinding::new("shift-up", ExtendSelectionUp, Some(TRAFFIC_TABLE)),
         KeyBinding::new("cmd-a", SelectAllRows, Some(TRAFFIC_TABLE)),
-        KeyBinding::new("delete", DeleteSelected, Some(TRAFFIC_TABLE)),
+        // Bound first so Capture ▸ Delete Selected Request displays ⌘⌫ instead of bare ⌦.
+        KeyBinding::new("cmd-backspace", DeleteSelected, Some(TRAFFIC_TABLE)),
         KeyBinding::new("backspace", DeleteSelected, Some(TRAFFIC_TABLE)),
+        KeyBinding::new("delete", DeleteSelected, Some(TRAFFIC_TABLE)),
         KeyBinding::new("cmd-c", CopyAsCurl, Some(TRAFFIC_TABLE)),
         KeyBinding::new("escape", ClearSelection, Some(TRAFFIC_TABLE)),
         KeyBinding::new("shift-f10", OpenRowContextMenu, Some(TRAFFIC_TABLE)),
         KeyBinding::new("enter", ActivateRow, Some(TRAFFIC_TABLE)),
+        // Space stays an activation key (Enter/Space on a focused row, like any native list); pinning
+        // uses ⌘D ("bookmark") so a stray Space while scrolling never changes data.
         KeyBinding::new("space", ActivateRow, Some(TRAFFIC_TABLE)),
+        KeyBinding::new("cmd-d", PinSelected, Some(TRAFFIC_TABLE)),
         KeyBinding::new("cmd-z", Undo, Some(TRAFFIC_TABLE)),
         // Column headers and resizers
         KeyBinding::new("alt-left", MoveColumnLeft, Some(COLUMN_HEADER)),
@@ -265,6 +285,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("up", SplitterIncrease, Some(SPLITTER_HORIZONTAL)),
         // Filter bar / sidebar filter
         KeyBinding::new("escape", DismissFilter, Some(FILTER_BAR)),
+        KeyBinding::new("cmd-enter", AddFilterCondition, Some(FILTER_BAR)),
         KeyBinding::new("escape", ClearSidebarFilter, Some(SIDEBAR_FILTER)),
         // ListSearch (Cmd+F focuses it in windows that host one)
         KeyBinding::new("cmd-f", FocusListSearch, Some(LIST_SEARCH_HOST)),
@@ -272,6 +293,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("enter", OpenFirstMatch, Some(LIST_SEARCH)),
         // Paused breakpoint window
         KeyBinding::new("cmd-enter", ContinueGate, Some(PAUSED_WINDOW)),
+        KeyBinding::new("cmd-shift-backspace", DropGate, Some(PAUSED_WINDOW)),
         // Settings / Setup aux windows
         KeyBinding::new("escape", CloseAuxWindow, Some(AUX_WINDOW)),
         // Tour and walkthrough
@@ -414,6 +436,16 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     },
     ShortcutSpec {
         group: ShortcutGroup::General,
+        label: "Toggle sidebar",
+        keys: "⌥⌘S",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::General,
+        label: "Toggle inspector",
+        keys: "⌥⌘I",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::General,
         label: "Zoom in",
         keys: "⌘=",
     },
@@ -443,6 +475,26 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         keys: "⌘F",
     },
     ShortcutSpec {
+        group: ShortcutGroup::Capture,
+        label: "Add search condition (in filter bar)",
+        keys: "⌘↵",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Capture,
+        label: "Clear all requests",
+        keys: "⌘L",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Capture,
+        label: "Edit and resend selected",
+        keys: "⌘R",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Capture,
+        label: "Undo delete",
+        keys: "⌘Z",
+    },
+    ShortcutSpec {
         group: ShortcutGroup::Table,
         label: "Move selection",
         keys: "↑ ↓",
@@ -450,7 +502,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         group: ShortcutGroup::Table,
         label: "First or last request",
-        keys: "Home End",
+        keys: "⌘↑ ⌘↓",
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
@@ -474,13 +526,23 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
+        label: "Pin or unpin selected",
+        keys: "⌘D",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Table,
         label: "Delete selected",
-        keys: "⌫",
+        keys: "⌘⌫ ⌫",
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
         label: "Copy as cURL",
-        keys: "⌘C",
+        keys: "⌘⇧C ⌘C",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Table,
+        label: "Open focused request",
+        keys: "↵ Space",
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
@@ -524,13 +586,33 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     },
     ShortcutSpec {
         group: ShortcutGroup::Inspector,
+        label: "Previous or next tab",
+        keys: "⌘[ ⌘]",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Inspector,
         label: "Detach inspector",
         keys: "⌘⇧I",
     },
     ShortcutSpec {
         group: ShortcutGroup::Rules,
+        label: "Breakpoint rules",
+        keys: "⌘⇧B",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Rules,
         label: "Continue paused request",
         keys: "⌘↵",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Rules,
+        label: "Drop paused request",
+        keys: "⌘⇧⌫",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Rules,
+        label: "Save rule (rule editor)",
+        keys: "⌘S",
     },
     ShortcutSpec {
         group: ShortcutGroup::Rules,
@@ -578,10 +660,13 @@ mod tests {
             "cmd-,",
             "cmd-shift-d",
             "cmd-shift-s",
+            "cmd-shift-b",
             "cmd-shift-p",
             "cmd-shift-k",
             "cmd-1",
             "cmd-5",
+            "cmd-[",
+            "cmd-]",
             "cmd-shift-i",
             "cmd-k",
             "cmd-/",
@@ -594,6 +679,16 @@ mod tests {
         for keys in [
             "cmd-f",
             "cmd-z",
+            "cmd-l",
+            "cmd-r",
+            "cmd-shift-c",
+            "alt-cmd-s",
+            "alt-cmd-i",
+            "cmd-up",
+            "cmd-down",
+            "cmd-backspace",
+            "cmd-shift-backspace",
+            "space",
             "shift-down",
             "cmd-a",
             "backspace",
@@ -608,7 +703,6 @@ mod tests {
             "shift-f3",
             "cmd-d",
             "cmd-shift-l",
-            "cmd-l",
             "alt-up",
             "alt-down",
             "alt-shift-up",
@@ -626,12 +720,38 @@ mod tests {
             "cmd-v",
             "cmd-z",
             "cmd-shift-z",
+            "cmd-l",
+            "cmd-r",
+            "space",
         ] {
             assert!(
                 !find(keys, true),
                 "binding {keys} must not have None context so it cannot shadow Input or Root"
             );
         }
+
+        // First binding for CopyAsCurl and DeleteSelected determines their native NSMenu glyph.
+        let first_for = |name: &str| {
+            bindings
+                .iter()
+                .find(|b| b.action().name() == name)
+                .expect("action bound")
+        };
+        assert_eq!(
+            first_for("streamglass::CopyAsCurl")
+                .match_keystrokes(&[gpui_kit::Keystroke::parse("cmd-shift-c").unwrap()]),
+            Some(false)
+        );
+        assert_eq!(
+            first_for("streamglass::DeleteSelected")
+                .match_keystrokes(&[gpui_kit::Keystroke::parse("cmd-backspace").unwrap()]),
+            Some(false)
+        );
+        assert_eq!(
+            first_for("streamglass::PinSelected")
+                .match_keystrokes(&[gpui_kit::Keystroke::parse("cmd-d").unwrap()]),
+            Some(false)
+        );
     }
 
     #[test]
@@ -644,5 +764,6 @@ mod tests {
             );
         }
         assert!(SHORTCUTS.iter().any(|s| s.keys == "⌘⇧F"));
+        assert!(SHORTCUTS.iter().any(|s| s.keys == "⌘[ ⌘]"));
     }
 }

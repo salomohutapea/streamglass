@@ -8,15 +8,16 @@
 //! §M.9 fix: the update check runs from the main window's [`super::OverlayHost`] and the
 //! banner renders there (and in Tools), so an available update is actually shown.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    Animation, AnimationExt as _, AnyElement, App, Context, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    div, ease_out_quint,
 };
 
 use super::OverlayHost;
@@ -26,7 +27,7 @@ use crate::components::{
     glass_scope_sweep, motion,
 };
 use crate::theme::motion as motion_theme;
-use crate::theme::{BannerTone, metrics, radii, typography};
+use crate::theme::{BannerTone, metrics, radii, space, typography};
 use crate::windows::ui;
 use crate::workbench::common;
 
@@ -87,7 +88,7 @@ pub fn update_banner(id: &'static str, cx: &App) -> Option<AnyElement> {
         div()
             .flex()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .py(px(metrics::BANNER_PADDING.0))
             .px(px(metrics::BANNER_PADDING.1))
             .text_size(px(typography::BANNER))
@@ -106,7 +107,7 @@ pub fn update_banner(id: &'static str, cx: &App) -> Option<AnyElement> {
             )
             .child(
                 Button::new(SharedString::from(format!("{id}-download")))
-                    .px(px(12.0))
+                    .px(px(space::LG))
                     .primary()
                     .label("Download")
                     .cursor_pointer()
@@ -135,7 +136,22 @@ impl OverlayHost {
     pub(super) fn render_toasts(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let glass_active = glass::is_active(cx);
-        let toasts = crate::store(cx).read(cx).toasts.clone();
+        let reduce_motion = cx.reduce_motion();
+        let (toasts, closing_toasts) = {
+            let s = crate::store(cx).read(cx);
+            (
+                s.toasts.clone(),
+                if reduce_motion {
+                    Vec::new()
+                } else {
+                    s.closing_toasts.clone()
+                },
+            )
+        };
+        let items = closing_toasts
+            .into_iter()
+            .map(|ct| (ct.entry, Some(ct.generation)))
+            .chain(toasts.into_iter().map(|entry| (entry, None)));
         // Sit above the 26px status bar so its pills (network conditioning, …) stay visible.
         let mut stack = div()
             .absolute()
@@ -143,10 +159,11 @@ impl OverlayHost {
             .bottom(px(metrics::TOAST_INSET + metrics::FOOTER_HEIGHT))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::MD))
             .items_end()
             .child(glass_scope_begin("ov-toast"));
-        for (idx, entry) in toasts.into_iter().enumerate() {
+        for (idx, (entry, closing_gen)) in items.enumerate() {
+            let closing = closing_gen.is_some();
             let (id, delete_tick) = (entry.id, entry.delete_tick);
             let (glyph, tone) = match entry.toast.icon {
                 ToastIcon::Deleted => (IconName::Trash, p.danger),
@@ -159,9 +176,9 @@ impl OverlayHost {
                 .max_w(px(metrics::TOAST_MAX_WIDTH))
                 .flex()
                 .items_center()
-                .gap(px(10.0))
-                .px(px(12.0))
-                .py(px(11.0))
+                .gap(px(space::LG))
+                .px(px(space::LG))
+                .py(px(space::LG))
                 .rounded(px(radii::TOAST))
                 .when(!use_glass_slot, |d| {
                     d.border_1()
@@ -170,67 +187,86 @@ impl OverlayHost {
                         .shadow_md()
                 })
                 .when(use_glass_slot && !glass_active, |d| d.shadow_md())
-                .occlude()
-                .on_hover(move |hovered, _, cx| {
-                    let hovered = *hovered;
-                    let store = crate::store(cx);
-                    store.update(cx, |s, _| {
-                        if let Some(t) = s.toasts.iter_mut().find(|t| t.id == id) {
-                            t.held = hovered;
-                            if !hovered {
-                                t.shown_at = Instant::now();
+                .when(!closing, |d| {
+                    d.occlude().on_hover(move |hovered, _, cx| {
+                        let hovered = *hovered;
+                        let store = crate::store(cx);
+                        store.update(cx, |s, _| {
+                            if let Some(t) = s.toasts.iter_mut().find(|t| t.id == id) {
+                                t.held = hovered;
+                                if !hovered {
+                                    t.shown_at = Instant::now();
+                                }
                             }
-                        }
-                    });
+                        });
+                    })
                 })
                 .child(ui::icon(glyph, 15.0, tone))
                 .child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
-                        .text_size(px(12.0))
+                        .text_size(px(typography::BASE))
+                        .line_height(px(17.0))
                         .child(SharedString::from(entry.toast.message.clone())),
                 )
                 .when_some(entry.toast.action.clone(), |d, action| {
                     d.child(
                         div()
                             .id(SharedString::from(format!("toast-action-{id}")))
-                            .cursor_pointer()
-                            .px(px(4.0))
+                            .px(px(space::MD))
+                            .py(px(space::XS))
+                            .rounded(px(radii::BADGE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.accent.to_hsla())
                             .child(SharedString::from(action))
-                            .on_click(move |_, _, cx| {
-                                let store = crate::store(cx);
-                                store.update(cx, |s, cx| {
-                                    if delete_tick.is_some() {
-                                        s.undo_delete();
-                                    } else {
-                                        s.dismiss_toast(id);
-                                    }
-                                    cx.notify();
-                                });
+                            .when(!closing, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(p.hover.to_hsla()))
+                                    .active(|s| s.bg(p.accent.mix(p.bg, 18.0).to_hsla()))
+                                    .on_click(move |_, _, cx| {
+                                        let reduce = cx.reduce_motion();
+                                        let store = crate::store(cx);
+                                        store.update(cx, |s, cx| {
+                                            if delete_tick.is_some() {
+                                                s.undo_delete();
+                                            } else {
+                                                s.dismiss_toast(id);
+                                            }
+                                            if reduce {
+                                                s.clear_closing_toasts();
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
                             }),
                     )
                 })
                 .child(
                     div()
                         .id(SharedString::from(format!("toast-x-{id}")))
-                        .cursor_pointer()
-                        .p(px(2.0))
-                        .rounded(px(4.0))
+                        .p(px(space::XS))
+                        .rounded(px(radii::BADGE))
                         .text_color(p.muted.to_hsla())
-                        .hover(|s| s.bg(p.hover.to_hsla()).text_color(p.text.to_hsla()))
                         .child(ui::icon(IconName::X, 13.0, p.muted))
-                        .on_click(move |_, _, cx| {
-                            let store = crate::store(cx);
-                            let commit = store.update(cx, |s, cx| {
-                                cx.notify();
-                                s.dismiss_toast(id)
-                            });
-                            if let Some(ids) = commit {
-                                common::commit_delete(ids, cx);
-                            }
+                        .when(!closing, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(p.hover.to_hsla()).text_color(p.text.to_hsla()))
+                                .on_click(move |_, _, cx| {
+                                    let reduce = cx.reduce_motion();
+                                    let store = crate::store(cx);
+                                    let commit = store.update(cx, |s, cx| {
+                                        let commit = s.dismiss_toast(id);
+                                        if reduce {
+                                            s.clear_closing_toasts();
+                                        }
+                                        cx.notify();
+                                        commit
+                                    });
+                                    if let Some(ids) = commit {
+                                        common::commit_delete(ids, cx);
+                                    }
+                                })
                         }),
                 );
             let toast: AnyElement = if use_glass_slot {
@@ -250,13 +286,30 @@ impl OverlayHost {
             } else {
                 toast.into_any_element()
             };
-            // Reduced-motion-safe entrance (final frame only when the OS asks for less motion).
-            stack = stack.child(motion::fade_slide_up(
-                div().child(toast),
-                SharedString::from(format!("toast-in-{id}")),
-                8.0,
-                motion_theme::TOAST_IN_MS,
-            ));
+            if let Some(exit_gen) = closing_gen {
+                stack = stack.child(
+                    div()
+                        .with_animation(
+                            SharedString::from(format!("toast-slide-out-{id}-{exit_gen}")),
+                            Animation::new(Duration::from_millis(motion_theme::EXIT_MS))
+                                .with_easing(ease_out_quint()),
+                            |el, d| el.mt(px(motion_theme::DIALOG_SLIDE_PX * d)),
+                        )
+                        .child(motion::fade_out(
+                            div().child(toast),
+                            SharedString::from(format!("toast-out-{id}-{exit_gen}")),
+                            motion_theme::EXIT_MS,
+                        )),
+                );
+            } else {
+                // Reduced-motion-safe entrance (final frame only when the OS asks for less motion).
+                stack = stack.child(motion::fade_slide_up(
+                    div().child(toast),
+                    SharedString::from(format!("toast-in-{id}")),
+                    motion_theme::DIALOG_SLIDE_PX,
+                    motion_theme::TOAST_IN_MS,
+                ));
+            }
         }
         stack
             .child(glass_scope_sweep("ov-toast"))

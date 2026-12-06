@@ -5,15 +5,23 @@ use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::Icon;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div,
+    AnyElement, App, ClickEvent, ClipboardItem, Div, ElementId, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
+use crate::bridge::Toast;
 use crate::components::primitives;
-use crate::theme::{Color, StreamglassPalette, radii, typography};
+use crate::state::GlobalAppStore;
+use crate::theme::{Color, StreamglassPalette, radii, space, typography};
+
+/// Hover group shared by every `dl` row: the row tints and its copy button appears together.
+const DL_ROW_GROUP: &str = "inspector-dl-row";
+/// Hover group shared by every table row (row tint on hover).
+const TABLE_ROW_GROUP: &str = "inspector-table-row";
 
 /// Width of the `dt` column in definition lists.
 pub const DT_WIDTH: f32 = 110.0;
@@ -24,13 +32,58 @@ pub fn mono_font(cx: &App) -> SharedString {
     primitives::mono_font(cx)
 }
 
-/// `h3`: 11px, uppercase, muted, 20/10 margin.
+/// Copy `text` to the clipboard and confirm with a toast (`toast` should start with `Copied`
+/// so the toast gets the check icon). Works from any inspector view: the toast goes through the
+/// shared store, so no panel entity is needed.
+pub fn copy_with_toast(text: String, toast: impl Into<String>, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    if let Some(store) = cx.try_global::<GlobalAppStore>().map(|g| g.0.clone()) {
+        let toast = toast.into();
+        store.update(cx, |store, cx| {
+            store.push_toast(Toast::new(toast), None);
+            cx.notify();
+        });
+    }
+}
+
+/// Small icon button that stays hidden until the surrounding `group` is hovered, then copies
+/// `text` and shows `toast`. `id` must be unique within the window; the caller puts
+/// `.group(group)` on the row that should reveal it.
+#[must_use]
+pub fn hover_copy_button(
+    id: impl Into<SharedString>,
+    text: String,
+    toast: String,
+    group: &'static str,
+    palette: &StreamglassPalette,
+) -> Stateful<Div> {
+    let hover_fill = palette.hover.to_hsla();
+    let id: SharedString = id.into();
+    div()
+        .id(id)
+        .size(px(20.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(radii::INPUT))
+        .cursor_pointer()
+        .invisible()
+        .group_hover(group, |s| s.visible())
+        .hover(move |s| s.bg(hover_fill))
+        .child(icon(IconName::Copy, 11.0, palette.muted))
+        .tooltip(|window, cx| Tooltip::new("Copy").build(window, cx))
+        .on_click(move |_, _, cx| copy_with_toast(text.clone(), toast.clone(), cx))
+}
+
+/// `h3`: 11px, uppercase, muted. 12px above and 2px below; the parent column's gap adds the rest
+/// of the rhythm, so a heading sits closer to the block it introduces than to the one before.
 #[must_use]
 pub fn h3(text: impl Into<SharedString>, palette: &StreamglassPalette) -> Div {
     let text: SharedString = text.into();
     div()
-        .pt(px(12.0))
-        .pb(px(2.0))
+        .pt(px(space::LG))
+        .pb(px(space::XXS))
         .text_size(px(typography::H3))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(palette.muted.to_hsla())
@@ -97,6 +150,8 @@ pub fn empty_pane_label(text: impl Into<SharedString>, palette: &StreamglassPale
         .flex()
         .items_center()
         .justify_center()
+        .px(px(space::XL))
+        .text_center()
         .text_size(px(typography::BASE))
         .text_color(palette.muted.to_hsla())
         .child(text)
@@ -115,12 +170,14 @@ pub fn dl_boxed(rows: Vec<AnyElement>, palette: &StreamglassPalette) -> Div {
     div()
         .flex()
         .flex_col()
-        .rounded(px(4.0))
+        .rounded(px(radii::CARD))
         .border_1()
         .border_color(palette.line.to_hsla())
         .bg(palette.panel.to_hsla())
         .overflow_hidden()
-        .children(rows)
+        // Every row draws a bottom divider; pulling the list up by 1px pushes the last row's
+        // divider under the clipped frame so it doesn't double the outer border.
+        .child(div().flex().flex_col().mb(px(-1.0)).children(rows))
 }
 
 /// One `dt`/`dd` row styled as a crisp table row with vertical key/value divider.
@@ -130,7 +187,42 @@ pub fn dl_row_element(
     value: AnyElement,
     palette: &StreamglassPalette,
 ) -> AnyElement {
+    dl_row_inner(label, value, None, palette)
+}
+
+/// Like [`dl_row_element`], plus a copy button that appears while the row is hovered. `id` must
+/// be unique within the window; `toast` is shown after copying (e.g. `Copied URL`).
+#[must_use]
+pub fn dl_row_copyable(
+    id: impl Into<SharedString>,
+    label: AnyElement,
+    value: AnyElement,
+    copy_text: impl Into<SharedString>,
+    toast: impl Into<SharedString>,
+    palette: &StreamglassPalette,
+) -> AnyElement {
+    let copy = (id.into(), copy_text.into(), toast.into());
+    dl_row_inner(label, value, Some(copy), palette)
+}
+
+fn dl_row_inner(
+    label: AnyElement,
+    value: AnyElement,
+    copy: Option<(SharedString, SharedString, SharedString)>,
+    palette: &StreamglassPalette,
+) -> AnyElement {
+    let hover_fill = palette.hover.opacity(0.55).to_hsla();
+    let copy_button = copy.map(|(id, text, toast)| {
+        hover_copy_button(
+            id,
+            text.to_string(),
+            toast.to_string(),
+            DL_ROW_GROUP,
+            palette,
+        )
+    });
     div()
+        .group(DL_ROW_GROUP)
         .flex()
         .items_stretch()
         .min_w_0()
@@ -140,8 +232,8 @@ pub fn dl_row_element(
             div()
                 .w(px(DT_WIDTH + 16.0))
                 .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(5.0))
+                .px(px(space::MD))
+                .py(px(space::SM))
                 .border_r_1()
                 .border_color(palette.line_subtle.to_hsla())
                 .bg(palette.raised.opacity(0.35).to_hsla())
@@ -152,10 +244,16 @@ pub fn dl_row_element(
             div()
                 .flex_1()
                 .min_w_0()
-                .px(px(8.0))
-                .py(px(5.0))
+                .flex()
+                .items_start()
+                .gap(px(space::XS))
+                .pl(px(space::MD))
+                .pr(px(space::XS))
+                .py(px(space::SM))
                 .text_color(palette.text.to_hsla())
-                .child(value),
+                .group_hover(DL_ROW_GROUP, move |s| s.bg(hover_fill))
+                .child(div().flex_1().min_w_0().child(value))
+                .children(copy_button),
         )
         .into_any_element()
 }
@@ -229,9 +327,16 @@ pub fn selectable_dl_row(
 ) -> AnyElement {
     let label_id: SharedString = format!("{id_prefix}-k").into();
     let value_id: SharedString = format!("{id_prefix}-v").into();
-    dl_row_element(
+    let copy_id: SharedString = format!("{id_prefix}-copy").into();
+    let label: SharedString = label.into();
+    let value: SharedString = value.into();
+    let toast = format!("Copied {label}");
+    dl_row_copyable(
+        copy_id,
         selectable_text(label_id, label).into_any_element(),
-        selectable_text(value_id, value).into_any_element(),
+        selectable_text(value_id, value.clone()).into_any_element(),
+        value,
+        toast,
         palette,
     )
 }
@@ -262,10 +367,10 @@ pub fn selectable_error_text(
 pub fn pill(content: impl IntoElement, foreground: Color, palette: &StreamglassPalette) -> Div {
     div()
         .h(px(20.0))
-        .px(px(8.0))
+        .px(px(space::MD))
         .flex()
         .items_center()
-        .gap(px(5.0))
+        .gap(px(space::XS))
         .flex_shrink_0()
         .rounded(px(radii::PILL))
         .border_1()
@@ -300,15 +405,20 @@ pub fn disclosure_header(
 ) -> AnyElement {
     let id: SharedString = id.into();
     let label: SharedString = label.into();
+    let hover_fill = palette.hover.to_hsla();
+    let hover_text = palette.text.to_hsla();
     div()
         .id(id)
         .flex()
         .items_center()
-        .gap(px(4.0))
-        .py(px(4.0))
+        .gap(px(space::XS))
+        .py(px(space::XS))
+        .pl(px(space::XS))
+        .pr(px(space::SM))
+        .rounded(px(radii::BADGE))
         .cursor_pointer()
         .text_color(palette.text_secondary.to_hsla())
-        .hover(|s| s.text_color(palette.text.to_hsla()))
+        .hover(move |s| s.text_color(hover_text).bg(hover_fill))
         .child(icon(
             if open {
                 IconName::ChevronDown
@@ -342,8 +452,8 @@ pub fn table(columns: &[&str], rows: Vec<Vec<AnyElement>>, palette: &Streamglass
         .children(columns.iter().enumerate().map(|(ci, c)| {
             let mut cell = div()
                 .min_w_0()
-                .px(px(8.0))
-                .py(px(5.0))
+                .px(px(space::MD))
+                .py(px(space::SM))
                 .child(SharedString::from((*c).to_string()));
             if is_two_col && ci == 0 {
                 cell = cell.w(px(180.0)).flex_shrink_0();
@@ -360,7 +470,7 @@ pub fn table(columns: &[&str], rows: Vec<Vec<AnyElement>>, palette: &Streamglass
     div()
         .flex()
         .flex_col()
-        .rounded(px(4.0))
+        .rounded(px(radii::CARD))
         .border_1()
         .border_color(palette.line.to_hsla())
         .bg(palette.panel.to_hsla())
@@ -368,14 +478,25 @@ pub fn table(columns: &[&str], rows: Vec<Vec<AnyElement>>, palette: &Streamglass
         .child(header)
         .children(rows.into_iter().enumerate().map(|(ri, cells)| {
             let cell_count = cells.len();
-            let mut row = div().flex().items_stretch().when(ri % 2 == 1, |d| {
-                d.bg(palette.raised.opacity(0.28).to_hsla())
-            });
+            let mut row = div()
+                .group(TABLE_ROW_GROUP)
+                .flex()
+                .items_stretch()
+                .when(ri % 2 == 1, |d| {
+                    d.bg(palette.raised.opacity(0.28).to_hsla())
+                })
+                .group_hover(TABLE_ROW_GROUP, |s| {
+                    s.bg(palette.hover.opacity(0.55).to_hsla())
+                });
             if ri + 1 < row_count {
                 row = row.border_b_1().border_color(palette.line_subtle.to_hsla());
             }
             row.children(cells.into_iter().enumerate().map(|(ci, cell)| {
-                let mut td = div().min_w_0().px(px(8.0)).py(px(4.5)).child(cell);
+                let mut td = div()
+                    .min_w_0()
+                    .px(px(space::MD))
+                    .py(px(space::XS))
+                    .child(cell);
                 if is_two_col && ci == 0 {
                     td = td.w(px(180.0)).flex_shrink_0();
                 } else {
@@ -414,8 +535,8 @@ pub fn sticky_table(
         .children(columns.iter().enumerate().map(|(ci, c)| {
             let mut cell = div()
                 .min_w_0()
-                .px(px(10.0))
-                .py(px(5.0))
+                .px(px(space::LG))
+                .py(px(space::SM))
                 .child(SharedString::from((*c).to_string()));
             if is_two_col && ci == 0 {
                 cell = cell.w(px(190.0)).flex_shrink_0();
@@ -437,17 +558,28 @@ pub fn sticky_table(
         .overflow_y_scroll()
         .restrict_scroll_to_axis()
         .track_scroll(scroll)
-        .child(div().flex().flex_col().w_full().pb(px(8.0)).children(
+        .child(div().flex().flex_col().w_full().pb(px(space::MD)).children(
             rows.into_iter().enumerate().map(|(ri, cells)| {
                 let cell_count = cells.len();
-                let mut row = div().flex().items_stretch().when(ri % 2 == 1, |d| {
-                    d.bg(palette.raised.opacity(0.28).to_hsla())
-                });
+                let mut row = div()
+                    .group(TABLE_ROW_GROUP)
+                    .flex()
+                    .items_stretch()
+                    .when(ri % 2 == 1, |d| {
+                        d.bg(palette.raised.opacity(0.28).to_hsla())
+                    })
+                    .group_hover(TABLE_ROW_GROUP, |s| {
+                        s.bg(palette.hover.opacity(0.55).to_hsla())
+                    });
                 if ri + 1 < row_count {
                     row = row.border_b_1().border_color(palette.line_subtle.to_hsla());
                 }
                 row.children(cells.into_iter().enumerate().map(|(ci, cell)| {
-                    let mut td = div().min_w_0().px(px(10.0)).py(px(4.5)).child(cell);
+                    let mut td = div()
+                        .min_w_0()
+                        .px(px(space::LG))
+                        .py(px(space::XS))
+                        .child(cell);
                     if is_two_col && ci == 0 {
                         td = td.w(px(190.0)).flex_shrink_0();
                     } else {
@@ -471,7 +603,8 @@ pub fn sticky_table(
         .child(body)
 }
 
-/// Centered empty state (`.small-empty`): icon, optional heading, text.
+/// Centered empty state (`.small-empty`): icon, optional heading, text. The text is centred and
+/// wraps inside a readable width so a narrow inspector never clips it.
 #[must_use]
 pub fn empty_state(
     icon_name: IconName,
@@ -484,8 +617,10 @@ pub fn empty_state(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(6.0))
-        .py(px(32.0))
+        .gap(px(space::SM))
+        .px(px(space::XL))
+        .py(px(space::XXXL + space::MD))
+        .text_center()
         .text_color(palette.muted.to_hsla())
         .child(icon(icon_name, 22.0, palette.muted))
         .when_some(heading, |d, h| {
@@ -497,5 +632,9 @@ pub fn empty_state(
                     .child(SharedString::from(h.to_string())),
             )
         })
-        .child(SharedString::from(text.to_string()))
+        .child(
+            div()
+                .max_w(px(280.0))
+                .child(SharedString::from(text.to_string())),
+        )
 }

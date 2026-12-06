@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use super::OverlayHost;
 use crate::state::ActiveOverlay;
-use crate::theme::{Color, StreamglassPalette, metrics, typography};
+use crate::theme::{Color, StreamglassPalette, metrics, motion, radii, space, typography};
 use crate::windows::ui;
 
 /// Breakpoints, Scripts, Map Local, Network conditions: (name, text, stage caption).
@@ -62,6 +62,14 @@ const STREAM_EVENT_MS: u64 = 700;
 const AGENT_QUESTION: &str = "why did checkout return 401?";
 const AGENT_TYPE_MS: u64 = 45;
 const AGENT_LINE_GAP_MS: u64 = 450;
+/// Entrance of a staggered stage element (traffic rows, certificate chips, the check mark).
+const STAGE_ITEM_MS: u64 = motion::THEME_SWITCH_MS + 120;
+/// Extra duration per staggered item so later items land a beat after earlier ones.
+const STAGE_STAGGER_MS: u64 = 100;
+/// Corner radius of the illustrated mock cards on the tour stage.
+const STAGE_CARD_RADIUS: f32 = 10.0;
+/// Blink period of the fake terminal cursor on the agent slide.
+const CURSOR_BLINK_MS: u64 = 900;
 
 /// What to do after marking the welcome tour finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,10 +201,10 @@ fn stage(
      -> AnyElement {
         div()
             .h(px(23.0))
-            .px(px(10.0))
+            .px(px(space::LG))
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(space::MD))
             .when(selected, |d| d.bg(p.raised.to_hsla()))
             .when(!last && !selected, |d| {
                 d.border_b_1().border_color(p.line_subtle.to_hsla())
@@ -223,8 +231,10 @@ fn stage(
             )
             .with_animation(
                 SharedString::from(format!("ob-s0-r{idx}-{epoch}-{slide_gen}")),
-                Animation::new(Duration::from_millis(550 + idx as u64 * 140))
-                    .with_easing(ease_out_quint()),
+                Animation::new(Duration::from_millis(
+                    STAGE_ITEM_MS + idx as u64 * STAGE_STAGGER_MS,
+                ))
+                .with_easing(ease_out_quint()),
                 move |el, d| {
                     let t = stagger_progress(d, idx as f32 * 0.14);
                     el.opacity(t).ml(px(-14.0 * (1.0 - t)))
@@ -248,7 +258,7 @@ fn stage(
                     div()
                         .h(px(15.0))
                         .pl(px(52.0))
-                        .pr(px(10.0))
+                        .pr(px(space::LG))
                         .flex()
                         .items_center()
                         .text_size(px(10.5))
@@ -256,15 +266,15 @@ fn stage(
                         .child(SharedString::from(format!("event #{} · {ev}", i + 1)))
                         .with_animation(
                             SharedString::from(format!("ob-s0-ev-{i}-{epoch}-{slide_gen}")),
-                            Animation::new(Duration::from_millis(300))
+                            Animation::new(Duration::from_millis(motion::CONTENT_SWAP_MS))
                                 .with_easing(ease_out_quint()),
-                            |el, d| el.opacity(d).mt(px(4.0 * (1.0 - d))),
+                            |el, d| el.opacity(d).mt(px(motion::MENU_SLIDE_PX * (1.0 - d))),
                         ),
                 );
             }
             div()
                 .w(px(368.0))
-                .rounded(px(10.0))
+                .rounded(px(STAGE_CARD_RADIUS))
                 .border_1()
                 .border_color(p.line.to_hsla())
                 .bg(p.bg.to_hsla())
@@ -314,8 +324,9 @@ fn stage(
                 ))
                 .with_animation(
                     SharedString::from(format!("ob-s0-card-{epoch}-{slide_gen}")),
-                    Animation::new(Duration::from_millis(340)).with_easing(ease_out_quint()),
-                    |el, d| el.opacity(d).mt(px(8.0 * (1.0 - d))),
+                    Animation::new(Duration::from_millis(motion::DETAILS_MS))
+                        .with_easing(ease_out_quint()),
+                    |el, d| el.opacity(d).mt(px(motion::DIALOG_SLIDE_PX * (1.0 - d))),
                 )
                 .into_any_element()
         }
@@ -347,15 +358,15 @@ fn stage(
             let live_dot = crate::components::motion::pulse(
                 div().size(px(7.0)).rounded_full().bg(p.q_ok.to_hsla()),
                 "ob-live-dot",
-                Animation::new(Duration::from_millis(1400))
+                Animation::new(Duration::from_millis(motion::SSE_PULSE_MS))
                     .with_easing(pulsating_between(0.2, 1.0)),
                 0.7,
                 |el, d| el.opacity(d),
             );
             div()
                 .w(px(310.0))
-                .p(px(14.0))
-                .rounded(px(10.0))
+                .p(px(space::XL))
+                .rounded(px(STAGE_CARD_RADIUS))
                 .border_1()
                 .border_color(p.line.to_hsla())
                 .bg(p.bg.to_hsla())
@@ -364,13 +375,13 @@ fn stage(
                 .child(ui::muted("Connect device", p))
                 .child(
                     div()
-                        .mt(px(8.0))
-                        .p(px(10.0))
-                        .rounded(px(8.0))
+                        .mt(px(space::MD))
+                        .p(px(space::LG))
+                        .rounded(px(radii::CALLOUT))
                         .bg(p.raised.to_hsla())
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(space::LG))
                         .child(ui::icon(IconName::Laptop, 20.0, p.text))
                         .child(
                             div()
@@ -397,10 +408,10 @@ fn stage(
                 )
                 .child(
                     div()
-                        .mt(px(10.0))
+                        .mt(px(space::LG))
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(space::SM))
                         .text_size(px(11.5))
                         .text_color(p.q_ok.to_hsla())
                         .child(live_dot)
@@ -408,8 +419,9 @@ fn stage(
                 )
                 .with_animation(
                     SharedString::from(format!("ob-s1-card-{epoch}-{slide_gen}")),
-                    Animation::new(Duration::from_millis(360)).with_easing(ease_out_quint()),
-                    |el, d| el.opacity(d).mt(px(8.0 * (1.0 - d))),
+                    Animation::new(Duration::from_millis(motion::DETAILS_MS))
+                        .with_easing(ease_out_quint()),
+                    |el, d| el.opacity(d).mt(px(motion::DIALOG_SLIDE_PX * (1.0 - d))),
                 )
                 .into_any_element()
         }
@@ -426,7 +438,7 @@ fn stage(
                         .rounded_full()
                         .bg(p.accent.mix(p.bg, 14.0).to_hsla()),
                     "ob-shield-glow",
-                    Animation::new(Duration::from_millis(2000))
+                    Animation::new(Duration::from_millis(motion::SSE_PULSE_MS))
                         .with_easing(pulsating_between(0.45, 0.95)),
                     0.7,
                     |el, d| el.opacity(d),
@@ -450,19 +462,19 @@ fn stage(
                         .child(ui::icon(IconName::Check, 28.0, p.q_ok))
                         .with_animation(
                             SharedString::from(format!("ob-cert-check-{epoch}-{slide_gen}")),
-                            Animation::new(Duration::from_millis(700))
+                            Animation::new(Duration::from_millis(STAGE_ITEM_MS))
                                 .with_easing(ease_out_quint()),
                             |el, d| {
                                 let t = stagger_progress(d, 0.25);
-                                el.opacity(t).mt(px(6.0 * (1.0 - t)))
+                                el.opacity(t).mt(px(motion::DIALOG_SLIDE_PX * (1.0 - t)))
                             },
                         ),
                 );
             let chip = |idx: usize, label: &'static str, add: bool| {
                 div()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
+                    .px(px(space::LG))
+                    .py(px(space::SM))
+                    .rounded(px(radii::SELECTED_ROW))
                     .border_1()
                     .border_color(
                         if add {
@@ -484,8 +496,10 @@ fn stage(
                     .child(label)
                     .with_animation(
                         SharedString::from(format!("ob-cert-chip-{idx}-{epoch}-{slide_gen}")),
-                        Animation::new(Duration::from_millis(480 + idx as u64 * 160))
-                            .with_easing(ease_out_quint()),
+                        Animation::new(Duration::from_millis(
+                            STAGE_ITEM_MS + idx as u64 * STAGE_STAGGER_MS,
+                        ))
+                        .with_easing(ease_out_quint()),
                         move |el, d| {
                             let t = stagger_progress(d, idx as f32 * 0.22);
                             el.opacity(t).ml(px(10.0 * (1.0 - t)))
@@ -495,13 +509,13 @@ fn stage(
             div()
                 .flex()
                 .items_center()
-                .gap(px(28.0))
+                .gap(px(space::XXXL))
                 .child(shield)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(space::SM))
                         .items_start()
                         .child(ui::muted("TLS allowlist", p))
                         .child(chip(0, "api.example.com", false))
@@ -524,8 +538,8 @@ fn stage(
                     .id(SharedString::from(format!("ob-tool-{i}")))
                     .flex_1()
                     .h(px(36.0))
-                    .px(px(12.0))
-                    .rounded(px(7.0))
+                    .px(px(space::LG))
+                    .rounded(px(radii::SELECTED_ROW))
                     .border_1()
                     .border_color(if on { p.accent } else { p.line_strong }.to_hsla())
                     .bg(if on {
@@ -540,8 +554,8 @@ fn stage(
                     })
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(12.0))
+                    .gap(px(space::MD))
+                    .text_size(px(typography::BASE))
                     .font_weight(if on {
                         FontWeight::MEDIUM
                     } else {
@@ -564,27 +578,27 @@ fn stage(
                 .w(px(360.0))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(space::MD))
                 .child(
                     div()
                         .flex()
-                        .gap(px(8.0))
+                        .gap(px(space::MD))
                         .child(tool_btn(0))
                         .child(tool_btn(1)),
                 )
                 .child(
                     div()
                         .flex()
-                        .gap(px(8.0))
+                        .gap(px(space::MD))
                         .child(tool_btn(2))
                         .child(tool_btn(3)),
                 )
                 .child(
                     div()
                         .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(px(8.0))
+                        .px(px(space::LG))
+                        .py(px(space::MD))
+                        .rounded(px(radii::CALLOUT))
                         .border_1()
                         .border_color(p.line.to_hsla())
                         .bg(p.raised.to_hsla())
@@ -594,14 +608,15 @@ fn stage(
                         .child(TOOLS[tool].2)
                         .with_animation(
                             SharedString::from(format!("ob-tool-cap-{tool}-{epoch}-{slide_gen}")),
-                            Animation::new(Duration::from_millis(260))
+                            Animation::new(Duration::from_millis(motion::CONTENT_SWAP_MS))
                                 .with_easing(ease_out_quint()),
-                            |el, d| el.opacity(d).mt(px(5.0 * (1.0 - d))),
+                            |el, d| el.opacity(d).mt(px(motion::MENU_SLIDE_PX * (1.0 - d))),
                         ),
                 )
                 .with_animation(
                     SharedString::from(format!("ob-s3-card-{epoch}-{slide_gen}")),
-                    Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
+                    Animation::new(Duration::from_millis(motion::DETAILS_MS))
+                        .with_easing(ease_out_quint()),
                     |el, d| el.opacity(d),
                 )
                 .into_any_element()
@@ -620,7 +635,7 @@ fn stage(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .text_size(px(11.0))
                     .when(checked, |d| {
                         d.child(ui::icon(IconName::Check, 12.0, p.q_ok))
@@ -633,8 +648,9 @@ fn stage(
                     .child(text)
                     .with_animation(
                         SharedString::from(format!("ob-s4-ans-{idx}-{epoch}-{slide_gen}")),
-                        Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()),
-                        |el, d| el.opacity(d).mt(px(4.0 * (1.0 - d))),
+                        Animation::new(Duration::from_millis(motion::CONTENT_SWAP_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d).mt(px(motion::MENU_SLIDE_PX * (1.0 - d))),
                     )
                     .into_any_element()
             };
@@ -645,15 +661,16 @@ fn stage(
                     .rounded(px(1.0))
                     .bg(p.text.to_hsla()),
                 "ob-cursor-blink",
-                Animation::new(Duration::from_millis(900)).with_easing(pulsating_between(0.0, 1.0)),
+                Animation::new(Duration::from_millis(CURSOR_BLINK_MS))
+                    .with_easing(pulsating_between(0.0, 1.0)),
                 1.0,
                 |el, d| el.opacity(d),
             );
             div()
                 .w(px(430.0))
                 .min_h(px(140.0))
-                .p(px(14.0))
-                .rounded(px(10.0))
+                .p(px(space::XL))
+                .rounded(px(STAGE_CARD_RADIUS))
                 .border_1()
                 .border_color(p.line.to_hsla())
                 .bg(p.input.to_hsla())
@@ -661,13 +678,13 @@ fn stage(
                 .text_size(px(11.5))
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(space::XS))
                 .child(div().text_color(p.muted.to_hsla()).child("$ claude"))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(space::SM))
                         .child(
                             div()
                                 .font_weight(FontWeight::BOLD)
@@ -679,10 +696,10 @@ fn stage(
                 )
                 .child(
                     div()
-                        .mt(px(6.0))
+                        .mt(px(space::SM))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(space::XS))
                         .when(lines > 0, |d| {
                             d.child(answer_line(
                                 0,
@@ -699,8 +716,9 @@ fn stage(
                 )
                 .with_animation(
                     SharedString::from(format!("ob-s4-card-{epoch}-{slide_gen}")),
-                    Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
-                    |el, d| el.opacity(d).mt(px(6.0 * (1.0 - d))),
+                    Animation::new(Duration::from_millis(motion::DETAILS_MS))
+                        .with_easing(ease_out_quint()),
+                    |el, d| el.opacity(d).mt(px(motion::DIALOG_SLIDE_PX * (1.0 - d))),
                 )
                 .into_any_element()
         }
@@ -855,8 +873,8 @@ impl OverlayHost {
             .flex()
             .items_center()
             .justify_between()
-            .px(px(16.0))
-            .py(px(10.0))
+            .px(px(space::XXL))
+            .py(px(space::MD))
             .child(ui::muted(format!("{} / {STEP_COUNT}", step + 1), &p))
             .child(
                 Button::new("ob-skip")
@@ -869,7 +887,7 @@ impl OverlayHost {
         let dots = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .children((0..STEP_COUNT).map(|i| {
                 let active = i == step;
                 div()
@@ -884,7 +902,7 @@ impl OverlayHost {
         let actions = div()
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(space::MD))
             .when(step > 0, |d| {
                 d.child(
                     Button::new("ob-back")
@@ -914,14 +932,14 @@ impl OverlayHost {
         let body_key = if step == 3 { tool } else { 0 };
         let body = div()
             .min_h(px(114.0))
-            .px(px(24.0))
-            .pt(px(16.0))
-            .pb(px(10.0))
+            .px(px(space::XXL))
+            .pt(px(space::XL))
+            .pb(px(space::LG))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .child(
                         div()
                             .text_size(px(typography::ONBOARDING_H2))
@@ -945,8 +963,9 @@ impl OverlayHost {
                         SharedString::from(format!(
                             "ob-body-{step}-{body_key}-{epoch}-{slide_gen}"
                         )),
-                        Animation::new(Duration::from_millis(280)).with_easing(ease_out_quint()),
-                        |el, d| el.opacity(d).mt(px(6.0 * (1.0 - d))),
+                        Animation::new(Duration::from_millis(motion::CONTENT_SWAP_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.opacity(d).mt(px(motion::DIALOG_SLIDE_PX * (1.0 - d))),
                     ),
             );
         // `dialog.onboarding`: `--bg` frame with a `--line` border; the stage below is `--panel`.
@@ -973,8 +992,8 @@ impl OverlayHost {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(18.0))
-                    .py(px(14.0))
+                    .px(px(space::XXL))
+                    .py(px(space::XL))
                     .child(dots)
                     .child(actions),
             );

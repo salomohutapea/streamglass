@@ -36,10 +36,15 @@ pub use hover_button::{
     HoverExpandTracker, HoverUpdate, INTENT_MS, SETTLE_WINDOW_MS, apply_hover, expand_icon_button,
     expand_icon_button_glass, schedule_collapse_cleanup,
 };
-pub use motion::{fade_in, fade_slide_down, fade_slide_right, fade_slide_up, pulse_ring};
+pub use motion::{
+    fade_in, fade_out, fade_slide_down, fade_slide_right, fade_slide_up, pulse_ring,
+    stagger_fade_slide_up,
+};
 pub use primitives::{
-    TooltipText, badge, banner, callout, card, chip, code, divider, empty_state, field, h2, h3,
-    icon, kbd, menu_shadow, mono_font, muted, pill, section_heading, strong,
+    TooltipText, badge, banner, callout, card, chip, code, disabled_opacity, divider, empty_state,
+    field, focus_ring_inset_shadow, focus_ring_shadow, focusable_button, focusable_button_inset,
+    h2, h3, icon, icon_button, kbd, menu_shadow, mono_font, muted, pill, section_heading, skeleton,
+    skeleton_pulse, strong,
 };
 pub use splitter::{Splitter, SplitterAxis, SplitterState};
 pub use window_header::{

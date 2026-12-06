@@ -39,7 +39,7 @@ use gpui_kit::{
     WindowControlArea, WindowId, div,
 };
 
-use crate::theme::{StreamglassPalette, metrics, typography};
+use crate::theme::{StreamglassPalette, metrics, space, typography};
 
 /// What a mouse-move means for an armed (or idle) drag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +252,9 @@ pub fn window_header_frame(
 /// The title text of an aux window header (14px/600).
 fn header_title(title: impl Into<SharedString>) -> Div {
     div()
+        // A long document name must ellipsize instead of pushing the right slot out of view.
+        .min_w_0()
+        .truncate()
         .text_size(px(typography::WINDOW_HEADER_TITLE))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title.into())
@@ -265,8 +268,8 @@ pub fn aux_window_header(
     palette: &StreamglassPalette,
 ) -> Stateful<Div> {
     window_header_frame("window-header", metrics::WINDOW_HEADER_HEIGHT, palette)
-        .gap(px(10.0))
-        .pr(px(14.0))
+        .gap(px(space::MD))
+        .pr(px(space::XL))
         .child(header_title(title))
 }
 
@@ -279,14 +282,15 @@ pub fn aux_window_header_with_right(
 ) -> Stateful<Div> {
     window_header_frame("window-header", metrics::WINDOW_HEADER_HEIGHT, palette)
         .justify_between()
-        .gap(px(12.0))
-        .pr(px(16.0))
+        .gap(px(space::LG))
+        .pr(px(space::XL))
         .child(header_title(title))
         .child(
             div()
                 .flex()
+                .flex_none()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::MD))
                 .text_color(palette.muted.to_hsla())
                 .child(right),
         )

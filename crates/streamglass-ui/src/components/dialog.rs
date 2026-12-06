@@ -20,19 +20,24 @@
 //! open). The only way a Cancel/OK press is "lost" is user code *inside* the callback that closes
 //! a window through a stale handle; use [`close_window`] / `window.remove_window()` there.
 
+use std::time::Duration;
+
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{FocusTrapElement as _, FocusableExt as _};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, ClickEvent, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement, RenderOnce, SharedString, Styled, Window, div,
+    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, ClickEvent, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
+    div, ease_out_quint,
 };
 
-use super::primitives::{icon, menu_shadow, muted};
+use super::motion::{fade_out, fade_slide_up};
+use super::primitives::{focus_ring_shadow, icon, menu_shadow, muted};
 use super::window_header::prevent_window_drag;
-use crate::theme::{Color, StreamglassPalette, radii, typography};
+use crate::theme::{Color, StreamglassPalette, motion, radii, space, typography};
 
 /// Close the window behind `handle`.
 ///
@@ -52,7 +57,7 @@ pub fn close_current_window(window: &mut Window, _cx: &mut App) {
 fn footer_button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button {
     Button::new(id.into())
         .label(label.into())
-        .px(px(14.0))
+        .px(px(space::XL))
         .cursor_pointer()
 }
 
@@ -95,7 +100,7 @@ pub fn primary_button(
 ) -> Button {
     let button = Button::new(id.into())
         .primary()
-        .px(px(14.0))
+        .px(px(space::XL))
         .label(label.into())
         .disabled(disabled);
     if disabled {
@@ -166,9 +171,9 @@ impl RenderOnce for WindowFooter {
                 .items_center()
                 .when(!has_leading, |d| d.justify_end())
                 .when(has_leading, |d| d.justify_between())
-                .gap(px(8.0))
-                .px(px(16.0))
-                .py(px(10.0))
+                .gap(px(space::MD))
+                .px(px(space::XL))
+                .py(px(space::LG))
                 .border_t_1()
                 .border_color(palette.line.to_hsla())
                 .bg(palette.sidebar.to_hsla())
@@ -177,7 +182,7 @@ impl RenderOnce for WindowFooter {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(space::MD))
                         .children(self.children),
                 ),
         )
@@ -185,11 +190,12 @@ impl RenderOnce for WindowFooter {
 }
 
 /// Dialog surface (`confirm-dialog.css`): 12px radius, border, panel fill, menu shadow. The dialog
-/// swallows pointer events so nothing behind it reacts.
+/// swallows pointer events so nothing behind it reacts (unless [`Self::closing`] is set).
 #[derive(IntoElement)]
 pub struct DialogFrame {
     palette: StreamglassPalette,
     width: f32,
+    closing: bool,
     children: Vec<AnyElement>,
 }
 
@@ -200,19 +206,28 @@ impl DialogFrame {
         Self {
             palette: *palette,
             width,
+            closing: false,
             children: Vec::new(),
         }
+    }
+
+    /// Marks the dialog as playing its exit animation (disables occlusion/focus-trap and runs
+    /// [`fade_out`] + downward slide over [`motion::EXIT_MS`]).
+    #[must_use]
+    pub fn closing(mut self, closing: bool) -> Self {
+        self.closing = closing;
+        self
     }
 }
 
 impl_children!(DialogFrame);
 
 impl RenderOnce for DialogFrame {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = self.palette;
-        div()
+        let frame = div()
             .id("dialog-frame")
-            .occlude()
+            .when(!self.closing, |d| d.occlude())
             .w(px(self.width))
             .flex()
             .flex_col()
@@ -222,13 +237,39 @@ impl RenderOnce for DialogFrame {
             .border_color(palette.line_strong.to_hsla())
             .bg(palette.panel.to_hsla())
             .text_color(palette.text.to_hsla())
-            .shadow(menu_shadow(Color {
-                r: 0,
-                g: 0,
-                b: 0,
-                a: 0x66,
-            }))
-            .children(self.children)
+            // Light mode uses the softer `dialog_shadow` token (0x33) instead of a hard 0x66 smear.
+            .shadow(menu_shadow(palette.dialog_shadow))
+            .children(self.children);
+        if self.closing {
+            return fade_out(
+                div().child(
+                    frame.with_animation(
+                        "dialog-frame-slide-out",
+                        Animation::new(Duration::from_millis(motion::EXIT_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.mt(px(motion::DIALOG_SLIDE_PX * d)),
+                    ),
+                ),
+                "dialog-frame-out",
+                motion::EXIT_MS,
+            )
+            .into_any_element();
+        }
+        let focus_handle = window
+            .use_keyed_state("dialog-frame-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        // Entrance: fade + 8px rise. Keyed by the frame id, so it plays once per mount.
+        fade_slide_up(
+            frame
+                .tab_stop(false)
+                .tab_group()
+                .focus_trap("dialog-frame-trap", &focus_handle),
+            "dialog-frame-in",
+            motion::DIALOG_SLIDE_PX,
+            motion::DIALOG_IN_MS,
+        )
+        .into_any_element()
     }
 }
 
@@ -274,10 +315,10 @@ impl RenderOnce for DialogHeader {
         div()
             .flex()
             .items_start()
-            .gap(px(10.0))
-            .px(px(16.0))
-            .pt(px(16.0))
-            .pb(px(12.0))
+            .gap(px(space::LG))
+            .px(px(space::XL))
+            .pt(px(space::XL))
+            .pb(px(space::LG))
             .children(
                 self.glyph.map(|(name, tone)| {
                     div().pt(px(1.0)).flex_none().child(icon(name, 18.0, tone))
@@ -287,7 +328,7 @@ impl RenderOnce for DialogHeader {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(space::XS))
                     .min_w(px(0.0))
                     .child(
                         div()
@@ -328,9 +369,9 @@ impl RenderOnce for DialogFooter {
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(8.0))
-            .px(px(14.0))
-            .py(px(10.0))
+            .gap(px(space::MD))
+            .px(px(space::XL))
+            .py(px(space::LG))
             .border_t_1()
             .border_color(palette.line.to_hsla())
             .bg(palette.sidebar.to_hsla())
@@ -353,7 +394,11 @@ pub fn confirm_dialog_body(
     }
     DialogFrame::new(400.0, palette).child(header).child(
         DialogFooter::new(palette)
-            .child(cancel_button("dialog-cancel", on_cancel))
+            .child(
+                cancel_button("dialog-cancel", on_cancel)
+                    .focus_ring(false)
+                    .focus_visible(|s| s.shadow(focus_ring_shadow(palette))),
+            )
             .child(confirm),
     )
 }

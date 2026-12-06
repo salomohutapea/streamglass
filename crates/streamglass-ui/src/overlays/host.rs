@@ -5,14 +5,15 @@
 //! Toast expiration and undo-delete commits are owned by [`crate::workbench`]; this host only
 //! refreshes active MCP approval countdowns.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::zoom::px;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Global,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
-    SharedString, Styled as _, Subscription, Task, Window, div,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Div, Entity,
+    FocusHandle, Global, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Pixels, Render, SharedString, Styled as _, Subscription, Task, Window, div, ease_out_quint,
 };
 
 use super::command_palette::CommandPalette;
@@ -20,10 +21,10 @@ use super::security_prompts;
 use super::toasts::{self, UpdateCheckMode};
 use crate::actions;
 use crate::components::motion;
-use crate::state::{ActiveOverlay, StoreEvent};
+use crate::state::{ActiveOverlay, ClosingConfirm, ClosingSecurityPromptKind, StoreEvent};
 use crate::theme::metrics;
 use crate::theme::motion as motion_theme;
-use crate::theme::radii;
+use crate::theme::{radii, space};
 use crate::windows::ui;
 
 /// Overlay housekeeping cadence for MCP approval countdown refreshes.
@@ -31,17 +32,80 @@ pub const OVERLAY_TICK: Duration = Duration::from_millis(250);
 
 /// Show an overlay in the main window.
 pub fn show(overlay: ActiveOverlay, cx: &mut App) {
+    if overlay == ActiveOverlay::None {
+        dismiss(cx);
+        return;
+    }
     let store = crate::store(cx);
     store.update(cx, |s, cx| {
-        s.overlay = overlay;
+        s.open_overlay(overlay);
         cx.emit(StoreEvent::MenuStateChanged);
         cx.notify();
     });
 }
 
-/// Close whatever overlay is open.
+/// Close whatever overlay is open, playing the exit animation unless reduced motion is active.
 pub fn dismiss(cx: &mut App) {
-    show(ActiveOverlay::None, cx);
+    dismiss_with_confirm(None, cx);
+}
+
+pub(super) fn dismiss_confirm(confirm: ClosingConfirm, cx: &mut App) {
+    dismiss_with_confirm(Some(confirm), cx);
+}
+
+fn dismiss_with_confirm(confirm: Option<ClosingConfirm>, cx: &mut App) {
+    let reduce = cx.reduce_motion();
+    let store = crate::store(cx);
+    let closing_gen = store.update(cx, |s, cx| {
+        let exit_gen = s.begin_closing_overlay(confirm, reduce);
+        cx.emit(StoreEvent::MenuStateChanged);
+        cx.notify();
+        exit_gen
+    });
+    if let Some(closing_gen) = closing_gen {
+        schedule_finish_closing_overlay(closing_gen, cx);
+    }
+}
+
+fn schedule_finish_closing_overlay(generation: u64, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(motion_theme::EXIT_MS))
+            .await;
+        cx.update(|cx| {
+            let store = crate::store(cx);
+            store.update(cx, |s, cx| {
+                if s.finish_closing_overlay(generation) {
+                    cx.notify();
+                }
+            });
+        });
+    })
+    .detach();
+}
+
+pub(super) fn schedule_finish_closing_prompt(generation: u64, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(motion_theme::EXIT_MS))
+            .await;
+        cx.update(|cx| {
+            let store = crate::store(cx);
+            store.update(cx, |s, cx| {
+                if s.finish_closing_prompt(generation) {
+                    cx.notify();
+                }
+            });
+        });
+    })
+    .detach();
+}
+
+fn prompt_key(kind: &ClosingSecurityPromptKind) -> String {
+    match kind {
+        ClosingSecurityPromptKind::Approval(a) => format!("approval:{}", a.id),
+        ClosingSecurityPromptKind::Lan { request, .. } => format!("lan:{}", request.address),
+    }
 }
 
 struct OverlayActionsRegistered;
@@ -75,6 +139,16 @@ pub struct OverlayHost {
     pub(super) overlay_epoch: u64,
     /// Focus for keyboard handling of modal prompts (Esc denies, arrow keys step tours).
     pub(super) focus: FocusHandle,
+    pub(super) confirm_cancel_focus: FocusHandle,
+    pub(super) confirm_ok_focus: FocusHandle,
+    pub(super) prompt_deny_focus: FocusHandle,
+    pub(super) prompt_allow_focus: FocusHandle,
+    pub(super) sheet_close_focus: FocusHandle,
+    restore_focus: Option<FocusHandle>,
+    last_overlay_is_palette: bool,
+    displayed_prompt: Option<ClosingSecurityPromptKind>,
+    scheduled_toast_exits: HashSet<u64>,
+    pub(super) rendering_closing_gen: Option<u64>,
     focused_for: Option<String>,
     /// Approval-countdown ticker; alive only while MCP approvals are pending.
     tick_task: Option<Task<()>>,
@@ -89,30 +163,136 @@ impl OverlayHost {
         register_overlay_actions(cx);
         let store = crate::store(cx);
         let sub = cx.observe_in(&store, window, |this: &mut Self, store, window, cx| {
-            let overlay = store.read(cx).overlay.clone();
-            if overlay != ActiveOverlay::CommandPalette {
+            let reduce = cx.reduce_motion();
+            let (overlay, closing_overlay, closing_toasts, closing_prompt, live_prompt) = {
+                let s = store.read(cx);
+                let live_prompt = if s.overlay == ActiveOverlay::None
+                    && s.closing_overlay.is_none()
+                    && s.closing_prompt.is_none()
+                {
+                    s.approvals
+                        .first()
+                        .cloned()
+                        .map(ClosingSecurityPromptKind::Approval)
+                        .or_else(|| {
+                            security_prompts::pending_lan(s).map(|req| {
+                                ClosingSecurityPromptKind::Lan {
+                                    request: req.clone(),
+                                    device_name: s
+                                        .device_names
+                                        .get(&req.address)
+                                        .filter(|n| **n != req.address)
+                                        .cloned(),
+                                    waiting: security_prompts::waiting_lan(
+                                        &s.snapshot.lan_requests,
+                                    )
+                                    .len()
+                                    .saturating_sub(1),
+                                    expiry: s.snapshot.lan_device_ttl_seconds > 0,
+                                }
+                            })
+                        })
+                } else {
+                    None
+                };
+                (
+                    s.overlay.clone(),
+                    s.closing_overlay.clone(),
+                    s.closing_toasts.clone(),
+                    s.closing_prompt.clone(),
+                    live_prompt,
+                )
+            };
+            let palette_closing = closing_overlay
+                .as_ref()
+                .is_some_and(|c| c.overlay == ActiveOverlay::CommandPalette);
+            if overlay == ActiveOverlay::CommandPalette && !this.last_overlay_is_palette {
+                // Reopening while closing starts a fresh palette with empty query and fresh motion.
+                this.palette = None;
+            } else if overlay != ActiveOverlay::CommandPalette && !palette_closing {
                 this.palette = None;
             }
-            if overlay == ActiveOverlay::None {
+            this.last_overlay_is_palette = overlay == ActiveOverlay::CommandPalette;
+            if overlay == ActiveOverlay::None && closing_overlay.is_none() {
                 this.onboarding_step = 0;
                 this.walkthrough_step = 0;
             }
+            if !closing_toasts.is_empty() {
+                if reduce {
+                    cx.defer(|cx| {
+                        let store = crate::store(cx);
+                        store.update(cx, |s, cx| {
+                            if s.clear_closing_toasts() {
+                                cx.notify();
+                            }
+                        });
+                    });
+                } else {
+                    for ct in closing_toasts {
+                        let exit_gen = ct.generation;
+                        if this.scheduled_toast_exits.insert(exit_gen) {
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(motion_theme::EXIT_MS))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    this.scheduled_toast_exits.remove(&exit_gen);
+                                    let store = crate::store(cx);
+                                    store.update(cx, |s, cx| {
+                                        if s.finish_closing_toast(exit_gen) {
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            })
+                            .detach();
+                        }
+                    }
+                }
+            }
+            let prev_prompt = this.displayed_prompt.take();
+            if let Some(prev) = prev_prompt
+                && overlay == ActiveOverlay::None
+                && closing_overlay.is_none()
+                && closing_prompt.is_none()
+                && live_prompt.as_ref().map(prompt_key).as_deref()
+                    != Some(prompt_key(&prev).as_str())
+                && !reduce
+            {
+                cx.defer(move |cx| {
+                    let store = crate::store(cx);
+                    let exit_gen = store.update(cx, |s, cx| {
+                        let g = s.begin_closing_prompt(prev, cx.reduce_motion());
+                        cx.notify();
+                        g
+                    });
+                    if let Some(exit_gen) = exit_gen {
+                        schedule_finish_closing_prompt(exit_gen, cx);
+                    }
+                });
+            }
+            this.displayed_prompt = live_prompt;
             this.focus_prompts(window, cx);
             this.ensure_tick(cx);
             cx.notify();
         });
         toasts::check_for_updates(UpdateCheckMode::Cached, cx);
         let focus = cx.focus_handle();
+        let confirm_cancel_focus = cx.focus_handle();
+        let confirm_ok_focus = cx.focus_handle().tab_stop(true).tab_index(0);
+        let prompt_deny_focus = cx.focus_handle();
+        let prompt_allow_focus = cx.focus_handle();
+        let sheet_close_focus = cx.focus_handle().tab_stop(true).tab_index(0);
         let first_launch = {
             let s = store.read(cx);
             !s.prefs.onboarding_done && s.overlay == ActiveOverlay::None
         };
-        let focused_for = if first_launch {
+        let (focused_for, last_overlay_is_palette) = if first_launch {
             show(ActiveOverlay::Onboarding, cx);
             focus.focus(window, cx);
-            Some("tour".to_string())
+            (Some("tour".to_string()), false)
         } else {
-            None
+            (None, false)
         };
         let mut host = Self {
             palette: None,
@@ -120,6 +300,16 @@ impl OverlayHost {
             walkthrough_step: 0,
             overlay_epoch: 1,
             focus,
+            confirm_cancel_focus,
+            confirm_ok_focus,
+            prompt_deny_focus,
+            prompt_allow_focus,
+            sheet_close_focus,
+            restore_focus: None,
+            last_overlay_is_palette,
+            displayed_prompt: None,
+            scheduled_toast_exits: HashSet::new(),
+            rendering_closing_gen: None,
             focused_for,
             tick_task: None,
             _subscriptions: vec![sub],
@@ -153,7 +343,8 @@ impl OverlayHost {
         }));
     }
 
-    /// Focus the host when a new modal prompt or tour appears so its keys work.
+    /// Focus the host when a new modal prompt or tour appears so its keys work, and restore
+    /// prior focus as soon as the modal/prompt closes (including entering its closing phase).
     fn focus_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = crate::store(cx).read(cx);
         let key = match &s.overlay {
@@ -162,30 +353,63 @@ impl OverlayHost {
             ActiveOverlay::Walkthrough => Some("walkthrough".to_string()),
             ActiveOverlay::ShortcutSheet => Some("sheet".to_string()),
             ActiveOverlay::Confirm { id } => Some(format!("confirm:{id}")),
+            _ if s.closing_overlay.is_some() || s.closing_prompt.is_some() => None,
             _ => s
                 .approvals
                 .first()
                 .map(|a| format!("approval:{}", a.id))
                 .or_else(|| security_prompts::pending_lan(s).map(|r| format!("lan:{}", r.address))),
         };
+        let is_palette = matches!(s.overlay, ActiveOverlay::CommandPalette);
         if key.is_some() && key != self.focused_for {
+            if self.focused_for.is_none() && self.restore_focus.is_none() {
+                self.restore_focus = window.focused(cx).filter(|h| {
+                    *h != self.focus
+                        && *h != self.confirm_cancel_focus
+                        && *h != self.confirm_ok_focus
+                        && *h != self.prompt_deny_focus
+                        && *h != self.prompt_allow_focus
+                        && *h != self.sheet_close_focus
+                });
+            }
             self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
-            if !matches!(s.overlay, ActiveOverlay::CommandPalette) {
+            if !is_palette {
                 self.focus.focus(window, cx);
+            }
+        } else if key.is_none() && self.focused_for.is_some() {
+            if let Some(prev) = self.restore_focus.take() {
+                if prev.is_rendered(window) {
+                    prev.focus(window, cx);
+                } else {
+                    window.blur(cx);
+                }
+            } else if self.focus.contains_focused(window, cx)
+                || self.focused_for.as_deref() == Some("palette")
+            {
+                window.blur(cx);
             }
         }
         self.focused_for = key;
     }
 
-    /// Dimmed, occluding backdrop with a reduced-motion-safe entrance fade; clicking it runs
-    /// `on_click`. It is a sibling painted below the dialog, so the dialog's own hitbox wins
-    /// for every press inside it and only presses outside the dialog reach the backdrop.
+    /// Dimmed, occluding backdrop with a reduced-motion-safe entrance fade (or exit fade while
+    /// closing); clicking it runs `on_click`. It is a sibling painted below the dialog, so the
+    /// dialog's own hitbox wins for every press inside it and only presses outside the dialog
+    /// reach the backdrop.
     pub(super) fn backdrop(
         &self,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = ui::palette(cx);
+        if let Some(exit_gen) = self.rendering_closing_gen {
+            return motion::fade_out(
+                div().absolute().inset_0().bg(p.dialog_backdrop.to_hsla()),
+                SharedString::from(format!("backdrop-out-{exit_gen}")),
+                motion_theme::EXIT_MS,
+            )
+            .into_any_element();
+        }
         motion::fade_in(
             div()
                 .absolute()
@@ -204,6 +428,12 @@ impl OverlayHost {
 
     /// Styled dialog card of `width` (call [`Self::present_dialog`] to center and animate it).
     pub(super) fn dialog(width: f32, window: &Window, cx: &App) -> Div {
+        Self::dialog_card(width, true, window, cx)
+    }
+
+    /// Styled dialog card of `width`; passes `occlude = false` while closing so pointer input
+    /// passes straight through to the workbench beneath.
+    pub(super) fn dialog_card(width: f32, occlude: bool, window: &Window, cx: &App) -> Div {
         let p = ui::palette(cx);
         let viewport = window.viewport_size();
         let width = px(width).min(viewport.width - px(metrics::OVERLAY_VIEWPORT_GUTTER));
@@ -221,7 +451,7 @@ impl OverlayHost {
             .overflow_hidden()
             // Sibling above the backdrop: `.occlude()` keeps hits from reaching the backdrop
             // while letting MouseDown bubble to the modal wrapper's `.track_focus(&self.focus)`.
-            .occlude()
+            .when(occlude, |d| d.occlude())
     }
 
     /// Mount `dialog` centered (or offset `top` from the viewport top) over an animated backdrop.
@@ -232,21 +462,41 @@ impl OverlayHost {
         on_backdrop: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let animated = motion::fade_slide_up(
-            dialog,
-            SharedString::from(format!("dialog-in-{}", self.overlay_epoch)),
-            10.0,
-            motion_theme::DIALOG_IN_MS,
-        );
+        let animated: AnyElement = if let Some(exit_gen) = self.rendering_closing_gen {
+            div()
+                .with_animation(
+                    SharedString::from(format!("dialog-slide-out-{exit_gen}")),
+                    Animation::new(Duration::from_millis(motion_theme::EXIT_MS))
+                        .with_easing(ease_out_quint()),
+                    |el, d| el.mt(px(motion_theme::DIALOG_SLIDE_PX * d)),
+                )
+                .child(motion::fade_out(
+                    dialog,
+                    SharedString::from(format!("dialog-out-{exit_gen}")),
+                    motion_theme::EXIT_MS,
+                ))
+                .into_any_element()
+        } else {
+            motion::fade_slide_up(
+                dialog,
+                SharedString::from(format!("dialog-in-{}", self.overlay_epoch)),
+                motion_theme::DIALOG_SLIDE_PX,
+                motion_theme::DIALOG_IN_MS,
+            )
+            .into_any_element()
+        };
         div()
             .absolute()
             .inset_0()
             .flex()
             .justify_center()
             .when_some(top, |d, top| {
-                d.items_start().pt(top).px(px(20.0)).pb(px(20.0))
+                d.items_start()
+                    .pt(top)
+                    .px(px(space::XXL))
+                    .pb(px(space::XXL))
             })
-            .when(top.is_none(), |d| d.items_center().p(px(20.0)))
+            .when(top.is_none(), |d| d.items_center().p(px(space::XXL)))
             .child(self.backdrop(on_backdrop, cx))
             .child(animated)
             .into_any_element()
@@ -255,14 +505,22 @@ impl OverlayHost {
 
 impl Render for OverlayHost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (overlay, has_approval, lan) = {
+        let (overlay, closing_overlay, closing_prompt, has_approval, lan) = {
             let s = crate::store(cx).read(cx);
             (
                 s.overlay.clone(),
+                s.closing_overlay.clone(),
+                s.closing_prompt.clone(),
                 !s.approvals.is_empty(),
                 security_prompts::pending_lan(s).cloned(),
             )
         };
+        self.rendering_closing_gen = None;
+        let palette_mounted = overlay == ActiveOverlay::CommandPalette
+            || (!overlay.is_host_overlay()
+                && closing_overlay
+                    .as_ref()
+                    .is_some_and(|c| c.overlay == ActiveOverlay::CommandPalette));
         let modal: Option<AnyElement> = match overlay {
             ActiveOverlay::CommandPalette => {
                 let palette = self
@@ -282,10 +540,72 @@ impl Render for OverlayHost {
             ActiveOverlay::Onboarding => Some(self.render_onboarding(window, cx)),
             ActiveOverlay::Walkthrough => Some(self.render_walkthrough(window, cx)),
             ActiveOverlay::Confirm { .. } => self.render_confirm(window, cx),
-            _ => None,
+            _ => match closing_overlay {
+                Some(closing) => {
+                    self.rendering_closing_gen = Some(closing.generation);
+                    let rendered = match closing.overlay {
+                        ActiveOverlay::CommandPalette => self.palette.clone().map(|palette| {
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .child(self.backdrop(|_, _, _| {}, cx))
+                                .child(palette)
+                                .into_any_element()
+                        }),
+                        ActiveOverlay::ShortcutSheet => {
+                            Some(self.render_shortcut_sheet(window, cx))
+                        }
+                        ActiveOverlay::Onboarding => Some(self.render_onboarding(window, cx)),
+                        ActiveOverlay::Walkthrough => Some(
+                            motion::fade_out(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(self.render_walkthrough(window, cx)),
+                                SharedString::from(format!(
+                                    "walkthrough-out-{}",
+                                    closing.generation
+                                )),
+                                motion_theme::EXIT_MS,
+                            )
+                            .into_any_element(),
+                        ),
+                        ActiveOverlay::Confirm { .. } => closing
+                            .confirm
+                            .as_ref()
+                            .map(|confirm| self.render_closing_confirm(confirm, window, cx)),
+                        _ => None,
+                    };
+                    self.rendering_closing_gen = None;
+                    rendered
+                }
+                None => None,
+            },
         };
         let prompt: Option<AnyElement> = if modal.is_some() {
             None
+        } else if let Some(closing) = closing_prompt {
+            self.rendering_closing_gen = Some(closing.generation);
+            let rendered = match closing.kind {
+                ClosingSecurityPromptKind::Approval(req) => {
+                    Some(self.render_closing_approval(&req, window, cx))
+                }
+                ClosingSecurityPromptKind::Lan {
+                    request,
+                    device_name,
+                    waiting,
+                    expiry,
+                } => Some(self.render_closing_lan_prompt(
+                    &request,
+                    device_name,
+                    waiting,
+                    expiry,
+                    window,
+                    cx,
+                )),
+            };
+            self.rendering_closing_gen = None;
+            rendered
         } else if has_approval {
             self.render_approval(window, cx)
         } else {
@@ -298,7 +618,7 @@ impl Render for OverlayHost {
             .absolute()
             .inset_0()
             .children(modal)
-            .when(overlay != ActiveOverlay::CommandPalette, |d| {
+            .when(!palette_mounted, |d| {
                 d.child(crate::components::glass_park_scope("ov-palette"))
             })
             .children(prompt)

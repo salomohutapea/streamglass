@@ -11,20 +11,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{FocusTrapElement as _, FocusableExt as _};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Context, Div, FontWeight, Global, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, Global, InteractiveElement as _,
+    IntoElement, KeyDownEvent, KeyboardButton, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use streamglass_core::LanPendingRequest;
 
 use super::OverlayHost;
-use crate::bridge::ApprovalDecision;
-use crate::state::{ActiveOverlay, AppStore, WindowRegistry};
-use crate::theme::{WindowKind, metrics, typography};
+use crate::bridge::{ApprovalDecision, ApprovalRequest};
+use crate::components::focus_ring_shadow;
+use crate::state::{ActiveOverlay, AppStore, ClosingSecurityPromptKind, WindowRegistry};
+use crate::theme::{WindowKind, metrics, radii, space, typography};
 use crate::windows::ui;
 
 /// Whether the main-window LAN prompt is hidden because another surface owns the decision.
@@ -134,14 +136,29 @@ pub fn decide_approval(id: String, decision: ApprovalDecision, cx: &mut App) {
         let result = task.await;
         cx.update(|cx| {
             cx.default_global::<PromptBusy>().0.remove(&id);
+            let reduce = cx.reduce_motion();
             let store = crate::store(cx);
-            store.update(cx, |s, cx| {
+            let closing_gen = store.update(cx, |s, cx| {
+                let mut closing_gen = None;
                 match result {
-                    Ok(()) => s.approvals.retain(|a| a.id != id),
+                    Ok(()) => {
+                        let resolved = s.approvals.iter().find(|a| a.id == id).cloned();
+                        s.approvals.retain(|a| a.id != id);
+                        if let Some(req) = resolved {
+                            closing_gen = s.begin_closing_prompt(
+                                ClosingSecurityPromptKind::Approval(req),
+                                reduce,
+                            );
+                        }
+                    }
                     Err(error) => s.action_error = Some(error),
                 }
                 cx.notify();
+                closing_gen
             });
+            if let Some(closing_gen) = closing_gen {
+                super::host::schedule_finish_closing_prompt(closing_gen, cx);
+            }
         });
     })
     .detach();
@@ -165,40 +182,85 @@ pub fn decide_lan(address: String, decision: ApprovalDecision, cx: &mut App) {
         let result = task.await;
         cx.update(|cx| {
             cx.default_global::<PromptBusy>().0.remove(&address);
+            let reduce = cx.reduce_motion();
             let store = crate::store(cx);
-            store.update(cx, |s, cx| {
+            let closing_gen = store.update(cx, |s, cx| {
+                let mut closing_gen = None;
                 match result {
-                    Ok(()) if decision == ApprovalDecision::Allow => {
-                        s.snapshot.lan_requests.retain(|r| r.address != address);
-                    }
                     Ok(()) => {
-                        for req in &mut s.snapshot.lan_requests {
-                            if req.address == address {
-                                req.denied = true;
+                        let resolved = pending_lan(s).filter(|r| r.address == address).map(|req| {
+                            ClosingSecurityPromptKind::Lan {
+                                request: req.clone(),
+                                device_name: s
+                                    .device_names
+                                    .get(&req.address)
+                                    .filter(|n| **n != req.address)
+                                    .cloned(),
+                                waiting: waiting_lan(&s.snapshot.lan_requests)
+                                    .len()
+                                    .saturating_sub(1),
+                                expiry: s.snapshot.lan_device_ttl_seconds > 0,
                             }
+                        });
+                        if decision == ApprovalDecision::Allow {
+                            s.snapshot.lan_requests.retain(|r| r.address != address);
+                        } else {
+                            for req in &mut s.snapshot.lan_requests {
+                                if req.address == address {
+                                    req.denied = true;
+                                }
+                            }
+                        }
+                        if let Some(kind) = resolved {
+                            closing_gen = s.begin_closing_prompt(kind, reduce);
                         }
                     }
                     Err(error) => s.action_error = Some(error),
                 }
                 cx.notify();
+                closing_gen
             });
+            if let Some(closing_gen) = closing_gen {
+                super::host::schedule_finish_closing_prompt(closing_gen, cx);
+            }
         });
     })
     .detach();
 }
 
 impl OverlayHost {
-    /// Shared prompt frame: dim backdrop (no dismissal), focus, Esc -> `on_escape`.
+    /// Shared prompt frame: dim backdrop (no dismissal), focus trap, Esc -> `on_escape`.
     fn prompt_frame(
         &self,
         dialog: Div,
+        closing: bool,
         on_escape: impl Fn(&mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if closing {
+            return div()
+                .absolute()
+                .inset_0()
+                .child(self.present_dialog(dialog, None, |_, _, _| {}, cx))
+                .into_any_element();
+        }
+        let allow_focus = self.prompt_allow_focus.clone();
         div()
             .absolute()
             .inset_0()
             .track_focus(&self.focus)
+            .tab_stop(false)
+            .tab_group()
+            .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
+                // Never allow Enter to activate a focused Allow button on security prompts.
+                if !event.keystroke.modifiers.modified()
+                    && event.keystroke.key == "enter"
+                    && allow_focus.is_focused(window)
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(move |_, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
                     on_escape(cx);
@@ -206,6 +268,10 @@ impl OverlayHost {
                 }
             }))
             .child(self.present_dialog(dialog, None, |_, _, _| {}, cx))
+            .focus_trap(
+                SharedString::from(format!("prompt-trap-{}", self.overlay_epoch)),
+                &self.focus,
+            )
             .into_any_element()
     }
 
@@ -213,18 +279,18 @@ impl OverlayHost {
         let p = ui::palette(cx);
         div()
             .flex()
-            .gap(px(12.0))
+            .gap(px(space::LG))
             .items_start()
-            // `.approval-head`: 16px 18px with a hairline under it.
-            .px(px(18.0))
-            .py(px(16.0))
+            // `.approval-head`: hairline under it; same 20px inset as the confirm dialog.
+            .px(px(space::XXL))
+            .py(px(space::XL))
             .border_b_1()
             .border_color(p.line.to_hsla())
             .child(
                 div()
                     .size(px(34.0))
                     .flex_none()
-                    .rounded(px(8.0))
+                    .rounded(px(radii::CALLOUT))
                     .bg(p.q_warn.mix(p.bg, 14.0).to_hsla())
                     .flex()
                     .items_center()
@@ -235,7 +301,7 @@ impl OverlayHost {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::XXS))
                     .min_w(px(0.0))
                     .child(
                         div()
@@ -253,18 +319,29 @@ impl OverlayHost {
             )
     }
 
-    fn prompt_foot(status: String, deny: Button, allow: Button, cx: &App) -> Div {
+    /// Footer with a status line and the button pair: Deny (safe default) left, Allow right.
+    /// `urgent` tints the status (final seconds of an auto-deny countdown).
+    fn prompt_foot(status: String, urgent: bool, deny: Button, allow: Button, cx: &App) -> Div {
         let p = ui::palette(cx);
+        let status = if urgent {
+            div()
+                .text_size(px(typography::BASE))
+                .text_color(p.q_warn.to_hsla())
+                .font_weight(FontWeight::MEDIUM)
+                .child(SharedString::from(status))
+        } else {
+            ui::muted(status, &p)
+        };
         div()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .px(px(16.0))
-            .py(px(12.0))
+            .gap(px(space::MD))
+            .px(px(space::XXL))
+            .py(px(space::LG))
             .border_t_1()
             .border_color(p.line.to_hsla())
             .bg(p.sidebar.to_hsla())
-            .child(div().flex_1().child(ui::muted(status, &p)))
+            .child(div().flex_1().min_w(px(0.0)).truncate().child(status))
             .child(deny)
             .child(allow)
     }
@@ -278,68 +355,82 @@ impl OverlayHost {
             let s = crate::store(cx).read(cx);
             (s.approvals.first().cloned()?, s.approvals.len() - 1)
         };
+        Some(self.render_approval_view(&current, waiting, false, window, cx))
+    }
+
+    pub(super) fn render_closing_approval(
+        &mut self,
+        current: &ApprovalRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_approval_view(current, 0, true, window, cx)
+    }
+
+    fn render_approval_view(
+        &mut self,
+        current: &ApprovalRequest,
+        waiting: usize,
+        closing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = ui::palette(cx);
         let mono = ui::mono(cx);
-        let busy = is_busy(&current.id, cx);
+        let busy = closing || is_busy(&current.id, cx);
         let (deny_id, allow_id, esc_id) =
             (current.id.clone(), current.id.clone(), current.id.clone());
         // `.approval-detail li`: `--raised` cards (5px radius, 7px 10px, 11px); multiline values
         // are code that scrolls after 180px.
-        let details =
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .children(
-                    current
-                        .details
-                        .iter()
-                        .enumerate()
-                        .map(|(index, (label, value))| {
-                            let multiline = value.contains('\n');
-                            let value_el = div()
-                                .id(SharedString::from(format!(
-                                    "approval-detail-{}-{index}",
-                                    current.id
-                                )))
-                                .min_w(px(0.0))
-                                .flex_1()
-                                .child(SharedString::from(visible_text(value)));
+        let details = div().flex().flex_col().gap(px(space::XS)).children(
+            current
+                .details
+                .iter()
+                .enumerate()
+                .map(|(index, (label, value))| {
+                    let multiline = value.contains('\n');
+                    let value_el = div()
+                        .id(SharedString::from(format!(
+                            "approval-detail-{}-{index}",
+                            current.id
+                        )))
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .child(SharedString::from(visible_text(value)));
+                    div()
+                        .flex()
+                        .gap(px(space::MD))
+                        .px(px(space::LG))
+                        .py(px(space::SM))
+                        .rounded(px(radii::CARD))
+                        .bg(p.raised.to_hsla())
+                        .text_size(px(11.0))
+                        .child(
                             div()
-                                .flex()
-                                .gap(px(8.0))
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(5.0))
-                                .bg(p.raised.to_hsla())
-                                .text_size(px(11.0))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(p.muted.to_hsla())
-                                        .child(SharedString::from(visible_text(label))),
-                                )
-                                .child(if multiline {
-                                    value_el
-                                        .font_family(mono.clone())
-                                        .text_size(px(10.0))
-                                        .whitespace_normal()
-                                        .max_h(px(180.0))
-                                        .overflow_y_scroll()
-                                } else {
-                                    value_el
-                                })
-                        }),
-                );
+                                .flex_none()
+                                .text_color(p.muted.to_hsla())
+                                .child(SharedString::from(visible_text(label))),
+                        )
+                        .child(if multiline {
+                            value_el
+                                .font_family(mono.clone())
+                                .text_size(px(10.0))
+                                .whitespace_normal()
+                                .max_h(px(180.0))
+                                .overflow_y_scroll()
+                        } else {
+                            value_el
+                        })
+                }),
+        );
         let body = div()
             .id(SharedString::from(format!("approval-body-{}", current.id)))
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            // `.approval-body`: 16px 18px, scrolls past 55vh.
-            .px(px(18.0))
-            .pt(px(16.0))
-            .pb(px(16.0))
+            .gap(px(space::LG))
+            // `.approval-body`: scrolls past 55vh.
+            .px(px(space::XXL))
+            .py(px(space::XL))
             .max_h(window.viewport_size().height * 0.55)
             .overflow_y_scroll()
             .child(ui::callout(
@@ -357,8 +448,8 @@ impl OverlayHost {
                         )))
                         .max_h(px(180.0))
                         .overflow_y_scroll()
-                        .p(px(8.0))
-                        .rounded(px(6.0))
+                        .p(px(space::MD))
+                        .rounded(px(radii::CARD))
                         .bg(p.raised.to_hsla())
                         .font_family(mono.clone())
                         .text_size(px(11.0))
@@ -368,31 +459,54 @@ impl OverlayHost {
             .when(waiting > 0, |d| {
                 d.child(ui::muted(format!("+{waiting} waiting"), &p))
             });
+        let left = seconds_left(current.expires_at_ms, now_ms());
         let foot = Self::prompt_foot(
-            format!(
-                "Auto-deny in {}s",
-                seconds_left(current.expires_at_ms, now_ms())
-            ),
+            format!("Auto-deny in {left}s"),
+            left <= 10,
             Button::new("approval-deny")
                 .px(px(14.0))
                 .label("Deny")
                 .disabled(busy)
+                .focus_ring(false)
+                .when(!closing, |b| {
+                    b.track_focus(&self.prompt_deny_focus)
+                        .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
+                })
                 .when(!busy, |b| b.cursor_pointer())
-                .on_click(move |_, _, cx| {
-                    decide_approval(deny_id.clone(), ApprovalDecision::Deny, cx)
+                .when(!closing, |b| {
+                    b.on_click(move |_, _, cx| {
+                        decide_approval(deny_id.clone(), ApprovalDecision::Deny, cx)
+                    })
                 }),
             Button::new("approval-allow")
                 .px(px(14.0))
                 .primary()
-                .label("Allow")
+                .label(if !closing && busy {
+                    "Sending…"
+                } else {
+                    "Allow"
+                })
                 .disabled(busy)
+                .focus_ring(false)
+                .when(!closing, |b| {
+                    b.track_focus(&self.prompt_allow_focus)
+                        .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
+                })
                 .when(!busy, |b| b.cursor_pointer())
-                .on_click(move |_, _, cx| {
-                    decide_approval(allow_id.clone(), ApprovalDecision::Allow, cx)
+                .when(!closing, |b| {
+                    b.on_click(move |event, _, cx| {
+                        if matches!(
+                            event,
+                            ClickEvent::Keyboard(k) if k.button == KeyboardButton::Enter
+                        ) {
+                            return;
+                        }
+                        decide_approval(allow_id.clone(), ApprovalDecision::Allow, cx)
+                    })
                 }),
             cx,
         );
-        let dialog = Self::dialog(metrics::APPROVAL_WIDTH, window, cx)
+        let dialog = Self::dialog_card(metrics::APPROVAL_WIDTH, !closing, window, cx)
             .child(Self::prompt_head(
                 IconName::Bot,
                 current.kind.label(),
@@ -401,11 +515,12 @@ impl OverlayHost {
             ))
             .child(body)
             .child(foot);
-        Some(self.prompt_frame(
+        self.prompt_frame(
             dialog,
+            closing,
             move |cx| decide_approval(esc_id.clone(), ApprovalDecision::Deny, cx),
             cx,
-        ))
+        )
     }
 
     pub(super) fn render_lan_prompt(
@@ -427,8 +542,34 @@ impl OverlayHost {
                 s.snapshot.lan_device_ttl_seconds > 0,
             )
         };
+        self.render_lan_prompt_view(&req, name, waiting, expiry, false, window, cx)
+    }
+
+    pub(super) fn render_closing_lan_prompt(
+        &mut self,
+        req: &LanPendingRequest,
+        name: Option<String>,
+        waiting: usize,
+        expiry: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.render_lan_prompt_view(req, name, waiting, expiry, true, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_lan_prompt_view(
+        &mut self,
+        req: &LanPendingRequest,
+        name: Option<String>,
+        waiting: usize,
+        expiry: bool,
+        closing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = ui::palette(cx);
-        let busy = is_busy(&req.address, cx);
+        let busy = closing || is_busy(&req.address, cx);
         let (deny_addr, allow_addr, esc_addr) = (
             req.address.clone(),
             req.address.clone(),
@@ -436,7 +577,7 @@ impl OverlayHost {
         );
         let device = ui::card(&p)
             .bg(p.raised.to_hsla())
-            .gap(px(2.0))
+            .gap(px(space::XXS))
             .child(
                 div()
                     .font_family(ui::mono(cx))
@@ -459,11 +600,10 @@ impl OverlayHost {
         let body = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .px(px(18.0))
-            .pt(px(16.0))
-            .pb(px(16.0))
-            .text_size(px(12.0))
+            .gap(px(space::LG))
+            .px(px(space::XXL))
+            .py(px(space::XL))
+            .text_size(px(typography::BASE))
             .child(device)
             .child(ui::callout(
                 "Confirm the IP address on your own test device before allowing it. \
@@ -486,26 +626,51 @@ impl OverlayHost {
             });
         let foot = Self::prompt_foot(
             "Refused until you decide".into(),
+            false,
             Button::new("lan-deny")
                 .px(px(14.0))
                 .label("Deny")
                 .disabled(busy)
+                .focus_ring(false)
+                .when(!closing, |b| {
+                    b.track_focus(&self.prompt_deny_focus)
+                        .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
+                })
                 .when(!busy, |b| b.cursor_pointer())
-                .on_click(move |_, _, cx| {
-                    decide_lan(deny_addr.clone(), ApprovalDecision::Deny, cx)
+                .when(!closing, |b| {
+                    b.on_click(move |_, _, cx| {
+                        decide_lan(deny_addr.clone(), ApprovalDecision::Deny, cx)
+                    })
                 }),
             Button::new("lan-allow")
                 .px(px(14.0))
                 .primary()
-                .label("Allow device")
+                .label(if !closing && busy {
+                    "Sending…"
+                } else {
+                    "Allow device"
+                })
                 .disabled(busy)
+                .focus_ring(false)
+                .when(!closing, |b| {
+                    b.track_focus(&self.prompt_allow_focus)
+                        .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
+                })
                 .when(!busy, |b| b.cursor_pointer())
-                .on_click(move |_, _, cx| {
-                    decide_lan(allow_addr.clone(), ApprovalDecision::Allow, cx)
+                .when(!closing, |b| {
+                    b.on_click(move |event, _, cx| {
+                        if matches!(
+                            event,
+                            ClickEvent::Keyboard(k) if k.button == KeyboardButton::Enter
+                        ) {
+                            return;
+                        }
+                        decide_lan(allow_addr.clone(), ApprovalDecision::Allow, cx)
+                    })
                 }),
             cx,
         );
-        let dialog = Self::dialog(metrics::LAN_PROMPT_WIDTH, window, cx)
+        let dialog = Self::dialog_card(metrics::LAN_PROMPT_WIDTH, !closing, window, cx)
             .child(Self::prompt_head(
                 IconName::Smartphone,
                 "New device",
@@ -516,6 +681,7 @@ impl OverlayHost {
             .child(foot);
         self.prompt_frame(
             dialog,
+            closing,
             move |cx| decide_lan(esc_addr.clone(), ApprovalDecision::Deny, cx),
             cx,
         )

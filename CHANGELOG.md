@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Keyboard shortcuts: ⌘D pins or unpins in the table, ⌘⌫ deletes, ⌘↑/⌘↓ jump to the first or last row, ⌘L clears all requests, ⌘R edits and resends, ⇧⌘C copies as cURL, ⌘Z undoes a delete, ⌥⌘S / ⌥⌘I toggle the sidebar / inspector, ⇧⌘B opens Breakpoint rules, ⌘↵ adds a search condition, ⇧⌘⌫ drops the paused request, ↑/↓ moves through the paused queue, ⌘S or ⌘↵ saves in the rule editor, and ↵ or Space opens the focused request.
+- Row context menu **Copy URL**; the empty table shows **Clear filters** when filters hide every request; the collapsed sidebar rail has a **Paused** entry.
+- Windows reopen at their last size and position. Hover copy buttons on inspector rows.
+- Breakpoints queue: **Continue all unmodified** and **Drop all** (with confirmation); request and response headers can be edited as a table or as JSON.
+- Rule editor: live match preview against recent captures, and clickable Request / Response / SSE stage dots in the rule list.
+- Toolbar: a **⋯** menu holds items hidden in narrow windows, and the proxy address opens a menu to copy it, copy shell exports or open Proxy settings. Quick-filter pills show match counts.
+- ⌘[ / ⌘] switch inspector tabs; inspector parameter tabs are keyboard navigable, and Esc closes the Layout and Export menus.
+- Overlays, confirmations, security prompts and toasts fade out when dismissed, and Tab stays inside open dialogs with visible focus rings.
+
+### Changed
+
+- Enter cancels destructive confirmation dialogs instead of confirming them.
+- Clicking the footer capture status toggles capture.
+- Settings **Save settings** is disabled until something changes, and LAN and MCP options are switch rows. Deleting a saved codec asks for confirmation.
+- Space no longer pins; it opens the focused request like Enter.
+- Unfocused table selections use a neutral inactive fill; a focused empty table shows an outline. The collapsed sidebar rail waits for hover intent before expanding.
+
 ## [2.0.1] - 2026-12-05
 
 ### Added

@@ -345,6 +345,7 @@ fn attach_lifecycle<V: Render + 'static>(
     cx: &mut App,
 ) {
     let role = menu_role_for_key(&key);
+    let kind = key.kind();
     let store = app::store(cx);
     store.update(cx, |s, cx| {
         s.windows.register(key, handle);
@@ -363,6 +364,11 @@ fn attach_lifecycle<V: Render + 'static>(
                 } else if cx.active_window().is_none() {
                     app::set_focused_menu_role(MenuWindowRole::None, cx);
                 }
+            })
+            .detach();
+            // Remember size and position so the window reopens where the user left it.
+            cx.observe_window_bounds(window, move |_, window, cx| {
+                app::record_window_bounds(kind, window, cx);
             })
             .detach();
         });

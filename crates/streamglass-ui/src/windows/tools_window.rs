@@ -27,7 +27,7 @@ use crate::bridge::ToolId;
 use crate::components;
 use crate::menu::MenuWindowRole;
 use crate::overlays::toasts;
-use crate::theme::{StreamglassPalette, metrics, motion, typography};
+use crate::theme::{StreamglassPalette, metrics, motion, radii, space, typography};
 
 /// Navigation groups in order (`LabPanel.tsx` `toolGroups`).
 pub const TOOL_GROUPS: [(&str, &[ToolId]); 4] = [
@@ -173,9 +173,9 @@ pub(crate) fn tool_empty(
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(8.0))
-        .py(px(18.0))
-        .text_size(px(12.0))
+        .gap(px(space::MD))
+        .py(px(space::XXL))
+        .text_size(px(typography::BASE))
         .text_color(p.muted.to_hsla())
         .child(ui::icon(glyph, 15.0, p.muted))
         .child(label.into())
@@ -406,17 +406,19 @@ impl ToolsWindow {
             .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(2.0));
+            .gap(px(space::XXS));
         for (index, (group, tools)) in groups.iter().enumerate() {
             // `lab.css:202`: 10px/700 uppercase group headings; every group after the first sits
             // under a hairline divider.
             nav = nav.child(
                 div()
-                    .mt(px(8.0))
-                    .mb(px(2.0))
-                    .px(px(8.0))
+                    .mt(px(space::MD))
+                    .mb(px(space::XXS))
+                    .px(px(space::MD))
                     .when(index > 0, |d| {
-                        d.pt(px(10.0)).border_t_1().border_color(p.line.to_hsla())
+                        d.pt(px(space::LG))
+                            .border_t_1()
+                            .border_color(p.line.to_hsla())
                     })
                     .text_size(px(10.0))
                     .font_weight(FontWeight::BOLD)
@@ -432,16 +434,17 @@ impl ToolsWindow {
                             .id(SharedString::from(format!("tool-{}", tool.label())))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::MD))
                             .h(px(metrics::NAV_ROW_MIN_HEIGHT))
                             .flex_none()
-                            .px(px(8.0))
-                            .rounded(px(6.0))
+                            .px(px(space::MD))
+                            .rounded(px(radii::BUTTON))
                             .cursor_pointer()
-                            .text_size(px(11.5))
+                            .text_size(px(typography::TOOLBAR_LABEL))
                             .when(selected, |d| {
                                 d.bg(p.selection.to_hsla())
                                     .text_color(p.selection_text.to_hsla())
+                                    .font_weight(FontWeight::MEDIUM)
                             })
                             .when(!selected, |d| d.hover(|s| s.bg(p.hover.to_hsla())))
                             .child(
@@ -465,7 +468,27 @@ impl ToolsWindow {
             }
         }
         if matches == 0 {
-            nav = nav.child(div().p(px(8.0)).child(ui::muted("No matching tools.", &p)));
+            nav = nav.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .py(px(space::XXL))
+                    .px(px(space::MD))
+                    .text_center()
+                    .child(ui::icon(IconName::Search, 16.0, p.muted))
+                    .child(ui::muted(format!("No tools match “{}”.", query.trim()), &p))
+                    .child(
+                        Button::new("tools-clear-search")
+                            .label("Clear search")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                ui::set_input(&this.query, "", window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
         let total: usize = TOOL_GROUPS.iter().map(|(_, t)| t.len()).sum();
         div()
@@ -477,8 +500,8 @@ impl ToolsWindow {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .p(px(8.0))
+            .gap(px(space::SM))
+            .p(px(space::MD))
             .border_r_1()
             .border_color(p.line.to_hsla())
             .bg(p.sidebar.to_hsla())
@@ -542,7 +565,7 @@ impl Render for ToolsWindow {
                             .min_w(px(0.0))
                             .overflow_y_scroll()
                             .track_scroll(&self.body_scroll)
-                            .p(px(14.0))
+                            .p(px(space::XL))
                             .when(!connected, |d| {
                                 d.child(ui::muted("Connecting to Streamglass…", &p))
                             })
@@ -560,18 +583,16 @@ impl Render for ToolsWindow {
                     .flex_none()
                     .flex()
                     .justify_end()
-                    .px(px(14.0))
-                    .py(px(8.0))
+                    .px(px(space::XL))
+                    .py(px(space::MD))
                     .border_t_1()
                     .border_color(p.line.to_hsla())
                     .bg(p.sidebar.to_hsla())
-                    .child(
-                        Button::new("tools-close")
-                            .label("Close")
-                            .px(px(14.0))
-                            .cursor_pointer()
-                            .on_click(|_, window, cx| components::close_current_window(window, cx)),
-                    ),
+                    .child(components::close_button(
+                        "tools-close",
+                        "Close",
+                        |_, window, cx| components::close_current_window(window, cx),
+                    )),
             )
     }
 }

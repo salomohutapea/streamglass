@@ -24,7 +24,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::theme::{ThemeMode, metrics};
+use crate::theme::{ThemeMode, WindowKind, metrics};
 
 /// Preferences JSON file name inside `<data_dir>`.
 pub const PREFERENCES_FILE: &str = "ui-preferences.json";
@@ -72,8 +72,10 @@ pub const KEY_UPDATE_DISMISSED: &str = "streamglass.update.dismissed";
 pub const KEY_UI_ZOOM: &str = "uiZoom";
 /// First-run ID column flag key (Rust app only; not an Electron `localStorage` key).
 pub const KEY_ID_COLUMN: &str = "streamglass.idColumn.v1";
-/// macOS Liquid Glass / translucency chrome toggle key (Rust app only).
+/// macOS Liquid Glass chrome toggle key (Rust app only).
 pub const KEY_GLASS_CHROME: &str = "streamglass.appearance.glassChrome.v1";
+/// Per-window-kind saved screen geometry key (Rust app only).
+pub const KEY_WINDOW_BOUNDS: &str = "streamglass.windowBounds.v1";
 
 /// The 18 renderer `localStorage` keys, in spec §L order.
 pub const LOCAL_STORAGE_KEYS: [&str; 18] = [
@@ -105,6 +107,8 @@ pub const HIDDEN_DOMAINS_LIMIT: usize = 500;
 pub const PALETTE_RECENT_LIMIT: usize = 6;
 /// Maximum characters in a custom device label name.
 pub const DEVICE_LABEL_NAME_MAX: usize = 80;
+/// Maximum persisted window-bounds entries accepted from disk.
+pub const MAX_WINDOW_BOUNDS: usize = 16;
 
 /// Electron `ZOOM_LEVELS = {min:-2, max:2, step:0.5}` (Chromium zoom levels; factor = 1.2^level).
 pub const UI_ZOOM_MIN: f32 = -2.0;
@@ -461,6 +465,135 @@ impl DeviceLabel {
     }
 }
 
+/// Stable camelCase preference key for a [`WindowKind`].
+#[must_use]
+pub fn window_kind_key(kind: WindowKind) -> &'static str {
+    match kind {
+        WindowKind::Main => "main",
+        WindowKind::DetachedInspector => "detachedInspector",
+        WindowKind::Breakpoints => "breakpoints",
+        WindowKind::Scripts => "scripts",
+        WindowKind::Paused => "paused",
+        WindowKind::Settings => "settings",
+        WindowKind::ConnectDevice => "connectDevice",
+        WindowKind::Tools => "tools",
+        WindowKind::About => "about",
+    }
+}
+
+const KNOWN_WINDOW_KIND_KEYS: [&str; 9] = [
+    "main",
+    "detachedInspector",
+    "breakpoints",
+    "scripts",
+    "paused",
+    "settings",
+    "connectDevice",
+    "tools",
+    "about",
+];
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Persisted screen-point geometry for a Streamglass window kind.
+///
+/// Coordinates are global top-left screen points matching GPUI's `Window::window_bounds()` and
+/// `PlatformDisplay::visible_bounds()` (so monitors left of or above the primary display have
+/// negative coordinates), paired with the display's persistent UUID so multi-monitor setups
+/// restore onto the original screen when it is connected. Sizes are raw screen points (already
+/// zoomed), not design pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedWindowBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub maximized: bool,
+}
+
+impl SavedWindowBounds {
+    /// Validate finiteness and sane screen-point bounds (rejecting zero/corrupt or far-offscreen
+    /// harness frames).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && (-8192.0..=16384.0).contains(&self.x)
+            && (-8192.0..=16384.0).contains(&self.y)
+            && (200.0..=16384.0).contains(&self.width)
+            && (160.0..=16384.0).contains(&self.height)
+            && self
+                .display_uuid
+                .as_ref()
+                .is_none_or(|uuid| !uuid.is_empty() && uuid.len() <= 64)
+    }
+
+    /// Round coordinates to whole points and normalize empty display UUIDs; returns `None` if
+    /// invalid.
+    #[must_use]
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.x = self.x.round();
+        self.y = self.y.round();
+        self.width = self.width.round();
+        self.height = self.height.round();
+        if self.display_uuid.as_deref().is_some_and(str::is_empty) {
+            self.display_uuid = None;
+        }
+        self.is_valid().then_some(self)
+    }
+
+    /// Clamp saved geometry into a display's `visible_bounds` (in display-local top-left points),
+    /// respecting minimum dimensions and non-resizable window sizes so restored windows are never
+    /// stranded off-screen or behind the menu bar/dock.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn clamp_to_visible(
+        &self,
+        visible_x: f32,
+        visible_y: f32,
+        visible_w: f32,
+        visible_h: f32,
+        min_w: f32,
+        min_h: f32,
+        resizable: bool,
+        fixed_w: f32,
+        fixed_h: f32,
+    ) -> (f32, f32, f32, f32) {
+        if !visible_x.is_finite()
+            || !visible_y.is_finite()
+            || !visible_w.is_finite()
+            || !visible_h.is_finite()
+            || visible_w <= 0.0
+            || visible_h <= 0.0
+        {
+            return (self.x, self.y, fixed_w, fixed_h);
+        }
+        let (width, height) = if resizable {
+            let eff_min_w = min_w.min(visible_w);
+            let eff_min_h = min_h.min(visible_h);
+            (
+                self.width.clamp(eff_min_w, visible_w),
+                self.height.clamp(eff_min_h, visible_h),
+            )
+        } else {
+            (fixed_w.min(visible_w), fixed_h.min(visible_h))
+        };
+        let max_x = (visible_x + visible_w - width).max(visible_x);
+        let max_y = (visible_y + visible_h - height).max(visible_y);
+        let x = self.x.clamp(visible_x, max_x);
+        let y = self.y.clamp(visible_y, max_y);
+        (x, y, width, height)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UiPreferences
 // ---------------------------------------------------------------------------
@@ -486,7 +619,7 @@ pub struct UiPreferences {
     /// `streamglass.domains.hidden` — at most 500 hosts, each 1..256 chars.
     #[serde(rename = "streamglass.domains.hidden")]
     pub hidden_domains: Vec<String>,
-    /// `streamglass.inspector.position` — default right.
+    /// `streamglass.inspector.position` — default below.
     #[serde(rename = "streamglass.inspector.position")]
     pub inspector_position: InspectorPosition,
     /// `streamglass.inspector.width` — default 440 (`Number(..) || 440`).
@@ -534,6 +667,14 @@ pub struct UiPreferences {
         default = "default_true"
     )]
     pub glass_chrome: bool,
+    /// Persisted window sizes and positions per [`WindowKind`] (Rust app only).
+    /// Omitted when empty so default serialization keeps the exact 21 baseline keys.
+    #[serde(
+        rename = "streamglass.windowBounds.v1",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub window_bounds: BTreeMap<String, SavedWindowBounds>,
 }
 
 fn default_true() -> bool {
@@ -564,6 +705,7 @@ impl Default for UiPreferences {
             update_dismissed: None,
             ui_zoom: 0.0,
             glass_chrome: true,
+            window_bounds: BTreeMap::new(),
         }
     }
 }
@@ -662,6 +804,15 @@ impl UiPreferences {
         }
         if let Some(v) = field(object, KEY_GLASS_CHROME) {
             prefs.glass_chrome = v;
+        }
+        if let Some(Value::Object(raw)) = object.get(KEY_WINDOW_BOUNDS) {
+            prefs.window_bounds = raw
+                .iter()
+                .filter_map(|(kind, value)| {
+                    let bounds = serde_json::from_value::<SavedWindowBounds>(value.clone()).ok()?;
+                    Some((kind.clone(), bounds.sanitized()?))
+                })
+                .collect();
         }
         prefs.sanitize();
         prefs
@@ -792,6 +943,12 @@ impl UiPreferences {
             self.update_dismissed = None;
         }
         self.ui_zoom = clamp_ui_zoom(self.ui_zoom);
+        self.window_bounds = std::mem::take(&mut self.window_bounds)
+            .into_iter()
+            .filter(|(key, _)| KNOWN_WINDOW_KIND_KEYS.contains(&key.as_str()))
+            .filter_map(|(key, bounds)| Some((key, bounds.sanitized()?)))
+            .take(MAX_WINDOW_BOUNDS)
+            .collect();
     }
 
     /// Serialize to a [`serde_json::Value`] (falling back to `Value::Null` on error).
@@ -815,6 +972,26 @@ impl UiPreferences {
     /// Remove any user override for `column`.
     pub fn reset_column_width(&mut self, column: ColumnId) {
         self.column_widths.remove(&column);
+    }
+
+    /// Look up persisted screen-point geometry for `kind`.
+    #[must_use]
+    pub fn window_bounds_for(&self, kind: WindowKind) -> Option<&SavedWindowBounds> {
+        self.window_bounds.get(window_kind_key(kind))
+    }
+
+    /// Record sanitized screen-point geometry for `kind`. Returns `true` if the stored entry
+    /// changed so callers can skip redundant disk writes.
+    pub fn set_window_bounds(&mut self, kind: WindowKind, bounds: SavedWindowBounds) -> bool {
+        let Some(sanitized) = bounds.sanitized() else {
+            return false;
+        };
+        let key = window_kind_key(kind).to_string();
+        if self.window_bounds.get(&key) == Some(&sanitized) {
+            return false;
+        }
+        self.window_bounds.insert(key, sanitized);
+        true
     }
 
     /// Add or remove `host` from `hidden_domains`.
@@ -1656,5 +1833,75 @@ mod tests {
             KEY_GLASS_CHROME: "invalid"
         }));
         assert!(hostile.glass_chrome);
+    }
+
+    #[test]
+    fn window_bounds_round_trip_lenient_decode_and_clamping() {
+        let mut prefs = UiPreferences::default();
+        assert!(prefs.window_bounds.is_empty());
+        assert_eq!(prefs.to_json_value().as_object().unwrap().len(), 21);
+
+        let main = SavedWindowBounds {
+            x: 120.4,
+            y: 44.6,
+            width: 1400.2,
+            height: 860.8,
+            display_uuid: Some("display-uuid-1".into()),
+            maximized: false,
+        };
+        assert!(prefs.set_window_bounds(WindowKind::Main, main.clone()));
+        // Re-setting equivalent rounded bounds is a no-op.
+        assert!(!prefs.set_window_bounds(WindowKind::Main, main));
+        let stored = prefs.window_bounds_for(WindowKind::Main).unwrap();
+        assert_eq!(stored.x, 120.0);
+        assert_eq!(stored.y, 45.0);
+        assert_eq!(stored.width, 1400.0);
+        assert_eq!(stored.height, 861.0);
+
+        let round_trip = UiPreferences::from_json_value(&prefs.to_json_value());
+        assert_eq!(round_trip, prefs);
+
+        // Corrupt/offscreen/unknown entries are dropped leniently without losing valid entries.
+        let mixed = UiPreferences::from_json_value(&serde_json::json!({
+            KEY_WINDOW_BOUNDS: {
+                "main": { "x": 80, "y": 40, "width": 1200, "height": 800, "displayUuid": "abc" },
+                "tools": { "x": -10000, "y": -10000, "width": 800, "height": 600 },
+                "settings": { "x": 0, "y": 0, "width": 50, "height": 50 },
+                "bogusKind": { "x": 10, "y": 10, "width": 800, "height": 600 },
+                "about": "not-an-object"
+            }
+        }));
+        assert_eq!(mixed.window_bounds.len(), 1);
+        assert!(mixed.window_bounds_for(WindowKind::Main).is_some());
+
+        // Clamping keeps windows on-screen and respects non-resizable dimensions.
+        let wide = SavedWindowBounds {
+            x: 1800.0,
+            y: -10.0,
+            width: 1600.0,
+            height: 1000.0,
+            display_uuid: None,
+            maximized: false,
+        };
+        assert_eq!(
+            wide.clamp_to_visible(0.0, 25.0, 1440.0, 825.0, 900.0, 600.0, true, 1480.0, 940.0),
+            (0.0, 25.0, 1440.0, 825.0)
+        );
+        let shifted = SavedWindowBounds {
+            x: 1000.0,
+            y: 300.0,
+            width: 800.0,
+            height: 700.0,
+            display_uuid: None,
+            maximized: false,
+        };
+        assert_eq!(
+            shifted.clamp_to_visible(0.0, 25.0, 1440.0, 825.0, 600.0, 400.0, true, 1100.0, 850.0),
+            (640.0, 150.0, 800.0, 700.0)
+        );
+        assert_eq!(
+            shifted.clamp_to_visible(0.0, 25.0, 1440.0, 825.0, 380.0, 560.0, false, 380.0, 560.0),
+            (1000.0, 290.0, 380.0, 560.0)
+        );
     }
 }

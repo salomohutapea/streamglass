@@ -41,7 +41,9 @@ use crate::actions::{
     SelectPrevRow, Undo, UndoDelete, contexts,
 };
 use crate::bridge::{ExportKind, ToolId, UtilityWindowRoute};
-use crate::components::{glass_scope_begin, glass_scope_sweep};
+use crate::components::{
+    fade_in, focus_ring_inset_shadow, focusable_button, glass_scope_begin, glass_scope_sweep,
+};
 use crate::prefs::ColumnId;
 use crate::state::{
     ActiveOverlay, AppStore, ColumnConfig, NavKey, SelectionInput, SortDirection, SslState,
@@ -50,7 +52,7 @@ use crate::state::{
 };
 use crate::theme::{
     ActiveStreamglassTheme, Color, RowHighlight, SseDotTone, StreamglassPalette, metrics, motion,
-    radii, typography,
+    radii, space, typography,
 };
 use gpui_kit::component::tooltip::Tooltip;
 
@@ -62,13 +64,17 @@ const ROW_HEIGHT: f32 = 28.0;
 const EMPTY_BOTTOM_PAD: f32 = 55.0;
 /// Electron `.empty-state p{max-width:280px}`.
 const EMPTY_TEXT_MAX_WIDTH: f32 = 280.0;
-/// Selection menu width, and the width of its rows (minus 5px padding and 1px border each side).
+/// Hit target of the hover pin/delete buttons (2 × 22 + gap + padding fit the 62px actions column).
+const ACTION_BUTTON: f32 = 22.0;
+/// Selection menu width, and the width of its rows (minus padding and 1px border each side).
 const BULK_MENU_W: f32 = 232.0;
-const BULK_MENU_INNER_W: f32 = BULK_MENU_W - 12.0;
+/// Padding of the selection menu panel (plus its 1px border) on each side.
+const BULK_MENU_PAD: f32 = space::XS;
+const BULK_MENU_INNER_W: f32 = BULK_MENU_W - 2.0 * (BULK_MENU_PAD + 1.0);
 /// How long the Export flyout stays open after the pointer leaves it or its item.
 const EXPORT_FLYOUT_CLOSE_MS: u64 = 160;
 /// Space between the selection menu and its Export flyout.
-const BULK_FLYOUT_GAP: f32 = 6.0;
+const BULK_FLYOUT_GAP: f32 = space::SM;
 
 /// How much of the empty-state card fits in the table body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +132,16 @@ pub fn build_curl(
     parts.join(" \\\n  ")
 }
 
+/// Clipboard text and toast for "Copy URL": one URL per line.
+pub fn copy_url_payload(urls: &[String]) -> (String, String) {
+    let toast = if urls.len() == 1 {
+        "Copied URL".to_string()
+    } else {
+        format!("Copied {} URLs", urls.len())
+    };
+    (urls.join("\n"), toast)
+}
+
 /// Several commands copied together (one blank line between them).
 pub fn join_curl_commands(commands: &[String]) -> String {
     commands
@@ -153,6 +169,12 @@ pub fn drag_width(start_width: f32, start_x: f32, current_x: f32) -> u32 {
 pub fn drop_after(columns: &[ColumnId], dragged: ColumnId, target: ColumnId) -> bool {
     let at = |c| columns.iter().position(|x| *x == c);
     matches!((at(dragged), at(target)), (Some(from), Some(to)) if from < to)
+}
+
+/// Horizontal padding shared by header and body cells (narrow columns get less so the sort glyph
+/// and values still fit).
+fn cell_pad(width: f32) -> f32 {
+    if width <= 60.0 { space::MD } else { space::LG }
 }
 
 /// Horizontal space in a context menu row outside its text: menu padding, item padding and
@@ -331,8 +353,8 @@ impl Render for DragGhost {
                 .left(self.cursor_offset.x + fixed_px(12.))
                 .top(self.cursor_offset.y - fixed_px(12.))
                 .whitespace_nowrap()
-                .px(px(8.))
-                .py(px(3.))
+                .px(px(space::MD))
+                .py(px(space::XS))
                 .rounded(px(radii::BADGE))
                 .bg(palette.raised.to_hsla())
                 .border_1()
@@ -375,7 +397,7 @@ pub struct TrafficTable {
     /// Pointer over the Export item / its flyout; the flyout closes shortly after both are left.
     bulk_export_hover: [bool; 2],
     bulk_export_gen: u64,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Focusable for TrafficTable {
@@ -387,16 +409,20 @@ impl Focusable for TrafficTable {
 impl TrafficTable {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = crate::store(cx);
-        let subscription =
+        let focus = cx.focus_handle().tab_stop(true);
+        let subscriptions = vec![
             cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
                 if matches!(event, StoreEvent::Changed) {
                     this.sync_from_store(window, cx);
                     cx.notify();
                 }
-            });
+            }),
+            cx.on_focus_in(&focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus_out(&focus, window, |_, _, _, cx| cx.notify()),
+        ];
         let mut this = Self {
             store,
-            focus: cx.focus_handle(),
+            focus,
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
             rows: Rc::new(Vec::new()),
@@ -413,7 +439,7 @@ impl TrafficTable {
             bulk_export_open: false,
             bulk_export_hover: [false; 2],
             bulk_export_gen: 0,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         };
         this.rebuild_rows(cx);
         this
@@ -512,7 +538,7 @@ impl TrafficTable {
         match self.bounds {
             Some(b) => point(
                 b.right() - px(metrics::COLUMN_MENU_WIDTH + 8.),
-                b.top() + px(4.),
+                b.top() + px(space::XS),
             ),
             None => point(
                 window.viewport_size().width - px(metrics::COLUMN_MENU_WIDTH + 16.),
@@ -554,7 +580,7 @@ impl TrafficTable {
         common::request_delete(targets, cx);
     }
 
-    fn pin_targets(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn pin_targets(&mut self, cx: &mut Context<Self>) {
         let targets = self.targets(cx);
         let pinned: Vec<bool> = targets
             .iter()
@@ -564,7 +590,7 @@ impl TrafficTable {
         common::set_pinned(targets, common::bulk_pin_target(&pinned), cx);
     }
 
-    fn copy_curl_targets(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn copy_curl_targets(&mut self, cx: &mut Context<Self>) {
         let rows: Vec<StateRow> = self
             .targets(cx)
             .iter()
@@ -688,6 +714,7 @@ impl TrafficTable {
                 .or_else(|| parse_url(&row.url).map(|u| u.hostname))
                 .unwrap_or_default();
             let curl_rows: Vec<StateRow> = curl_rows.clone();
+            let url_list: Vec<String> = curl_rows.iter().map(|r| r.url.clone()).collect();
             let pin_ids = targets.clone();
             let save_ids = targets.clone();
             let bundle_ids = targets.clone();
@@ -756,6 +783,18 @@ impl TrafficTable {
                     .icon(IconName::Copy)
                     .disabled(!decrypted)
                     .on_click(move |_, _, cx| copy_curl_rows(curl_rows.clone(), cx)),
+                )
+                .item(
+                    PopupMenuItem::new(if many {
+                        "Copy URLs (selected)"
+                    } else {
+                        "Copy URL"
+                    })
+                    .icon(IconName::Link)
+                    .on_click(move |_, _, cx| {
+                        let (text, toast) = copy_url_payload(&url_list);
+                        common::copy_text(text, &toast, cx)
+                    }),
                 )
                 .item(
                     PopupMenuItem::new("Edit and resend…")
@@ -996,21 +1035,26 @@ impl TrafficTable {
             let insertion = self.reorder_target == Some(id);
             let resizing = self.resize.as_ref().is_some_and(|r| r.column == id);
             let resize_group = SharedString::from(format!("resize-{}", id.as_str()));
+            let header_group = SharedString::from(format!("hdr-{}", id.as_str()));
             let order_drop = order.clone();
+            let header_palette = *palette;
+            let resizer_palette = *palette;
             cells.push(
                 div()
                     .id(SharedString::from(format!("col-{}", id.as_str())))
                     .key_context(contexts::COLUMN_HEADER)
                     .track_focus(&header_focus)
+                    .focus_visible(move |s| s.shadow(focus_ring_inset_shadow(&header_palette)))
                     .relative()
                     .flex_none()
                     .w(px(width))
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(if width <= 60.0 { 2. } else { 3. }))
-                    .pl(px(if width <= 60.0 { 6. } else { 10. }))
-                    .pr(px(if width <= 60.0 { 6. } else { 9. }))
+                    .group(header_group.clone())
+                    .gap(px(if width <= 60.0 { space::XXS } else { space::XS }))
+                    .pl(px(cell_pad(width)))
+                    .pr(px(cell_pad(width)))
                     .overflow_hidden()
                     .cursor_pointer()
                     .when(sorted, |el| el.bg(palette.selection.to_hsla()))
@@ -1075,6 +1119,8 @@ impl TrafficTable {
                             .child(SharedString::from(column.label)),
                     )
                     .child(
+                        // The neutral `↕` only shows while the header is hovered, so the idle
+                        // header reads as plain labels; a sorted column keeps its accent arrow.
                         div()
                             .flex_none()
                             .text_color(
@@ -1085,6 +1131,10 @@ impl TrafficTable {
                                 }
                                 .to_hsla(),
                             )
+                            .when(!sorted, |el| {
+                                el.opacity(0.0)
+                                    .group_hover(header_group, |s| s.opacity(1.0))
+                            })
                             .child(SharedString::from(sort_glyph(column.sort))),
                     )
                     .child(
@@ -1093,6 +1143,9 @@ impl TrafficTable {
                             .group(resize_group.clone())
                             .key_context(contexts::COLUMN_RESIZER)
                             .track_focus(&resizer_focus)
+                            .focus_visible(move |s| {
+                                s.shadow(focus_ring_inset_shadow(&resizer_palette))
+                            })
                             .absolute()
                             .top_0()
                             .bottom_0()
@@ -1130,7 +1183,9 @@ impl TrafficTable {
                             .child(
                                 div()
                                     .w(px(if resizing { 2.0 } else { 1.0 }))
-                                    .h_full()
+                                    // Idle: a short divider centered in the header (optical,
+                                    // tied to the 29px header); hover/drag: full height accent.
+                                    .when_else(resizing, |el| el.h_full(), |el| el.h(px(14.)))
                                     .bg(if resizing {
                                         palette.accent
                                     } else {
@@ -1138,7 +1193,7 @@ impl TrafficTable {
                                     }
                                     .to_hsla())
                                     .group_hover(resize_group, |s| {
-                                        s.w(px(2.0)).bg(palette.accent.to_hsla())
+                                        s.w(px(2.0)).h_full().bg(palette.accent.to_hsla())
                                     }),
                             ),
                     )
@@ -1175,14 +1230,20 @@ impl TrafficTable {
         }
     }
 
+    fn has_row_focus(&self, window: &Window, cx: &App) -> bool {
+        // `contains_focused`: column headers/resizers inside the table keep the selection active.
+        self.focus.contains_focused(window, cx) || self.row_menu.is_some()
+    }
+
     fn render_rows(
         &mut self,
         range: std::ops::Range<usize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let palette = ActiveStreamglassTheme::palette(cx);
         let mono = common::mono_font(cx);
+        let table_focused = self.has_row_focus(window, cx);
         let (columns, selection) = {
             let s = self.store.read(cx);
             let width = self.bounds.map(|b| zoom::logical(b.size.width));
@@ -1193,7 +1254,17 @@ impl TrafficTable {
         range
             .filter_map(|ix| rows.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
-                self.render_row(ix, len, row, &columns, &selection, &palette, &mono, cx)
+                self.render_row(
+                    ix,
+                    len,
+                    row,
+                    &columns,
+                    &selection,
+                    table_focused,
+                    &palette,
+                    &mono,
+                    cx,
+                )
             })
             .collect()
     }
@@ -1206,23 +1277,30 @@ impl TrafficTable {
         row: &StateRow,
         columns: &[ColumnConfig],
         selection: &TableSelection,
+        table_focused: bool,
         palette: &StreamglassPalette,
         mono: &SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = selection.is_selected(&row.id);
+        let tone = RowSelectionTone::of(selected, table_focused);
+        let active_selected = tone == RowSelectionTone::Active;
         let highlight = row
             .annotation
             .as_ref()
             .and_then(|a| RowHighlight::parse(&a.color));
-        let background = if selected {
-            palette.traffic_selection
-        } else if let Some(h) = highlight {
-            palette.highlight_color(h)
-        } else if row_alt(ix, len) {
-            palette.row_b
-        } else {
-            palette.row_a
+        let background = match tone {
+            RowSelectionTone::Active => palette.traffic_selection,
+            RowSelectionTone::Inactive => palette.traffic_selection_inactive,
+            RowSelectionTone::Unselected => {
+                if let Some(h) = highlight {
+                    palette.highlight_color(h)
+                } else if row_alt(ix, len) {
+                    palette.row_b
+                } else {
+                    palette.row_a
+                }
+            }
         };
         let note = row
             .annotation
@@ -1241,7 +1319,7 @@ impl TrafficTable {
                 .flex_none()
                 .w(px(width))
                 .h_full()
-                .px(px(10.))
+                .px(px(cell_pad(width)))
                 .flex()
                 .items_center()
                 .overflow_hidden()
@@ -1251,7 +1329,7 @@ impl TrafficTable {
                     c.id,
                     palette,
                     mono,
-                    selected,
+                    active_selected,
                     device_name.as_deref().unwrap_or(""),
                 ))
                 .into_any_element()
@@ -1281,8 +1359,14 @@ impl TrafficTable {
             .on_drag(drag_payload, |drag, cursor_offset, _, cx| {
                 cx.new(|_| DragGhost::labeled(drag.label.clone(), cursor_offset))
             })
-            // `tr.selected{box-shadow:inset 2px 0 var(--accent)}`: square row + 2px accent bar.
+            // `tr.selected{box-shadow:inset 2px 0 var(--accent)}`: square row + 2px accent bar
+            // (dimmed when the table does not have focus).
             .when(selected, |el| {
+                let bar = if active_selected {
+                    palette.accent
+                } else {
+                    palette.line_strong
+                };
                 el.child(
                     div()
                         .absolute()
@@ -1290,11 +1374,11 @@ impl TrafficTable {
                         .top_0()
                         .bottom_0()
                         .w(px(2.))
-                        .bg(palette.accent.to_hsla()),
+                        .bg(bar.to_hsla()),
                 )
             })
             .text_color(
-                if selected {
+                if active_selected {
                     palette.selection_text
                 } else {
                     palette.text
@@ -1322,7 +1406,8 @@ impl TrafficTable {
                         .with_animation(
                             SharedString::from(format!("flash-{id}")),
                             Animation::new(Duration::from_millis(motion::ROW_FLASH_MS)),
-                            |el, delta| el.opacity(1.0 - delta),
+                            // Quadratic ease-out: the flash is bright at once, then settles.
+                            |el, delta| el.opacity((1.0 - delta).powi(2)),
                         ),
                 )
             })
@@ -1336,13 +1421,16 @@ impl TrafficTable {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(4.))
-                    .pr(px(8.))
+                    .gap(px(space::XS))
+                    .pr(px(space::MD))
                     .child(
                         div()
                             .id(SharedString::from(format!("pin-{pin_id}")))
-                            .p(px(3.))
-                            .rounded(px(radii::BADGE))
+                            .size(px(ACTION_BUTTON))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(radii::BUTTON))
                             .cursor_pointer()
                             .when(!pinned, |el| {
                                 el.invisible().group_hover("traffic-row", |s| s.visible())
@@ -1364,18 +1452,22 @@ impl TrafficTable {
                                     IconName::Pin
                                 },
                                 13.,
-                                if pinned {
-                                    palette.accent
-                                } else {
-                                    palette.muted
+                                match (pinned, active_selected) {
+                                    (true, true) => palette.selection_icon,
+                                    (true, false) => palette.accent,
+                                    (false, true) => palette.selection_muted,
+                                    (false, false) => palette.muted,
                                 },
                             )),
                     )
                     .child(
                         div()
                             .id(SharedString::from(format!("delete-{delete_id}")))
-                            .p(px(3.))
-                            .rounded(px(radii::BADGE))
+                            .size(px(ACTION_BUTTON))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(radii::BUTTON))
                             .cursor_pointer()
                             .invisible()
                             .group_hover("traffic-row", |s| s.visible())
@@ -1385,7 +1477,15 @@ impl TrafficTable {
                                 cx.stop_propagation();
                                 common::request_delete(vec![delete_id.clone()], cx);
                             })
-                            .child(icon(IconName::Trash, 13., palette.muted)),
+                            .child(icon(
+                                IconName::Trash,
+                                13.,
+                                if active_selected {
+                                    palette.selection_muted
+                                } else {
+                                    palette.muted
+                                },
+                            )),
                     ),
             )
             .into_any_element()
@@ -1417,10 +1517,10 @@ impl TrafficTable {
                 .id(id)
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(space::MD))
                 .h(px(26.))
-                .px(px(8.))
-                .rounded(px(5.))
+                .px(px(space::MD))
+                .rounded(px(radii::COLUMN_MENU_ITEM))
                 .text_color(fg.to_hsla())
                 .when(enabled, |d| {
                     d.cursor_pointer().hover(|s| s.bg(palette.hover.to_hsla()))
@@ -1445,8 +1545,8 @@ impl TrafficTable {
             };
         let separator = || {
             div()
-                .my(px(4.))
-                .mx(px(2.))
+                .my(px(space::XS))
+                .mx(px(space::XXS))
                 .h(px(1.))
                 .bg(palette.line_subtle.to_hsla())
         };
@@ -1456,23 +1556,23 @@ impl TrafficTable {
             .key_context(contexts::TRAFFIC_TABLE)
             .occlude()
             .w(px(BULK_MENU_W))
-            .p(px(5.))
+            .p(px(BULK_MENU_PAD))
             .flex()
             .flex_col()
-            .rounded(px(10.))
+            .rounded(px(radii::POPUP_MENU + 2.))
             .border_1()
             .border_color(palette.line.to_hsla())
             .bg(palette.raised.to_hsla())
-            .shadow_lg()
+            .shadow(common::menu_shadow(palette.menu_shadow))
             .text_size(px(typography::BASE))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(space::SM))
                     .h(px(28.))
-                    .pl(px(8.))
-                    .pr(px(2.))
+                    .pl(px(space::MD))
+                    .pr(px(space::XXS))
                     .child(
                         div()
                             .flex_1()
@@ -1480,14 +1580,14 @@ impl TrafficTable {
                             .text_color(palette.text.to_hsla())
                             .child(SharedString::from(format!("{count} selected"))),
                     )
-                    .child(
+                    .child(focusable_button(
                         div()
                             .id("bulk-clear")
-                            .size(px(22.))
+                            .size(px(ACTION_BUTTON))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.))
+                            .rounded(px(radii::COLUMN_MENU_ITEM))
                             .cursor_pointer()
                             .hover(|s| s.bg(palette.hover.to_hsla()))
                             .tooltip(|window, cx| {
@@ -1497,7 +1597,8 @@ impl TrafficTable {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.select(SelectionInput::ClearMulti, cx);
                             })),
-                    ),
+                        palette,
+                    )),
             )
             .child(separator())
             .child(
@@ -1550,70 +1651,72 @@ impl TrafficTable {
                 .on_click(move |_, _, cx| common::set_saved(save_ids.clone(), save, cx)),
             )
             .child({
-                let flyout = (export_open && decrypted).then(|| {
-                    div()
-                        .id("bulk-export-flyout")
-                        .occlude()
-                        .absolute()
-                        // Past the menu's padding and border, plus a small gap; the close
-                        // delay covers the pointer crossing it.
-                        .left(px(BULK_MENU_INNER_W + 6. + BULK_FLYOUT_GAP))
-                        .bottom(px(-6.))
-                        .w(px(180.))
-                        .p(px(5.))
-                        .flex()
-                        .flex_col()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(palette.line.to_hsla())
-                        .bg(palette.raised.to_hsla())
-                        .shadow_lg()
-                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                            this.set_export_hover(1, *hovered, cx);
-                        }))
-                        .child(
-                            item(
-                                "bulk-export-all",
-                                IconName::FileArchive,
-                                "Everything (.zip)".into(),
-                                None,
-                                palette.text,
-                                true,
+                let flyout = (export_open && decrypted)
+                    .then(|| {
+                        div()
+                            .id("bulk-export-flyout")
+                            .occlude()
+                            .absolute()
+                            // Past the menu's padding and border, plus a small gap; the close
+                            // delay covers the pointer crossing it.
+                            .left(px(BULK_MENU_INNER_W + BULK_MENU_PAD + 1. + BULK_FLYOUT_GAP))
+                            .bottom(px(-(BULK_MENU_PAD + 1.)))
+                            .w(px(180.))
+                            .p(px(BULK_MENU_PAD))
+                            .flex()
+                            .flex_col()
+                            .rounded(px(radii::POPUP_MENU + 2.))
+                            .border_1()
+                            .border_color(palette.line.to_hsla())
+                            .bg(palette.raised.to_hsla())
+                            .shadow(common::menu_shadow(palette.menu_shadow))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                this.set_export_hover(1, *hovered, cx);
+                            }))
+                            .child(
+                                item(
+                                    "bulk-export-all",
+                                    IconName::FileArchive,
+                                    "Everything (.zip)".into(),
+                                    None,
+                                    palette.text,
+                                    true,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    common::export_bundle(bundle_ids.clone(), cx)
+                                }),
                             )
-                            .on_click(move |_, _, cx| {
-                                common::export_bundle(bundle_ids.clone(), cx)
-                            }),
-                        )
-                        .child(separator())
-                        .child(export_item(
-                            "bulk-export-curl",
-                            IconName::Terminal,
-                            "cURL",
-                            ExportKind::Curl,
-                            true,
-                        ))
-                        .child(export_item(
-                            "bulk-export-request",
-                            IconName::ArrowUpFromLine,
-                            "Requests",
-                            ExportKind::Request,
-                            true,
-                        ))
-                        .child(export_item(
-                            "bulk-export-response",
-                            IconName::ArrowDownToLine,
-                            "Responses",
-                            ExportKind::Response,
-                            true,
-                        ))
-                        .child(export_item(
-                            "bulk-export-sse",
-                            IconName::Radio,
-                            "SSE streams",
-                            ExportKind::SseEvents,
-                            has_events,
-                        ))
-                });
+                            .child(separator())
+                            .child(export_item(
+                                "bulk-export-curl",
+                                IconName::Terminal,
+                                "cURL",
+                                ExportKind::Curl,
+                                true,
+                            ))
+                            .child(export_item(
+                                "bulk-export-request",
+                                IconName::ArrowUpFromLine,
+                                "Requests",
+                                ExportKind::Request,
+                                true,
+                            ))
+                            .child(export_item(
+                                "bulk-export-response",
+                                IconName::ArrowDownToLine,
+                                "Responses",
+                                ExportKind::Response,
+                                true,
+                            ))
+                            .child(export_item(
+                                "bulk-export-sse",
+                                IconName::Radio,
+                                "SSE streams",
+                                ExportKind::SseEvents,
+                                has_events,
+                            ))
+                    })
+                    .map(|flyout| fade_in(flyout, "bulk-export-flyout-in", motion::FAST_MS));
                 div()
                     .relative()
                     .child(
@@ -1653,12 +1756,14 @@ impl TrafficTable {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.delete_targets(cx))),
             );
-        // Docked bottom-left; the Export flyout opens to its right, over the table.
+        // Docked bottom-left; the Export flyout opens to its right, over the table. The panel
+        // fades in when the second row is added to the selection (it unmounts below two rows,
+        // so each new multi-selection replays the entrance).
         div()
             .absolute()
-            .left(px(14.))
-            .bottom(px(14.))
-            .child(panel)
+            .left(px(space::XL))
+            .bottom(px(space::XL))
+            .child(fade_in(panel, "bulk-menu-in", motion::MENU_IN_MS))
             .into_any_element()
     }
 
@@ -1676,37 +1781,54 @@ impl TrafficTable {
                 .id(SharedString::from(format!("colmenu-{}", column.as_str())))
                 .flex()
                 .items_center()
-                .gap(px(8.))
-                .px(px(9.))
-                .py(px(6.))
+                .gap(px(space::MD))
+                .px(px(space::MD))
+                .py(px(space::SM))
                 .rounded(px(radii::COLUMN_MENU_ITEM))
-                .when(on, |el| el.bg(palette.selection.to_hsla()))
+                .text_color(
+                    if on {
+                        palette.text
+                    } else {
+                        palette.text_secondary
+                    }
+                    .to_hsla(),
+                )
                 .when(!locked, |el| {
                     el.cursor_pointer().hover(|s| s.bg(palette.hover.to_hsla()))
                 })
-                .when(locked, |el| el.opacity(0.5))
+                .when(locked, |el| {
+                    el.opacity(0.5)
+                        .tooltip_text("At least one column must stay visible")
+                })
                 .on_click(move |_, _, cx| {
                     if !locked {
                         common::update_store(cx, false, |s, _| s.toggle_column(column));
                     }
                 })
-                .child(icon(
-                    if on { IconName::Check } else { IconName::Plus },
-                    14.,
-                    if on { palette.accent } else { palette.muted },
-                ))
+                // macOS-style checkmark column: hidden columns keep the slot empty so labels align.
+                .child(
+                    div()
+                        .size(px(14.))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .when(on, |el| {
+                            el.child(icon(IconName::Check, 14., palette.accent))
+                        }),
+                )
                 .child(div().flex_1().child(SharedString::from(column.label())))
         });
         deferred(
             anchored()
                 .position(origin)
                 .snap_to_window_with_margin(px(metrics::CONTEXT_MENU_VIEWPORT_MARGIN))
-                .child(
+                .child(fade_in(
                     div()
                         .id("column-menu")
                         .occlude()
                         .w(px(metrics::COLUMN_MENU_WIDTH))
-                        .p(px(4.))
+                        .p(px(space::XS))
                         .flex()
                         .flex_col()
                         .rounded(px(radii::POPUP_MENU))
@@ -1719,19 +1841,24 @@ impl TrafficTable {
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_column_menu(cx)))
                         .child(
                             div()
-                                .px(px(9.))
-                                .py(px(5.))
+                                .px(px(space::MD))
+                                .py(px(space::XS))
                                 .text_color(palette.muted.to_hsla())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(SharedString::from("Table columns")),
                         )
                         .children(items)
-                        .child(div().my(px(4.)).h(px(1.)).bg(palette.line_subtle.to_hsla()))
+                        .child(
+                            div()
+                                .my(px(space::XS))
+                                .h(px(1.))
+                                .bg(palette.line_subtle.to_hsla()),
+                        )
                         .child(
                             div()
                                 .id("colmenu-reset-widths")
-                                .px(px(9.))
-                                .py(px(6.))
+                                .px(px(space::MD))
+                                .py(px(space::SM))
                                 .rounded(px(radii::COLUMN_MENU_ITEM))
                                 .cursor_pointer()
                                 .text_color(palette.text_secondary.to_hsla())
@@ -1746,7 +1873,9 @@ impl TrafficTable {
                                 })
                                 .child(SharedString::from("Reset column widths")),
                         ),
-                ),
+                    "column-menu-in",
+                    motion::MENU_IN_MS,
+                )),
         )
         .with_priority(2)
     }
@@ -1784,67 +1913,105 @@ impl TrafficTable {
             .map_or(f32::MAX, |b| zoom::logical(b.size.height) - HEADER_HEIGHT);
         let density = EmptyDensity::for_height(avail);
         let full = density == EmptyDensity::Full;
-        div()
-            .id("traffic-empty")
-            .absolute()
-            .left(px(15.))
-            .right(px(15.))
-            .top(px(HEADER_HEIGHT))
-            .bottom_0()
-            .overflow_hidden()
-            .when(full, |d| d.pb(px(EMPTY_BOTTOM_PAD)))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(if full { 12. } else { 8. }))
-            .text_center()
-            .text_color(palette.muted.to_hsla())
-            .when(full, |d| {
-                d.child(icon(IconName::Activity, 30., palette.muted))
-            })
-            .child(
-                div()
-                    .text_size(px(if full {
-                        typography::H1
-                    } else {
-                        typography::BASE + 3.
-                    }))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.text.to_hsla())
-                    .child(SharedString::from(title)),
-            )
-            .when(density != EmptyDensity::Minimal, |d| {
-                d.child(
+        // "No matches" gets its own glyph and a way out; "Searching…" and "unavailable" keep the
+        // generic activity glyph.
+        let no_matches = title == "No matching requests";
+        let can_clear = no_matches && filtered;
+        let glyph = if no_matches {
+            IconName::SearchX
+        } else {
+            IconName::Activity
+        };
+        // Keyed by the title so each state change (searching → no match → ready) eases in.
+        let enter_id = SharedString::from(format!("traffic-empty-in-{title}"));
+        fade_in(
+            div()
+                .id("traffic-empty")
+                .absolute()
+                .left(px(15.))
+                .right(px(15.))
+                .top(px(HEADER_HEIGHT))
+                .bottom_0()
+                .overflow_hidden()
+                .when(full, |d| d.pb(px(EMPTY_BOTTOM_PAD)))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(if full { space::LG } else { space::MD }))
+                .text_center()
+                .text_color(palette.muted.to_hsla())
+                .when(full, |d| d.child(icon(glyph, 30., palette.muted)))
+                .child(
                     div()
-                        .max_w(px(EMPTY_TEXT_MAX_WIDTH))
-                        .text_size(px(typography::BASE))
-                        .text_center()
-                        .child(SharedString::from(body)),
-                )
-            })
-            .when(!filtered && s.snapshot.records.is_empty(), |el| {
-                el.child(
-                    div()
-                        .id("empty-connect-device")
-                        .when(full, |d| d.mt(px(7.)))
-                        .h(px(28.))
-                        .flex_none()
-                        .px(px(14.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(radii::BUTTON))
-                        .cursor_pointer()
-                        .bg(palette.accent.to_hsla())
-                        .hover(|s| s.bg(palette.primary_hover().to_hsla()))
-                        .text_color(palette.q_on_accent.to_hsla())
+                        .text_size(px(if full {
+                            typography::H1
+                        } else {
+                            typography::BASE + 3.
+                        }))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(OpenConnectDevice), cx)
-                        })
-                        .child(SharedString::from("Connect a device")),
+                        .text_color(palette.text.to_hsla())
+                        .child(SharedString::from(title)),
                 )
-            })
+                .when(density != EmptyDensity::Minimal, |d| {
+                    d.child(
+                        div()
+                            .max_w(px(EMPTY_TEXT_MAX_WIDTH))
+                            .text_size(px(typography::BASE))
+                            .text_center()
+                            .child(SharedString::from(body)),
+                    )
+                })
+                .when(!filtered && s.snapshot.records.is_empty(), |el| {
+                    el.child(focusable_button(
+                        div()
+                            .id("empty-connect-device")
+                            .when(full, |d| d.mt(px(space::MD)))
+                            .h(px(metrics::TOOL_BUTTON_HEIGHT))
+                            .flex_none()
+                            .px(px(space::XL))
+                            .flex()
+                            .items_center()
+                            .rounded(px(radii::BUTTON))
+                            .cursor_pointer()
+                            .bg(palette.accent.to_hsla())
+                            .hover(|s| s.bg(palette.primary_hover().to_hsla()))
+                            .text_color(palette.q_on_accent.to_hsla())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenConnectDevice), cx)
+                            })
+                            .child(SharedString::from("Connect a device")),
+                        palette,
+                    ))
+                })
+                .when(can_clear, |el| {
+                    el.child(focusable_button(
+                        div()
+                            .id("empty-clear-filters")
+                            .when(full, |d| d.mt(px(space::MD)))
+                            .h(px(metrics::TOOL_BUTTON_HEIGHT))
+                            .flex_none()
+                            .px(px(space::XL))
+                            .flex()
+                            .items_center()
+                            .rounded(px(radii::BUTTON))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(palette.line.to_hsla())
+                            .text_color(palette.text_secondary.to_hsla())
+                            .font_weight(FontWeight::MEDIUM)
+                            .hover(|s| s.bg(palette.hover.to_hsla()))
+                            .on_click(|_, _, cx| {
+                                common::update_store(cx, true, |s, _| s.clear_all_filters())
+                            })
+                            .child(SharedString::from("Clear filters")),
+                        palette,
+                    ))
+                }),
+            enter_id,
+            motion::CONTENT_SWAP_MS,
+        )
     }
 }
 
@@ -1900,6 +2067,19 @@ fn render_cell(
             .child(SharedString::from(value))
             .into_any_element()
     };
+    // Timings read as muted tabular mono text so a column of durations scans cleanly; a missing
+    // value is a dim dash.
+    let mono_text = |value: String| {
+        div()
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .font_family(mono.clone())
+            .text_size(px(typography::CELL_TIME))
+            .text_color(muted.to_hsla())
+            .child(SharedString::from(value))
+            .into_any_element()
+    };
     match column {
         ColumnId::Method => {
             // Plain colored mono text (`.method{font-weight:600;font-size:10px}`), no pill; the
@@ -1909,7 +2089,8 @@ fn render_cell(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .min_w_0()
+                .gap(px(space::SM))
                 .child(
                     div()
                         .text_color(tone.to_hsla())
@@ -1946,7 +2127,7 @@ fn render_cell(
                 )
                 .child(
                     div()
-                        .ml(px(8.))
+                        .ml(px(space::MD))
                         .min_w_0()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -1986,24 +2167,24 @@ fn render_cell(
                     .child(SharedString::from(code.to_string()))
                     .into_any_element()
             }
-            None => text("—".into()),
+            None => mono_text("—".into()),
         },
-        ColumnId::Duration => text(
+        ColumnId::Duration => mono_text(
             row.duration_ms
                 .map(format_duration)
                 .unwrap_or_else(|| "—".into()),
         ),
-        ColumnId::ServerTime => text(
+        ColumnId::ServerTime => mono_text(
             row.server_ms
                 .map(format_duration)
                 .unwrap_or_else(|| "—".into()),
         ),
-        ColumnId::Protocol => text(protocol(row).label().into()),
+        ColumnId::Protocol => mono_text(protocol(row).label().into()),
         ColumnId::Device => text(device_name.to_string()),
         ColumnId::Ssl => match ssl_state(row) {
             SslState::Encrypted => icon(IconName::Lock, 13., muted).into_any_element(),
             SslState::Inspected => icon(IconName::LockOpen, 13., palette.accent).into_any_element(),
-            SslState::Plain => text("—".into()),
+            SslState::Plain => mono_text("—".into()),
         },
         ColumnId::Fields => {
             let chips = field_chips(row);
@@ -2012,12 +2193,12 @@ fn render_cell(
             } else {
                 div()
                     .flex()
-                    .gap(px(4.))
+                    .gap(px(space::XS))
                     .overflow_hidden()
                     .children(chips.into_iter().map(|chip| {
                         div()
                             .flex_none()
-                            .px(px(5.))
+                            .px(px(space::SM))
                             .rounded(px(radii::BADGE))
                             .bg(palette.accent.mix(Color::TRANSPARENT, 12.0).to_hsla())
                             .text_size(px(typography::BADGE))
@@ -2083,15 +2264,32 @@ impl Render for TrafficTable {
             self.reorder_target = None;
         }
         let palette = ActiveStreamglassTheme::palette(cx);
-        let (columns, bulk, warning) = {
+        let table_focused = self.focus.is_focused(window);
+        let (columns, bulk, warning, has_selection) = {
             let s = self.store.read(cx);
             let width = self.bounds.map(|b| zoom::logical(b.size.width));
             (
                 s.column_config(width),
                 s.selection.bulk_count(),
                 s.filters.search.warning.clone(),
+                s.selection.focused_id.is_some() || !s.selection.selected_ids.is_empty(),
             )
         };
+        let empty_focus_ring = (table_focused && !has_selection).then(|| {
+            let color = if window.last_input_was_keyboard() {
+                palette.focus_ring()
+            } else {
+                palette.accent.opacity(0.28)
+            };
+            div()
+                .absolute()
+                .top(px(HEADER_HEIGHT))
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .border_2()
+                .border_color(color.to_hsla())
+        });
         if bulk < 2 {
             self.bulk_export_open = false;
             self.bulk_export_hover = [false; 2];
@@ -2140,7 +2338,7 @@ impl Render for TrafficTable {
                 div()
                     .absolute()
                     .left(fixed_px(left))
-                    .bottom(px(2.))
+                    .bottom(px(space::XXS))
                     .h(px(6.))
                     .w(fixed_px(width))
                     .rounded_full()
@@ -2148,7 +2346,6 @@ impl Render for TrafficTable {
             })
         };
         let entity = cx.entity();
-        let _ = window;
         div()
             .id("traffic-table")
             .key_context(contexts::TRAFFIC_TABLE)
@@ -2308,8 +2505,8 @@ impl Render for TrafficTable {
                 el.child(
                     div()
                         .flex_none()
-                        .px(px(12.))
-                        .py(px(4.))
+                        .px(px(space::LG))
+                        .py(px(space::XS))
                         .text_size(px(11.))
                         .text_color(palette.q_warn.to_hsla())
                         .bg(palette
@@ -2348,12 +2545,34 @@ impl Render for TrafficTable {
                             ),
                     )
                     .children(empty_state)
+                    .children(empty_focus_ring)
                     .children(hthumb)
                     .children(bulk_menu),
             )
             .children(menu)
             .children(column_menu)
             .child(glass_scope_sweep("tbl"))
+    }
+}
+
+/// Visual selection state of a traffic row: active (table focused), dimmed (table blurred),
+/// or unselected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowSelectionTone {
+    Unselected,
+    Active,
+    Inactive,
+}
+
+impl RowSelectionTone {
+    fn of(selected: bool, table_focused: bool) -> Self {
+        if !selected {
+            Self::Unselected
+        } else if table_focused {
+            Self::Active
+        } else {
+            Self::Inactive
+        }
     }
 }
 
@@ -2661,5 +2880,47 @@ mod tests {
         assert_eq!(sse_tone(Some(SseStatus::ServerClosed)), SseDotTone::Done);
         assert_eq!(sse_tone(Some(SseStatus::StreamReset)), SseDotTone::Warn);
         assert_eq!(sse_tone(Some(SseStatus::Error)), SseDotTone::Bad);
+    }
+
+    #[test]
+    fn copy_url_payload_joins_lines_and_pluralizes_toast() {
+        let one = vec!["https://example.test/a".to_string()];
+        assert_eq!(
+            copy_url_payload(&one),
+            (
+                "https://example.test/a".to_string(),
+                "Copied URL".to_string()
+            )
+        );
+        let two = vec![
+            "https://example.test/a".to_string(),
+            "https://example.test/b".to_string(),
+        ];
+        let (text, toast) = copy_url_payload(&two);
+        assert_eq!(text, "https://example.test/a\nhttps://example.test/b");
+        assert_eq!(toast, "Copied 2 URLs");
+    }
+
+    #[test]
+    fn cell_padding_shrinks_for_narrow_columns() {
+        assert_eq!(cell_pad(48.0), space::MD);
+        assert_eq!(cell_pad(120.0), space::LG);
+    }
+
+    #[test]
+    fn row_selection_tone_dims_only_selected_rows_without_focus() {
+        assert_eq!(
+            RowSelectionTone::of(false, true),
+            RowSelectionTone::Unselected
+        );
+        assert_eq!(
+            RowSelectionTone::of(false, false),
+            RowSelectionTone::Unselected
+        );
+        assert_eq!(RowSelectionTone::of(true, true), RowSelectionTone::Active);
+        assert_eq!(
+            RowSelectionTone::of(true, false),
+            RowSelectionTone::Inactive
+        );
     }
 }

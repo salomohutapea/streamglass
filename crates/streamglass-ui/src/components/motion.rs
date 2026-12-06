@@ -68,6 +68,40 @@ pub fn fade_slide_right<E: IntoElement + Styled + 'static>(
     })
 }
 
+/// Opacity 1 → 0 over `ms` milliseconds. GPUI cannot animate an unmounted element, so keep the
+/// element mounted for `ms` after the close was requested (key `id` by a close generation) and
+/// drop it afterwards. Under reduced motion it renders its final (hidden) frame at once.
+#[must_use]
+pub fn fade_out<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+    ms: u64,
+) -> AnimationElement<E> {
+    element.with_animation(id, entrance(ms), |el, d| el.opacity(1.0 - d))
+}
+
+/// [`fade_slide_up`] delayed by `index` stagger steps ([`motion::STAGGER_MS`] each, capped at
+/// [`motion::STAGGER_MAX_ITEMS`]) so list rows cascade in instead of popping together.
+#[must_use]
+pub fn stagger_fade_slide_up<E: IntoElement + Styled + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+    distance: f32,
+    ms: u64,
+    index: usize,
+) -> AnimationElement<E> {
+    let delay = index.min(motion::STAGGER_MAX_ITEMS) as u64 * motion::STAGGER_MS;
+    let total = (ms + delay).max(1) as f32;
+    let (delay_f, ms_f) = (delay as f32, ms.max(1) as f32);
+    let ease = ease_out_quint();
+    element.with_animation(
+        id,
+        Animation::new(Duration::from_millis(ms + delay))
+            .with_easing(move |t| ease(((t * total - delay_f) / ms_f).clamp(0.0, 1.0))),
+        move |el, d| el.opacity(d).mt(px(distance * (1.0 - d))),
+    )
+}
+
 /// Repeating attention ring (`ob-toggle-pulse`): an absolutely positioned 2px ring that grows by
 /// `grow` px per side while fading out. Place it inside a `relative()` parent. It holds still
 /// while the app is in the background (see [`pulse`]).

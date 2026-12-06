@@ -19,7 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{AnyWindowHandle, Entity, EventEmitter, Global};
-use streamglass_core::{CaptureRecord, PendingGate, RuleImportSummary, StateRow};
+use streamglass_core::{
+    CaptureRecord, LanPendingRequest, PendingGate, RuleImportSummary, StateRow,
+};
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::updater::UpdateInfo;
 
@@ -2009,6 +2011,65 @@ impl ActiveOverlay {
     pub fn is_modal(&self) -> bool {
         !matches!(self, Self::None)
     }
+
+    /// Overlays rendered by [`crate::overlays::OverlayHost`] that support exit motion.
+    pub fn is_host_overlay(&self) -> bool {
+        matches!(
+            self,
+            Self::CommandPalette
+                | Self::ShortcutSheet
+                | Self::Onboarding
+                | Self::Walkthrough
+                | Self::Confirm { .. }
+        )
+    }
+}
+
+/// Snapshot of a confirm dialog kept alive while its exit animation plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingConfirm {
+    pub id: String,
+    pub title: String,
+    pub message: Option<String>,
+    pub confirm_label: String,
+    pub cancel_label: String,
+    pub danger: bool,
+}
+
+/// Overlay kept mounted only while its exit animation plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingOverlay {
+    pub overlay: ActiveOverlay,
+    /// Monotonic generation so an earlier close timer cannot clear a newer close/open.
+    pub generation: u64,
+    /// Snapshot for [`ActiveOverlay::Confirm`], whose entry is popped immediately on resolve.
+    pub confirm: Option<ClosingConfirm>,
+}
+
+/// Security prompt variant kept mounted while its exit animation plays.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClosingSecurityPromptKind {
+    Approval(ApprovalRequest),
+    Lan {
+        request: LanPendingRequest,
+        device_name: Option<String>,
+        waiting: usize,
+        expiry: bool,
+    },
+}
+
+/// Security prompt kept mounted only while its exit animation plays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosingSecurityPrompt {
+    pub kind: ClosingSecurityPromptKind,
+    pub generation: u64,
+}
+
+/// Toast entry kept mounted only while its exit animation plays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosingToast {
+    pub entry: ToastEntry,
+    pub generation: u64,
 }
 
 /// Inspector tabs (5 only; tunnels show Overview only).
@@ -2445,7 +2506,14 @@ pub struct AppStore {
 
     pub pending_delete: Option<PendingDelete>,
     pub toasts: VecDeque<ToastEntry>,
+    /// Toasts currently fading out after dismissal/expiry; kept separate from `toasts` so
+    /// undo/commit semantics and `toasts.len()` change detection stay untouched.
+    pub closing_toasts: Vec<ClosingToast>,
     pub overlay: ActiveOverlay,
+    /// Overlay currently playing its exit animation after [`AppStore::begin_closing_overlay`].
+    pub closing_overlay: Option<ClosingOverlay>,
+    /// Security prompt currently playing its exit animation after its decision was resolved.
+    pub closing_prompt: Option<ClosingSecurityPrompt>,
     pub windows: WindowRegistry,
     /// Routes waiting for the window layer.
     pub pending_routes: VecDeque<UtilityWindowRoute>,
@@ -2467,6 +2535,9 @@ pub struct AppStore {
     /// A snapshot has been applied (rows seen before it are not "new").
     snapshot_applied: bool,
     toast_tick: u64,
+    overlay_closing_tick: u64,
+    prompt_closing_tick: u64,
+    toast_closing_tick: u64,
     /// Bumped when any row value changes (filtered/sorted caches depend on it).
     records_version: u64,
     /// Bumped when row identity, order or a grouping field changes (id index, counts, apps,
@@ -2514,7 +2585,10 @@ impl AppStore {
             detail: None,
             pending_delete: None,
             toasts: VecDeque::new(),
+            closing_toasts: Vec::new(),
             overlay: ActiveOverlay::None,
+            closing_overlay: None,
+            closing_prompt: None,
             windows: WindowRegistry::default(),
             pending_routes: VecDeque::new(),
             rule_import_notices: HashMap::new(),
@@ -2529,6 +2603,9 @@ impl AppStore {
             incoming_ids: HashSet::new(),
             snapshot_applied: false,
             toast_tick: 0,
+            overlay_closing_tick: 0,
+            prompt_closing_tick: 0,
+            toast_closing_tick: 0,
             records_version: 0,
             grouping_version: 0,
             row_rcs: Vec::new(),
@@ -3635,28 +3712,158 @@ impl AppStore {
         let Some(pending) = self.pending_delete.take() else {
             return false;
         };
-        self.toasts.retain(|t| t.delete_tick != Some(pending.tick));
+        self.drain_toasts_for_delete_tick(pending.tick);
         true
     }
 
     /// Commit (toast went away or another delete started): ids for `bridge.delete_records`.
     pub fn commit_pending_delete(&mut self) -> Option<Vec<String>> {
         let pending = self.pending_delete.take()?;
-        self.toasts.retain(|t| t.delete_tick != Some(pending.tick));
+        self.drain_toasts_for_delete_tick(pending.tick);
         Some(pending.ids)
     }
 
-    // --- toasts -------------------------------------------------------------
+    fn drain_toasts_for_delete_tick(&mut self, tick: u64) {
+        let mut kept = VecDeque::with_capacity(self.toasts.len());
+        while let Some(entry) = self.toasts.pop_front() {
+            if entry.delete_tick == Some(tick) {
+                self.push_closing_toast(entry);
+            } else {
+                kept.push_back(entry);
+            }
+        }
+        self.toasts = kept;
+    }
+
+    // --- toasts & overlay exit motion ---------------------------------------
+
+    fn push_closing_toast(&mut self, entry: ToastEntry) {
+        self.toast_closing_tick = self.toast_closing_tick.wrapping_add(1);
+        let generation = self.toast_closing_tick;
+        self.closing_toasts.push(ClosingToast { entry, generation });
+        const MAX_CLOSING_TOASTS: usize = 4;
+        if self.closing_toasts.len() > MAX_CLOSING_TOASTS {
+            let overflow = self.closing_toasts.len() - MAX_CLOSING_TOASTS;
+            self.closing_toasts.drain(0..overflow);
+        }
+    }
+
+    /// Removes a closing toast once its exit animation finishes. Returns `true` if removed.
+    pub fn finish_closing_toast(&mut self, generation: u64) -> bool {
+        let before = self.closing_toasts.len();
+        self.closing_toasts.retain(|t| t.generation != generation);
+        self.closing_toasts.len() != before
+    }
+
+    /// Drops all closing toasts immediately (used when reduced motion is active).
+    pub fn clear_closing_toasts(&mut self) -> bool {
+        if self.closing_toasts.is_empty() {
+            return false;
+        }
+        self.closing_toasts.clear();
+        true
+    }
+
+    /// Opens `overlay`, cancelling any lingering exit phase so a second open starts cleanly.
+    pub fn open_overlay(&mut self, overlay: ActiveOverlay) {
+        self.overlay_closing_tick = self.overlay_closing_tick.wrapping_add(1);
+        self.closing_overlay = None;
+        self.overlay = overlay;
+    }
+
+    /// Transitions the active host overlay into its closing phase (or clears it immediately under
+    /// `reduce_motion`). Returns the closing generation when a delayed removal must be scheduled.
+    pub fn begin_closing_overlay(
+        &mut self,
+        confirm: Option<ClosingConfirm>,
+        reduce_motion: bool,
+    ) -> Option<u64> {
+        if !self.overlay.is_host_overlay() {
+            if self.overlay != ActiveOverlay::None {
+                self.overlay = ActiveOverlay::None;
+            }
+            return None;
+        }
+        let prev = std::mem::take(&mut self.overlay);
+        self.overlay_closing_tick = self.overlay_closing_tick.wrapping_add(1);
+        if reduce_motion {
+            self.closing_overlay = None;
+            return None;
+        }
+        let generation = self.overlay_closing_tick;
+        self.closing_overlay = Some(ClosingOverlay {
+            overlay: prev,
+            generation,
+            confirm,
+        });
+        Some(generation)
+    }
+
+    /// Finishes the closing overlay phase only if `generation` matches the current close.
+    pub fn finish_closing_overlay(&mut self, generation: u64) -> bool {
+        if self
+            .closing_overlay
+            .as_ref()
+            .is_some_and(|c| c.generation == generation)
+        {
+            self.closing_overlay = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transitions a resolved security prompt into its closing visual phase (or clears it under
+    /// `reduce_motion`). Returns the closing generation when a timer should clear it.
+    pub fn begin_closing_prompt(
+        &mut self,
+        kind: ClosingSecurityPromptKind,
+        reduce_motion: bool,
+    ) -> Option<u64> {
+        self.prompt_closing_tick = self.prompt_closing_tick.wrapping_add(1);
+        if reduce_motion {
+            self.closing_prompt = None;
+            return None;
+        }
+        let generation = self.prompt_closing_tick;
+        self.closing_prompt = Some(ClosingSecurityPrompt { kind, generation });
+        Some(generation)
+    }
+
+    /// Finishes the closing security-prompt phase only if `generation` matches the current close.
+    pub fn finish_closing_prompt(&mut self, generation: u64) -> bool {
+        if self
+            .closing_prompt
+            .as_ref()
+            .is_some_and(|p| p.generation == generation)
+        {
+            self.closing_prompt = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drops any closing security prompt immediately.
+    pub fn clear_closing_prompt(&mut self) -> bool {
+        if self.closing_prompt.is_none() {
+            return false;
+        }
+        self.prompt_closing_tick = self.prompt_closing_tick.wrapping_add(1);
+        self.closing_prompt = None;
+        true
+    }
 
     pub fn push_toast(&mut self, toast: Toast, delete_tick: Option<u64>) -> u64 {
         self.toast_tick += 1;
         let id = self.toast_tick;
         // The renderer shows one toast at a time; a new one replaces the old.
-        if let Some(old) = self.toasts.pop_front()
-            && old.delete_tick.is_some()
-            && delete_tick.is_none()
-        {
-            self.toasts.push_back(old);
+        if let Some(old) = self.toasts.pop_front() {
+            if old.delete_tick.is_some() && delete_tick.is_none() {
+                self.toasts.push_back(old);
+            } else {
+                self.push_closing_toast(old);
+            }
         }
         self.toasts.push_back(ToastEntry {
             id,
@@ -3674,7 +3881,9 @@ impl AppStore {
             .iter()
             .position(|t| t.id == id)
             .and_then(|at| self.toasts.remove(at))?;
-        match (entry.delete_tick, &self.pending_delete) {
+        let delete_tick = entry.delete_tick;
+        self.push_closing_toast(entry);
+        match (delete_tick, &self.pending_delete) {
             (Some(tick), Some(p)) if p.tick == tick => self.commit_pending_delete(),
             _ => None,
         }
@@ -5205,5 +5414,110 @@ mod tests {
                 .zip(rows_after.iter())
                 .all(|(a, b)| Rc::ptr_eq(a, b))
         );
+    }
+
+    #[test]
+    fn overlay_closing_phase_handles_reduced_motion_and_reopen() {
+        let mut store = AppStore::default();
+        // Calling begin_closing_overlay when nothing is open is a no-op.
+        assert_eq!(store.begin_closing_overlay(None, false), None);
+        assert!(store.closing_overlay.is_none());
+
+        // Non-host overlays clear immediately without a closing phase.
+        store.open_overlay(ActiveOverlay::ColumnMenu);
+        assert_eq!(store.begin_closing_overlay(None, false), None);
+        assert_eq!(store.overlay, ActiveOverlay::None);
+        assert!(store.closing_overlay.is_none());
+
+        // Host overlay enters closing phase with generation when reduce_motion is false.
+        store.open_overlay(ActiveOverlay::CommandPalette);
+        let gen1 = store.begin_closing_overlay(None, false).unwrap();
+        assert_eq!(store.overlay, ActiveOverlay::None);
+        assert_eq!(
+            store.closing_overlay.as_ref().unwrap().overlay,
+            ActiveOverlay::CommandPalette
+        );
+
+        // Repeated dismiss during closing is a no-op (keeps active closing phase).
+        assert_eq!(store.begin_closing_overlay(None, false), None);
+        assert_eq!(store.closing_overlay.as_ref().unwrap().generation, gen1);
+
+        // Reopening during closing clears closing_overlay and invalidates gen1.
+        store.open_overlay(ActiveOverlay::ShortcutSheet);
+        assert!(store.closing_overlay.is_none());
+        assert!(!store.finish_closing_overlay(gen1));
+        assert_eq!(store.overlay, ActiveOverlay::ShortcutSheet);
+
+        // Second close produces gen2; stale gen1 cannot clear it, gen2 can.
+        let gen2 = store.begin_closing_overlay(None, false).unwrap();
+        assert_ne!(gen1, gen2);
+        assert!(!store.finish_closing_overlay(gen1));
+        assert!(store.closing_overlay.is_some());
+        assert!(store.finish_closing_overlay(gen2));
+        assert!(store.closing_overlay.is_none());
+
+        // Reduced motion skips the closing phase immediately.
+        store.open_overlay(ActiveOverlay::Confirm { id: "c1".into() });
+        assert_eq!(store.begin_closing_overlay(None, true), None);
+        assert_eq!(store.overlay, ActiveOverlay::None);
+        assert!(store.closing_overlay.is_none());
+    }
+
+    #[test]
+    fn toast_closing_phase_tracks_dismiss_undo_and_replacement() {
+        let mut store = AppStore::default();
+        let id1 = store.push_toast(Toast::new("Copied URL"), None);
+        assert_eq!(store.toasts.len(), 1);
+        assert!(store.closing_toasts.is_empty());
+
+        // Replacing a normal toast moves the old one to closing_toasts.
+        let id2 = store.push_toast(Toast::new("Copied cURL"), None);
+        assert_eq!(store.toasts.len(), 1);
+        assert_eq!(store.toasts[0].id, id2);
+        assert_eq!(store.closing_toasts.len(), 1);
+        assert_eq!(store.closing_toasts[0].entry.id, id1);
+        let gen1 = store.closing_toasts[0].generation;
+        assert!(store.finish_closing_toast(gen1));
+        assert!(store.closing_toasts.is_empty());
+
+        // Dismissing moves the toast out of `toasts` into `closing_toasts`.
+        assert_eq!(store.dismiss_toast(id2), None);
+        assert!(store.toasts.is_empty());
+        assert_eq!(store.closing_toasts.len(), 1);
+        assert_eq!(store.closing_toasts[0].entry.id, id2);
+        assert!(store.clear_closing_toasts());
+        assert!(store.closing_toasts.is_empty());
+
+        // Undo delete clears `toasts` immediately while moving the toast to `closing_toasts`.
+        store.request_delete(vec!["r1".into()]);
+        assert!(store.undo_delete());
+        assert!(store.toasts.is_empty());
+        assert_eq!(store.closing_toasts.len(), 1);
+    }
+
+    #[test]
+    fn security_prompt_closing_phase_respects_generation_and_reduced_motion() {
+        let mut store = AppStore::default();
+        let kind = ClosingSecurityPromptKind::Lan {
+            request: LanPendingRequest {
+                address: "192.0.2.10".into(),
+                first_seen: 1.0,
+                last_seen: 1.0,
+                attempts: 2,
+                denied: false,
+            },
+            device_name: None,
+            waiting: 0,
+            expiry: true,
+        };
+        assert_eq!(store.begin_closing_prompt(kind.clone(), true), None);
+        assert!(store.closing_prompt.is_none());
+
+        let gen1 = store.begin_closing_prompt(kind.clone(), false).unwrap();
+        let gen2 = store.begin_closing_prompt(kind, false).unwrap();
+        assert!(!store.finish_closing_prompt(gen1));
+        assert!(store.closing_prompt.is_some());
+        assert!(store.finish_closing_prompt(gen2));
+        assert!(store.closing_prompt.is_none());
     }
 }

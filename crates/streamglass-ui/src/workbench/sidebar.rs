@@ -45,7 +45,7 @@ use crate::state::{
     ActiveOverlay, AppStore, DomainFilter, DomainNode, Library, StoreEvent, matches_sidebar,
 };
 use crate::theme::{
-    ActiveStreamglassTheme, Color, StreamglassPalette, metrics, motion, radii, typography,
+    ActiveStreamglassTheme, Color, StreamglassPalette, metrics, motion, radii, space, typography,
 };
 
 /// Default color of a new device label (`editDevice`).
@@ -200,6 +200,8 @@ struct DeviceEditor {
     color: String,
     icon: DeviceIcon,
     error: Option<String>,
+    /// Enter in the name field saves the label.
+    _enter: Subscription,
 }
 
 pub struct Sidebar {
@@ -345,12 +347,18 @@ impl Sidebar {
                 .default_value(label.name.clone())
         });
         name.update(cx, |i, cx| i.focus(window, cx));
+        let enter = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, _, cx| {
+            if let InputEvent::PressEnter { .. } = event {
+                this.save_editor(false, cx);
+            }
+        });
         self.editor = Some(DeviceEditor {
             device_id: device_id.clone(),
             name,
             color: label.color,
             icon: label.icon,
             error: None,
+            _enter: enter,
         });
         common::update_store(cx, true, |s, _| {
             s.overlay = ActiveOverlay::CustomizeDevice { device_id };
@@ -496,10 +504,10 @@ impl Sidebar {
         div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .mt(px(16.))
-            .mb(px(4.))
-            .px(px(8.))
+            .gap(px(space::SM))
+            .mt(px(space::XL))
+            .mb(px(space::XS))
+            .px(px(space::MD))
             .text_size(px(10.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette.muted.to_hsla())
@@ -517,11 +525,12 @@ impl Sidebar {
             .id(id)
             .flex()
             .items_center()
-            .gap(px(4.))
-            .mt(px(16.))
-            .mb(px(4.))
-            .px(px(4.))
+            .gap(px(space::XS))
+            .mt(px(space::XL))
+            .mb(px(space::XS))
+            .px(px(space::XS))
             .cursor_pointer()
+            .hover(|s| s.text_color(palette.text_secondary.to_hsla()))
             .text_size(px(10.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette.muted.to_hsla())
@@ -536,7 +545,13 @@ impl Sidebar {
 
     /// A collapsible section body that eases in (reduced-motion safe) when its heading opens.
     fn reveal(id: &'static str, rows: Vec<AnyElement>) -> AnyElement {
-        fade_slide_down(div().flex().flex_col().children(rows), id, 4., 160).into_any_element()
+        fade_slide_down(
+            div().flex().flex_col().children(rows),
+            id,
+            space::XS,
+            motion::MENU_IN_MS,
+        )
+        .into_any_element()
     }
 
     /// `nav-row` (min 28px, radius 7, `--selection` when selected).
@@ -553,7 +568,11 @@ impl Sidebar {
             .items_center()
             .gap(px(8.))
             .min_h(px(metrics::NAV_ROW_MIN_HEIGHT))
-            .px(px(7.))
+            // 7 + the 1px transparent border below = 8, so icons align with section headings.
+            // The border is always present so the drag-over highlight does not nudge the row.
+            .px(px(space::MD - 1.0))
+            .border_1()
+            .border_color(Color::TRANSPARENT.to_hsla())
             .rounded(px(radii::SELECTED_ROW))
             .cursor_pointer()
             .text_color(
@@ -616,8 +635,8 @@ impl Sidebar {
 
     fn note(text: &'static str, palette: &StreamglassPalette) -> impl IntoElement {
         div()
-            .px(px(10.))
-            .py(px(4.))
+            .px(px(space::MD))
+            .py(px(space::XS))
             .text_size(px(11.))
             .text_color(palette.muted.to_hsla())
             .child(SharedString::from(text))
@@ -981,21 +1000,26 @@ impl Sidebar {
                         .truncate()
                         .child(SharedString::from(app.name.clone())),
                 )
-                // The pin slot hides the count while hovered or pinned.
+                // The count (with a small pin marker for favorites) gives way to the pin action
+                // while the row is hovered.
                 .child(
                     div()
+                        .flex()
                         .flex_none()
-                        .when(pinned, |el| el.hidden())
+                        .items_center()
+                        .gap(px(space::XS))
                         .group_hover("nav-row", |s| s.invisible())
+                        .when(pinned, |el| {
+                            el.child(icon(IconName::Pin, 10., palette.accent))
+                        })
                         .child(Self::count(app.count, palette)),
                 )
                 .child(
                     div()
                         .absolute()
-                        .right(px(4.))
-                        .when(!pinned, |el| {
-                            el.invisible().group_hover("nav-row", |s| s.visible())
-                        })
+                        .right(px(space::XS))
+                        .invisible()
+                        .group_hover("nav-row", |s| s.visible())
                         .child(Self::row_action(
                             SharedString::from(format!("app-pin-{}", app.id)),
                             IconName::Pin,
@@ -1018,6 +1042,8 @@ impl Sidebar {
         }
         if apps.is_empty() {
             rows.push(Self::note("No apps yet.", palette).into_any_element());
+        } else if rows.is_empty() {
+            rows.push(Self::note("No matching apps.", palette).into_any_element());
         }
         out.push(Self::reveal("sidebar-apps-body", rows));
         out
@@ -1047,10 +1073,10 @@ impl Sidebar {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .p(px(8.))
+            .p(px(space::MD))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(space::SM))
             .rounded(px(radii::CALLOUT))
             .border_1()
             .border_color(palette.line.to_hsla())
@@ -1088,12 +1114,15 @@ impl Sidebar {
                 swatches.into_iter().enumerate().map(|(ix, hex)| {
                     let selected = editor.color.eq_ignore_ascii_case(&hex);
                     let color = Color::parse(&hex).unwrap_or(palette.accent);
+                    let swatch_tip = hex.clone();
                     div()
                         .id(("device-swatch", ix))
                         .flex_none()
                         .size(px(18.))
                         .rounded_full()
                         .cursor_pointer()
+                        .tooltip_text(swatch_tip)
+                        .hover(|s| s.border_color(palette.text_secondary.to_hsla()))
                         .bg(color.to_hsla())
                         .border_2()
                         .border_color(
@@ -1210,13 +1239,13 @@ impl Sidebar {
             .id("device-editor")
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.close_editor(cx)))
             .min_w_0()
-            .px(px(4.))
-            .py(px(4.))
+            .px(px(space::XS))
+            .py(px(space::XS))
             .child(fade_slide_down(
                 card,
                 SharedString::from(format!("device-editor-{}", editor.device_id)),
-                6.,
-                160,
+                space::SM,
+                motion::MENU_IN_MS,
             ))
             .into_any_element()
     }
@@ -1247,7 +1276,8 @@ impl Sidebar {
                     )
                     .flex_1(),
                 )
-                .child(div().mt(px(12.)).child(Self::row_action(
+                // 12px: optically centers the 22px action on the 10px heading text (mt 16).
+                .child(div().mt(px(space::LG)).child(Self::row_action(
                     "connect-device",
                     IconName::Plus,
                     "Connect a device",
@@ -1297,10 +1327,12 @@ impl Sidebar {
                 .child(SharedString::from("All devices"))
                 .into_any_element(),
         );
+        let mut shown_devices = 0usize;
         for (device, name) in devices.iter().zip(device_display_names) {
             if !matches_sidebar(&query, &[&name, &device.id]) {
                 continue;
             }
+            shown_devices += 1;
             let label = labels.get(&device.id);
             let tint = label
                 .and_then(|l| Color::parse(&l.color))
@@ -1357,45 +1389,65 @@ impl Sidebar {
                     div()
                         .flex()
                         .flex_none()
-                        .gap(px(1.))
-                        .when(!pinned, |el| el.invisible())
-                        .group_hover("nav-row", |s| s.visible())
-                        .child(Self::row_action(
-                            SharedString::from(format!("device-pin-{}", device.id)),
-                            IconName::Pin,
-                            if pinned {
-                                format!("Unpin {name}")
-                            } else {
-                                format!("Pin {name} to Favorites")
-                            },
-                            pinned,
-                            palette,
-                            move |_, _, cx| {
-                                common::update_store(cx, false, |s, _| {
-                                    s.toggle_favorite(FavoriteKind::Devices, &pin_id, &pin_id)
-                                })
-                            },
-                        ))
-                        .child(Self::row_action(
-                            SharedString::from(format!("device-edit-{}", device.id)),
-                            IconName::Pencil,
-                            format!("Customize {name}"),
-                            false,
-                            palette,
-                            cx.listener(move |this, _, window, cx| {
-                                this.open_editor(edit_id.clone(), window, cx)
-                            }),
-                        ))
-                        .child(Self::row_action(
-                            SharedString::from(format!("device-delete-{}", device.id)),
-                            IconName::Trash,
-                            format!("Delete {name} and its records"),
-                            false,
-                            palette,
-                            move |_, window, cx| {
-                                common::confirm_clear_captures(Some(delete_id.clone()), window, cx)
-                            },
-                        )),
+                        .gap(px(space::XXS))
+                        // A pinned device keeps its (accent) pin visible; edit and delete only
+                        // appear on hover so they never read as permanent clutter.
+                        .child(
+                            div()
+                                .when(!pinned, |el| el.invisible())
+                                .group_hover("nav-row", |s| s.visible())
+                                .child(Self::row_action(
+                                    SharedString::from(format!("device-pin-{}", device.id)),
+                                    IconName::Pin,
+                                    if pinned {
+                                        format!("Unpin {name}")
+                                    } else {
+                                        format!("Pin {name} to Favorites")
+                                    },
+                                    pinned,
+                                    palette,
+                                    move |_, _, cx| {
+                                        common::update_store(cx, false, |s, _| {
+                                            s.toggle_favorite(
+                                                FavoriteKind::Devices,
+                                                &pin_id,
+                                                &pin_id,
+                                            )
+                                        })
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(space::XXS))
+                                .invisible()
+                                .group_hover("nav-row", |s| s.visible())
+                                .child(Self::row_action(
+                                    SharedString::from(format!("device-edit-{}", device.id)),
+                                    IconName::Pencil,
+                                    format!("Customize {name}"),
+                                    false,
+                                    palette,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_editor(edit_id.clone(), window, cx)
+                                    }),
+                                ))
+                                .child(Self::row_action(
+                                    SharedString::from(format!("device-delete-{}", device.id)),
+                                    IconName::Trash,
+                                    format!("Delete {name} and its records"),
+                                    false,
+                                    palette,
+                                    move |_, window, cx| {
+                                        common::confirm_clear_captures(
+                                            Some(delete_id.clone()),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                        ),
                 )
                 .into_any_element(),
             );
@@ -1405,17 +1457,19 @@ impl Sidebar {
         }
         if devices.is_empty() {
             rows.push(Self::note("No devices yet.", palette).into_any_element());
+        } else if shown_devices == 0 {
+            rows.push(Self::note("No matching devices.", palette).into_any_element());
         }
         rows.push(
             div()
                 .id("connect-device-button")
-                .mx(px(8.))
-                .mt(px(4.))
+                .mx(px(space::MD))
+                .mt(px(space::XS))
                 .h(px(26.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(6.))
+                .gap(px(space::SM))
                 .rounded(px(radii::BUTTON))
                 .border_1()
                 .border_color(palette.line.to_hsla())
@@ -1474,7 +1528,7 @@ impl Sidebar {
                 rows.push(
                     div()
                         .pl(px(20. + indent))
-                        .py(px(2.))
+                        .py(px(space::XXS))
                         .text_size(px(10.))
                         .text_color(palette.muted.to_hsla())
                         .child(SharedString::from(format!("+{more} more paths")))
@@ -1498,10 +1552,10 @@ impl Sidebar {
                     .group("domain-row")
                     .flex()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(px(space::XXS))
                     .min_h(px(metrics::DOMAIN_NODE_MIN_HEIGHT))
                     .pl(px(indent))
-                    .pr(px(4.))
+                    .pr(px(space::XS))
                     .rounded(px(radii::DOMAIN_NODE))
                     .text_size(px(11.5))
                     .text_color(
@@ -1564,7 +1618,7 @@ impl Sidebar {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
+                            .gap(px(space::XS))
                             .cursor_pointer()
                             .on_click(move |_, _, cx| {
                                 let filter = filter.clone();
@@ -1625,9 +1679,9 @@ impl Sidebar {
         if !hidden.is_empty() {
             rows.push(
                 div()
-                    .mt(px(8.))
-                    .mx(px(4.))
-                    .pt(px(6.))
+                    .mt(px(space::MD))
+                    .mx(px(space::XS))
+                    .pt(px(space::SM))
                     .border_t_1()
                     .border_color(palette.line_subtle.to_hsla())
                     .text_size(px(11.))
@@ -1707,8 +1761,8 @@ impl Sidebar {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .p(px(8.))
+            .gap(px(space::XS))
+            .p(px(space::MD))
             .border_t_1()
             .border_color(palette.line_subtle.to_hsla())
             // On the glass hover panel the footer stays clear so the material runs to the bottom.
@@ -1723,8 +1777,8 @@ impl Sidebar {
                     .h(px(28.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
+                    .gap(px(space::SM))
+                    .px(px(space::LG))
                     .rounded_full()
                     .border_1()
                     .border_color(palette.line.to_hsla())
@@ -1758,8 +1812,8 @@ impl Sidebar {
                     .h(px(28.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(8.))
+                    .gap(px(space::SM))
+                    .px(px(space::MD))
                     .rounded(px(radii::SELECTED_ROW))
                     .cursor_pointer()
                     .text_size(px(11.5))
@@ -1784,7 +1838,10 @@ impl Sidebar {
                             .gap(px(2.))
                             .text_size(px(11.))
                             .text_color(palette.muted.to_hsla())
-                            .child(SharedString::from(format!("{tls_count} domains")))
+                            .child(SharedString::from(format!(
+                                "{tls_count} domain{}",
+                                if tls_count == 1 { "" } else { "s" }
+                            )))
                             .child(icon(IconName::ChevronRight, 12., palette.muted)),
                     ),
             )
@@ -1840,8 +1897,8 @@ impl Sidebar {
                     .id("sidebar-pin")
                     .flex_none()
                     .h(px(28.))
-                    .mx(px(10.))
-                    .mt(px(10.))
+                    .mx(px(space::LG))
+                    .mt(px(space::LG))
                     .flex()
                     .items_center()
                     .justify_end()
@@ -1861,7 +1918,11 @@ impl Sidebar {
                             .items_center()
                             .justify_center()
                             .rounded(px(radii::BUTTON))
-                            .when(pinned, |el| el.bg(palette.selection.to_hsla()))
+                            .when_else(
+                                pinned,
+                                |el| el.bg(palette.selection.to_hsla()),
+                                |el| el.hover(|s| s.bg(palette.hover.to_hsla())),
+                            )
                             .child(icon(
                                 IconName::PanelLeft,
                                 15.,
@@ -1879,8 +1940,8 @@ impl Sidebar {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(8.))
-                    .pb(px(8.))
+                    .px(px(space::MD))
+                    .pb(px(space::MD))
                     .children(body),
             )
             .child(self.render_footer(palette, glass_active, cx))
@@ -2004,6 +2065,36 @@ impl Sidebar {
                 .into_any_element(),
             );
         }
+        // Paused requests stay reachable from the collapsed rail: a warning-tinted entry that
+        // jumps to the oldest one.
+        let paused = {
+            let s = self.store.read(cx);
+            s.snapshot
+                .pending
+                .first()
+                .map(|g| (s.snapshot.pending.len(), g.record_id.clone()))
+        };
+        if let Some((count, record_id)) = paused {
+            items.push(
+                Self::rail_item(
+                    "rail-paused",
+                    false,
+                    format!(
+                        "{count} paused request{} · click to review",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    palette,
+                )
+                .on_click(move |_, _, cx| {
+                    let id = record_id.clone();
+                    common::update_store(cx, true, |s, _| {
+                        s.update_table_selection(crate::state::SelectionInput::Only(id));
+                    });
+                })
+                .child(icon(IconName::Pause, metrics::ICON, palette.q_warn))
+                .into_any_element(),
+            );
+        }
         if !apps.is_empty() {
             items.push(rule());
         }
@@ -2080,24 +2171,29 @@ impl Sidebar {
         }
         items.push(rule());
         items.push(
-            Self::rail_item("rail-domains", domain_active, "Domains", palette)
-                .on_click(|_, _, cx| {
-                    common::update_store(cx, false, |s, _| {
-                        if !s.prefs.sidebar_pinned {
-                            s.toggle_sidebar_pinned();
-                        }
-                    })
+            Self::rail_item(
+                "rail-domains",
+                domain_active,
+                "Domains · opens the sidebar",
+                palette,
+            )
+            .on_click(|_, _, cx| {
+                common::update_store(cx, false, |s, _| {
+                    if !s.prefs.sidebar_pinned {
+                        s.toggle_sidebar_pinned();
+                    }
                 })
-                .child(icon(
-                    IconName::Globe,
-                    metrics::ICON,
-                    if domain_active {
-                        palette.selection_icon
-                    } else {
-                        palette.text_secondary
-                    },
-                ))
-                .into_any_element(),
+            })
+            .child(icon(
+                IconName::Globe,
+                metrics::ICON,
+                if domain_active {
+                    palette.selection_icon
+                } else {
+                    palette.text_secondary
+                },
+            ))
+            .into_any_element(),
         );
         div()
             .id("sidebar-rail")
@@ -2106,10 +2202,10 @@ impl Sidebar {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(4.))
-            .pt(px(10.))
-            .pb(px(8.))
-            .px(px(6.))
+            .gap(px(space::XS))
+            .pt(px(space::LG))
+            .pb(px(space::MD))
+            .px(px(space::SM))
             .overflow_y_scroll()
             .bg(palette.sidebar.to_hsla())
             .children(items)
@@ -2178,19 +2274,19 @@ fn app_icon(
         };
         if let Some(image) = image {
             return gpui_kit::img(image)
-                .size(px(16.))
-                .rounded(px(4.))
+                .size(px(metrics::ICON))
+                .rounded(px(radii::BADGE))
                 .flex_none()
                 .into_any_element();
         }
     }
     div()
-        .size(px(16.))
+        .size(px(metrics::ICON))
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(px(radii::BADGE))
         .bg(app_badge_color(name, id))
         .text_color(gpui_kit::white())
         .text_size(px(8.))

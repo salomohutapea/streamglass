@@ -13,10 +13,12 @@
 use std::collections::BTreeMap;
 
 use crate::zoom::px;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::diff::{Diff, DiffFile, DiffMode, DiffState};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::diff::{
+    Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffHunkSeparator, DiffMode, DiffState,
+};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -27,9 +29,11 @@ use gpui_kit::{
 use serde_json::Value;
 
 use super::daily_tools::disclosure;
-use super::tools_window::tool_empty;
 use super::ui;
+use crate::components::TooltipText as _;
 use crate::components::editor_support;
+use crate::components::motion::fade_in;
+use crate::theme::{motion, radii, space, typography};
 
 /// Changes kept in the "Changed paths" list.
 pub const MAX_LISTED_CHANGES: usize = 500;
@@ -807,6 +811,17 @@ pub enum CompareSource {
     Custom,
 }
 
+fn short_value(value: &str) -> String {
+    const MAX: usize = 48;
+    if value.chars().count() > MAX {
+        let mut out: String = value.chars().take(MAX).collect();
+        out.push('…');
+        out
+    } else {
+        value.to_string()
+    }
+}
+
 /// Tools ▸ Compare panel.
 pub struct ComparePanel {
     pub left: CompareSource,
@@ -819,10 +834,13 @@ pub struct ComparePanel {
     section: CompareSection,
     event_key: EventKey,
     mode: DiffMode,
+    wrap_lines: bool,
     diff: Entity<DiffState>,
     outcome: Option<CompareOutcome>,
+    outcome_seq: u64,
     pending: bool,
     error: String,
+    notice: String,
     /// Side the next picked capture goes to.
     picking_right: bool,
     /// Capture list visibility; `None` = open until both sides are chosen (Electron's compact
@@ -851,9 +869,12 @@ impl ComparePanel {
         };
         let left_custom = editor(window, cx);
         let right_custom = editor(window, cx);
+        let query = ui::input(window, cx, "Search captures", "");
         let subscriptions = vec![
             editor_support::observe_editor_search(&left_custom, window, cx),
             editor_support::observe_editor_search(&right_custom, window, cx),
+            cx.subscribe(&query, |_: &mut Self, _, _: &InputEvent, cx| cx.notify()),
+            cx.observe(&crate::store(cx), |_: &mut Self, _, cx| cx.notify()),
         ];
         let diff = cx.new(|cx| {
             DiffState::new(Vec::<DiffFile>::new(), cx)
@@ -867,7 +888,7 @@ impl ComparePanel {
             right: CompareSource::None,
             left_custom,
             right_custom,
-            query: ui::input(window, cx, "Search captures", ""),
+            query,
             ignore: ui::input(
                 window,
                 cx,
@@ -878,10 +899,13 @@ impl ComparePanel {
             section: CompareSection::Response,
             event_key: EventKey::Sequence,
             mode: DiffMode::Split,
+            wrap_lines: false,
             diff,
             outcome: None,
+            outcome_seq: 0,
             pending: false,
             error: String::new(),
+            notice: String::new(),
             picking_right: false,
             list_open: None,
             capture_list_scroll: ScrollHandle::new(),
@@ -906,6 +930,26 @@ impl ComparePanel {
         self.right_custom
             .update(cx, |s, cx| s.set_value(json, window, cx));
         cx.notify();
+    }
+
+    fn source_summary(&self, side_right: bool, cx: &gpui_kit::App) -> (String, bool) {
+        let source = if side_right { &self.right } else { &self.left };
+        match source {
+            CompareSource::None => ("Not chosen".to_string(), false),
+            CompareSource::Custom => ("Custom JSON".to_string(), true),
+            CompareSource::Capture(id) => {
+                let store = crate::store(cx);
+                let store = store.read(cx);
+                let label = store
+                    .snapshot
+                    .records
+                    .iter()
+                    .find(|r| &r.id == id)
+                    .map(|r| format!("{} {}", r.method, r.url))
+                    .unwrap_or_else(|| format!("Capture {id}"));
+                (label, true)
+            }
+        }
     }
 
     fn options(&self, cx: &gpui_kit::App) -> CompareOptions {
@@ -958,6 +1002,7 @@ impl ComparePanel {
         let options = self.options(cx);
         self.pending = true;
         self.error.clear();
+        self.notice.clear();
         cx.notify();
         let task = cx
             .background_executor()
@@ -976,6 +1021,7 @@ impl ComparePanel {
                     }
                     Err(e) => this.error = format!("Could not render the diff: {e}"),
                 }
+                this.outcome_seq = this.outcome_seq.wrapping_add(1);
                 this.outcome = Some(outcome);
                 cx.notify();
             });
@@ -987,19 +1033,7 @@ impl ComparePanel {
         let p = ui::palette(cx);
         let source = if side_right { &self.right } else { &self.left };
         let label = if side_right { "B" } else { "A" };
-        let store = crate::store(cx);
-        let store = store.read(cx);
-        let summary = match source {
-            CompareSource::None => "Not chosen".to_string(),
-            CompareSource::Custom => "Custom JSON".to_string(),
-            CompareSource::Capture(id) => store
-                .snapshot
-                .records
-                .iter()
-                .find(|r| &r.id == id)
-                .map(|r| format!("{} {}", r.method, r.url))
-                .unwrap_or_else(|| format!("Capture {id}")),
-        };
+        let (summary, has_source) = self.source_summary(side_right, cx);
         let active = self.picking_right == side_right;
         let custom = matches!(source, CompareSource::Custom);
         let editor = if side_right {
@@ -1007,34 +1041,71 @@ impl ComparePanel {
         } else {
             self.left_custom.clone()
         };
+        let summary_tip = summary.clone();
         div()
             .flex_1()
             .min_w(px(0.0))
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .p(px(8.0))
-            .rounded(px(6.0))
+            .gap(px(space::SM))
+            .p(px(space::MD))
+            .rounded(px(radii::CARD))
             .border_1()
             .border_color(if active {
                 p.accent.to_hsla()
             } else {
                 p.line.to_hsla()
             })
+            .bg(if active {
+                p.accent.mix(p.panel, 6.0).to_hsla()
+            } else {
+                p.panel.to_hsla()
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(ui::strong(label))
+                    .gap(px(space::SM))
+                    .child(ui::badge(
+                        label,
+                        if active { p.accent } else { p.muted },
+                        &p,
+                    ))
                     .child(
                         div()
+                            .id(SharedString::from(format!("cmp-summary-{label}")))
                             .flex_1()
                             .min_w(px(0.0))
                             .truncate()
-                            .text_size(px(11.0))
+                            .text_size(px(typography::H3))
+                            .text_color(if has_source {
+                                p.text.to_hsla()
+                            } else {
+                                p.muted.to_hsla()
+                            })
+                            .when(has_source, |d| d.tooltip_text(summary_tip))
                             .child(SharedString::from(summary)),
                     )
+                    .when(has_source, |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!("clear-{label}")))
+                                .icon(IconName::X)
+                                .small()
+                                .ghost()
+                                .tooltip(format!("Clear {label}"))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if side_right {
+                                        this.right = CompareSource::None;
+                                    } else {
+                                        this.left = CompareSource::None;
+                                    }
+                                    this.picking_right = side_right;
+                                    this.list_open = Some(true);
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!("pick-{label}")))
                             .label("Pick")
@@ -1043,6 +1114,7 @@ impl ComparePanel {
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.picking_right = side_right;
+                                this.list_open = Some(true);
                                 if side_right {
                                     if this.right == CompareSource::Custom {
                                         this.right = CompareSource::None;
@@ -1070,17 +1142,24 @@ impl ComparePanel {
                     ),
             )
             .when(custom, |d| {
-                d.child(div().h(px(140.0)).child(editor_support::wrap_editor(
-                    &editor,
-                    Editor::new(&editor).h(px(140.0)),
-                    self.parent_scroll.clone(),
-                )))
+                d.child(
+                    div().h(px(140.0)).flex_none().overflow_hidden().child(
+                        editor_support::wrap_editor(
+                            &editor,
+                            Editor::new(&editor)
+                                .h(px(140.0))
+                                .aria_label(format!("Custom JSON {label}")),
+                            self.parent_scroll.clone(),
+                        ),
+                    ),
+                )
             })
     }
 
     fn render_capture_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(cx);
         let query = ui::value_of(&self.query, cx);
+        let filtering = !query.trim().is_empty();
         let store = crate::store(cx);
         let rows: Vec<(String, String, String, Option<u16>)> = store
             .read(cx)
@@ -1093,46 +1172,81 @@ impl ComparePanel {
             .take(200)
             .map(|r| (r.id.clone(), r.method.clone(), r.url.clone(), r.status_code))
             .collect();
-        let chosen: Vec<String> = [&self.left, &self.right]
-            .iter()
-            .filter_map(|s| {
-                if let CompareSource::Capture(id) = s {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let left_id = match &self.left {
+            CompareSource::Capture(id) => Some(id.as_str()),
+            _ => None,
+        };
+        let right_id = match &self.right {
+            CompareSource::Capture(id) => Some(id.as_str()),
+            _ => None,
+        };
         let mut list = div()
             .id("compare-capture-list")
-            .max_h(px(180.0))
+            .max_h(px(184.0))
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.capture_list_scroll)
             .flex()
             .flex_col()
-            .rounded(px(6.0))
+            .rounded(px(radii::CARD))
             .border_1()
             .border_color(p.line.to_hsla());
         if rows.is_empty() {
-            list = list.child(tool_empty(
-                gpui_kit::assets::IconName::Search,
-                "No captures",
-                &p,
-            ));
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::SM))
+                    .py(px(space::XL))
+                    .px(px(space::LG))
+                    .child(ui::icon(IconName::Search, 18.0, p.muted))
+                    .child(ui::muted(
+                        if filtering {
+                            format!("No captures matching “{}”", query.trim())
+                        } else {
+                            "No captures yet — capture traffic or choose Custom JSON above."
+                                .to_string()
+                        },
+                        &p,
+                    ))
+                    .when(filtering, |d| {
+                        d.child(
+                            Button::new("cmp-clear-query")
+                                .small()
+                                .label("Clear search")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    ui::set_input(&this.query, "", window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
         }
         for (index, (id, method, url, status)) in rows.into_iter().enumerate() {
-            let selected = chosen.contains(&id);
+            let is_left = left_id == Some(id.as_str());
+            let is_right = right_id == Some(id.as_str());
+            let selected = is_left || is_right;
+            let side_tag = match (is_left, is_right) {
+                (true, true) => Some("A·B"),
+                (true, false) => Some("A"),
+                (false, true) => Some("B"),
+                (false, false) => None,
+            };
             let row_id = id.clone();
+            let tip = format!("{method} {url}");
             list = list.child(
                 div()
                     .id(SharedString::from(format!("cmp-row-{id}")))
                     .flex()
-                    .gap(px(8.0))
-                    .px(px(8.0))
-                    .h(px(24.0))
+                    .gap(px(space::MD))
+                    .px(px(space::MD))
+                    .h(px(26.0))
                     .items_center()
-                    .text_size(px(11.5))
+                    .text_size(px(typography::TOOLBAR_LABEL))
+                    .tooltip_text(tip)
                     .bg(if selected {
                         p.selection.to_hsla()
                     } else if index % 2 == 1 {
@@ -1140,7 +1254,11 @@ impl ComparePanel {
                     } else {
                         p.row_a.to_hsla()
                     })
-                    .hover(|s| s.bg(p.row_hover.to_hsla()))
+                    .when(selected, |d| {
+                        d.text_color(p.selection_text.to_hsla())
+                            .hover(|s| s.bg(p.selection_hover.to_hsla()))
+                    })
+                    .when(!selected, |d| d.hover(|s| s.bg(p.row_hover.to_hsla())))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let source = CompareSource::Capture(row_id.clone());
@@ -1157,6 +1275,7 @@ impl ComparePanel {
                         div()
                             .flex_none()
                             .w(px(52.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.method_color(&method).to_hsla())
                             .child(SharedString::from(method)),
                     )
@@ -1167,11 +1286,18 @@ impl ComparePanel {
                             .truncate()
                             .child(SharedString::from(url)),
                     )
-                    .child(div().text_color(p.status_color(status).to_hsla()).child(
-                        SharedString::from(
-                            status.map(|s| s.to_string()).unwrap_or_else(|| "—".into()),
-                        ),
-                    )),
+                    .when_some(side_tag, |d, tag| d.child(ui::badge(tag, p.accent, &p)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(36.0))
+                            .flex()
+                            .justify_end()
+                            .text_color(p.status_color(status).to_hsla())
+                            .child(SharedString::from(
+                                status.map(|s| s.to_string()).unwrap_or_else(|| "—".into()),
+                            )),
+                    ),
             );
         }
         ui::nested_scroll_box(self.capture_list_scroll.clone(), list)
@@ -1181,7 +1307,7 @@ impl ComparePanel {
 impl Render for ComparePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(cx);
-        let mut section_buttons = div().flex().gap(px(4.0));
+        let mut section_buttons = div().flex().gap(px(space::XS));
         for section in CompareSection::ALL {
             section_buttons = section_buttons.child(
                 Button::new(SharedString::from(format!("cmp-section-{}", section.key())))
@@ -1202,15 +1328,17 @@ impl Render for ComparePanel {
                 self.right,
                 CompareSource::Capture(_) | CompareSource::Custom
             );
+        let any_chosen = self.left != CompareSource::None || self.right != CompareSource::None;
         let list_open = self.list_open.unwrap_or(!both_chosen);
-        let capture_picker = div().flex().flex_col().gap(px(6.0)).child(
+        let active_side_label = if self.picking_right { "B" } else { "A" };
+        let capture_picker = div().flex().flex_col().gap(px(space::SM)).child(
             disclosure(
                 "cmp-list-toggle",
                 list_open,
                 if both_chosen {
-                    "Choose capture"
+                    format!("Choose capture (picking {active_side_label})")
                 } else {
-                    "Pick A and B"
+                    format!("Pick capture for {active_side_label}")
                 },
                 &p,
             )
@@ -1219,15 +1347,16 @@ impl Render for ComparePanel {
                 cx.notify();
             })),
         );
+        let compare_disabled = self.pending || !both_chosen;
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .min_w(px(0.0))
             .child(
                 div()
                     .flex()
-                    .gap(px(10.0))
+                    .gap(px(space::MD))
                     .child(self.render_picker(false, cx))
                     .child(self.render_picker(true, cx)),
             )
@@ -1243,37 +1372,39 @@ impl Render for ComparePanel {
                     .flex()
                     .flex_wrap()
                     .items_end()
-                    .gap(px(10.0))
+                    .gap(px(space::LG))
                     .child(ui::field("Compare", section_buttons, &p))
-                    .child(ui::field(
-                        "SSE events by",
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .child(
-                                Button::new("cmp-key-seq")
-                                    .label("Sequence")
-                                    .small()
-                                    .selected(self.event_key == EventKey::Sequence)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.event_key = EventKey::Sequence;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("cmp-key-id")
-                                    .label("Event id")
-                                    .small()
-                                    .selected(self.event_key == EventKey::Id)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.event_key = EventKey::Id;
-                                        cx.notify();
-                                    })),
-                            ),
-                        &p,
-                    )),
+                    .when(self.section == CompareSection::Events, |d| {
+                        d.child(ui::field(
+                            "Match SSE events by",
+                            div()
+                                .flex()
+                                .gap(px(space::XS))
+                                .child(
+                                    Button::new("cmp-key-seq")
+                                        .label("Sequence")
+                                        .small()
+                                        .selected(self.event_key == EventKey::Sequence)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.event_key = EventKey::Sequence;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cmp-key-id")
+                                        .label("Event ID")
+                                        .small()
+                                        .selected(self.event_key == EventKey::Id)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.event_key = EventKey::Id;
+                                            cx.notify();
+                                        })),
+                                ),
+                            &p,
+                        ))
+                    }),
             )
             .child(ui::grid(vec![
                 ui::field("Ignore fields", Input::new(&self.ignore), &p).into_any_element(),
@@ -1282,129 +1413,484 @@ impl Render for ComparePanel {
             .child(
                 div()
                     .flex()
-                    .gap(px(8.0))
+                    .flex_wrap()
+                    .gap(px(space::MD))
                     .items_center()
                     .child(
                         Button::new("cmp-run")
                             .primary()
-                            .px(px(12.0))
+                            .px(px(space::LG))
                             .label(if self.pending {
                                 "Comparing…"
                             } else {
                                 "Compare"
                             })
-                            .disabled(self.pending)
-                            .when(!self.pending, |b| b.cursor_pointer())
+                            .tooltip(if both_chosen {
+                                "Compare side A and side B"
+                            } else {
+                                "Choose captures or Custom JSON for both A and B first"
+                            })
+                            .disabled(compare_disabled)
+                            .when(!compare_disabled, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| this.compare(cx))),
                     )
                     .child(
                         Button::new("cmp-swap")
-                            .px(px(12.0))
-                            .label("Swap A and B")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .icon(IconName::ArrowLeftRight)
+                            .px(px(space::LG))
+                            .label("Swap A & B")
+                            .disabled(!any_chosen || self.pending)
+                            .when(any_chosen && !self.pending, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 std::mem::swap(&mut this.left, &mut this.right);
-                                cx.notify();
+                                let left_text = this.left_custom.read(cx).value().to_string();
+                                let right_text = this.right_custom.read(cx).value().to_string();
+                                this.left_custom
+                                    .update(cx, |s, cx| s.set_value(right_text, window, cx));
+                                this.right_custom
+                                    .update(cx, |s, cx| s.set_value(left_text, window, cx));
+                                if this.outcome.is_some()
+                                    && this.left != CompareSource::None
+                                    && this.right != CompareSource::None
+                                {
+                                    this.compare(cx);
+                                } else {
+                                    cx.notify();
+                                }
                             })),
                     )
                     .child(div().flex_1())
                     .child(
-                        Checkbox::new("cmp-split")
-                            .label("Side by side")
-                            .checked(split)
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .child(
+                                Button::new("cmp-mode-split")
+                                    .label("Split")
+                                    .small()
+                                    .selected(split)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mode = DiffMode::Split;
+                                        this.diff
+                                            .update(cx, |d, cx| d.set_mode(DiffMode::Split, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("cmp-mode-unified")
+                                    .label("Unified")
+                                    .small()
+                                    .selected(!split)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mode = DiffMode::Unified;
+                                        this.diff
+                                            .update(cx, |d, cx| d.set_mode(DiffMode::Unified, cx));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("cmp-wrap")
+                                    .label("Wrap")
+                                    .small()
+                                    .selected(self.wrap_lines)
+                                    .tooltip("Wrap long lines in diff view")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.wrap_lines = !this.wrap_lines;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        if !self.error.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .p(px(space::MD))
+                    .rounded(px(radii::CALLOUT))
+                    .border_1()
+                    .border_color(p.danger.mix(p.line, 45.0).to_hsla())
+                    .bg(p.danger.mix(p.bg, 10.0).to_hsla())
+                    .text_size(px(typography::TOOLBAR_LABEL))
+                    .child(ui::icon(IconName::CircleAlert, 14.0, p.danger))
+                    .child(div().flex_1().min_w(px(0.0)).child(self.error.clone()))
+                    .child(
+                        Button::new("cmp-err-dismiss")
+                            .icon(IconName::X)
+                            .small()
+                            .ghost()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.mode = if *checked {
-                                    DiffMode::Split
-                                } else {
-                                    DiffMode::Unified
-                                };
-                                let mode = this.mode;
-                                this.diff.update(cx, |d, cx| d.set_mode(mode, cx));
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error.clear();
                                 cx.notify();
                             })),
                     ),
             );
-        if !self.error.is_empty() {
-            body = body.child(ui::error_text(self.error.clone(), &p));
+        }
+        if !self.notice.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .p(px(space::MD))
+                    .rounded(px(radii::CALLOUT))
+                    .border_1()
+                    .border_color(p.q_ok.mix(p.line, 45.0).to_hsla())
+                    .bg(p.q_ok.mix(p.bg, 10.0).to_hsla())
+                    .text_size(px(typography::TOOLBAR_LABEL))
+                    .child(ui::icon(IconName::CircleCheck, 14.0, p.q_ok))
+                    .child(div().flex_1().min_w(px(0.0)).child(self.notice.clone()))
+                    .child(
+                        Button::new("cmp-notice-dismiss")
+                            .icon(IconName::X)
+                            .small()
+                            .ghost()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notice.clear();
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
         if let Some(outcome) = outcome.filter(|_| !self.pending) {
             let c = &outcome.comparison;
+            let (left_label, _) = self.source_summary(false, cx);
+            let (right_label, _) = self.source_summary(true, cx);
+            let mut result_block = div().flex().flex_col().gap(px(space::MD)).min_w(px(0.0));
             for warning in &c.warnings {
-                body = body.child(ui::muted(warning.clone(), &p));
+                result_block = result_block.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .p(px(space::MD))
+                        .rounded(px(radii::CALLOUT))
+                        .border_1()
+                        .border_color(p.q_warn.mix(p.line, 45.0).to_hsla())
+                        .bg(p.q_warn.mix(p.bg, 10.0).to_hsla())
+                        .text_size(px(typography::TOOLBAR_LABEL))
+                        .child(ui::icon(IconName::TriangleAlert, 14.0, p.q_warn))
+                        .child(div().flex_1().min_w(px(0.0)).child(warning.clone())),
+                );
             }
-            let summary = if c.limited {
-                "Comparison not evaluated".to_string()
+            if c.limited {
+                result_block = result_block.child(ui::strong("Comparison not evaluated"));
+            } else if c.total_changes == 0 {
+                result_block = result_block.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(space::MD))
+                        .p(px(space::XL))
+                        .rounded(px(radii::CARD))
+                        .border_1()
+                        .border_color(p.assertion_pass.mix(p.line, 35.0).to_hsla())
+                        .bg(p.assertion_pass.mix(p.bg, 7.0).to_hsla())
+                        .child(ui::icon(IconName::CircleCheck, 18.0, p.assertion_pass))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text.to_hsla())
+                                .child(if c.incomplete {
+                                    "No differences in retained content"
+                                } else {
+                                    "No differences found"
+                                }),
+                        ),
+                );
             } else {
-                format!(
-                    "{} differences{}",
+                let mut added = 0usize;
+                let mut removed = 0usize;
+                let mut modified = 0usize;
+                for change in &c.changes {
+                    match (&change.before, &change.after) {
+                        (None, Some(_)) => added += 1,
+                        (Some(_), None) => removed += 1,
+                        _ => modified += 1,
+                    }
+                }
+                let summary = format!(
+                    "{} difference{}{}",
                     c.total_changes,
+                    if c.total_changes == 1 { "" } else { "s" },
                     if c.incomplete {
                         " in retained content"
                     } else {
                         ""
                     }
-                )
-            };
-            body = body.child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(SharedString::from(summary)),
-            );
-            if !c.limited && c.total_changes > 0 {
-                body = body
-                    .child(
-                        div()
-                            .flex()
-                            .text_size(px(11.0))
-                            .text_color(p.muted.to_hsla())
-                            .child(div().flex_1().child("A"))
-                            .child(div().flex_1().child("B")),
-                    )
-                    .child(
-                        div()
-                            .h(px(420.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.line.to_hsla())
-                            .overflow_hidden()
-                            .child(
+                );
+                let patch_text = outcome.patch.clone();
+                let has_patch = !patch_text.is_empty();
+                result_block = result_block.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(SharedString::from(summary)),
+                        )
+                        .when(added > 0, |d| {
+                            d.child(ui::pill(format!("+{added} added"), p.lab_diff_added, &p))
+                        })
+                        .when(removed > 0, |d| {
+                            d.child(ui::pill(
+                                format!("−{removed} removed"),
+                                p.lab_diff_removed,
+                                &p,
+                            ))
+                        })
+                        .when(modified > 0, |d| {
+                            d.child(ui::pill(format!("~{modified} changed"), p.q_warn, &p))
+                        })
+                        .child(div().flex_1())
+                        .when(has_patch, |d| {
+                            d.child(
+                                Button::new("cmp-copy-patch")
+                                    .icon(IconName::Copy)
+                                    .small()
+                                    .ghost()
+                                    .label("Copy patch")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        ui::copy_text(patch_text.clone(), cx);
+                                        this.notice = "Unified patch copied to clipboard.".into();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                );
+                let diff_header = if split {
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(space::MD))
+                        .py(px(space::SM))
+                        .bg(p.panel.to_hsla())
+                        .border_b_1()
+                        .border_color(p.line.to_hsla())
+                        .text_size(px(typography::H3))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .pr(px(space::MD))
+                                .child(ui::badge("A", p.lab_diff_removed, &p))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_color(p.text_secondary.to_hsla())
+                                        .child(SharedString::from(left_label)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .pl(px(space::MD))
+                                .border_l_1()
+                                .border_color(p.line.to_hsla())
+                                .child(ui::badge("B", p.lab_diff_added, &p))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .text_color(p.text_secondary.to_hsla())
+                                        .child(SharedString::from(right_label)),
+                                ),
+                        )
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .px(px(space::MD))
+                        .py(px(space::SM))
+                        .bg(p.panel.to_hsla())
+                        .border_b_1()
+                        .border_color(p.line.to_hsla())
+                        .text_size(px(typography::H3))
+                        .child(ui::badge("A", p.lab_diff_removed, &p))
+                        .child(
+                            div()
+                                .max_w(px(260.0))
+                                .truncate()
+                                .text_color(p.text_secondary.to_hsla())
+                                .child(SharedString::from(left_label)),
+                        )
+                        .child(ui::muted("→", &p))
+                        .child(ui::badge("B", p.lab_diff_added, &p))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_color(p.text_secondary.to_hsla())
+                                .child(SharedString::from(right_label)),
+                        )
+                };
+                result_block = result_block.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(radii::CARD))
+                        .border_1()
+                        .border_color(p.line.to_hsla())
+                        .overflow_hidden()
+                        .child(diff_header)
+                        .child(
+                            div().h(px(420.0)).child(
                                 Diff::new(&self.diff)
                                     .line_number(true)
-                                    .syntax_highlight(true),
+                                    .syntax_highlight(true)
+                                    .header_visible(false)
+                                    .hover_highlight(DiffHoverHighlight::Both)
+                                    .hunk_separator(DiffHunkSeparator::LineInfo)
+                                    .change_indicator(DiffChangeIndicator::Signs)
+                                    .soft_wrap(self.wrap_lines),
                             ),
-                    );
-                let mut paths = div()
+                        ),
+                );
+                let mono = ui::mono(cx);
+                let mut paths_list = div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .child(ui::h3(format!("Changed paths ({})", c.total_changes), &p));
-                for change in &c.changes {
-                    let note = match (&change.before, &change.after) {
-                        (None, _) => Some((" only in B", p.lab_diff_added)),
-                        (_, None) => Some((" only in A", p.lab_diff_removed)),
-                        _ => None,
+                    .rounded(px(radii::CARD))
+                    .border_1()
+                    .border_color(p.line.to_hsla())
+                    .overflow_hidden();
+                for (idx, change) in c.changes.iter().enumerate() {
+                    let (glyph, tone, detail_text) = match (&change.before, &change.after) {
+                        (None, Some(after)) => (
+                            "+",
+                            p.lab_diff_added,
+                            format!("only in B: {}", short_value(after)),
+                        ),
+                        (Some(before), None) => (
+                            "−",
+                            p.lab_diff_removed,
+                            format!("only in A: {}", short_value(before)),
+                        ),
+                        (Some(before), Some(after)) => (
+                            "~",
+                            p.q_warn,
+                            format!("{} → {}", short_value(before), short_value(after)),
+                        ),
+                        (None, None) => ("~", p.muted, String::new()),
                     };
-                    paths = paths.child(
+                    let copy_path = change.path.clone();
+                    let has_detail = !detail_text.is_empty();
+                    paths_list = paths_list.child(
                         div()
+                            .id(SharedString::from(format!("cmp-path-{idx}")))
                             .flex()
-                            .gap(px(4.0))
+                            .items_center()
+                            .gap(px(space::MD))
+                            .px(px(space::MD))
+                            .py(px(space::XS))
+                            .bg(if idx % 2 == 1 {
+                                p.row_b.to_hsla()
+                            } else {
+                                p.row_a.to_hsla()
+                            })
+                            .hover(|s| s.bg(p.row_hover.to_hsla()))
+                            .cursor_pointer()
+                            .tooltip_text("Click to copy JSON Pointer")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                ui::copy_text(copy_path.clone(), cx);
+                                this.notice = format!("Copied {copy_path}");
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(14.0))
+                                    .font_family(mono.clone())
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(typography::H3))
+                                    .text_color(tone.to_hsla())
+                                    .child(glyph),
+                            )
                             .child(ui::code(change.path.clone(), &p, cx))
-                            .when_some(note, |d, (text, color)| {
+                            .when(has_detail, |d| {
                                 d.child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .text_color(color.to_hsla())
-                                        .child(text),
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .truncate()
+                                        .font_family(mono.clone())
+                                        .text_size(px(typography::H3))
+                                        .text_color(p.muted.to_hsla())
+                                        .child(SharedString::from(detail_text)),
                                 )
                             }),
                     );
                 }
+                let mut paths = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::SM))
+                    .child(ui::h3(format!("Changed paths ({})", c.total_changes), &p))
+                    .child(paths_list);
                 if c.total_changes > c.changes.len() {
-                    paths = paths.child(ui::muted(format!("First {}", c.changes.len()), &p));
+                    paths = paths.child(ui::muted(
+                        format!(
+                            "Showing first {} of {} changed paths",
+                            c.changes.len(),
+                            c.total_changes
+                        ),
+                        &p,
+                    ));
                 }
-                body = body.child(paths);
+                result_block = result_block.child(paths);
             }
+            body = body.child(fade_in(
+                result_block,
+                SharedString::from(format!("cmp-outcome-{}", self.outcome_seq)),
+                motion::CONTENT_SWAP_MS,
+            ));
+        } else if !self.pending && self.error.is_empty() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::SM))
+                    .p(px(space::XXL))
+                    .rounded(px(radii::CARD))
+                    .border_1()
+                    .border_color(p.line_subtle.to_hsla())
+                    .bg(p.panel.to_hsla())
+                    .child(ui::icon(IconName::GitCompare, 22.0, p.muted))
+                    .child(ui::muted(
+                        if both_chosen {
+                            "Ready to compare A and B."
+                        } else {
+                            "Choose captures or Custom JSON for A and B, then click Compare."
+                        },
+                        &p,
+                    )),
+            );
         }
         body
     }

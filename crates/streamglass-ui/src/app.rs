@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::zoom::px;
+use crate::zoom::{fixed_px, px};
 use gpui_kit::assets::AllAssets;
 use gpui_kit::{
     Action, App, AppContext as _, Bounds, Entity, Global, PromptLevel, TitlebarOptions, Window,
@@ -28,7 +28,7 @@ use crate::bridge::{
 use crate::inspector::InspectorPanel;
 use crate::menu::{self, MenuState, MenuWindowRole};
 use crate::overlays::OverlayHost;
-use crate::prefs::{self, ZoomChange};
+use crate::prefs::{self, SavedWindowBounds, ZoomChange};
 use crate::state::{AppStore, GlobalAppStore, StoreEvent};
 use crate::theme::{self, ThemeMode, WindowKind};
 use crate::window_manager;
@@ -70,6 +70,8 @@ pub fn request_quit(cx: &mut App) {
         return;
     }
     cx.set_global(QuitInProgress(true));
+    // Persist window geometry that is still waiting on the debounce timer.
+    flush_window_bounds(cx);
     let bridge = bridge(cx);
     let executor = cx.background_executor().clone();
     cx.spawn(async move |cx| {
@@ -124,17 +126,21 @@ pub fn store(cx: &App) -> Entity<AppStore> {
     cx.global::<GlobalAppStore>().0.clone()
 }
 
-/// Window options for a Streamglass window kind: spec size centered, min size, hidden-inset
-/// transparent titlebar with the Electron traffic-light position.
+/// Window options for a Streamglass window kind: the remembered size and position (clamped onto
+/// a connected display) or the spec size centered, min size, hidden-inset transparent titlebar
+/// with the Electron traffic-light position.
 #[must_use]
 pub fn window_options(kind: WindowKind, cx: &App) -> WindowOptions {
     let spec = kind.spec();
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+    let window_bounds = restored_window_bounds(kind, cx).unwrap_or_else(|| {
+        WindowBounds::Windowed(Bounds::centered(
             None,
             size(px(spec.width), px(spec.height)),
             cx,
-        ))),
+        ))
+    });
+    WindowOptions {
+        window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
             title: Some(spec.title.into()),
             appears_transparent: true,
@@ -148,6 +154,126 @@ pub fn window_options(kind: WindowKind, cx: &App) -> WindowOptions {
         is_minimizable: spec.minimizable,
         ..WindowOptions::default()
     }
+}
+
+/// Window kinds whose size and position are remembered between launches. Detached inspectors
+/// open one per record (restoring a single frame would stack them exactly on top of each other)
+/// and About is a fixed-size card.
+#[must_use]
+pub fn remembers_geometry(kind: WindowKind) -> bool {
+    !matches!(kind, WindowKind::DetachedInspector | WindowKind::About)
+}
+
+/// Saved geometry for `kind`, clamped into a connected display's visible area. Falls back to the
+/// saved size centered on the primary display when the original screen is gone.
+fn restored_window_bounds(kind: WindowKind, cx: &App) -> Option<WindowBounds> {
+    if !remembers_geometry(kind) {
+        return None;
+    }
+    let store = cx.try_global::<GlobalAppStore>()?.0.clone();
+    let saved = store.read(cx).prefs.window_bounds_for(kind)?.clone();
+    let spec = kind.spec();
+    let displays = cx.displays();
+    let center = point(
+        fixed_px(saved.x + saved.width / 2.0),
+        fixed_px(saved.y + saved.height / 2.0),
+    );
+    let by_uuid = saved.display_uuid.as_deref().and_then(|uuid| {
+        displays
+            .iter()
+            .find(|d| d.uuid().is_ok_and(|id| id.to_string() == uuid))
+    });
+    let matched = by_uuid.or_else(|| displays.iter().find(|d| d.bounds().contains(&center)));
+    let display = matched.cloned().or_else(|| cx.primary_display())?;
+    let visible = display.visible_bounds();
+    let (min_w, min_h) = spec.min_size.unwrap_or((480.0, 320.0));
+    let (mut x, mut y, width, height) = saved.clamp_to_visible(
+        f32::from(visible.origin.x),
+        f32::from(visible.origin.y),
+        f32::from(visible.size.width),
+        f32::from(visible.size.height),
+        f32::from(px(min_w)),
+        f32::from(px(min_h)),
+        spec.resizable,
+        f32::from(px(spec.width)),
+        f32::from(px(spec.height)),
+    );
+    if matched.is_none() {
+        // The saved origin belongs to a screen that is no longer connected.
+        x = f32::from(visible.origin.x) + (f32::from(visible.size.width) - width) / 2.0;
+        y = f32::from(visible.origin.y) + (f32::from(visible.size.height) - height) / 2.0;
+    }
+    let bounds = Bounds::new(
+        point(fixed_px(x), fixed_px(y)),
+        size(fixed_px(width), fixed_px(height)),
+    );
+    Some(if saved.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    })
+}
+
+/// Pending debounced write of window geometry to the preferences file.
+#[derive(Default)]
+struct WindowBoundsSave {
+    scheduled: bool,
+}
+
+impl Global for WindowBoundsSave {}
+
+/// Remember `window`'s current frame for `kind` (called from the window-bounds observer).
+/// Updates preferences in memory immediately and writes them to disk after a short debounce.
+pub fn record_window_bounds(kind: WindowKind, window: &Window, cx: &mut App) {
+    if !remembers_geometry(kind) || window.is_fullscreen() {
+        return;
+    }
+    let (bounds, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(bounds) => (bounds, false),
+        WindowBounds::Maximized(bounds) => (bounds, true),
+        WindowBounds::Fullscreen(_) => return,
+    };
+    let saved = SavedWindowBounds {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+        display_uuid: window
+            .display(cx)
+            .and_then(|display| display.uuid().ok())
+            .map(|uuid| uuid.to_string()),
+        maximized,
+    };
+    let changed = store(cx).update(cx, |store, _| store.prefs.set_window_bounds(kind, saved));
+    if changed {
+        schedule_window_bounds_flush(cx);
+    }
+}
+
+fn schedule_window_bounds_flush(cx: &mut App) {
+    let state = cx.default_global::<WindowBoundsSave>();
+    if state.scheduled {
+        return;
+    }
+    state.scheduled = true;
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(600))
+            .await;
+        cx.update(flush_window_bounds);
+    })
+    .detach();
+}
+
+/// Write any remembered window geometry to disk now.
+pub fn flush_window_bounds(cx: &mut App) {
+    cx.default_global::<WindowBoundsSave>().scheduled = false;
+    if cx.try_global::<GlobalAppStore>().is_none() {
+        return;
+    }
+    store(cx).update(cx, |store, _| {
+        store.save_prefs();
+    });
 }
 
 /// Rebuild the native menu bar from the store and the focused window role when capabilities

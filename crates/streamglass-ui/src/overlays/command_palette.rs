@@ -13,18 +13,19 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Animation, AnimationExt as _, AnyElement, App, Context, Div, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, ease_out_quint,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    ease_out_quint,
 };
 
 use crate::actions::{self, contexts};
 use crate::bridge::{SettingsSection, SetupPage, ToolId, UtilityWindowRoute};
 use crate::components::{
     GlassLayer, GlassRadius, GlassSpec, GlassStyle, glass, glass_capsule, glass_scope_begin,
-    glass_scope_sweep,
+    glass_scope_sweep, motion as component_motion,
 };
 use crate::state::ActiveOverlay;
-use crate::theme::{ThemeMode, metrics, motion, radii, typography};
+use crate::theme::{ThemeMode, metrics, motion, radii, space, typography};
 use crate::windows::{daily_tools, ui};
 
 /// Recent commands kept (`pushRecent` limit).
@@ -506,6 +507,8 @@ pub struct CommandPalette {
     input: Entity<InputState>,
     commands: Vec<PaletteCommand>,
     active: usize,
+    /// Tracks the result list so ↑/↓ keep the active row on screen.
+    scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -518,13 +521,19 @@ impl CommandPalette {
         let sub = cx.subscribe_in(
             &input,
             window,
-            |this: &mut Self, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => {
-                    this.active = 0;
-                    cx.notify();
+            |this: &mut Self, _, event: &InputEvent, window, cx| {
+                if crate::store(cx).read(cx).overlay != ActiveOverlay::CommandPalette {
+                    return;
                 }
-                InputEvent::PressEnter { .. } => this.confirm(window, cx),
-                _ => {}
+                match event {
+                    InputEvent::Change => {
+                        this.active = 0;
+                        this.scroll.scroll_to_item(0);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                    _ => {}
+                }
             },
         );
         Self {
@@ -532,6 +541,7 @@ impl CommandPalette {
             input,
             commands: build_commands(&PaletteContext::from_store(cx)),
             active: 0,
+            scroll: ScrollHandle::new(),
             _subscriptions: vec![sub],
         }
     }
@@ -545,6 +555,7 @@ impl CommandPalette {
         let n = self.results(cx).len();
         if n > 0 {
             self.active = (self.active as isize + delta).rem_euclid(n as isize) as usize;
+            self.scroll.scroll_to_item(self.active);
         }
         cx.notify();
     }
@@ -570,7 +581,9 @@ impl CommandPalette {
     }
 }
 
-fn highlighted(title: &str, indexes: &[usize], accent: Hsla) -> AnyElement {
+/// Title with the fuzzy-matched characters emphasised. On the selected row the accent colour has
+/// no contrast against the selection fill, so matches are underlined in the selection text colour.
+fn highlighted(title: &str, indexes: &[usize], accent: Hsla, selected: bool) -> AnyElement {
     let mut row = div()
         .flex()
         .flex_1()
@@ -588,6 +601,7 @@ fn highlighted(title: &str, indexes: &[usize], accent: Hsla) -> AnyElement {
             div()
                 .text_color(accent)
                 .font_weight(FontWeight::SEMIBOLD)
+                .when(selected, |d| d.underline())
                 .child(text)
         } else {
             div().child(text)
@@ -607,27 +621,54 @@ fn highlighted(title: &str, indexes: &[usize], accent: Hsla) -> AnyElement {
 impl Render for CommandPalette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(cx);
+        let (closing_gen, recent) = {
+            let s = crate::store(cx).read(cx);
+            let closing_gen = if s.overlay == ActiveOverlay::CommandPalette {
+                None
+            } else {
+                s.closing_overlay
+                    .as_ref()
+                    .filter(|c| c.overlay == ActiveOverlay::CommandPalette)
+                    .map(|c| c.generation)
+            };
+            (closing_gen, s.prefs.palette_recent.clone())
+        };
+        let closing = closing_gen.is_some();
         let results = self.results(cx);
         let query_empty = ui::value_of(&self.input, cx).trim().is_empty();
-        let recent = crate::store(cx).read(cx).prefs.palette_recent.clone();
         self.active = self.active.min(results.len().saturating_sub(1));
         let viewport = window.viewport_size();
         // `command-palette.css`: the list is `min(380px, 56vh)` tall with 4px padding.
+        let result_count = results.len();
+        let query_text = ui::value_of(&self.input, cx).trim().to_string();
         let mut list = div()
             .id("palette-list")
             .max_h(px(380.0).min(viewport.height * 0.56))
             .overflow_y_scroll()
-            .p(px(4.0))
+            .track_scroll(&self.scroll)
+            .p(px(space::XS))
             .flex()
             .flex_col();
         if results.is_empty() {
+            // Empty state: echo the query and hint how to recover.
             list = list.child(
                 div()
-                    .h(px(metrics::PALETTE_ITEM_HEIGHT))
+                    .py(px(space::XXL))
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .child(ui::muted("No match", &p)),
+                    .gap(px(space::XS))
+                    .child(
+                        div()
+                            .text_size(px(typography::BASE))
+                            .child(SharedString::from(format!(
+                                "No commands match “{query_text}”"
+                            ))),
+                    )
+                    .child(ui::muted(
+                        "Try a tool, setting or device name, e.g. “replay” or “theme”.",
+                        &p,
+                    )),
             );
         }
         for (row, (index, marks)) in results.into_iter().enumerate() {
@@ -642,28 +683,44 @@ impl Render for CommandPalette {
                 div()
                     .id(SharedString::from(format!("palette-{}", c.id)))
                     .h(px(metrics::PALETTE_ITEM_HEIGHT))
-                    .px(px(10.0))
+                    .px(px(space::LG))
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
+                    .gap(px(space::LG))
+                    .rounded(px(radii::SELECTED_ROW))
                     .when(selected, |d| {
                         d.bg(p.selection.to_hsla())
                             .text_color(p.selection_text.to_hsla())
                     })
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                        if this.active != row {
-                            this.active = row;
-                            cx.notify();
-                        }
-                    }))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.run_index(index, window, cx)),
-                    )
-                    .child(highlighted(&c.title, &marks, p.accent.to_hsla()))
+                    .when(!closing, |d| {
+                        d.cursor_pointer()
+                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                if this.active != row {
+                                    this.active = row;
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_index(index, window, cx)
+                            }))
+                    })
+                    .child(highlighted(
+                        &c.title,
+                        &marks,
+                        if selected {
+                            p.selection_text.to_hsla()
+                        } else {
+                            p.accent.to_hsla()
+                        },
+                        selected,
+                    ))
+                    // Group label: fixed column so the shortcut glyphs line up across rows.
                     .child(
                         div()
+                            .w(px(72.0))
+                            .flex_none()
+                            .text_right()
+                            .truncate()
                             .text_size(px(10.5))
                             .text_color(if selected {
                                 p.selection_muted.to_hsla()
@@ -672,12 +729,19 @@ impl Render for CommandPalette {
                             })
                             .child(group),
                     )
-                    .children(c.shortcut.map(|k| {
-                        ui::kbd(k, &p).when(selected, |d| d.text_color(p.selection_muted.to_hsla()))
-                    })),
+                    .child(
+                        div()
+                            .min_w(px(40.0))
+                            .flex_none()
+                            .flex()
+                            .justify_end()
+                            .children(c.shortcut.map(|k| {
+                                ui::kbd(k, &p)
+                                    .when(selected, |d| d.text_color(p.selection_muted.to_hsla()))
+                            })),
+                    ),
             );
         }
-        let anim_id = SharedString::from(format!("palette-in-{}", self.id));
         let top = viewport.height * metrics::PALETTE_TOP_VH;
         let max_width = viewport.width - px(metrics::OVERLAY_VIEWPORT_GUTTER);
         let width = px(metrics::PALETTE_WIDTH).min(max_width);
@@ -688,11 +752,12 @@ impl Render for CommandPalette {
             .flex_col()
             .rounded(px(radii::DIALOG))
             .overflow_hidden()
-            .occlude()
+            .when(!closing, |d| d.occlude())
             .child(
                 div()
                     .h(px(metrics::PALETTE_INPUT_HEIGHT))
-                    .px(px(14.0))
+                    // Aligns the query with row titles (list padding 4 + row padding 12).
+                    .px(px(space::XL))
                     .flex()
                     .items_center()
                     .border_b_1()
@@ -700,7 +765,71 @@ impl Render for CommandPalette {
                     .text_size(px(typography::PALETTE_INPUT))
                     .child(Input::new(&self.input).appearance(false)),
             )
-            .child(list);
+            .child(list)
+            .child(
+                // Footer hint bar: result count on the left, key hints on the right.
+                div()
+                    .h(px(metrics::FOOTER_HEIGHT))
+                    .flex_none()
+                    .px(px(space::LG))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .border_t_1()
+                    .border_color(p.line.to_hsla())
+                    .text_size(px(10.5))
+                    .text_color(p.muted.to_hsla())
+                    .child(div().flex_1().child(SharedString::from(match result_count {
+                        0 => "No results".to_string(),
+                        1 => "1 result".to_string(),
+                        n if query_empty => format!("{n} commands"),
+                        n => format!("{n} results"),
+                    })))
+                    .child(ui::kbd("↑↓", &p))
+                    .child(div().child("navigate"))
+                    .child(ui::kbd("↵", &p))
+                    .child(div().child("run"))
+                    .child(ui::kbd("esc", &p))
+                    .child(div().child("close")),
+            );
+        let surface = div()
+            .w_full()
+            .when(!glass_active, |d| d.shadow_lg().rounded(px(radii::DIALOG)))
+            .child(glass_scope_begin("ov-palette"))
+            .child(glass_capsule(
+                "ov-command-palette",
+                GlassSpec {
+                    style: GlassStyle::Regular,
+                    radius: GlassRadius::Fixed(radii::DIALOG),
+                    tint: Some(p.panel.opacity(0.55)),
+                    layer: GlassLayer::Overlay,
+                    scope: "ov-palette",
+                    fallback_bg: p.panel,
+                    fallback_border: Some(p.line_strong),
+                },
+                card,
+            ))
+            .child(glass_scope_sweep("ov-palette"));
+        if let Some(exit_gen) = closing_gen {
+            return div()
+                .absolute()
+                .top(top)
+                .left((viewport.width - width) / 2.0)
+                .w(width)
+                .child(component_motion::fade_out(
+                    surface,
+                    SharedString::from(format!("palette-fade-out-{}-{}", self.id, exit_gen)),
+                    motion::EXIT_MS,
+                ))
+                .with_animation(
+                    SharedString::from(format!("palette-slide-out-{}-{}", self.id, exit_gen)),
+                    Animation::new(Duration::from_millis(motion::EXIT_MS))
+                        .with_easing(ease_out_quint()),
+                    move |el, d| el.top(top - px(motion::DIALOG_SLIDE_PX * d)),
+                )
+                .into_any_element();
+        }
+        let anim_id = SharedString::from(format!("palette-in-{}", self.id));
         div()
             .key_context(contexts::COMMAND_PALETTE)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -728,28 +857,17 @@ impl Render for CommandPalette {
             .top(top)
             .left((viewport.width - width) / 2.0)
             .w(width)
-            .when(!glass_active, |d| d.shadow_lg().rounded(px(radii::DIALOG)))
-            .child(glass_scope_begin("ov-palette"))
-            .child(glass_capsule(
-                "ov-command-palette",
-                GlassSpec {
-                    style: GlassStyle::Regular,
-                    radius: GlassRadius::Fixed(radii::DIALOG),
-                    tint: Some(p.panel.opacity(0.55)),
-                    layer: GlassLayer::Overlay,
-                    scope: "ov-palette",
-                    fallback_bg: p.panel,
-                    fallback_border: Some(p.line_strong),
-                },
-                card,
-            ))
-            .child(glass_scope_sweep("ov-palette"))
+            .child(surface)
             .with_animation(
                 anim_id,
                 Animation::new(Duration::from_millis(motion::DIALOG_IN_MS))
                     .with_easing(ease_out_quint()),
-                move |el, d| el.opacity(d).top(top - px(8.0 * (1.0 - d))),
+                move |el, d| {
+                    el.opacity(d)
+                        .top(top - px(motion::DIALOG_SLIDE_PX * (1.0 - d)))
+                },
             )
+            .into_any_element()
     }
 }
 
