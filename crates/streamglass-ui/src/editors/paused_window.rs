@@ -24,9 +24,9 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity,
-    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, div, relative,
+    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, relative,
 };
 use serde_json::Value;
 use streamglass_core::{
@@ -34,24 +34,28 @@ use streamglass_core::{
 };
 
 use super::json_body::{
-    body_text, editable_body, format_header_pairs, header_pairs_value, parse_header_pairs,
-    prepare_json, resolved_body,
+    JsonBodyStatus, body_text, editable_body, format_header_pairs, header_pairs_equal_json,
+    header_pairs_value, inspect_json_body, parse_header_pairs, prepare_json, resolved_body,
+    serialize_header_pairs,
 };
 use super::widgets::{
-    banner, bordered_input, empty_state, field, footer, mono_font, section_heading, stage_badge,
+    banner, bordered_input, bordered_input_invalid, empty_state, field, field_error, footer,
+    method_color_selected, mono_font, section_heading, segmented_frame, stage_badge, stage_of,
     window_header,
 };
 use crate::actions::{self, contexts};
-use crate::bridge::{BridgeResult, SharedBridge, UiBackendBridge};
+use crate::bridge::{BridgeError, BridgeResult, SharedBridge, UiBackendBridge};
 use crate::components::editor_support;
 use crate::components::splitter::clamp_size;
 use crate::components::{
-    Splitter, SplitterAxis, SplitterState, close_current_window, motion, window_drag_root,
+    DialogFooter, DialogFrame, DialogHeader, Splitter, SplitterAxis, SplitterState,
+    TooltipText as _, cancel_button, close_current_window, motion, window_drag_root,
 };
 use crate::inspector::json_format::{FOLDING_LIMIT_BYTES, language_for};
 use crate::state::AppStore;
 use crate::theme::{
-    ActiveStreamglassTheme, BannerTone, StreamglassPalette, metrics, radii, typography,
+    ActiveStreamglassTheme, BannerTone, StreamglassPalette, metrics, motion as theme_motion, radii,
+    space, typography,
 };
 
 /// Invisible settle before auto-closing, so a follow-up response/event gate stays in this window.
@@ -429,6 +433,36 @@ pub enum GateAction {
     Drop,
 }
 
+/// Bulk operation over queued live gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkAction {
+    ContinueUnmodified,
+    DropAll,
+}
+
+/// Live progress and outcome counters for a sequential bulk run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkProgress {
+    pub action: BulkAction,
+    pub current: usize,
+    pub total: usize,
+    pub succeeded: usize,
+    pub disappeared: usize,
+    pub failed: usize,
+    pub last_error: Option<String>,
+}
+
+impl BulkProgress {
+    /// Progress text shown in the window while running, e.g. `"Continuing 3 of 10…"`.
+    pub fn label(&self) -> String {
+        let verb = match self.action {
+            BulkAction::ContinueUnmodified => "Continuing",
+            BulkAction::DropAll => "Dropping",
+        };
+        format!("{verb} {} of {}…", self.current, self.total)
+    }
+}
+
 /// The Paused window's state machine.
 #[derive(Debug, Default)]
 pub struct PausedModel {
@@ -667,7 +701,205 @@ impl PausedModel {
         };
         self.busy = true;
         self.error.clear();
+        self.notice.clear();
         Ok(Some((token, resolution)))
+    }
+
+    /// True if `token` is currently live and not resolved here.
+    pub fn is_live(&self, token: &str) -> bool {
+        self.live_gates().iter().any(|gate| gate.token == token)
+    }
+
+    /// True if `token` is a live gate with local draft modifications.
+    pub fn is_gate_dirty(&self, token: &str) -> bool {
+        self.live_gates()
+            .into_iter()
+            .find(|gate| gate.token == token)
+            .is_some_and(|gate| {
+                self.drafts
+                    .get(&gate.token)
+                    .is_some_and(|draft| draft.is_dirty(gate))
+            })
+    }
+
+    /// Number of live gates holding unsent local draft edits.
+    pub fn edited_live_count(&self) -> usize {
+        self.live_gates()
+            .into_iter()
+            .filter(|gate| self.is_gate_dirty(&gate.token))
+            .count()
+    }
+
+    /// Tokens eligible for `action`, ordered oldest first.
+    pub fn bulk_tokens(&self, action: BulkAction) -> Vec<String> {
+        self.live_gates()
+            .into_iter()
+            .filter(|gate| match action {
+                BulkAction::DropAll => true,
+                BulkAction::ContinueUnmodified => !self
+                    .drafts
+                    .get(&gate.token)
+                    .is_some_and(|draft| draft.is_dirty(gate)),
+            })
+            .map(|gate| gate.token.clone())
+            .collect()
+    }
+
+    /// Resolution payload used for each gate in a bulk run.
+    pub fn bulk_resolution(action: BulkAction) -> GateResolution {
+        match action {
+            BulkAction::ContinueUnmodified => GateResolution::Continue {
+                value: None,
+                decoded: None,
+                mcp: false,
+                approval: None,
+            },
+            BulkAction::DropAll => GateResolution::Drop,
+        }
+    }
+
+    /// Apply one sequential bridge outcome to `progress` and model state.
+    /// Returns `false` if the run should stop early (e.g. engine unavailable).
+    pub fn record_bulk_step(
+        &mut self,
+        token: &str,
+        result: BridgeResult<()>,
+        progress: &mut BulkProgress,
+    ) -> bool {
+        match result {
+            Ok(()) => {
+                self.lost.retain(|entry| entry.gate.token != token);
+                self.resolved.insert(token.to_string());
+                progress.succeeded += 1;
+                self.reselect();
+                true
+            }
+            Err(BridgeError::Conflict(_)) | Err(BridgeError::NotFound(_)) => {
+                progress.disappeared += 1;
+                self.reselect();
+                true
+            }
+            Err(error) => {
+                progress.failed += 1;
+                let fatal = matches!(error, BridgeError::Unavailable(_));
+                progress.last_error = Some(error.to_string());
+                !fatal
+            }
+        }
+    }
+
+    /// Finalize a bulk run and populate `notice` / `error`.
+    pub fn finish_bulk(&mut self, progress: &BulkProgress, edited_kept: usize) {
+        self.busy = false;
+        let noun = |count: usize, singular: &str, plural: &str| -> String {
+            if count == 1 {
+                format!("1 {singular}")
+            } else {
+                format!("{count} {plural}")
+            }
+        };
+        let (verb, singular, plural) = match progress.action {
+            BulkAction::ContinueUnmodified => ("Continued", "gate", "gates"),
+            BulkAction::DropAll => ("Dropped", "connection", "connections"),
+        };
+
+        if progress.failed > 0 {
+            let err_detail = progress
+                .last_error
+                .as_deref()
+                .unwrap_or("Gate resolution failed");
+            if progress.succeeded == 0 && progress.disappeared == 0 {
+                self.error = if progress.failed == 1 {
+                    err_detail.to_string()
+                } else {
+                    format!("{} gates failed: {err_detail}", progress.failed)
+                };
+            } else {
+                let mut parts = Vec::new();
+                if progress.succeeded > 0 {
+                    parts.push(format!(
+                        "{verb} {}",
+                        noun(progress.succeeded, singular, plural)
+                    ));
+                }
+                if progress.disappeared > 0 {
+                    parts.push(format!("{} already closed", progress.disappeared));
+                }
+                parts.push(format!("{} failed: {err_detail}", progress.failed));
+                self.error = parts.join("; ");
+            }
+            self.notice.clear();
+            return;
+        }
+
+        self.error.clear();
+        if progress.succeeded == 0 && progress.disappeared > 0 {
+            self.notice = if progress.disappeared == 1 {
+                "The queued gate had already closed.".into()
+            } else {
+                format!(
+                    "All {} queued gates had already closed.",
+                    progress.disappeared
+                )
+            };
+            return;
+        }
+
+        let mut detail = Vec::new();
+        if progress.disappeared > 0 {
+            detail.push(format!("{} already closed", progress.disappeared));
+        }
+        if edited_kept > 0 {
+            detail.push(format!("{edited_kept} edited kept"));
+        }
+        let main = format!("{verb} {}", noun(progress.succeeded, singular, plural));
+        self.notice = if detail.is_empty() {
+            format!("{main}.")
+        } else {
+            format!("{main} ({}).", detail.join(", "))
+        };
+    }
+
+    /// Synchronously execute a bulk action through `bridge` (used by unit tests).
+    pub fn resolve_bulk(
+        &mut self,
+        bridge: &dyn UiBackendBridge,
+        action: BulkAction,
+    ) -> BulkProgress {
+        let tokens = self.bulk_tokens(action);
+        let mut progress = BulkProgress {
+            action,
+            current: 0,
+            total: tokens.len(),
+            succeeded: 0,
+            disappeared: 0,
+            failed: 0,
+            last_error: None,
+        };
+        if tokens.is_empty() || self.busy {
+            return progress;
+        }
+        self.busy = true;
+        self.error.clear();
+        self.notice.clear();
+        for (idx, token) in tokens.iter().enumerate() {
+            progress.current = idx + 1;
+            if !self.is_live(token) {
+                progress.disappeared += 1;
+                continue;
+            }
+            let result = bridge.resolve_gate(token.clone(), Self::bulk_resolution(action));
+            if !self.record_bulk_step(token, result, &mut progress) {
+                break;
+            }
+        }
+        let edited_kept = if action == BulkAction::ContinueUnmodified {
+            self.edited_live_count()
+        } else {
+            0
+        };
+        self.finish_bulk(&progress, edited_kept);
+        progress
     }
 
     fn finish_resolution(
@@ -744,6 +976,20 @@ enum DraftField {
     Decoded,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HeaderEditMode {
+    #[default]
+    Table,
+    Json,
+}
+
+struct HeaderRowInputs {
+    id: u64,
+    name: Entity<InputState>,
+    value: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+}
+
 /// The live Breakpoints window.
 pub struct PausedWindow {
     model: PausedModel,
@@ -757,6 +1003,10 @@ pub struct PausedWindow {
     event_id: Entity<InputState>,
     retry: Entity<InputState>,
     headers: Entity<EditorState>,
+    header_modes: HashMap<String, HeaderEditMode>,
+    header_rows: Vec<HeaderRowInputs>,
+    next_header_row_id: u64,
+    header_switch_error: Option<String>,
     body: Entity<EditorState>,
     decoded: Entity<EditorState>,
     request_body: Entity<EditorState>,
@@ -771,6 +1021,11 @@ pub struct PausedWindow {
     request_split_focus: FocusHandle,
     edit_scroll: ScrollHandle,
     focus_handle: FocusHandle,
+    pending_action: Option<GateAction>,
+    bulk_progress: Option<BulkProgress>,
+    confirm_drop_all: bool,
+    copied_target: Option<SharedString>,
+    _copy_reset: Option<Task<()>>,
     _ticker: Task<()>,
     context_loading: HashSet<String>,
     _close: Option<Task<()>>,
@@ -908,6 +1163,10 @@ impl PausedWindow {
             event_id,
             retry,
             headers,
+            header_modes: HashMap::new(),
+            header_rows: Vec::new(),
+            next_header_row_id: 0,
+            header_switch_error: None,
             body,
             decoded,
             request_body,
@@ -925,6 +1184,11 @@ impl PausedWindow {
             request_split_focus: cx.focus_handle(),
             edit_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
+            pending_action: None,
+            bulk_progress: None,
+            confirm_drop_all: false,
+            copied_target: None,
+            _copy_reset: None,
             _ticker: ticker,
             context_loading: HashSet::new(),
             _close: None,
@@ -986,6 +1250,11 @@ impl PausedWindow {
     }
 
     fn after_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.header_modes
+            .retain(|token, _| self.model.entry(token).is_some());
+        if self.model.live_gates().is_empty() {
+            self.confirm_drop_all = false;
+        }
         self.load_context(window, cx);
         self.sync_inputs(window, cx);
         self.sync_request_body(window, cx);
@@ -1087,6 +1356,7 @@ impl PausedWindow {
         self.loaded_token = self.model.selected.clone();
         self.show_headers = false;
         self.show_request_headers = false;
+        self.header_switch_error = None;
         self.expanded_events.clear();
         let draft = self
             .model
@@ -1094,6 +1364,18 @@ impl PausedWindow {
             .as_deref()
             .and_then(|token| self.model.draft(token))
             .unwrap_or_default();
+        match parse_header_pairs(&draft.headers) {
+            Ok(pairs) => {
+                self.rebuild_header_rows(&pairs, window, cx);
+            }
+            Err(_) => {
+                self.header_rows.clear();
+                if let Some(token) = &self.loaded_token {
+                    self.header_modes
+                        .insert(token.clone(), HeaderEditMode::Json);
+                }
+            }
+        }
         for (state, value) in [
             (&self.url, draft.url),
             (&self.method, draft.method),
@@ -1121,6 +1403,7 @@ impl PausedWindow {
         else {
             return;
         };
+        let mut clear_header_error = false;
         let changed = self.model.update_draft(&token, |draft| {
             let slot = match field {
                 DraftField::Url => &mut draft.url,
@@ -1129,7 +1412,12 @@ impl PausedWindow {
                 DraftField::Event => &mut draft.event,
                 DraftField::EventId => &mut draft.event_id,
                 DraftField::Retry => &mut draft.retry,
-                DraftField::Headers => &mut draft.headers,
+                DraftField::Headers => {
+                    if parse_header_pairs(&value).is_ok() {
+                        clear_header_error = true;
+                    }
+                    &mut draft.headers
+                }
                 DraftField::Body => &mut draft.body,
                 DraftField::Decoded => &mut draft.decoded_text,
             };
@@ -1137,16 +1425,317 @@ impl PausedWindow {
                 *slot = value;
             }
         });
+        if clear_header_error && self.header_switch_error.is_some() {
+            self.header_switch_error = None;
+            cx.notify();
+        }
         if changed {
             cx.notify();
         }
     }
 
+    fn current_header_mode(&self, token: &str, draft: &GateDraft) -> HeaderEditMode {
+        if parse_header_pairs(&draft.headers).is_err() {
+            return HeaderEditMode::Json;
+        }
+        self.header_modes
+            .get(token)
+            .copied()
+            .unwrap_or(HeaderEditMode::Table)
+    }
+
+    fn make_header_row(
+        &mut self,
+        name: String,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HeaderRowInputs {
+        let id = self.next_header_row_id;
+        self.next_header_row_id += 1;
+        let name_state = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        if !name.is_empty() {
+            name_state.update(cx, |input, cx| input.set_value(name, window, cx));
+        }
+        let value_state = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
+        if !value.is_empty() {
+            value_state.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        let sub_name = cx.subscribe_in(
+            &name_state,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.on_header_table_change(window, cx);
+                }
+            },
+        );
+        let sub_value = cx.subscribe_in(
+            &value_state,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.on_header_table_change(window, cx);
+                }
+            },
+        );
+        HeaderRowInputs {
+            id,
+            name: name_state,
+            value: value_state,
+            _subscriptions: vec![sub_name, sub_value],
+        }
+    }
+
+    fn rebuild_header_rows(
+        &mut self,
+        pairs: &[(String, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.header_rows.clear();
+        for (name, value) in pairs {
+            let row = self.make_header_row(name.clone(), value.clone(), window, cx);
+            self.header_rows.push(row);
+        }
+    }
+
+    fn collect_header_rows(&self, cx: &Context<Self>) -> Vec<(String, String)> {
+        self.header_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.name.read(cx).value().to_string(),
+                    row.value.read(cx).value().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn commit_header_pairs(
+        &mut self,
+        token: &str,
+        pairs: &[(String, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let serialized = serialize_header_pairs(pairs);
+        let updated = self.model.update_draft(token, |draft| {
+            draft.headers = serialized.clone();
+        });
+        if updated {
+            self.header_switch_error = None;
+            self.headers
+                .update(cx, |editor, cx| editor.set_value(serialized, window, cx));
+            cx.notify();
+        }
+    }
+
+    fn on_header_table_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(token) = self
+            .loaded_token
+            .clone()
+            .filter(|token| self.model.selected.as_ref() == Some(token))
+        else {
+            return;
+        };
+        let Some(draft) = self.model.draft(&token) else {
+            return;
+        };
+        if self.current_header_mode(&token, &draft) != HeaderEditMode::Table {
+            return;
+        }
+        let pairs = self.collect_header_rows(cx);
+        if header_pairs_equal_json(&draft.headers, &pairs) {
+            return;
+        }
+        self.commit_header_pairs(&token, &pairs, window, cx);
+    }
+
+    fn add_header_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.busy {
+            return;
+        }
+        let Some(token) = self.model.selected.clone() else {
+            return;
+        };
+        if self
+            .model
+            .entry(&token)
+            .is_none_or(|entry| entry.ended.is_some())
+        {
+            return;
+        }
+        let row = self.make_header_row(String::new(), String::new(), window, cx);
+        let name_input = row.name.clone();
+        self.header_rows.push(row);
+        name_input.update(cx, |input, cx| input.focus(window, cx));
+        let pairs = self.collect_header_rows(cx);
+        self.commit_header_pairs(&token, &pairs, window, cx);
+    }
+
+    fn remove_header_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.busy || index >= self.header_rows.len() {
+            return;
+        }
+        let Some(token) = self.model.selected.clone() else {
+            return;
+        };
+        if self
+            .model
+            .entry(&token)
+            .is_none_or(|entry| entry.ended.is_some())
+        {
+            return;
+        }
+        self.header_rows.remove(index);
+        let pairs = self.collect_header_rows(cx);
+        self.commit_header_pairs(&token, &pairs, window, cx);
+    }
+
+    fn set_header_mode(
+        &mut self,
+        mode: HeaderEditMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(token) = self.model.selected.clone() else {
+            return;
+        };
+        let Some(draft) = self.model.draft(&token) else {
+            return;
+        };
+        match mode {
+            HeaderEditMode::Table => match parse_header_pairs(&draft.headers) {
+                Ok(pairs) => {
+                    self.header_switch_error = None;
+                    self.rebuild_header_rows(&pairs, window, cx);
+                    self.header_modes.insert(token, HeaderEditMode::Table);
+                }
+                Err(error) => {
+                    // Invalid JSON blocks switching to Table and surfaces the error inline.
+                    self.header_modes.insert(token, HeaderEditMode::Json);
+                    self.header_switch_error = Some(error);
+                }
+            },
+            HeaderEditMode::Json => {
+                self.header_switch_error = None;
+                if self.headers.read(cx).value().as_ref() != draft.headers {
+                    let text = draft.headers.clone();
+                    self.headers
+                        .update(cx, |editor, cx| editor.set_value(text, window, cx));
+                }
+                self.header_modes.insert(token, HeaderEditMode::Json);
+            }
+        }
+        cx.notify();
+    }
+
+    fn run_bulk(&mut self, action: BulkAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model.busy {
+            return;
+        }
+        let tokens = self.model.bulk_tokens(action);
+        if tokens.is_empty() {
+            self.confirm_drop_all = false;
+            cx.notify();
+            return;
+        }
+        self.confirm_drop_all = false;
+        self.model.busy = true;
+        self.model.error.clear();
+        self.model.notice.clear();
+        self.pending_action = None;
+        let total = tokens.len();
+        self.bulk_progress = Some(BulkProgress {
+            action,
+            current: 1,
+            total,
+            succeeded: 0,
+            disappeared: 0,
+            failed: 0,
+            last_error: None,
+        });
+        let bridge = self.bridge.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            for (idx, token) in tokens.into_iter().enumerate() {
+                let step_num = idx + 1;
+                let should_send = this.update(cx, |this, cx| {
+                    if let Some(progress) = &mut this.bulk_progress {
+                        progress.current = step_num;
+                    }
+                    if !this.model.is_live(&token) {
+                        if let Some(progress) = &mut this.bulk_progress {
+                            progress.disappeared += 1;
+                        }
+                        cx.notify();
+                        false
+                    } else if action == BulkAction::ContinueUnmodified
+                        && this.model.is_gate_dirty(&token)
+                    {
+                        // Edited while the run was in progress: keep it paused with its draft.
+                        cx.notify();
+                        false
+                    } else {
+                        cx.notify();
+                        true
+                    }
+                });
+                let Ok(should_send) = should_send else {
+                    return;
+                };
+                if !should_send {
+                    continue;
+                }
+                let bridge_ref = bridge.clone();
+                let resolve_token = token.clone();
+                let resolution = PausedModel::bulk_resolution(action);
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { bridge_ref.resolve_gate(resolve_token, resolution) })
+                    .await;
+                let keep_going = this.update(cx, |this, cx| {
+                    let Some(mut progress) = this.bulk_progress.take() else {
+                        return false;
+                    };
+                    let cont = this.model.record_bulk_step(&token, result, &mut progress);
+                    this.bulk_progress = Some(progress);
+                    cx.notify();
+                    cont
+                });
+                match keep_going {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => break,
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(progress) = this.bulk_progress.take() {
+                    let edited_kept = if action == BulkAction::ContinueUnmodified {
+                        this.model.edited_live_count()
+                    } else {
+                        0
+                    };
+                    this.model.finish_bulk(&progress, edited_kept);
+                } else {
+                    this.model.busy = false;
+                }
+                this.after_change(window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn resolve(&mut self, action: GateAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_drop_all {
+            // The modal confirmation owns input; keyboard-reachable buttons beneath it stay inert.
+            return;
+        }
         let Ok(Some((token, resolution))) = self.model.begin_resolution(action) else {
             cx.notify();
             return;
         };
+        self.pending_action = Some(action);
         let bridge = self.bridge.clone();
         let resolve_token = token.clone();
         let task = cx
@@ -1155,12 +1744,68 @@ impl PausedWindow {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.pending_action = None;
                 let _ = this.model.finish_resolution(token, action, result);
                 this.after_change(window, cx);
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn copy_text(
+        &mut self,
+        target: impl Into<SharedString>,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target: SharedString = target.into();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied_target = Some(target.clone());
+        self._copy_reset = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied_target.as_ref() == Some(&target) {
+                    this.copied_target = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn is_copied(&self, target: &str) -> bool {
+        self.copied_target.as_deref() == Some(target)
+    }
+
+    fn select_relative(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let tokens: Vec<String> = self
+            .model
+            .entries()
+            .into_iter()
+            .map(|e| e.gate.token.clone())
+            .collect();
+        if tokens.is_empty() {
+            return;
+        }
+        let next = match self
+            .model
+            .selected
+            .as_deref()
+            .and_then(|sel| tokens.iter().position(|t| t == sel))
+        {
+            Some(index) => {
+                let target = (index as isize + delta).clamp(0, tokens.len() as isize - 1) as usize;
+                tokens[target].clone()
+            }
+            None => tokens[0].clone(),
+        };
+        if self.model.selected.as_deref() != Some(next.as_str()) {
+            self.select_gate(&next, window, cx);
+        }
     }
 
     fn reset_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1269,7 +1914,7 @@ impl PausedWindow {
 
     /// Close once the last held gate is handled and a fresh engine read agrees.
     fn schedule_auto_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.model.auto_close_candidate() {
+        if self.bulk_progress.is_some() || !self.model.auto_close_candidate() {
             self._close = None;
             return;
         }
@@ -1298,21 +1943,50 @@ impl PausedWindow {
 
     // --- rendering -----------------------------------------------------------
 
-    fn render_rail(&self, palette: &StreamglassPalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_rail(
+        &self,
+        stacked: bool,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let now = now_ms();
         let mono = mono_font(cx);
-        let rows = self
-            .model
-            .entries()
+        let entries = self.model.entries();
+        let count = entries.len();
+        let rows: Vec<AnyElement> = entries
             .into_iter()
             .map(|GateEntry { gate, ended }| {
                 let token = gate.token.clone();
                 let selected = self.model.selected.as_deref() == Some(gate.token.as_str());
+                let dirty = ended.is_none()
+                    && self
+                        .model
+                        .drafts
+                        .get(&gate.token)
+                        .is_some_and(|d| d.is_dirty(gate));
                 let (host, path) = split_url(&gate_url(gate));
                 let device = self.model.devices.get(&gate.record_id).cloned();
+                let method = gate_method(gate);
+                let stage_kind = stage_of(&gate.stage);
+                let stage_color: Hsla = palette.stage_color(stage_kind).into();
+                let method_color: Hsla = if selected {
+                    method_color_selected(palette, &method).into()
+                } else {
+                    palette.method_color(&method).into()
+                };
+                let primary_text: Hsla = if selected {
+                    palette.selection_text.into()
+                } else {
+                    palette.text.into()
+                };
+                let secondary_text: Hsla = if selected {
+                    palette.selection_muted.into()
+                } else {
+                    palette.muted.into()
+                };
                 let title = [
                     Some(format!("{host}{path}")),
-                    device,
+                    device.clone(),
                     ended.map(|e| format!("Disconnected: {}", e.reason)),
                 ]
                 .into_iter()
@@ -1324,80 +1998,260 @@ impl PausedWindow {
                     Some(_) => div()
                         .flex()
                         .items_center()
-                        .gap(px(3.0))
+                        .gap(px(space::XS))
                         .text_color(Hsla::from(palette.q_warn))
-                        .child(Icon::new(IconName::Unplug).size(px(11.0)))
+                        .child(
+                            Icon::new(IconName::Unplug)
+                                .size(px(11.0))
+                                .text_color(Hsla::from(palette.q_warn)),
+                        )
                         .child("Disconnected")
                         .into_any_element(),
                     None => div()
+                        .font_family(mono.clone())
+                        .text_color(secondary_text)
                         .child(format_wait(now - gate.paused_at.unwrap_or(now)))
                         .into_any_element(),
                 };
+                let subtitle = if !host.is_empty() {
+                    host
+                } else {
+                    device.unwrap_or_default()
+                };
+                let accent_bar = selected.then(|| {
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.0))
+                        .bg(if ended.is_some() {
+                            Hsla::from(palette.q_warn)
+                        } else {
+                            stage_color
+                        })
+                        .into_any_element()
+                });
                 div()
                     .id(SharedString::from(format!("paused-item-{token}")))
-                    .h(px(metrics::PAUSED_ROW_HEIGHT))
+                    .relative()
                     .flex()
                     .flex_none()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(12.0))
+                    .flex_col()
+                    .gap(px(space::XS))
+                    .px(px(space::LG))
+                    .py(px(space::SM))
                     .cursor_pointer()
                     .border_b_1()
                     .border_color(Hsla::from(palette.line_subtle))
-                    .when(selected, |row| row.bg(Hsla::from(palette.selection)))
+                    .text_color(primary_text)
+                    .when(selected, |row| {
+                        row.bg(Hsla::from(palette.selection))
+                            .hover(|style| style.bg(Hsla::from(palette.selection_hover)))
+                    })
                     .when(!selected, |row| {
                         row.hover(|style| style.bg(Hsla::from(palette.hover)))
                     })
-                    .when(ended.is_some(), |row| row.opacity(0.75))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(title.clone()).build(window, cx)
-                    })
+                    .when(ended.is_some(), |row| row.opacity(0.8))
+                    .tooltip_text(title)
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.select_gate(&token, window, cx)
                     }))
+                    .children(accent_bar)
                     .child(
                         div()
-                            .flex_none()
-                            .font_family(mono.clone())
-                            .text_size(px(typography::CELL_METHOD))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Hsla::from(palette.accent))
-                            .child(gate_method(gate)),
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(mono.clone())
+                                    .text_size(px(typography::CELL_METHOD))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(method_color)
+                                    .child(method),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(typography::CELL_PATH))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(if path.is_empty() {
+                                        "/".to_string()
+                                    } else {
+                                        path
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(typography::CELL_TIME))
+                                    .child(wait),
+                            ),
                     )
                     .child(
                         div()
-                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(typography::CELL_PATH))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(if path.is_empty() {
-                                "/".to_string()
-                            } else {
-                                path
+                            .child(stage_badge(&gate.stage, false, palette))
+                            .when(!subtitle.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(typography::CELL_HOST))
+                                        .text_color(secondary_text)
+                                        .child(subtitle),
+                                )
+                            })
+                            .when(dirty, |row| {
+                                row.child(
+                                    div()
+                                        .ml_auto()
+                                        .flex_none()
+                                        .size(px(6.0))
+                                        .rounded(px(radii::PILL))
+                                        .bg(Hsla::from(palette.q_warn)),
+                                )
                             }),
                     )
-                    .child(stage_badge(&gate.stage, true, palette))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(typography::CELL_TIME))
-                            .text_color(Hsla::from(palette.muted))
-                            .child(wait),
-                    )
-            });
+                    .into_any_element()
+            })
+            .collect();
+
+        let rail_header = div()
+            .h(px(metrics::COLUMN_HEADING_HEIGHT))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(space::LG))
+            .bg(Hsla::from(palette.panel))
+            .border_b_1()
+            .border_color(Hsla::from(palette.line))
+            .text_size(px(typography::COLUMN_HEADING))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(Hsla::from(palette.text_secondary))
+            .child("Queue")
+            .child(
+                div()
+                    .text_size(px(typography::CELL_TIME))
+                    .text_color(Hsla::from(palette.muted))
+                    .child(if count == 0 {
+                        "Empty".to_string()
+                    } else {
+                        "Oldest first".to_string()
+                    }),
+            );
+
+        let live_count = self.model.live_gates().len();
+        let show_bulk_bar = live_count > 0 || self.bulk_progress.is_some();
+        let unmodified_count = self.model.bulk_tokens(BulkAction::ContinueUnmodified).len();
+        let edited_count = live_count.saturating_sub(unmodified_count);
+        let continue_all_label: String = match &self.bulk_progress {
+            Some(progress) if progress.action == BulkAction::ContinueUnmodified => progress.label(),
+            _ => "Continue all unmodified".to_string(),
+        };
+        let drop_all_label: String = match &self.bulk_progress {
+            Some(progress) if progress.action == BulkAction::DropAll => progress.label(),
+            _ => "Drop all".to_string(),
+        };
+        let continue_tooltip = if unmodified_count == 0 {
+            "All queued gates have unsaved local edits".to_string()
+        } else if edited_count > 0 {
+            format!("Continue {unmodified_count} unmodified unchanged; keep {edited_count} edited")
+        } else {
+            format!("Continue all {unmodified_count} unmodified gates unchanged")
+        };
+
         div()
             .id("paused-list")
-            .w(px(LIST_WIDTH))
             .flex_none()
-            .h_full()
             .flex()
             .flex_col()
-            .overflow_y_scroll()
             .bg(Hsla::from(palette.sidebar))
-            .border_r_1()
             .border_color(Hsla::from(palette.line))
-            .children(rows)
+            .when(!stacked, |d| d.w(px(LIST_WIDTH)).h_full().border_r_1())
+            .when(stacked, |d| {
+                d.w_full()
+                    .max_h(px(if show_bulk_bar { 200.0 } else { 164.0 }))
+                    .border_b_1()
+            })
+            .child(rail_header)
+            .child(
+                div()
+                    .id("paused-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(rows)
+                    .when(count == 0, |d| {
+                        d.child(
+                            div()
+                                .p(px(space::XL))
+                                .text_center()
+                                .text_size(px(typography::H3))
+                                .text_color(Hsla::from(palette.muted))
+                                .child("No paused requests"),
+                        )
+                    }),
+            )
+            .when(show_bulk_bar, |rail| {
+                let can_continue_all = !self.model.busy && unmodified_count > 0;
+                let can_drop_all = !self.model.busy && live_count > 0;
+                rail.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::XS))
+                        .px(px(space::MD))
+                        .py(px(space::SM))
+                        .border_t_1()
+                        .border_color(Hsla::from(palette.line))
+                        .bg(Hsla::from(palette.panel))
+                        .child(
+                            Button::new("continue-all-unmodified")
+                                .label(continue_all_label)
+                                .icon(Icon::new(IconName::Play))
+                                .small()
+                                .outline()
+                                .tooltip(continue_tooltip)
+                                .disabled(!can_continue_all)
+                                .when(can_continue_all, |b| b.cursor_pointer())
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.run_bulk(BulkAction::ContinueUnmodified, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("drop-all-gates")
+                                .label(drop_all_label)
+                                .icon(Icon::new(IconName::Unplug))
+                                .small()
+                                .danger()
+                                .outline()
+                                .tooltip(format!("Drop all {live_count} queued connections"))
+                                .disabled(!can_drop_all)
+                                .when(can_drop_all, |b| b.cursor_pointer())
+                                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    if !this.model.busy && !this.model.live_gates().is_empty() {
+                                        this.confirm_drop_all = true;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1409,7 +2263,13 @@ impl PausedWindow {
     ) -> AnyElement {
         let mono = mono_font(cx);
         let muted = Hsla::from(palette.muted);
-        let lock = Icon::new(IconName::Lock).size(px(11.0));
+        let lock = div()
+            .flex()
+            .items_center()
+            .gap(px(space::XS))
+            .child(Icon::new(IconName::Lock).size(px(11.0)).text_color(muted))
+            .child("Read-only");
+        let copied = self.is_copied("request-body");
         let body: AnyElement = match self.model.contexts.get(token) {
             None => div().text_color(muted).child("Loading…").into_any_element(),
             Some(Err(message)) => div()
@@ -1424,7 +2284,7 @@ impl PausedWindow {
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(space::MD))
                     .child(
                         div()
                             .flex_none()
@@ -1434,19 +2294,24 @@ impl PausedWindow {
                             .child(
                                 div()
                                     .text_size(px(typography::H3))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(Hsla::from(palette.text_secondary))
                                     .child("Body"),
                             )
                             .child(
                                 Button::new("copy-request-body")
-                                    .label("Copy")
-                                    .icon(Icon::new(IconName::Copy))
+                                    .label(if copied { "Copied" } else { "Copy" })
+                                    .icon(Icon::new(if copied {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Copy
+                                    }))
                                     .small()
                                     .ghost()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                         let text = this.request_body.read(cx).value().to_string();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        this.copy_text("request-body", text, window, cx);
                                     })),
                             ),
                     )
@@ -1489,15 +2354,31 @@ impl PausedWindow {
                                 .overflow_y_scroll()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(space::XS))
+                                .p(px(space::MD))
+                                .rounded(px(radii::INPUT))
+                                .border_1()
+                                .border_color(Hsla::from(palette.line_subtle))
+                                .bg(Hsla::from(palette.input))
+                                .when(request.headers.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(px(typography::H3))
+                                            .text_color(muted)
+                                            .child("No headers"),
+                                    )
+                                })
                                 .children(request.headers.iter().map(|(name, value)| {
                                     div()
                                         .flex()
-                                        .gap(px(8.0))
+                                        .gap(px(space::MD))
                                         .font_family(mono.clone())
                                         .text_size(px(typography::H3))
                                         .child(
-                                            div().flex_none().text_color(muted).child(name.clone()),
+                                            div()
+                                                .flex_none()
+                                                .text_color(muted)
+                                                .child(format!("{name}:")),
                                         )
                                         .child(div().flex_1().min_w_0().child(value.clone()))
                                 })),
@@ -1512,8 +2393,8 @@ impl PausedWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .p(px(14.0))
+            .gap(px(space::MD))
+            .p(px(space::XL))
             .bg(Hsla::from(palette.panel))
             .child(section_heading("Request", lock, palette))
             .child(body)
@@ -1549,7 +2430,7 @@ impl PausedWindow {
                 Some(Ok(context)) => div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::XXS))
                     .children(context.events.iter().enumerate().map(|(index, event)| {
                         let open = self.expanded_events.contains(&index);
                         let number = if event.sequence > 0 {
@@ -1562,16 +2443,20 @@ impl PausedWindow {
                             .and_then(crate::state::started_at_ms)
                             .map(crate::state::format_request_time)
                             .unwrap_or_default();
+                        let copy_key = format!("sse-event-{index}");
+                        let copied = self.is_copied(&copy_key);
+                        let raw_data = event.data.clone().unwrap_or_default();
                         div()
                             .flex()
                             .flex_col()
+                            .gap(px(space::XS))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("sse-history-{index}")))
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .px(px(6.0))
+                                    .gap(px(space::MD))
+                                    .px(px(space::SM))
                                     .h(px(24.0))
                                     .rounded(px(radii::BADGE))
                                     .cursor_pointer()
@@ -1606,17 +2491,53 @@ impl PausedWindow {
                                     .child(
                                         div()
                                             .ml_auto()
+                                            .font_family(mono.clone())
                                             .text_color(muted)
                                             .text_size(px(typography::CELL_TIME))
                                             .child(time),
                                     ),
                             )
                             .when(open, |item| {
-                                item.child(code_block(
-                                    prepare_json(event.data.as_deref().unwrap_or("")).text,
-                                    mono.clone(),
-                                    palette,
-                                ))
+                                let copy_text_val = raw_data.clone();
+                                item.child(
+                                    div()
+                                        .relative()
+                                        .child(code_block(
+                                            prepare_json(&raw_data).text,
+                                            mono.clone(),
+                                            palette,
+                                        ))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(space::XS))
+                                                .right(px(space::XS))
+                                                .child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "copy-sse-event-{index}"
+                                                    )))
+                                                    .label(if copied { "Copied" } else { "Copy" })
+                                                    .icon(Icon::new(if copied {
+                                                        IconName::Check
+                                                    } else {
+                                                        IconName::Copy
+                                                    }))
+                                                    .small()
+                                                    .ghost()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _: &ClickEvent, window, cx| {
+                                                            this.copy_text(
+                                                                copy_key.clone(),
+                                                                copy_text_val.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
+                                        ),
+                                )
                             })
                     }))
                     .into_any_element(),
@@ -1627,8 +2548,8 @@ impl PausedWindow {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .pb(px(10.0))
+            .gap(px(space::MD))
+            .pb(px(space::LG))
             .border_b_1()
             .border_color(Hsla::from(palette.line_subtle))
             .child(section_heading("Previous SSE events", count, palette))
@@ -1658,128 +2579,303 @@ impl PausedWindow {
         let mono = mono_font(cx);
         let muted = Hsla::from(palette.muted);
         let stage = gate.stage.as_str();
+        let stage_kind = stage_of(stage);
+        let stage_color = Hsla::from(palette.stage_color(stage_kind));
         let unavailable = body_unavailable(gate);
+        let now = now_ms();
+        let method = gate_method(gate);
+        let device = self.model.devices.get(&gate.record_id).cloned();
+        let display_url = {
+            let url = gate_url(gate);
+            if url.is_empty() {
+                draft.url.clone()
+            } else {
+                url
+            }
+        };
+        let url_copied = self.is_copied("context-url");
 
         let held: AnyElement = match ended {
-            Some(_) => {
-                pill(IconName::Unplug, "Disconnected", palette.q_warn.into()).into_any_element()
-            }
-            None => pill(IconName::Pause, "Held", palette.accent.into()).into_any_element(),
+            Some(_) => pill(
+                IconName::Unplug,
+                "Disconnected".into(),
+                palette.q_warn.into(),
+            )
+            .into_any_element(),
+            None => pill(
+                IconName::Pause,
+                format!(
+                    "Held · {}",
+                    format_wait(now - gate.paused_at.unwrap_or(now))
+                )
+                .into(),
+                palette.accent.into(),
+            )
+            .into_any_element(),
         };
         let context_box = div()
             .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .rounded(px(radii::BADGE))
+            .overflow_hidden()
+            .rounded(px(radii::CARD))
             .border_1()
             .border_color(Hsla::from(palette.line))
             .bg(Hsla::from(palette.panel))
+            .child(div().w(px(3.0)).flex_none().bg(if ended.is_some() {
+                Hsla::from(palette.q_warn)
+            } else {
+                stage_color
+            }))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .gap(px(space::XS))
+                    .px(px(space::LG))
+                    .py(px(space::MD))
                     .child(
                         div()
-                            .font_family(mono.clone())
-                            .text_size(px(typography::CELL_METHOD))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Hsla::from(palette.accent))
-                            .child(gate_method(gate)),
+                            .flex()
+                            .items_center()
+                            .gap(px(space::MD))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_family(mono.clone())
+                                    .text_size(px(typography::CELL_METHOD))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Hsla::from(palette.method_color(&method)))
+                                    .child(method),
+                            )
+                            .child(stage_badge(stage, false, palette))
+                            .child(held)
+                            .when_some(device, |row, device_name| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(space::XS))
+                                        .px(px(space::SM))
+                                        .h(px(18.0))
+                                        .rounded(px(radii::PILL))
+                                        .bg(Hsla::from(palette.raised))
+                                        .border_1()
+                                        .border_color(Hsla::from(palette.line))
+                                        .text_size(px(typography::BADGE))
+                                        .text_color(Hsla::from(palette.text_secondary))
+                                        .child(
+                                            Icon::new(IconName::Smartphone)
+                                                .size(px(10.0))
+                                                .text_color(muted),
+                                        )
+                                        .child(device_name),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .font_family(mono.clone())
+                                    .text_size(px(typography::H3))
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(gate.record_id.clone()),
+                            ),
                     )
-                    .child(stage_badge(stage, false, palette))
-                    .child(held)
                     .child(
                         div()
-                            .ml_auto()
-                            .font_family(mono.clone())
-                            .text_size(px(typography::H3))
-                            .text_color(muted)
-                            .truncate()
-                            .child(gate.record_id.clone()),
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .id("paused-context-url")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono.clone())
+                                    .text_size(px(typography::H3))
+                                    .text_color(Hsla::from(palette.text_secondary))
+                                    .truncate()
+                                    .tooltip_text(display_url.clone())
+                                    .child(display_url.clone()),
+                            )
+                            .when(!display_url.is_empty(), |row| {
+                                let url_to_copy = display_url.clone();
+                                row.child(
+                                    Button::new("copy-context-url")
+                                        .label(if url_copied { "Copied" } else { "Copy URL" })
+                                        .icon(Icon::new(if url_copied {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        }))
+                                        .small()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.copy_text(
+                                                    "context-url",
+                                                    url_to_copy.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                )
+                            }),
                     ),
-            )
-            .child(
-                div()
-                    .font_family(mono.clone())
-                    .text_size(px(typography::H3))
-                    .truncate()
-                    .child({
-                        let url = gate_url(gate);
-                        if url.is_empty() {
-                            draft.url.clone()
-                        } else {
-                            url
-                        }
-                    }),
             );
 
         let ended_alert = ended.map(|ended| {
-            let hint = if is_disconnect(&ended.reason) { " Usually the app’s or server’s own timeout: continue sooner, or raise the app timeout while debugging." } else { "" };
+            let hint = if is_disconnect(&ended.reason) {
+                " Usually the app’s or server’s own timeout: continue sooner, or raise the app timeout while debugging."
+            } else {
+                ""
+            };
             div()
                 .flex()
-                .gap(px(8.0))
-                .p(px(10.0))
-                .border_l(px(3.0))
-                .border_color(Hsla::from(palette.q_warn))
-                .bg(Hsla::from(palette.raised))
-                .child(Icon::new(IconName::Unplug).size(px(15.0)).text_color(Hsla::from(palette.q_warn)))
+                .overflow_hidden()
+                .rounded(px(radii::CARD))
+                .border_1()
+                .border_color(Hsla::from(palette.q_warn.mix(palette.line, 40.0)))
+                .bg(Hsla::from(palette.q_warn.mix(palette.bg, 8.0)))
+                .child(div().w(px(3.0)).flex_none().bg(Hsla::from(palette.q_warn)))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("Connection closed after {} paused. {}", format_wait(ended.paused_ms), ended_consequence(stage))))
-                        .child(div().text_color(Hsla::from(palette.text_secondary)).child(format!("{}.{hint} Your edits are kept below, read-only, and were not sent.", ended.reason))),
+                        .items_start()
+                        .gap(px(space::MD))
+                        .p(px(space::LG))
+                        .child(
+                            div().pt(px(1.0)).flex_none().child(
+                                Icon::new(IconName::Unplug)
+                                    .size(px(15.0))
+                                    .text_color(Hsla::from(palette.q_warn)),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::XS))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
+                                    "Connection closed after {} paused. {}",
+                                    format_wait(ended.paused_ms),
+                                    ended_consequence(stage)
+                                )))
+                                .child(
+                                    div()
+                                        .text_color(Hsla::from(palette.text_secondary))
+                                        .child(format!(
+                                            "{}.{hint} Your edits are kept below, read-only, and were not sent.",
+                                            ended.reason
+                                        )),
+                                ),
+                        ),
                 )
         });
 
         // The field column fills the pane so the body editor can take the remaining height.
-        let mut fields = div().flex_1().min_h_0().flex().flex_col().gap(px(14.0));
+        let mut fields = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(space::LG));
         match stage {
             "request" => {
-                fields = fields
-                    .child(
-                        field(
+                fields = fields.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_start()
+                        .gap(px(space::MD))
+                        .child(div().w(px(110.0)).flex_none().child(field(
+                            "Method",
+                            div().font_family(mono.clone()).child(bordered_input(
+                                Input::new(&self.method).disabled(read_only),
+                                palette,
+                            )),
+                            palette,
+                        )))
+                        .child(div().flex_1().min_w_0().child(field(
                             "URL",
                             div().font_family(mono.clone()).child(bordered_input(
                                 Input::new(&self.url).disabled(read_only),
                                 palette,
                             )),
                             palette,
-                        )
-                        .flex_none(),
-                    )
-                    .child(
-                        field(
-                            "Method",
-                            bordered_input(Input::new(&self.method).disabled(read_only), palette),
-                            palette,
-                        )
-                        .flex_none(),
-                    );
+                        ))),
+                );
             }
             "response" => {
+                let parsed_status = draft.status.trim().parse::<i64>().ok();
+                let switching = parsed_status == Some(101)
+                    && gate.value.get("statusCode").and_then(Value::as_i64) == Some(101);
+                let status_valid =
+                    parsed_status.is_some_and(|code| (200..=599).contains(&code) || switching);
+                let status_badge = parsed_status
+                    .filter(|_| status_valid)
+                    .and_then(|code| u16::try_from(code).ok())
+                    .map(|code| {
+                        let tone = match code {
+                            200..=299 => palette.q_ok,
+                            300..=399 => palette.accent,
+                            400..=499 => palette.q_warn,
+                            500..=599 => palette.danger,
+                            _ => palette.muted,
+                        };
+                        let label = match http_status_phrase(code) {
+                            Some(phrase) => format!("{code} {phrase}"),
+                            None => format!("{code}"),
+                        };
+                        crate::components::badge(label, tone, palette)
+                    });
                 fields = fields.child(
-                    field(
-                        "Status code",
-                        div().w(px(160.0)).child(bordered_input(
-                            Input::new(&self.status).disabled(read_only),
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::XS))
+                        .child(field(
+                            "Status code",
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::MD))
+                                .child(div().w(px(120.0)).font_family(mono.clone()).child(
+                                    bordered_input_invalid(
+                                        Input::new(&self.status).disabled(read_only),
+                                        !status_valid,
+                                        palette,
+                                    ),
+                                ))
+                                .children(status_badge),
                             palette,
-                        )),
-                        palette,
-                    )
-                    .flex_none(),
+                        ))
+                        .when(!status_valid, |col| {
+                            col.child(field_error(STATUS_ERROR, palette))
+                        }),
                 );
             }
             _ => {
+                let retry_trimmed = draft.retry.trim();
+                let retry_invalid =
+                    !retry_trimmed.is_empty() && retry_trimmed.parse::<u64>().is_err();
                 fields = fields
                     .child(
                         field(
                             "Event type",
-                            bordered_input(Input::new(&self.event).disabled(read_only), palette),
+                            div().font_family(mono.clone()).child(bordered_input(
+                                Input::new(&self.event).disabled(read_only),
+                                palette,
+                            )),
                             palette,
                         )
                         .flex_none(),
@@ -1788,23 +2884,38 @@ impl PausedWindow {
                         div()
                             .flex_none()
                             .flex()
-                            .gap(px(10.0))
-                            .child(div().flex_1().child(field(
+                            .items_start()
+                            .gap(px(space::MD))
+                            .child(div().flex_1().min_w_0().child(field(
                                 "ID",
-                                bordered_input(
+                                div().font_family(mono.clone()).child(bordered_input(
                                     Input::new(&self.event_id).disabled(read_only),
                                     palette,
-                                ),
+                                )),
                                 palette,
                             )))
-                            .child(div().flex_1().child(field(
-                                "Retry",
-                                bordered_input(
-                                    Input::new(&self.retry).disabled(read_only),
-                                    palette,
-                                ),
-                                palette,
-                            ))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::XS))
+                                    .child(field(
+                                        "Retry",
+                                        div().font_family(mono.clone()).child(
+                                            bordered_input_invalid(
+                                                Input::new(&self.retry).disabled(read_only),
+                                                retry_invalid,
+                                                palette,
+                                            ),
+                                        ),
+                                        palette,
+                                    ))
+                                    .when(retry_invalid, |col| {
+                                        col.child(field_error(RETRY_ERROR, palette))
+                                    }),
+                            ),
                     );
             }
         }
@@ -1816,10 +2927,7 @@ impl PausedWindow {
             && (self.decoder.is_some() || draft.decoded.is_some())
             && !(ended.is_some() && draft.decoded.is_none());
         if decode_offered {
-            let mut modes = div()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
+            let segment_group = segmented_frame(palette)
                 .child(
                     mode_button("body-raw", "Raw body", !decoded_mode)
                         .disabled(self.model.busy)
@@ -1836,6 +2944,12 @@ impl PausedWindow {
                             this.set_body_mode(BodyMode::Decoded, window, cx)
                         })),
                 );
+            let mut modes = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::MD))
+                .child(segment_group);
             if let Some(decoded) = &draft.decoded {
                 modes =
                     modes
@@ -1874,19 +2988,53 @@ impl PausedWindow {
         let label_text = |text: &'static str| {
             div()
                 .text_size(px(typography::BASE))
-                .text_color(Hsla::from(palette.text))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Hsla::from(palette.text_secondary))
                 .child(text)
         };
         // The editor stretches to the remaining pane height (min 260px) and scrolls inside.
         let body_editor: AnyElement = if decoded_mode {
             let editable = draft.decoded.as_ref().is_some_and(|d| d.editable);
+            let decoded_copied = self.is_copied("decoded-body");
+            let decoded_status = inspect_json_body(&draft.decoded_text);
             div()
                 .flex_1()
                 .min_h(px(260.0))
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
-                .child(div().flex_none().child(label_text("Decoded response body")))
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::MD))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::MD))
+                                .child(label_text("Decoded response body"))
+                                .children(json_status_pill(&decoded_status, palette)),
+                        )
+                        .child(
+                            Button::new("copy-decoded-body")
+                                .label(if decoded_copied { "Copied" } else { "Copy" })
+                                .icon(Icon::new(if decoded_copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                }))
+                                .small()
+                                .ghost()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    let text = this.decoded.read(cx).value().to_string();
+                                    this.copy_text("decoded-body", text, window, cx);
+                                })),
+                        ),
+                )
                 .child(
                     div().flex_1().min_h(px(220.0)).child(
                         editor_support::wrap_editor(
@@ -1904,29 +3052,77 @@ impl PausedWindow {
                 .into_any_element()
         } else {
             let locked = unavailable || draft.decoded.is_some() || read_only;
+            let body_copied = self.is_copied("edit-body");
+            let json_status = inspect_json_body(&draft.body);
+            let can_format = !locked && !draft.body.trim().is_empty();
+            let body_border = if matches!(json_status, JsonBodyStatus::InvalidJson(_)) {
+                Hsla::from(palette.q_warn)
+            } else {
+                line_strong
+            };
             div()
                 .flex_1()
                 .min_h(px(260.0))
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
+                .gap(px(space::SM))
                 .child(
                     div()
                         .flex_none()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(label_text(body_label))
+                        .gap(px(space::MD))
                         .child(
-                            Button::new("format-json")
-                                .label("Format JSON")
-                                .small()
-                                .tooltip("Unchanged JSON keeps its original bytes")
-                                .disabled(locked)
-                                .when(!locked, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.format_body(window, cx)
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::MD))
+                                .min_w_0()
+                                .child(label_text(body_label))
+                                .when(!unavailable, |row| {
+                                    row.children(json_status_pill(&json_status, palette))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::XS))
+                                .when(!unavailable, |row| {
+                                    row.child(
+                                        Button::new("copy-edit-body")
+                                            .label(if body_copied { "Copied" } else { "Copy" })
+                                            .icon(Icon::new(if body_copied {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Copy
+                                            }))
+                                            .small()
+                                            .ghost()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(
+                                                |this, _: &ClickEvent, window, cx| {
+                                                    let text =
+                                                        this.body.read(cx).value().to_string();
+                                                    this.copy_text("edit-body", text, window, cx);
+                                                },
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    Button::new("format-json")
+                                        .label("Format JSON")
+                                        .small()
+                                        .tooltip("Unchanged JSON keeps its original bytes")
+                                        .disabled(!can_format)
+                                        .when(can_format, |b| b.cursor_pointer())
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.format_body(window, cx)
+                                            },
+                                        )),
+                                ),
                         ),
                 )
                 .child(
@@ -1935,7 +3131,7 @@ impl PausedWindow {
                             &self.body,
                             Editor::new(&self.body)
                                 .h(relative(1.0))
-                                .border_color(line_strong)
+                                .border_color(body_border)
                                 .disabled(locked)
                                 .aria_label(body_label),
                             Some(self.edit_scroll.clone()),
@@ -1962,39 +3158,265 @@ impl PausedWindow {
 
         if stage != "event" {
             let open = self.show_headers;
+            let parsed_headers = parse_header_pairs(&draft.headers);
+            let headers_error = parsed_headers.as_ref().err().cloned();
+            let display_count = parsed_headers
+                .as_ref()
+                .map_or_else(|_| header_count(gate), Vec::len);
+            let header_mode = self.current_header_mode(&gate.token, draft);
+            let table_mode = header_mode == HeaderEditMode::Table && headers_error.is_none();
+            let switch_error = self.header_switch_error.clone();
+            let table_tooltip = if headers_error.is_some() {
+                "Fix invalid JSON before switching to Table"
+            } else {
+                "Edit headers as key/value rows"
+            };
             fields = fields
                 .child(
-                    div().flex_none().child(
-                        disclosure(
-                            "gate-headers",
-                            format!("Headers ({})", header_count(gate)),
-                            open,
-                            palette,
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .child(
+                            disclosure(
+                                "gate-headers",
+                                format!("Headers ({display_count})"),
+                                open,
+                                palette,
+                            )
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _w, cx| {
+                                    this.show_headers = !this.show_headers;
+                                    cx.notify();
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            |this, _: &ClickEvent, _w, cx| {
-                                this.show_headers = !this.show_headers;
-                                cx.notify();
-                            },
-                        )),
-                    ),
+                        .when(headers_error.is_some(), |row| {
+                            row.child(crate::components::pill(
+                                "Invalid JSON",
+                                palette.danger,
+                                palette,
+                            ))
+                        }),
                 )
                 .when(open, |col| {
-                    col.child(
-                        field(
-                            "Headers (JSON pairs)",
-                            editor_support::wrap_editor(
-                                &self.headers,
-                                Editor::new(&self.headers)
-                                    .h(px(150.0))
-                                    .border_color(line_strong)
-                                    .disabled(read_only)
-                                    .aria_label("Headers (JSON pairs)"),
-                                Some(self.edit_scroll.clone()),
-                            ),
-                            palette,
+                    let mode_bar = div()
+                        .flex_none()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::MD))
+                        .child(
+                            segmented_frame(palette)
+                                .child(
+                                    mode_button("headers-table-mode", "Table", table_mode)
+                                        .tooltip(table_tooltip)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.set_header_mode(
+                                                    HeaderEditMode::Table,
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    mode_button("headers-json-mode", "JSON", !table_mode)
+                                        .tooltip(
+                                            "Edit headers as JSON [[\"Name\", \"value\"]] pairs",
+                                        )
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.set_header_mode(
+                                                    HeaderEditMode::Json,
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        )),
+                                ),
                         )
-                        .flex_none(),
+                        .when(table_mode, |bar| {
+                            bar.child(
+                                Button::new("add-header-row")
+                                    .label("Add header")
+                                    .icon(Icon::new(IconName::Plus))
+                                    .small()
+                                    .ghost()
+                                    .disabled(read_only)
+                                    .when(!read_only, |b| b.cursor_pointer())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.add_header_row(window, cx)
+                                    })),
+                            )
+                        });
+
+                    let body_view: AnyElement = if table_mode {
+                        let rows_empty = self.header_rows.is_empty();
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .overflow_hidden()
+                            .rounded(px(radii::INPUT))
+                            .border_1()
+                            .border_color(line_strong)
+                            .bg(Hsla::from(palette.input))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::SM))
+                                    .px(px(space::MD))
+                                    .py(px(space::XS))
+                                    .bg(Hsla::from(palette.panel))
+                                    .border_b_1()
+                                    .border_color(Hsla::from(palette.line))
+                                    .text_size(px(typography::COLUMN_HEADING))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Hsla::from(palette.text_secondary))
+                                    .child(div().w(px(180.0)).flex_none().child("Name"))
+                                    .child(div().flex_1().min_w_0().child("Value"))
+                                    .child(div().w(px(28.0)).flex_none()),
+                            )
+                            .when(rows_empty, |table| {
+                                table.child(
+                                    div()
+                                        .px(px(space::MD))
+                                        .py(px(space::LG))
+                                        .text_size(px(typography::H3))
+                                        .text_color(muted)
+                                        .child("No headers. Use \"Add header\" to insert one."),
+                                )
+                            })
+                            .when(!rows_empty, |table| {
+                                table.child(
+                                    div()
+                                        .id("headers-table-rows")
+                                        .max_h(px(220.0))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .children(self.header_rows.iter().enumerate().map(
+                                            |(idx, row)| {
+                                                let row_id = row.id;
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "header-row-{row_id}"
+                                                    )))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(space::SM))
+                                                    .px(px(space::SM))
+                                                    .py(px(space::XS))
+                                                    .when(idx > 0, |r| {
+                                                        r.border_t_1().border_color(Hsla::from(
+                                                            palette.line_subtle,
+                                                        ))
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w(px(180.0))
+                                                            .flex_none()
+                                                            .font_family(mono.clone())
+                                                            .child(bordered_input(
+                                                                Input::new(&row.name)
+                                                                    .small()
+                                                                    .disabled(read_only)
+                                                                    .aria_label(format!(
+                                                                        "Header name {}",
+                                                                        idx + 1
+                                                                    )),
+                                                                palette,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .font_family(mono.clone())
+                                                            .child(bordered_input(
+                                                                Input::new(&row.value)
+                                                                    .small()
+                                                                    .disabled(read_only)
+                                                                    .aria_label(format!(
+                                                                        "Header value {}",
+                                                                        idx + 1
+                                                                    )),
+                                                                palette,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "remove-header-{row_id}"
+                                                        )))
+                                                        .icon(Icon::new(IconName::X))
+                                                        .small()
+                                                        .ghost()
+                                                        .tooltip("Remove header")
+                                                        .disabled(read_only)
+                                                        .when(!read_only, |b| b.cursor_pointer())
+                                                        .on_click(cx.listener(
+                                                            move |this,
+                                                                  _: &ClickEvent,
+                                                                  window,
+                                                                  cx| {
+                                                                this.remove_header_row(
+                                                                    idx, window, cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                    )
+                                            },
+                                        )),
+                                )
+                            })
+                            .into_any_element()
+                    } else {
+                        let inline_error = switch_error.or(headers_error);
+                        let border = if inline_error.is_some() {
+                            Hsla::from(palette.danger)
+                        } else {
+                            line_strong
+                        };
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::XS))
+                            .child(field(
+                                "Headers (JSON pairs)",
+                                editor_support::wrap_editor(
+                                    &self.headers,
+                                    Editor::new(&self.headers)
+                                        .h(px(150.0))
+                                        .border_color(border)
+                                        .disabled(read_only)
+                                        .aria_label("Headers (JSON pairs)"),
+                                    Some(self.edit_scroll.clone()),
+                                ),
+                                palette,
+                            ))
+                            .when_some(inline_error, |wrap, err| {
+                                wrap.child(field_error(err, palette))
+                            })
+                            .into_any_element()
+                    };
+
+                    col.child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::SM))
+                            .child(mode_bar)
+                            .child(body_view),
                     )
                 });
         }
@@ -2006,8 +3428,8 @@ impl PausedWindow {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .p(px(14.0))
+            .gap(px(space::LG))
+            .p(px(space::XL))
             .overflow_y_scroll()
             .track_scroll(&self.edit_scroll)
             .when(stage == "event", |pane| {
@@ -2065,63 +3487,90 @@ impl PausedWindow {
             .child(edit_pane);
 
         let dirty = ended.is_none() && draft.is_dirty(gate);
-        let footer_bar =
-            match ended {
-                Some(_) => footer(palette)
+        let drop_label = if self.model.busy && self.pending_action == Some(GateAction::Drop) {
+            "Dropping…"
+        } else {
+            "Drop connection"
+        };
+        let continue_label = if self.model.busy && self.pending_action == Some(GateAction::Continue)
+        {
+            "Continuing…"
+        } else {
+            "Continue ⌘↵"
+        };
+        let footer_bar = match ended {
+            Some(_) => {
+                footer(palette)
                     .child(
                         div()
                             .mr_auto()
                             .text_color(muted)
-                            .child("Nothing to continue or drop."),
+                            .child("Connection closed — nothing to continue or drop."),
                     )
                     .child(
                         Button::new("dismiss-ended")
                             .label("Dismiss")
                             .primary()
+                            .px(px(space::XL))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.dismiss(window, cx)
                             })),
-                    ),
-                None => footer(palette)
-                    // "Reset draft" only exists while there is something to reset.
-                    .when(dirty, |f| {
-                        f.child(
-                            Button::new("reset-draft")
-                                .label("Reset draft")
-                                .icon(Icon::new(IconName::RotateCcw))
-                                .small()
-                                .ghost()
-                                .disabled(self.model.busy)
-                                .when(!self.model.busy, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.reset_draft(window, cx)
-                                })),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("drop-gate")
-                            .label("Drop connection")
-                            .danger()
-                            .outline()
-                            .disabled(self.model.busy)
-                            .when(!self.model.busy, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.resolve(GateAction::Drop, window, cx)
-                            })),
                     )
-                    .child(
-                        Button::new("continue-gate")
-                            .label("Continue ⌘↵")
-                            .primary()
-                            .disabled(self.model.busy)
-                            .when(!self.model.busy, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.resolve(GateAction::Continue, window, cx)
-                            })),
-                    ),
-            };
+            }
+            None => footer(palette)
+                // "Reset draft" only exists while there is something to reset.
+                .when(dirty, |f| {
+                    f.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(crate::components::pill("Edited", palette.q_warn, palette))
+                            .child(
+                                Button::new("reset-draft")
+                                    .label("Reset draft")
+                                    .icon(Icon::new(IconName::RotateCcw))
+                                    .small()
+                                    .ghost()
+                                    .tooltip("Restore original intercepted values")
+                                    .disabled(self.model.busy)
+                                    .when(!self.model.busy, |b| b.cursor_pointer())
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.reset_draft(window, cx)
+                                    })),
+                            ),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    Button::new("drop-gate")
+                        .label(drop_label)
+                        .icon(Icon::new(IconName::Unplug))
+                        .danger()
+                        .outline()
+                        .px(px(space::LG))
+                        .tooltip("Abort and close this connection")
+                        .disabled(self.model.busy)
+                        .when(!self.model.busy, |b| b.cursor_pointer())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.resolve(GateAction::Drop, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("continue-gate")
+                        .label(continue_label)
+                        .icon(Icon::new(IconName::Play))
+                        .primary()
+                        .px(px(space::XL))
+                        .tooltip("Apply edits and continue (⌘↵)")
+                        .disabled(self.model.busy)
+                        .when(!self.model.busy, |b| b.cursor_pointer())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.resolve(GateAction::Continue, window, cx)
+                        })),
+                ),
+        };
 
         motion::fade_in(
             div()
@@ -2133,8 +3582,9 @@ impl PausedWindow {
                         .flex_none()
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
-                        .p(px(14.0))
+                        .gap(px(space::MD))
+                        .px(px(space::XL))
+                        .pt(px(space::LG))
                         .pb(px(0.0))
                         .child(context_box)
                         .children(ended_alert),
@@ -2142,18 +3592,68 @@ impl PausedWindow {
                 .child(panes)
                 .child(footer_bar),
             SharedString::from(format!("paused-editor-{}", gate.token)),
-            160,
+            theme_motion::CONTENT_SWAP_MS,
         )
         .into_any_element()
     }
 }
 
-fn pill(icon: IconName, label: &'static str, color: Hsla) -> gpui_kit::Div {
+fn http_status_phrase(code: u16) -> Option<&'static str> {
+    Some(match code {
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => return None,
+    })
+}
+
+fn json_status_pill(status: &JsonBodyStatus, palette: &StreamglassPalette) -> Option<AnyElement> {
+    match status {
+        JsonBodyStatus::Empty => None,
+        JsonBodyStatus::ValidJson => {
+            Some(crate::components::pill("JSON", palette.q_ok, palette).into_any_element())
+        }
+        JsonBodyStatus::InvalidJson(pos) => Some(
+            crate::components::pill(format!("Invalid JSON · {pos}"), palette.q_warn, palette)
+                .into_any_element(),
+        ),
+        JsonBodyStatus::PlainText => {
+            Some(crate::components::pill("Plain text", palette.muted, palette).into_any_element())
+        }
+    }
+}
+
+fn pill(icon: IconName, label: SharedString, color: Hsla) -> gpui_kit::Div {
     div()
         .flex()
+        .flex_none()
         .items_center()
-        .gap(px(3.0))
-        .px(px(6.0))
+        .gap(px(space::XS))
+        .px(px(space::SM))
         .h(px(18.0))
         .rounded(px(radii::PILL))
         .border_1()
@@ -2161,14 +3661,16 @@ fn pill(icon: IconName, label: &'static str, color: Hsla) -> gpui_kit::Div {
         .bg(color.opacity(0.12))
         .text_color(color)
         .text_size(px(typography::BADGE))
-        .child(Icon::new(icon).size(px(10.0)))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(Icon::new(icon).size(px(10.0)).text_color(color))
         .child(label)
 }
 
 fn code_block(text: String, mono: SharedString, palette: &StreamglassPalette) -> gpui_kit::Div {
     div()
-        .p(px(8.0))
-        .rounded(px(radii::BADGE))
+        .p(px(space::MD))
+        .pr(px(72.0))
+        .rounded(px(radii::INPUT))
         .bg(Hsla::from(palette.input))
         .border_1()
         .border_color(Hsla::from(palette.line_subtle))
@@ -2187,9 +3689,14 @@ fn disclosure(
         .id(id)
         .flex()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(space::XS))
+        .px(px(space::SM))
+        .py(px(space::XS))
+        .rounded(px(radii::BADGE))
         .cursor_pointer()
+        .hover(|s| s.bg(Hsla::from(palette.hover)))
         .text_size(px(typography::H3))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(Hsla::from(palette.text_secondary))
         .child(
             Icon::new(if open {
@@ -2197,7 +3704,8 @@ fn disclosure(
             } else {
                 IconName::ChevronRight
             })
-            .size(px(11.0)),
+            .size(px(12.0))
+            .text_color(Hsla::from(palette.muted)),
         )
         .child(label)
 }
@@ -2211,10 +3719,102 @@ fn mode_button(id: &'static str, label: &'static str, active: bool) -> Button {
     }
 }
 
+impl PausedWindow {
+    fn render_confirm_drop_all(
+        &self,
+        live_count: usize,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.confirm_drop_all || live_count == 0 {
+            return None;
+        }
+        let title = if live_count == 1 {
+            "Drop paused connection?".to_string()
+        } else {
+            format!("Drop all {live_count} paused connections?")
+        };
+        let confirm_label = if live_count == 1 {
+            "Drop connection".to_string()
+        } else {
+            format!("Drop all ({live_count})")
+        };
+        let dialog = DialogFrame::new(400.0, palette)
+            .child(
+                DialogHeader::new(title, palette)
+                    .glyph(IconName::Unplug, palette.danger)
+                    .message(
+                        "Every queued request, response, or SSE event will be aborted. Unsent local edits will be discarded. Disconnected entries stay until dismissed.",
+                    ),
+            )
+            .child(
+                DialogFooter::new(palette)
+                    .child(cancel_button(
+                        "drop-all-cancel",
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.confirm_drop_all = false;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        Button::new("drop-all-confirm")
+                            .label(confirm_label)
+                            .icon(Icon::new(IconName::Unplug))
+                            .danger()
+                            .px(px(space::XL))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.run_bulk(BulkAction::DropAll, window, cx)
+                            })),
+                    ),
+            );
+        Some(
+            div()
+                .id("drop-all-overlay")
+                .absolute()
+                .inset_0()
+                .child(motion::fade_in(
+                    div()
+                        .id("drop-all-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(palette.dialog_backdrop.to_hsla())
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _w, cx| {
+                                this.confirm_drop_all = false;
+                                cx.notify();
+                            }),
+                        ),
+                    "drop-all-backdrop-anim",
+                    theme_motion::FAST_MS,
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p(px(space::XL))
+                        .child(motion::fade_slide_up(
+                            div().child(dialog),
+                            "drop-all-dialog-anim",
+                            theme_motion::DIALOG_SLIDE_PX,
+                            theme_motion::DIALOG_IN_MS,
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for PausedWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
         let viewport_width = zoom::logical(window.viewport_size().width);
+        let stacked = viewport_width <= STACK_WIDTH;
         self.request_split.max = request_pane_max(viewport_width);
         if self.request_split.is_dragging() && !cx.has_active_drag() {
             self.request_split.end();
@@ -2244,14 +3844,75 @@ impl Render for PausedWindow {
                 &palette,
             )
         });
+        let progress_banner = self
+            .bulk_progress
+            .as_ref()
+            .map(|progress| banner(BannerTone::Info, progress.label(), Vec::new(), &palette));
+
+        let live_count = self.model.live_gates().len();
+        let lost_count = self.model.lost.len();
+        let header_summary: AnyElement = if live_count == 0 && lost_count == 0 {
+            div()
+                .text_size(px(typography::H3))
+                .text_color(Hsla::from(palette.muted))
+                .child("Nothing paused")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .when(live_count > 0, |row| {
+                    row.child(pill(
+                        IconName::Pause,
+                        format!("{live_count} paused").into(),
+                        palette.accent.into(),
+                    ))
+                })
+                .when(lost_count > 0, |row| {
+                    row.child(pill(
+                        IconName::Unplug,
+                        format!("{lost_count} disconnected").into(),
+                        palette.q_warn.into(),
+                    ))
+                })
+                .into_any_element()
+        };
 
         let current = self
             .model
             .current()
             .map(|entry| (entry.gate.clone(), entry.ended.cloned()));
+        let has_current = current.is_some();
+        let notice_banner = (progress_banner.is_none()
+            && self.model.error.is_empty()
+            && has_current
+            && !self.model.notice.is_empty())
+        .then(|| {
+            let dismiss = Button::new("dismiss-notice")
+                .label("Dismiss")
+                .small()
+                .ghost()
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                    this.model.notice.clear();
+                    cx.notify();
+                }))
+                .into_any_element();
+            banner(
+                BannerTone::Info,
+                self.model.notice.clone(),
+                vec![dismiss],
+                &palette,
+            )
+        });
         let detail: AnyElement = if !self.model.loaded {
             div()
-                .p(px(16.0))
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(space::XXXL))
                 .text_color(Hsla::from(palette.muted))
                 .child("Connecting…")
                 .into_any_element()
@@ -2287,10 +3948,41 @@ impl Render for PausedWindow {
                 .into_any_element()
         };
 
+        let confirm_dialog = self.render_confirm_drop_all(live_count, &palette, cx);
         let _ = &self.store;
         window_drag_root(div().id("paused-window"))
+            .relative()
             .key_context(contexts::PAUSED_WINDOW)
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key.as_str() == "escape"
+                    && !event.keystroke.modifiers.modified()
+                    && this.confirm_drop_all
+                {
+                    cx.stop_propagation();
+                    this.confirm_drop_all = false;
+                    cx.notify();
+                    return;
+                }
+                if this.confirm_drop_all
+                    || this.model.busy
+                    || !this.focus_handle.is_focused(window)
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "up" => {
+                        cx.stop_propagation();
+                        this.select_relative(-1, window, cx);
+                    }
+                    "down" => {
+                        cx.stop_propagation();
+                        this.select_relative(1, window, cx);
+                    }
+                    _ => {}
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &actions::SplitterIncrease, window, cx| {
                     this.nudge_request_split(metrics::SPLITTER_KEY_STEP, window, cx)
@@ -2312,12 +4004,25 @@ impl Render for PausedWindow {
                 }),
             )
             .on_action(cx.listener(|this, _: &actions::ContinueGate, window, cx| {
-                if this
-                    .model
-                    .current()
-                    .is_some_and(|entry| entry.ended.is_none())
+                if !this.confirm_drop_all
+                    && !this.model.busy
+                    && this
+                        .model
+                        .current()
+                        .is_some_and(|entry| entry.ended.is_none())
                 {
                     this.resolve(GateAction::Continue, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::DropGate, window, cx| {
+                if !this.confirm_drop_all
+                    && !this.model.busy
+                    && this
+                        .model
+                        .current()
+                        .is_some_and(|entry| entry.ended.is_none())
+                {
+                    this.resolve(GateAction::Drop, window, cx);
                 }
             }))
             .size_full()
@@ -2326,24 +4031,20 @@ impl Render for PausedWindow {
             .bg(Hsla::from(palette.bg))
             .text_color(Hsla::from(palette.text))
             .text_size(px(typography::BASE))
-            .child(window_header(
-                "Breakpoints",
-                div().child(self.model.summary()),
-                &palette,
-            ))
+            .child(window_header("Breakpoints", header_summary, &palette))
+            .children(progress_banner)
             .children(error)
+            .children(notice_banner)
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .when(
-                        zoom::logical(window.viewport_size().width) <= STACK_WIDTH,
-                        |layout| layout.flex_col(),
-                    )
-                    .child(self.render_rail(&palette, cx))
+                    .when(stacked, |layout| layout.flex_col())
+                    .child(self.render_rail(stacked, &palette, cx))
                     .child(div().flex_1().min_w_0().min_h_0().child(detail)),
             )
+            .children(confirm_dialog)
     }
 }
 
@@ -2743,5 +4444,165 @@ mod tests {
         model.apply_snapshot(&[], &[], 10);
         assert!(!model.auto_close_candidate());
         assert_eq!(model.summary(), "Nothing paused");
+    }
+
+    #[test]
+    fn bulk_continue_unmodified_skips_edited_drafts_and_uses_passthrough_resolution() {
+        let a = request_gate("a", 10);
+        let b = request_gate("b", 20);
+        let c = request_gate("c", 30);
+        let bridge = mock(vec![a.clone(), b.clone(), c.clone()]);
+        let mut model = PausedModel::new(Some("a".into()));
+        model.apply_snapshot(&[c.clone(), a.clone(), b.clone()], &[], 40);
+
+        // Edit `b` so only `a` and `c` are unmodified (oldest-first: `a`, then `c`).
+        assert!(model.update_draft("b", |d| d.method = "PUT".into()));
+        assert_eq!(
+            model.bulk_tokens(BulkAction::ContinueUnmodified),
+            vec!["a".to_string(), "c".to_string()]
+        );
+        assert_eq!(
+            PausedModel::bulk_resolution(BulkAction::ContinueUnmodified),
+            GateResolution::Continue {
+                value: None,
+                decoded: None,
+                mcp: false,
+                approval: None,
+            }
+        );
+
+        let progress = model.resolve_bulk(&bridge, BulkAction::ContinueUnmodified);
+        assert_eq!(progress.total, 2);
+        assert_eq!(progress.succeeded, 2);
+        assert_eq!(progress.disappeared, 0);
+        assert_eq!(progress.failed, 0);
+        assert_eq!(model.notice, "Continued 2 gates (1 edited kept).");
+        assert!(model.error.is_empty());
+
+        // `b` remains queued with its local edits intact and becomes selected.
+        let remaining: Vec<_> = model
+            .live_gates()
+            .into_iter()
+            .map(|g| g.token.clone())
+            .collect();
+        assert_eq!(remaining, vec!["b".to_string()]);
+        assert_eq!(model.selected.as_deref(), Some("b"));
+        assert_eq!(model.draft("b").unwrap().method, "PUT");
+        assert_eq!(
+            bridge
+                .calls()
+                .into_iter()
+                .filter(|c| c == "resolve_gate")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn bulk_drop_all_drops_all_live_gates_and_leaves_disconnected() {
+        let a = request_gate("a", 10);
+        let b = request_gate("b", 20);
+        let c = request_gate("c", 30);
+        let bridge = mock(vec![b.clone(), c.clone()]);
+        let mut model = PausedModel::new(None);
+        model.apply_snapshot(
+            &[a.clone(), b.clone(), c.clone()],
+            &[
+                row("rec-a", "paused", None),
+                row("rec-b", "paused", None),
+                row("rec-c", "paused", None),
+            ],
+            40,
+        );
+        // `a` disconnects before Drop all runs; `b` is edited.
+        model.apply_snapshot(
+            &[b.clone(), c.clone()],
+            &[
+                row("rec-a", "error", Some("Client disconnected")),
+                row("rec-b", "paused", None),
+                row("rec-c", "paused", None),
+            ],
+            50,
+        );
+        model.update_draft("b", |d| d.url = "https://edited.example.test/".into());
+        assert_eq!(
+            model.bulk_tokens(BulkAction::DropAll),
+            vec!["b".to_string(), "c".to_string()]
+        );
+
+        let progress = model.resolve_bulk(&bridge, BulkAction::DropAll);
+        assert_eq!(progress.total, 2);
+        assert_eq!(progress.succeeded, 2);
+        assert!(model.live_gates().is_empty());
+        assert_eq!(model.lost.len(), 1);
+        assert_eq!(model.lost[0].gate.token, "a");
+        assert_eq!(model.notice, "Dropped 2 connections.");
+    }
+
+    #[test]
+    fn bulk_step_handles_disappeared_gates_and_errors_and_progress_label() {
+        let a = request_gate("a", 10);
+        let b = request_gate("b", 20);
+        let c = request_gate("c", 30);
+        let d = request_gate("d", 40);
+        let mut model = PausedModel::new(None);
+        model.apply_snapshot(&[a, b, c, d], &[], 50);
+
+        let mut progress = BulkProgress {
+            action: BulkAction::ContinueUnmodified,
+            current: 3,
+            total: 10,
+            succeeded: 0,
+            disappeared: 0,
+            failed: 0,
+            last_error: None,
+        };
+        assert_eq!(progress.label(), "Continuing 3 of 10…");
+        progress.action = BulkAction::DropAll;
+        assert_eq!(progress.label(), "Dropping 3 of 10…");
+
+        // Gate disappeared mid-run (stale_gate Conflict or NotFound) keeps going.
+        assert!(model.record_bulk_step("a", Ok(()), &mut progress));
+        assert!(model.record_bulk_step(
+            "b",
+            Err(BridgeError::Conflict(
+                "Breakpoint is no longer pending".into()
+            )),
+            &mut progress,
+        ));
+        assert!(model.record_bulk_step(
+            "c",
+            Err(BridgeError::Io("socket closed".into())),
+            &mut progress,
+        ));
+        // Unavailable aborts the remaining steps.
+        assert!(!model.record_bulk_step(
+            "d",
+            Err(BridgeError::Unavailable("engine offline".into())),
+            &mut progress,
+        ));
+        assert_eq!(
+            (progress.succeeded, progress.disappeared, progress.failed),
+            (1, 1, 2)
+        );
+        model.finish_bulk(&progress, 0);
+        assert!(model.error.contains("Dropped 1 connection"));
+        assert!(model.error.contains("1 already closed"));
+        assert!(model.error.contains("2 failed: engine offline"));
+        assert!(model.notice.is_empty());
+
+        // When gates only disappeared mid-run without errors, a notice (not an error) is shown.
+        let mut model2 = PausedModel::new(None);
+        let g1 = request_gate("g1", 10);
+        let g2 = request_gate("g2", 20);
+        let bridge2 = mock(vec![g1.clone(), g2.clone()]);
+        model2.apply_snapshot(&[g1, g2], &[], 30);
+        bridge2.fail_next(BridgeError::Conflict(
+            "Breakpoint is no longer pending".into(),
+        ));
+        let p2 = model2.resolve_bulk(&bridge2, BulkAction::ContinueUnmodified);
+        assert_eq!((p2.succeeded, p2.disappeared, p2.failed), (1, 1, 0));
+        assert!(model2.error.is_empty());
+        assert_eq!(model2.notice, "Continued 1 gate (1 already closed).");
     }
 }

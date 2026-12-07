@@ -13,6 +13,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -25,12 +26,12 @@ use streamglass_core::{
     TrafficRulesConfig,
 };
 
-use super::tools_window::tool_empty;
 use super::ui;
 use crate::bridge::ToolId;
 use crate::components::TooltipText as _;
 use crate::components::editor_support;
-use crate::theme::metrics;
+use crate::components::motion::fade_slide_down;
+use crate::theme::{StreamglassPalette, metrics, motion, radii, space, typography};
 
 /// Network Conditioner presets (`TrafficTools.tsx` `PRESETS`).
 pub const PRESETS: [(&str, &str, u32, u64, u64); 7] = [
@@ -63,10 +64,18 @@ impl RuleList {
     }
     fn empty_label(self) -> &'static str {
         match self {
-            Self::MapLocal => "No rules",
-            Self::MapRemote => "No Map Remote rules",
-            Self::Rewrite => "No Rewrite rules",
-            Self::Block => "No Block rules",
+            Self::MapLocal => "No Map Local rules yet",
+            Self::MapRemote => "No Map Remote rules yet",
+            Self::Rewrite => "No Rewrite rules yet",
+            Self::Block => "No Block rules yet",
+        }
+    }
+    fn icon(self) -> IconName {
+        match self {
+            Self::MapLocal => IconName::FileInput,
+            Self::MapRemote => IconName::ArrowLeftRight,
+            Self::Rewrite => IconName::Pencil,
+            Self::Block => IconName::Ban,
         }
     }
     fn intro(self) -> &'static str {
@@ -452,6 +461,7 @@ pub struct TrafficToolsPanel {
     baseline: Option<TrafficRulesConfig>,
     revision: u64,
     open: Option<(RuleList, String)>,
+    confirm_delete: Option<(RuleList, String)>,
     inputs: EditorInputs,
     loading_editor: bool,
     network_inputs_loaded: bool,
@@ -561,6 +571,7 @@ impl TrafficToolsPanel {
             baseline: None,
             revision: 0,
             open: None,
+            confirm_delete: None,
             inputs,
             loading_editor: false,
             network_inputs_loaded: false,
@@ -580,6 +591,7 @@ impl TrafficToolsPanel {
 
     pub fn set_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
         self.tool = tool;
+        self.confirm_delete = None;
         self.error.clear();
         self.notice.clear();
         cx.notify();
@@ -640,6 +652,7 @@ impl TrafficToolsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_delete = None;
         self.open = id.clone().map(|id| (list, id.clone()));
         let Some(id) = id else {
             cx.notify();
@@ -1001,29 +1014,38 @@ impl TrafficToolsPanel {
             return ui::muted("Connecting to Streamglass…", &p).into_any_element();
         };
         let query = ui::value_of(&self.inputs.query, cx);
+        let filtering = !query.trim().is_empty();
         let rows = rule_rows(&config, list);
         let total = rows.len();
+        let enabled_count = rows.iter().filter(|r| r.enabled).count();
         // `TrafficRules.tsx:69`: a one-line lead; the long intro lives in the info tooltip.
         let lead = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .child(ui::muted(
-                "Top to bottom · bypassed while capture is paused",
+                "Matched top to bottom · bypassed while capture is paused",
                 &p,
             ))
             .child(
                 div()
                     .id("rule-info")
                     .flex_none()
+                    .p(px(space::XXS))
+                    .rounded(px(radii::BADGE))
+                    .hover(|s| s.bg(p.hover.to_hsla()))
                     .cursor_pointer()
                     .tooltip_text(list.intro())
                     .child(ui::icon(IconName::Info, 13.0, p.muted)),
-            );
+            )
+            .when(total > 0, |d| {
+                d.child(div().flex_1())
+                    .child(ui::muted(format!("{enabled_count} of {total} enabled"), &p))
+            });
         let mut col = div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::MD))
             .min_w(px(0.0))
             .child(lead);
         let groups = groups(&rows);
@@ -1031,19 +1053,35 @@ impl TrafficToolsPanel {
             let mut bar = div()
                 .flex()
                 .flex_wrap()
-                .gap(px(6.0))
+                .gap(px(space::MD))
                 .items_center()
+                .px(px(space::MD))
+                .py(px(space::SM))
+                .rounded(px(radii::CARD))
+                .bg(p.panel.to_hsla())
+                .border_1()
+                .border_color(p.line_subtle.to_hsla())
                 .child(ui::muted("Groups", &p));
             for group in groups {
-                let enabled = rows
+                let mut group_total = 0usize;
+                let mut group_enabled = 0usize;
+                for r in rows
                     .iter()
                     .filter(|r| r.group.as_deref() == Some(group.as_str()))
-                    .all(|r| r.enabled);
+                {
+                    group_total += 1;
+                    if r.enabled {
+                        group_enabled += 1;
+                    }
+                }
+                let all_enabled = group_total > 0 && group_enabled == group_total;
+                let mixed = group_enabled > 0 && group_enabled < group_total;
                 let g = group.clone();
                 bar = bar.child(
                     Checkbox::new(SharedString::from(format!("group-{group}")))
-                        .label(group.clone())
-                        .checked(enabled)
+                        .label(format!("{group} ({group_enabled}/{group_total})"))
+                        .checked(all_enabled)
+                        .indeterminate(mixed)
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                             if let Some(c) = this.config.as_mut() {
@@ -1058,13 +1096,20 @@ impl TrafficToolsPanel {
         col = col.child(
             div()
                 .flex()
-                .gap(px(8.0))
+                .gap(px(space::MD))
                 .items_center()
-                .child(div().flex_1().child(Input::new(&self.inputs.query)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&self.inputs.query)),
+                )
                 .child(
                     Button::new("rule-add")
+                        .icon(IconName::Plus)
                         .label("Add rule")
-                        .px(px(12.0))
+                        .px(px(space::LG))
+                        .when(total == 0, |b| b.primary())
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let Some(c) = this.config.as_mut() else {
@@ -1091,138 +1136,304 @@ impl TrafficToolsPanel {
             })
             .collect();
         if total == 0 {
-            col = col.child(tool_empty(IconName::FileInput, list.empty_label(), &p));
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::MD))
+                    .px(px(space::XXXL))
+                    .py(px(space::XXXL))
+                    .rounded(px(radii::CARD))
+                    .border_1()
+                    .border_color(p.line_subtle.to_hsla())
+                    .bg(p.panel.to_hsla())
+                    .child(ui::icon(list.icon(), 24.0, p.muted))
+                    .child(
+                        div()
+                            .text_size(px(typography::CONFIRM_TITLE))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text.to_hsla())
+                            .child(list.empty_label()),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(360.0))
+                            .text_size(px(typography::BASE))
+                            .text_color(p.muted.to_hsla())
+                            .child(list.intro()),
+                    )
+                    .child(
+                        div().pt(px(space::XS)).child(
+                            Button::new("rule-empty-add")
+                                .primary()
+                                .icon(IconName::Plus)
+                                .label("Add rule")
+                                .px(px(space::LG))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let Some(c) = this.config.as_mut() else {
+                                        return;
+                                    };
+                                    let id = add_rule(c, list);
+                                    this.open_rule(list, Some(id), window, cx);
+                                })),
+                        ),
+                    ),
+            );
         } else if visible.is_empty() {
-            col = col.child(tool_empty(IconName::Search, "No match", &p));
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::MD))
+                    .p(px(space::XXL))
+                    .rounded(px(radii::CARD))
+                    .border_1()
+                    .border_color(p.line_subtle.to_hsla())
+                    .bg(p.panel.to_hsla())
+                    .child(ui::icon(IconName::Search, 20.0, p.muted))
+                    .child(ui::muted(
+                        format!("No rules matching “{}”", query.trim()),
+                        &p,
+                    ))
+                    .child(
+                        Button::new("rule-clear-search")
+                            .small()
+                            .label("Clear search")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                ui::set_input(&this.inputs.query, "", window, cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
         for (index, row) in visible {
             let open = self
                 .open
                 .as_ref()
                 .is_some_and(|(l, id)| *l == list && *id == row.id);
+            let confirming_delete = self
+                .confirm_delete
+                .as_ref()
+                .is_some_and(|(l, id)| *l == list && *id == row.id);
             let (id1, id2, id3) = (row.id.clone(), row.id.clone(), row.id.clone());
             let first = index == 0;
             let last = index + 1 >= total;
-            let mut card = ui::card(&p).min_w(px(0.0)).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w(px(0.0))
-                    .child(
-                        Checkbox::new(SharedString::from(format!("rule-on-{}", row.id)))
-                            .checked(row.enabled)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                if let Some(c) = this.config.as_mut() {
-                                    set_rule_enabled(c, list, &id1, *checked);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("rule-toggle-{}", row.id)))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .overflow_hidden()
-                            .flex()
-                            .gap(px(8.0))
-                            .items_center()
-                            .cursor_pointer()
-                            .child(
+            let up_disabled = first || filtering;
+            let down_disabled = last || filtering;
+            let mut card = ui::card(&p)
+                .min_w(px(0.0))
+                .when(open, |d| {
+                    d.border_color(p.accent.mix(p.line, 45.0).to_hsla())
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .min_w(px(0.0))
+                        .child(
+                            Switch::new(SharedString::from(format!("rule-on-{}", row.id)))
+                                .small()
+                                .checked(row.enabled)
+                                .accessibility_label(format!(
+                                    "{} {}",
+                                    if row.enabled { "Disable" } else { "Enable" },
+                                    row.name
+                                ))
+                                .tooltip(if row.enabled {
+                                    "Disable rule"
+                                } else {
+                                    "Enable rule"
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    if let Some(c) = this.config.as_mut() {
+                                        set_rule_enabled(c, list, &id1, *checked);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("rule-toggle-{}", row.id)))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .flex()
+                                .gap(px(space::MD))
+                                .items_center()
+                                .px(px(space::XS))
+                                .py(px(space::XXS))
+                                .rounded(px(radii::BADGE))
+                                .hover(|s| s.bg(p.hover.to_hsla()))
+                                .cursor_pointer()
+                                .child(div().flex_none().child(ui::icon(
+                                    if open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    },
+                                    13.0,
+                                    p.muted,
+                                )))
+                                .child(
+                                    div()
+                                        .min_w(px(40.0))
+                                        .max_w(px(200.0))
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if row.enabled {
+                                            p.text.to_hsla()
+                                        } else {
+                                            p.muted.to_hsla()
+                                        })
+                                        .child(row.name.clone()),
+                                )
+                                // `lab.css:71`: the pattern shrinks and ellipsizes instead of running
+                                // behind the summary chip.
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .overflow_hidden()
+                                        .truncate()
+                                        .text_size(px(typography::H3))
+                                        .text_color(if row.enabled {
+                                            p.text_secondary.to_hsla()
+                                        } else {
+                                            p.muted.to_hsla()
+                                        })
+                                        .child(SharedString::from(format!(
+                                            "{} {}",
+                                            row.method, row.pattern
+                                        ))),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let next = if this
+                                        .open
+                                        .as_ref()
+                                        .is_some_and(|(l, id)| *l == list && *id == id2)
+                                    {
+                                        None
+                                    } else {
+                                        Some(id2.clone())
+                                    };
+                                    this.open_rule(list, next, window, cx);
+                                })),
+                        )
+                        // `lab.css:152`: the summary chip hides in a narrow tools body.
+                        .when(!compact, |d| {
+                            d.child(
                                 div()
                                     .flex_none()
-                                    .text_color(p.muted.to_hsla())
-                                    .child(if open { "▾" } else { "▸" }),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(40.0))
-                                    .max_w(px(200.0))
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(row.name.clone()),
-                            )
-                            // `lab.css:71`: the pattern shrinks and ellipsizes instead of running
-                            // behind the summary chip.
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
+                                    .max_w(px(220.0))
                                     .overflow_hidden()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(p.muted.to_hsla())
-                                    .child(SharedString::from(format!(
-                                        "{} {}",
-                                        row.method, row.pattern
-                                    ))),
+                                    .whitespace_nowrap()
+                                    .child(ui::chip(
+                                        row.summary.clone(),
+                                        if row.enabled { p.accent } else { p.muted },
+                                        &p,
+                                    )),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let next = if this.open.as_ref().is_some_and(|(_, id)| *id == id2) {
-                                    None
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("rule-up-{}", row.id)))
+                                .label("↑")
+                                .small()
+                                .ghost()
+                                .disabled(up_disabled)
+                                .when(!up_disabled, |b| b.cursor_pointer())
+                                .tooltip(if filtering {
+                                    "Clear search to reorder rules"
                                 } else {
-                                    Some(id2.clone())
-                                };
-                                this.open_rule(list, next, window, cx);
-                            })),
-                    )
-                    // `lab.css:152`: the summary chip hides in a narrow tools body.
-                    .when(!compact, |d| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .max_w(px(220.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(ui::chip(row.summary.clone(), p.accent, &p)),
+                                    "Move up (higher priority)"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(c) = this.config.as_mut() {
+                                        move_rule(c, list, index, -1);
+                                    }
+                                    cx.notify();
+                                })),
                         )
-                    })
-                    .child(
-                        Button::new(SharedString::from(format!("rule-up-{}", row.id)))
-                            .label("↑")
-                            .small()
-                            .disabled(first)
-                            .when(!first, |b| b.cursor_pointer())
-                            .tooltip("Move up")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(c) = this.config.as_mut() {
-                                    move_rule(c, list, index, -1);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("rule-down-{}", row.id)))
-                            .label("↓")
-                            .small()
-                            .disabled(last)
-                            .when(!last, |b| b.cursor_pointer())
-                            .tooltip("Move down")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(c) = this.config.as_mut() {
-                                    move_rule(c, list, index, 1);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("rule-del-{}", row.id)))
-                            .label("Delete")
-                            .small()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(c) = this.config.as_mut() {
-                                    remove_rule(c, list, &id3);
-                                }
-                                if this.open.as_ref().is_some_and(|(_, id)| *id == id3) {
-                                    this.open = None;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
+                        .child(
+                            Button::new(SharedString::from(format!("rule-down-{}", row.id)))
+                                .label("↓")
+                                .small()
+                                .ghost()
+                                .disabled(down_disabled)
+                                .when(!down_disabled, |b| b.cursor_pointer())
+                                .tooltip(if filtering {
+                                    "Clear search to reorder rules"
+                                } else {
+                                    "Move down (lower priority)"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(c) = this.config.as_mut() {
+                                        move_rule(c, list, index, 1);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(if confirming_delete {
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(space::XS))
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "rule-del-confirm-{}",
+                                        row.id
+                                    )))
+                                    .label("Delete?")
+                                    .small()
+                                    .danger()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(c) = this.config.as_mut() {
+                                            remove_rule(c, list, &id3);
+                                        }
+                                        if this.open.as_ref().is_some_and(|(_, id)| *id == id3) {
+                                            this.open = None;
+                                        }
+                                        this.confirm_delete = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "rule-del-cancel-{}",
+                                        row.id
+                                    )))
+                                    .label("Cancel")
+                                    .small()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_delete = None;
+                                        cx.notify();
+                                    })),
+                                )
+                                .into_any_element()
+                        } else {
+                            Button::new(SharedString::from(format!("rule-del-{}", row.id)))
+                                .label("Delete")
+                                .small()
+                                .ghost()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_delete = Some((list, id3.clone()));
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        }),
+                );
             if open {
                 card = card.child(self.render_editor(list, &config, &row.id, cx));
             }
@@ -1245,38 +1456,42 @@ impl TrafficToolsPanel {
             ui::field("Method", Input::new(&i.method), &p).into_any_element(),
             ui::field("URL pattern", Input::new(&i.pattern), &p).into_any_element(),
         ];
-        let mut col = div().flex().flex_col().gap(px(8.0)).pt(px(6.0));
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::MD))
+            .pt(px(space::MD))
+            .child(ui::divider(&p));
         match list {
             RuleList::MapLocal => {
                 let rule = config.map_local_rules.iter().find(|r| r.id == id).cloned();
                 let mut fields = common;
                 fields.push(ui::field("Status code", Input::new(&i.status), &p).into_any_element());
-                let file = rule
-                    .as_ref()
-                    .and_then(|r| r.file_name.clone())
-                    .unwrap_or_else(|| "No file chosen".into());
+                let file_name = rule.as_ref().and_then(|r| r.file_name.clone());
                 let size = rule
                     .as_ref()
                     .map(|r| r.body_base64.len() * 3 / 4)
                     .unwrap_or(0);
+                let file_summary = match file_name {
+                    Some(name) => format!("{name} · {}", ui::format_bytes(size)),
+                    None if size > 0 => format!("Inline body · {}", ui::format_bytes(size)),
+                    None => "No file chosen".to_string(),
+                };
                 col = col
-                    .child(ui::h3("Local response", &p))
                     .child(ui::grid(fields))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::MD))
                             .child(
                                 Button::new("map-local-file")
                                     .label("Choose response file…")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| this.choose_file(cx))),
                             )
-                            .child(ui::muted(
-                                format!("{file} · {}", ui::format_bytes(size)),
-                                &p,
-                            )),
+                            .child(ui::muted(file_summary, &p)),
                     )
                     .child(ui::field(
                         "Response headers",
@@ -1309,7 +1524,7 @@ impl TrafficToolsPanel {
                 let scheme_buttons =
                     ["http", "https"]
                         .into_iter()
-                        .fold(div().flex().gap(px(4.0)), |d, s| {
+                        .fold(div().flex().gap(px(space::XS)), |d, s| {
                             let rid = rid.clone();
                             d.child(
                                 Button::new(SharedString::from(format!("scheme-{s}")))
@@ -1347,15 +1562,18 @@ impl TrafficToolsPanel {
                 fields.push(ui::field("Group", Input::new(&i.group), &p).into_any_element());
                 fields.push(ui::field("Status code", Input::new(&i.status), &p).into_any_element());
                 fields.push(ui::field("Header", Input::new(&i.header_name), &p).into_any_element());
-                fields.push(
-                    ui::field("Header value", Input::new(&i.header_value), &p).into_any_element(),
-                );
+                if op != "remove" {
+                    fields.push(
+                        ui::field("Header value", Input::new(&i.header_value), &p)
+                            .into_any_element(),
+                    );
+                }
                 fields.push(ui::field("Find in body", Input::new(&i.find), &p).into_any_element());
                 fields.push(ui::field("With", Input::new(&i.replace), &p).into_any_element());
                 let rid = id.to_string();
                 let phase_buttons = [("request", "Request"), ("response", "Response")]
                     .into_iter()
-                    .fold(div().flex().gap(px(4.0)), |d, (key, label)| {
+                    .fold(div().flex().gap(px(space::XS)), |d, (key, label)| {
                         let rid = rid.clone();
                         d.child(
                             Button::new(SharedString::from(format!("phase-{key}")))
@@ -1374,7 +1592,7 @@ impl TrafficToolsPanel {
                         )
                     });
                 let action_buttons = [("set", "Set"), ("remove", "Remove")].into_iter().fold(
-                    div().flex().gap(px(4.0)),
+                    div().flex().gap(px(space::XS)),
                     |d, (key, label)| {
                         let rid = rid.clone();
                         d.child(
@@ -1409,9 +1627,10 @@ impl TrafficToolsPanel {
                     .child(
                         div()
                             .flex()
-                            .gap(px(16.0))
+                            .flex_wrap()
+                            .gap(px(space::XL))
                             .child(ui::field("Apply to", phase_buttons, &p))
-                            .child(ui::field("Action", action_buttons, &p)),
+                            .child(ui::field("Header action", action_buttons, &p)),
                     )
                     .child(ui::grid(fields));
             }
@@ -1426,7 +1645,7 @@ impl TrafficToolsPanel {
                 fields.push(ui::field("Group", Input::new(&i.group), &p).into_any_element());
                 let action_buttons = [("respond", "Respond"), ("close", "Close connection")]
                     .into_iter()
-                    .fold(div().flex().gap(px(4.0)), |d, (key, label)| {
+                    .fold(div().flex().gap(px(space::XS)), |d, (key, label)| {
                         let rid = rid.clone();
                         d.child(
                             Button::new(SharedString::from(format!("block-{key}")))
@@ -1470,7 +1689,13 @@ impl TrafficToolsPanel {
                 }
             }
         }
-        col.into_any_element()
+        fade_slide_down(
+            col,
+            SharedString::from(format!("rule-editor-{id}")),
+            motion::MENU_SLIDE_PX,
+            motion::CONTENT_SWAP_MS,
+        )
+        .into_any_element()
     }
 
     fn render_network(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1486,25 +1711,30 @@ impl TrafficToolsPanel {
             .and_then(|k| PRESETS.iter().find(|p| p.0 == k))
             .map(|p| p.1)
             .unwrap_or("Custom");
-        // `TrafficTools.tsx:55`: `● Active/Inactive` + what is being throttled.
-        let status =
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(div().flex_none().w(px(8.0)).h(px(8.0)).rounded_full().bg(
-                    if network.enabled {
+        // `TrafficTools.tsx:55`: `● Active/Inactive` + what is being throttled + enable switch.
+        let status = div()
+            .flex()
+            .items_center()
+            .gap(px(space::MD))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(space::MD))
+                    .h(px(space::MD))
+                    .rounded_full()
+                    .bg(if network.enabled {
                         p.q_ok.to_hsla()
                     } else {
                         p.muted.opacity(0.6).to_hsla()
-                    },
-                ))
-                .child(ui::strong(if network.enabled {
-                    "Active"
-                } else {
-                    "Inactive"
-                }))
-                .child(ui::muted(
+                    }),
+            )
+            .child(ui::strong(if network.enabled {
+                "Active"
+            } else {
+                "Inactive"
+            }))
+            .child(
+                ui::muted(
                     if network.enabled {
                         format!(
                             "Throttling {} · {active_label}",
@@ -1516,30 +1746,53 @@ impl TrafficToolsPanel {
                             }
                         )
                     } else {
-                        "Off".to_string()
+                        "Off · bypassed while capture is paused".to_string()
                     },
                     &p,
-                ));
+                )
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate(),
+            )
+            .child(
+                Switch::new("network-enabled")
+                    .checked(network.enabled)
+                    .accessibility_label("Enable network profile")
+                    .tooltip(if network.enabled {
+                        "Disable network conditioning"
+                    } else {
+                        "Enable network conditioning"
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        if let Some(c) = this.config.as_mut() {
+                            c.network.enabled = *checked;
+                        }
+                        cx.notify();
+                    })),
+            );
         // Pill-shaped presets (`.tt-chip`), pressed state uses the selection tokens.
         let pill_chip = |id: SharedString,
                          label: &'static str,
+                         tooltip: String,
                          pressed: bool,
-                         p: &crate::theme::StreamglassPalette| {
+                         p: &StreamglassPalette| {
             div()
                 .id(id)
                 .flex_none()
-                .px(px(10.0))
-                .py(px(3.0))
-                .rounded(px(crate::theme::radii::PILL))
+                .px(px(space::LG))
+                .py(px(space::XS))
+                .rounded(px(radii::PILL))
                 .border_1()
                 .border_color(if pressed {
                     p.selection_border.to_hsla()
                 } else {
                     p.line_strong.to_hsla()
                 })
-                .text_size(px(11.0))
+                .text_size(px(typography::H3))
                 .whitespace_nowrap()
                 .cursor_pointer()
+                .tooltip_text(tooltip)
                 .when(pressed, |d| {
                     d.bg(p.selection.to_hsla())
                         .text_color(p.selection_text.to_hsla())
@@ -1547,12 +1800,18 @@ impl TrafficToolsPanel {
                 .when(!pressed, |d| d.hover(|s| s.bg(p.hover.to_hsla())))
                 .child(label)
         };
-        let mut chips = div().flex().flex_wrap().gap(px(6.0));
-        for (key, label, ..) in PRESETS {
+        let mut chips = div().flex().flex_wrap().gap(px(space::SM));
+        for (key, label, delay, down, up) in PRESETS {
+            let tip = if key == "none" {
+                "No latency or bandwidth cap".to_string()
+            } else {
+                format!("{delay} ms delay · ↓ {down} / ↑ {up} Kbps")
+            };
             chips = chips.child(
                 pill_chip(
                     SharedString::from(format!("preset-{key}")),
                     label,
+                    tip,
                     current == Some(key),
                     &p,
                 )
@@ -1569,48 +1828,57 @@ impl TrafficToolsPanel {
             chips = chips.child(
                 div()
                     .flex_none()
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .rounded(px(crate::theme::radii::PILL))
+                    .px(px(space::LG))
+                    .py(px(space::XS))
+                    .rounded(px(radii::PILL))
                     .border_1()
                     .border_dashed()
                     .border_color(p.selection_border.to_hsla())
                     .bg(p.selection.to_hsla())
                     .text_color(p.selection_text.to_hsla())
-                    .text_size(px(11.0))
+                    .text_size(px(typography::H3))
                     .child("Custom"),
             );
         }
         let i = &self.inputs;
-        // `fieldset > legend`: a bordered card with vertically stacked fields.
+        // `fieldset > legend`: a bordered card with grouped throttle and scope fields.
         ui::card(&p)
-            .gap(px(10.0))
+            .p(px(space::LG))
+            .gap(px(space::LG))
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(typography::H3))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.muted.to_hsla())
-                    .child("Network profile"),
+                    .child("NETWORK PROFILE"),
             )
             .child(status)
-            .child(chips)
+            .child(ui::field("Presets", chips, &p))
+            .child(ui::divider(&p))
             .child(
-                Checkbox::new("network-enabled")
-                    .label("Enable network profile")
-                    .checked(network.enabled)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        if let Some(c) = this.config.as_mut() {
-                            c.network.enabled = *checked;
-                        }
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .gap(px(space::LG))
+                    .child(div().flex_1().min_w(px(0.0)).child(ui::field(
+                        "Delay (ms)",
+                        Input::new(&i.delay),
+                        &p,
+                    )))
+                    .child(div().flex_1().min_w(px(0.0)).child(ui::field(
+                        "Download (Kbps)",
+                        Input::new(&i.download),
+                        &p,
+                    )))
+                    .child(div().flex_1().min_w(px(0.0)).child(ui::field(
+                        "Upload (Kbps)",
+                        Input::new(&i.upload),
+                        &p,
+                    ))),
             )
-            .child(ui::field("Delay (ms)", Input::new(&i.delay), &p))
-            .child(ui::field("Download (Kbps)", Input::new(&i.download), &p))
-            .child(ui::field("Upload (Kbps)", Input::new(&i.upload), &p))
-            .child(ui::field("Host pattern", Input::new(&i.host_pattern), &p))
-            .child(ui::field("Device ID", Input::new(&i.device), &p))
+            .child(ui::grid(vec![
+                ui::field("Host pattern", Input::new(&i.host_pattern), &p).into_any_element(),
+                ui::field("Device ID", Input::new(&i.device), &p).into_any_element(),
+            ]))
             .into_any_element()
     }
 }
@@ -1635,23 +1903,76 @@ impl Render for TrafficToolsPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .when(!self.error.is_empty(), |d| {
-                d.child(ui::error_text(self.error.clone(), &p))
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .p(px(space::MD))
+                        .rounded(px(radii::CALLOUT))
+                        .border_1()
+                        .border_color(p.danger.mix(p.line, 45.0).to_hsla())
+                        .bg(p.danger.mix(p.bg, 10.0).to_hsla())
+                        .text_size(px(typography::TOOLBAR_LABEL))
+                        .child(ui::icon(IconName::CircleAlert, 14.0, p.danger))
+                        .child(div().flex_1().min_w(px(0.0)).child(self.error.clone()))
+                        .child(
+                            Button::new("traffic-err-dismiss")
+                                .icon(IconName::X)
+                                .small()
+                                .ghost()
+                                .tooltip("Dismiss")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.error.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
             })
             .when(!self.notice.is_empty(), |d| {
-                d.child(ui::notice_text(self.notice.clone(), &p))
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .p(px(space::MD))
+                        .rounded(px(radii::CALLOUT))
+                        .border_1()
+                        .border_color(p.q_ok.mix(p.line, 45.0).to_hsla())
+                        .bg(p.q_ok.mix(p.bg, 10.0).to_hsla())
+                        .text_size(px(typography::TOOLBAR_LABEL))
+                        .child(ui::icon(IconName::CircleCheck, 14.0, p.q_ok))
+                        .child(div().flex_1().min_w(px(0.0)).child(self.notice.clone()))
+                        .child(
+                            Button::new("traffic-notice-dismiss")
+                                .icon(IconName::X)
+                                .small()
+                                .ghost()
+                                .tooltip("Dismiss")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
             })
             .child(body)
             .child(
                 div()
                     .flex()
-                    .gap(px(8.0))
+                    .gap(px(space::MD))
                     .items_center()
+                    .pt(px(space::MD))
+                    .border_t_1()
+                    .border_color(p.line_subtle.to_hsla())
                     .child(
                         Button::new("traffic-save")
                             .primary()
-                            .px(px(14.0))
+                            .px(px(space::LG))
                             .label(if self.busy {
                                 "Saving…"
                             } else if matches!(
@@ -1664,32 +1985,30 @@ impl Render for TrafficToolsPanel {
                             })
                             .disabled(action_disabled)
                             .when(!action_disabled, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.confirm_delete = None;
+                                this.save(cx);
+                            })),
                     )
                     // Electron has no Revert; here it only appears once there is something to discard.
                     .when(dirty, |d| {
                         d.child(
                             Button::new("traffic-revert")
-                                .px(px(14.0))
+                                .px(px(space::LG))
                                 .label("Revert")
                                 .disabled(self.busy)
-                                .cursor_pointer()
+                                .when(!self.busy, |b| b.cursor_pointer())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.config = this.baseline.clone();
                                     this.network_inputs_loaded = false;
                                     this.open = None;
+                                    this.confirm_delete = None;
                                     cx.notify();
                                 })),
                         )
                     })
                     .when(dirty, |d| {
-                        d.child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.q_warn.to_hsla())
-                                .child("Unsaved changes"),
-                        )
+                        d.child(ui::pill("Unsaved changes", p.q_warn, &p))
                     }),
             )
     }

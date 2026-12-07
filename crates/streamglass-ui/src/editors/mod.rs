@@ -22,13 +22,13 @@ pub use rule_bundle::{
     RuleImportNotice, imported_rule_notice, read_rule_bundle_files, serialize_rule_bundle,
 };
 pub use rule_editor::{
-    RuleDraft, RuleEditorMode, RuleEditorModel, RuleEditorWindow, SaveOutcome, new_rule,
-    rule_shows_script, validate_rule_draft,
+    MatchPreview, MatchSample, RuleDraft, RuleEditorMode, RuleEditorModel, RuleEditorWindow,
+    SaveOutcome, evaluate_match_preview, new_rule, rule_shows_script, validate_rule_draft,
 };
 pub use rule_tree::{
     DropZone, FolderCheckState, FolderForm, Placement, RuleLabel, RuleRow, RuleRowItem, RuleTree,
     RuleTreeEvent, TreeItemKind, TreeKeyCommand, TreeRef, apply_placement, cascade_folder_enabled,
     delete_folder_lifting, drop_placement, duplicate_rule, filter_rule_tree, folder_descendants,
     folder_path, matches_rule_search, move_to_folder, reorder_item, rule_label, rule_rows,
-    tree_key_command, upsert_rule,
+    toggle_stage_list, tree_key_command, upsert_rule,
 };

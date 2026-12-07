@@ -212,6 +212,28 @@ impl Color {
         }
     }
 
+    /// WCAG relative luminance of the (opaque) color.
+    #[must_use]
+    pub fn relative_luminance(self) -> f32 {
+        let lin = |c: u8| {
+            let c = c as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
+    }
+
+    /// WCAG contrast ratio (1.0..=21.0) between two opaque colors.
+    #[must_use]
+    pub fn contrast_ratio(self, other: Self) -> f32 {
+        let (a, b) = (self.relative_luminance(), other.relative_luminance());
+        let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
     /// Convert to GPUI [`Rgba`].
     #[must_use]
     pub fn to_rgba(self) -> Rgba {
@@ -329,6 +351,8 @@ pub struct StreamglassPalette {
     pub selection_danger: Color,
     /// `--traffic-selection` traffic row fill (plus `inset 2px 0 accent`).
     pub traffic_selection: Color,
+    /// Dimmed traffic row fill when a selected row is shown in an unfocused table.
+    pub traffic_selection_inactive: Color,
     pub running_ink: Color,
     pub running_surface: Color,
     pub row_a: Color,
@@ -408,7 +432,7 @@ impl StreamglassPalette {
             line_strong: Color::hex(0x363a43),
             text: Color::hex(0xd7d9dd),
             text_secondary: Color::hex(0xa8acb4),
-            muted: Color::hex(0x80858e),
+            muted: Color::hex(0x868b94),
             accent,
             danger: Color::hex(0xf26d6a),
             selection: Color::hex(0x2b3765),
@@ -422,6 +446,7 @@ impl StreamglassPalette {
             selection_put: Color::hex(0xb7cfff),
             selection_danger: Color::hex(0xffb4b4),
             traffic_selection: Color::hex(0x2c3c72),
+            traffic_selection_inactive: Color::hex(0x212329),
             running_ink: Color::hex(0x7ce0a0),
             running_surface: Color::hex(0x143b28),
             row_a: Color::hex(0x0f1012),
@@ -496,7 +521,7 @@ impl StreamglassPalette {
             line_strong: Color::hex(0xc6c8d1),
             text: Color::hex(0x1f2024),
             text_secondary: Color::hex(0x4c5058),
-            muted: Color::hex(0x6b6f78),
+            muted: Color::hex(0x60646d),
             accent,
             danger: Color::hex(0xc93a37),
             selection: Color::hex(0xd5ddfa),
@@ -510,6 +535,7 @@ impl StreamglassPalette {
             selection_put: Color::hex(0x244b9a),
             selection_danger: Color::hex(0x9e2028),
             traffic_selection: Color::hex(0xd0dafa),
+            traffic_selection_inactive: Color::hex(0xe5e6eb),
             running_ink: Color::hex(0x126a37),
             running_surface: Color::hex(0xe2f4e8),
             row_a: Color::hex(0xffffff),
@@ -681,6 +707,34 @@ impl StreamglassPalette {
     #[must_use]
     pub fn splitter_hover(&self) -> Color {
         self.accent.mix(self.line, 40.0)
+    }
+
+    /// Splitter handle while a drag is in flight: stronger than [`Self::splitter_hover`].
+    #[must_use]
+    pub fn splitter_active(&self) -> Color {
+        self.accent.mix(self.line, 75.0)
+    }
+
+    /// Keyboard focus ring color (accent at 55% so it reads on both light and dark surfaces).
+    #[must_use]
+    pub fn focus_ring(&self) -> Color {
+        self.accent.mix(Color::TRANSPARENT, 55.0)
+    }
+
+    /// Soft inner top highlight used on glass/raised surfaces (white in dark, white in light).
+    #[must_use]
+    pub fn glass_highlight(&self) -> Color {
+        Color::WHITE.opacity(if self.mode.is_dark() { 0.07 } else { 0.55 })
+    }
+
+    /// Hairline border for glass fallback surfaces: legible on both a light and a dark backdrop.
+    #[must_use]
+    pub fn glass_hairline(&self) -> Color {
+        if self.mode.is_dark() {
+            Color::WHITE.opacity(0.10)
+        } else {
+            Color::BLACK.opacity(0.09)
+        }
     }
 
     /// Rule-table folder drop target (16% accent).
@@ -1062,6 +1116,54 @@ pub mod motion {
     pub const ANIMATED_HEIGHT_MS: u64 = 200;
     pub const TOAST_LIFETIME_MS: u64 = 5000;
     pub const SEARCH_DEBOUNCE_MS: u64 = 250;
+    /// Hover / press feedback on small controls.
+    pub const FAST_MS: u64 = 120;
+    /// Popovers, menus and dropdowns appearing.
+    pub const MENU_IN_MS: u64 = 160;
+    /// Panel content swaps (tab changes, inspector record changes).
+    pub const CONTENT_SWAP_MS: u64 = 180;
+    /// Entrance slide distance for menus/popovers (px).
+    pub const MENU_SLIDE_PX: f32 = 4.0;
+    /// Entrance slide distance for dialogs/toasts (px).
+    pub const DIALOG_SLIDE_PX: f32 = 8.0;
+    /// Per-item delay for staggered list entrances (capped at [`STAGGER_MAX_ITEMS`] items).
+    pub const STAGGER_MS: u64 = 28;
+    /// Items beyond this index enter together with the last staggered one.
+    pub const STAGGER_MAX_ITEMS: usize = 8;
+    /// Exit (fade-out) duration; shorter than the matching entrance so closing feels snappy.
+    pub const EXIT_MS: u64 = 120;
+}
+
+/// Shared opacity steps so disabled / skeleton / hover states look the same everywhere.
+pub mod alpha {
+    /// Disabled controls (text + icon).
+    pub const DISABLED: f32 = 0.45;
+    /// Skeleton placeholder base fill (multiplied into the muted color).
+    pub const SKELETON: f32 = 0.14;
+    /// Skeleton shimmer peak.
+    pub const SKELETON_PEAK: f32 = 0.26;
+}
+
+/// 4px-based spacing scale. Use these for padding, gaps and margins instead of ad-hoc literals.
+/// Odd values (3, 5, 7, 9, 11, 13) should snap to the nearest step unless they are optical
+/// corrections tied to a fixed control height.
+pub mod space {
+    /// Hairline gap between tightly coupled glyphs (icon + count).
+    pub const XXS: f32 = 2.0;
+    /// Inside chips/badges, icon-to-label in dense rows.
+    pub const XS: f32 = 4.0;
+    /// Gap between related controls in a toolbar or row.
+    pub const SM: f32 = 6.0;
+    /// Default gap between controls; small container padding.
+    pub const MD: f32 = 8.0;
+    /// Horizontal padding of rows, inputs and list items.
+    pub const LG: f32 = 12.0;
+    /// Card / panel / pane padding.
+    pub const XL: f32 = 16.0;
+    /// Section separation inside windows and dialogs.
+    pub const XXL: f32 = 20.0;
+    /// Dialog / sheet outer padding, empty-state padding.
+    pub const XXXL: f32 = 24.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1431,6 +1533,28 @@ mod tests {
     }
 
     #[test]
+    fn muted_text_meets_wcag_aa_on_every_surface_in_both_modes() {
+        for p in [StreamglassPalette::dark(), StreamglassPalette::light()] {
+            for surface in [
+                p.bg,
+                p.panel,
+                p.sidebar,
+                p.raised,
+                p.hover,
+                p.traffic_selection_inactive,
+            ] {
+                let ratio = p.muted.contrast_ratio(surface);
+                assert!(ratio >= 4.5, "{:?} muted on {surface:?}: {ratio}", p.mode);
+            }
+            assert_ne!(p.traffic_selection_inactive, p.traffic_selection);
+            assert_ne!(p.traffic_selection_inactive, p.row_a);
+            assert_ne!(p.traffic_selection_inactive, p.row_b);
+            assert_ne!(p.traffic_selection_inactive, p.row_hover);
+        }
+        assert!((Color::BLACK.contrast_ratio(Color::WHITE) - 21.0).abs() < 0.01);
+    }
+
+    #[test]
     fn final_dark_tokens_match_css() {
         let p = StreamglassPalette::dark();
         assert_eq!(p.bg.to_hex_string(), "#0f1012");
@@ -1438,7 +1562,7 @@ mod tests {
         assert_eq!(p.raised.to_hex_string(), "#1a1b1f");
         assert_eq!(p.line.to_hex_string(), "#292c33");
         assert_eq!(p.text.to_hex_string(), "#d7d9dd");
-        assert_eq!(p.muted.to_hex_string(), "#80858e");
+        assert_eq!(p.muted.to_hex_string(), "#868b94");
         assert_eq!(p.accent.to_hex_string(), "#6b8bff");
         // active-states.css overrides style.css (#1b2133).
         assert_eq!(p.selection.to_hex_string(), "#2b3765");

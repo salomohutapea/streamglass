@@ -79,12 +79,20 @@ pub fn apply(window: &mut Window) {
 /// every open window.
 pub fn change(change: crate::prefs::ZoomChange, cx: &mut App) {
     let store = crate::store(cx);
-    let factor = store.update(cx, |store, cx| {
-        store.prefs.step_ui_zoom(change);
+    let next_factor = store.update(cx, |store, cx| {
+        let before = store.prefs.ui_zoom;
+        let after = store.prefs.step_ui_zoom(change);
+        let target_factor = store.prefs.ui_zoom_factor();
+        if (after - before).abs() < f32::EPSILON && (target_factor - factor()).abs() < 1e-4 {
+            return None;
+        }
         store.save_prefs();
         cx.notify();
-        store.prefs.ui_zoom_factor()
+        Some(target_factor)
     });
+    let Some(factor) = next_factor else {
+        return;
+    };
     set_factor(factor);
     let mode = store.read(cx).prefs.theme;
     crate::theme::apply_streamglass_theme(mode, None, cx);
@@ -111,5 +119,6 @@ mod tests {
         assert_eq!(clamp_factor(f32::NAN), 1.0);
         assert_eq!(scaled(26.0, 1.0), 26.0);
         assert_eq!(scaled(10.0, 1.5), 15.0);
+        assert_eq!(f32::from(fixed_px(14.0)), 14.0);
     }
 }

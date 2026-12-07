@@ -8,19 +8,23 @@
 //! thread never stalls; folding turns off above 2 MiB.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::base::input::FoldPlaceholderRenderer;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, GutterStyle, WrappingIndent};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Bounds, ClipboardItem, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, point, size,
+    Animation, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, EventEmitter,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, div, point, pulsating_between, size,
 };
 
 use super::json_format::{self, PreparedJson};
@@ -28,7 +32,9 @@ use super::ui;
 use crate::actions::FocusSearch;
 use crate::components::editor_support::{self, EditorSearchFollower};
 use crate::components::motion;
-use crate::theme::{ActiveStreamglassTheme, metrics, typography};
+use crate::theme::{
+    ActiveStreamglassTheme, metrics, motion as theme_motion, radii, space, typography,
+};
 
 /// Vertical padding inside the editor (8px top and bottom).
 const EDITOR_PADDING: f32 = 16.0;
@@ -55,12 +61,60 @@ pub enum CodeViewerEvent {
 
 impl EventEmitter<CodeViewerEvent> for CodeViewer {}
 
+/// Inline clickable pill rendered right after a folded line's opening brace/tag.
+/// Reads the active theme dynamically so Dark/Light switches update existing folds.
+#[derive(IntoElement)]
+struct FoldPlaceholder {
+    line: usize,
+    editor: WeakEntity<EditorState>,
+}
+
+impl RenderOnce for FoldPlaceholder {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let hidden = self.editor.upgrade().and_then(|ed| {
+            ed.read(cx)
+                .display_map()
+                .folded_ranges()
+                .iter()
+                .find(|r| r.start_line == self.line)
+                .map(|r| r.end_line.saturating_sub(r.start_line).saturating_sub(1))
+        });
+        let label = match hidden {
+            Some(1) => "… 1 line".to_string(),
+            Some(n) if n > 1 => format!("… {n} lines"),
+            _ => "…".to_string(),
+        };
+        div()
+            .ml(px(space::XS))
+            .px(px(space::SM))
+            .h(px(15.0)) // optical fit inside 20px code line height
+            .flex()
+            .items_center()
+            .rounded(px(radii::BADGE))
+            .border_1()
+            .border_color(palette.accent.mix(palette.line, 40.0).to_hsla())
+            .bg(palette.accent.mix(palette.bg, 12.0).to_hsla())
+            .hover(|s| {
+                s.bg(palette.accent.mix(palette.bg, 22.0).to_hsla())
+                    .border_color(palette.accent.mix(palette.line, 65.0).to_hsla())
+            })
+            .text_size(px(10.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.accent.to_hsla())
+            .child(SharedString::from(label))
+    }
+}
+
 /// One read-only code pane.
 pub struct CodeViewer {
     box_id: SharedString,
+    wrap_id: SharedString,
+    fold_id: SharedString,
     find_id: SharedString,
     copy_id: SharedString,
     actions_id: SharedString,
+    formatting_dot_id: SharedString,
     editor: Entity<EditorState>,
     text: SharedString,
     language: &'static str,
@@ -69,10 +123,13 @@ pub struct CodeViewer {
     formatting: bool,
     show_copy: bool,
     fill_pane: bool,
+    soft_wrap: bool,
     hovered: bool,
+    copied: bool,
     parent_scroll: Option<ScrollHandle>,
     search_follower: EditorSearchFollower,
     _format_task: Option<Task<()>>,
+    _copy_reset: Option<Task<()>>,
     _editor_observer: Option<Subscription>,
 }
 
@@ -86,20 +143,38 @@ impl CodeViewer {
                 .language("plaintext")
                 .line_number(true)
                 .soft_wrap(true)
+                .wrapping_indent(WrappingIndent::Same)
                 .folding(true)
                 .searchable(true)
+                .active_line_only_when_focused(true)
                 .scroll_bounce(false)
                 .scroll_beyond_last_line(Some(0))
                 .context_menu(true)
+        });
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let weak_editor = editor.downgrade();
+        let placeholder: FoldPlaceholderRenderer = Rc::new(move |line| {
+            FoldPlaceholder {
+                line,
+                editor: weak_editor.clone(),
+            }
+            .into_any_element()
+        });
+        editor.update(cx, |state, cx| {
+            state.set_fold_background(Some(palette.accent.opacity(0.08).to_hsla()), cx);
+            state.set_fold_placeholder_renderer(Some(placeholder), cx);
         });
         let observer = cx.observe_in(&editor, window, |this: &mut Self, editor, window, cx| {
             this.follow_search(&editor, window, cx);
         });
         Self {
             box_id: format!("code-viewer-box-{seq}").into(),
+            wrap_id: format!("wrap-body-{seq}").into(),
+            fold_id: format!("fold-body-{seq}").into(),
             find_id: format!("find-body-{seq}").into(),
             copy_id: format!("copy-body-{seq}").into(),
             actions_id: format!("code-viewer-actions-{seq}").into(),
+            formatting_dot_id: format!("code-viewer-fmt-dot-{seq}").into(),
             editor,
             text: SharedString::default(),
             language: "plaintext",
@@ -108,10 +183,13 @@ impl CodeViewer {
             formatting: false,
             show_copy: true,
             fill_pane: false,
+            soft_wrap: true,
             hovered: false,
+            copied: false,
             parent_scroll: None,
             search_follower: EditorSearchFollower::default(),
             _format_task: None,
+            _copy_reset: None,
             _editor_observer: Some(observer),
         }
     }
@@ -180,7 +258,9 @@ impl CodeViewer {
     /// Clear any displayed body and cancel any in-flight background formatting task.
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._format_task = None;
+        self._copy_reset = None;
         self.formatting = false;
+        self.copied = false;
         if self.text.is_empty() && self.language == "plaintext" {
             cx.notify();
             return;
@@ -274,6 +354,8 @@ impl CodeViewer {
         self.lines = document.text.lines().count().max(1);
         self.language = language;
         self.text = document.text.into();
+        self.copied = false;
+        self._copy_reset = None;
         self.search_follower.reset();
         let text = self.text.clone();
         self.editor.update(cx, |editor, cx| {
@@ -292,8 +374,45 @@ impl CodeViewer {
         });
     }
 
-    fn copy(&mut self, cx: &mut Context<Self>) {
+    fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.soft_wrap = !self.soft_wrap;
+        let wrap = self.soft_wrap;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_soft_wrap(wrap, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn toggle_fold(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| {
+            if !editor.display_map().folded_ranges().is_empty() {
+                editor.unfold_all(cx);
+            } else {
+                // Keep the root container open so top-level keys stay scannable; fall back to
+                // folding everything when the document has only a single nesting level.
+                editor.fold_at_level(2, cx);
+                if editor.display_map().folded_ranges().is_empty() {
+                    editor.fold_all(cx);
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(self.text.to_string()));
+        self.copied = true;
+        cx.notify();
+        self._copy_reset = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1400))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied = false;
+                this._copy_reset = None;
+                cx.notify();
+            });
+        }));
     }
 }
 
@@ -302,11 +421,26 @@ impl Render for CodeViewer {
         let palette = ActiveStreamglassTheme::palette(cx);
         let fill = self.fill_pane;
         let height = editor_height(self.lines);
+        let (search_open, has_fold_candidates, has_folded_ranges) = {
+            let state = self.editor.read(cx);
+            (
+                state.search_session().open,
+                !state.fold_candidates().is_empty(),
+                !state.display_map().folded_ranges().is_empty(),
+            )
+        };
+        let gutter = GutterStyle::default()
+            .with_gap(px(space::MD))
+            .with_line_number_font_size(px(typography::CODE - 1.0))
+            .with_line_number_color(palette.muted.opacity(0.72).to_hsla())
+            .with_active_line_number_color(palette.text.to_hsla());
         let mut raw_editor = Editor::new(&self.editor)
             .readonly(true)
             .bordered(!fill)
+            .gutter_style(gutter)
             .aria_label(self.aria_label.clone())
-            .text_size(px(typography::CODE));
+            .text_size(px(typography::CODE))
+            .line_height(px(typography::CODE_LINE_HEIGHT));
         raw_editor = if fill {
             raw_editor.h_full()
         } else {
@@ -315,6 +449,7 @@ impl Render for CodeViewer {
         let editor =
             editor_support::wrap_editor(&self.editor, raw_editor, self.parent_scroll.clone())
                 .when(fill, |d| d.flex_1().h_full().min_h_0().flex().flex_col());
+        let show_toolbar = (self.hovered || self.copied) && !self.text.is_empty() && !search_open;
         let editor_box = div()
             .id(self.box_id.clone())
             .relative()
@@ -329,21 +464,63 @@ impl Render for CodeViewer {
                 }
             }))
             .child(editor)
-            .when(self.hovered && !self.text.is_empty(), |d| {
+            .when(show_toolbar, |d| {
+                let copy_icon = if self.copied {
+                    Icon::new(IconName::Check).text_color(palette.q_ok.to_hsla())
+                } else {
+                    Icon::new(IconName::Copy)
+                };
                 d.child(motion::fade_in(
                     div()
                         .absolute()
-                        .top(px(4.0))
-                        .right(px(12.0))
+                        .top(px(space::XS))
+                        .right(px(space::LG))
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
-                        .px(px(3.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
+                        .gap(px(space::XXS))
+                        .px(px(space::XS))
+                        .py(px(space::XXS))
+                        .rounded(px(radii::BUTTON))
                         .border_1()
                         .border_color(palette.line.to_hsla())
-                        .bg(palette.raised.opacity(0.94).to_hsla())
+                        .bg(palette.raised.opacity(0.95).to_hsla())
+                        .shadow_sm()
+                        .child(
+                            Button::new(self.wrap_id.clone())
+                                .icon(IconName::TextWrap)
+                                .ghost()
+                                .small()
+                                .cursor_pointer()
+                                .selected(self.soft_wrap)
+                                .tooltip(if self.soft_wrap {
+                                    "Disable word wrap"
+                                } else {
+                                    "Enable word wrap"
+                                })
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.toggle_wrap(window, cx)),
+                                ),
+                        )
+                        .when(has_fold_candidates, |d| {
+                            d.child(
+                                Button::new(self.fold_id.clone())
+                                    .icon(if has_folded_ranges {
+                                        IconName::ChevronsUpDown
+                                    } else {
+                                        IconName::ChevronsDownUp
+                                    })
+                                    .ghost()
+                                    .small()
+                                    .cursor_pointer()
+                                    .selected(has_folded_ranges)
+                                    .tooltip(if has_folded_ranges {
+                                        "Expand all blocks"
+                                    } else {
+                                        "Collapse nested blocks"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_fold(cx))),
+                            )
+                        })
                         .child(
                             Button::new(self.find_id.clone())
                                 .icon(IconName::Search)
@@ -358,16 +535,18 @@ impl Render for CodeViewer {
                         .when(self.show_copy, |d| {
                             d.child(
                                 Button::new(self.copy_id.clone())
-                                    .icon(IconName::Copy)
+                                    .icon(copy_icon)
                                     .ghost()
                                     .small()
                                     .cursor_pointer()
-                                    .tooltip("Copy")
-                                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
+                                    .tooltip(if self.copied { "Copied" } else { "Copy" })
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.copy(window, cx)),
+                                    ),
                             )
                         }),
                     self.actions_id.clone(),
-                    120,
+                    theme_motion::FAST_MS,
                 ))
             });
         div()
@@ -376,16 +555,38 @@ impl Render for CodeViewer {
             .when(fill, |d| d.flex_1().min_h_0().h_full())
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(space::XS))
             .font_family(ui::mono_font(cx))
             .on_action(
                 cx.listener(|this, _: &FocusSearch, window, cx| this.open_search(window, cx)),
             )
             .when(self.formatting, |d| {
                 d.child(
-                    ui::muted("Formatting large body…", &palette)
-                        .text_size(px(11.0))
-                        .when(fill, |m| m.px(px(10.0)).pt(px(6.0))),
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .when(fill, |bar| {
+                            bar.px(px(space::LG))
+                                .py(px(space::SM))
+                                .border_b_1()
+                                .border_color(palette.line_subtle.to_hsla())
+                                .bg(palette.raised.opacity(0.35).to_hsla())
+                        })
+                        .child(motion::pulse(
+                            div()
+                                .size(px(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(palette.accent.to_hsla()),
+                            self.formatting_dot_id.clone(),
+                            Animation::new(Duration::from_millis(theme_motion::SSE_PULSE_MS))
+                                .with_easing(pulsating_between(0.35, 1.0)),
+                            0.7,
+                            |dot, delta| dot.opacity(delta),
+                        ))
+                        .child(ui::muted("Formatting large body…", &palette).text_size(px(11.0))),
                 )
             })
             .child(editor_box)

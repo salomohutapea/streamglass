@@ -30,10 +30,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, FontWeight,
     InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point, SharedString,
-    Stateful, Styled as _, div,
+    Stateful, StatefulInteractiveElement as _, Styled as _, div,
 };
 
-use super::primitives::icon;
+use super::primitives::{focusable_button, icon};
 use super::window_header::prevent_window_drag;
 use crate::theme::{Color, StreamglassPalette, metrics};
 
@@ -438,6 +438,7 @@ pub fn expand_icon_button(
         disabled,
         palette.hover,
         palette.selection,
+        palette,
     )
 }
 
@@ -459,7 +460,7 @@ pub fn expand_icon_button_glass(
     let hover_bg = palette.text.opacity(if dark { 0.09 } else { 0.07 });
     let active_bg = palette.accent.opacity(if dark { 0.22 } else { 0.18 });
     build_expand_icon_button(
-        id, glyph, color, active, hovered, disabled, hover_bg, active_bg,
+        id, glyph, color, active, hovered, disabled, hover_bg, active_bg, palette,
     )
 }
 
@@ -473,12 +474,15 @@ fn build_expand_icon_button(
     disabled: bool,
     hover_bg: Color,
     active_bg: Color,
+    palette: &StreamglassPalette,
 ) -> Stateful<Div> {
+    let palette_copy = *palette;
     let button = div()
         .id(id)
         .relative()
         .h(px(metrics::TOOL_BUTTON_HEIGHT))
         .min_w(px(metrics::TOOL_BUTTON_MIN_WIDTH))
+        // Optical: (30px min width - 16px icon) / 2, tied to the fixed control size.
         .px(px(7.0))
         .flex()
         .items_center()
@@ -495,7 +499,13 @@ fn build_expand_icon_button(
     let button = if disabled {
         button
     } else {
-        button.cursor_pointer()
+        // Pressed feedback (accent tint) and a keyboard-only focus ring (no ring on mouse click).
+        focusable_button(
+            button
+                .cursor_pointer()
+                .active(move |style| style.bg(active_bg.to_hsla())),
+            &palette_copy,
+        )
     };
     prevent_window_drag(button).child(icon(glyph, metrics::ICON, color))
 }

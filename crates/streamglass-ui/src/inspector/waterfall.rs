@@ -11,6 +11,7 @@
 
 use crate::zoom::px;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, relative,
@@ -20,7 +21,7 @@ use streamglass_core::TimingBreakdown;
 use super::http_structure::to_fixed;
 use super::ui;
 use crate::state::started_at_ms;
-use crate::theme::{ActiveStreamglassTheme, Color, StreamglassPalette};
+use crate::theme::{ActiveStreamglassTheme, Color, StreamglassPalette, radii, space, typography};
 
 /// The six waterfall segments in display order (`segmentDefinitions`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -296,51 +297,100 @@ impl RenderOnce for TimingWaterfall {
         }
         let palette = ActiveStreamglassTheme::palette(cx);
         let summary: SharedString = waterfall_summary(&self.segments).into();
+        let total = total_ms(&self.segments);
+        let last = self.segments.len() - 1;
+        // Stacked composition bar. A 1px panel-coloured seam separates neighbours so adjacent
+        // segments with similar hues stay distinguishable.
         let bar = div()
             .id("timing-waterfall")
-            .h(px(10.0))
+            .h(px(12.0))
             .w_full()
             .flex()
-            .rounded(px(3.0))
+            .rounded(px(radii::BADGE))
             .overflow_hidden()
             .bg(palette.line_subtle.to_hsla())
             .tooltip({
                 let summary = summary.clone();
                 move |window, cx| Tooltip::new(summary.clone()).build(window, cx)
             })
-            .children(self.segments.iter().map(|segment| {
+            .children(self.segments.iter().enumerate().map(|(i, segment)| {
                 div()
                     .h_full()
                     .flex_shrink_0()
                     .w(relative((segment.width_pct / 100.0) as f32))
                     .bg(segment.key.color(&palette).to_hsla())
+                    .when(i < last && segment.width_pct > 0.0, |d| {
+                        d.border_r_1().border_color(palette.panel.to_hsla())
+                    })
                     .into_any_element()
             }));
+        // One row per phase: swatch + label, a track showing where the phase sits in the whole
+        // request (offset and width), and the exact duration right-aligned.
         let rows: Vec<AnyElement> = self
             .segments
             .iter()
             .map(|segment| {
                 let field = segment.key.field();
-                ui::dl_row_element(
+                let color = segment.key.color(&palette).to_hsla();
+                let label = segment.key.label();
+                let formatted = format_ms(segment.ms);
+                let track = div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(40.0))
+                    .h(px(6.0))
+                    .mt(px(space::XS))
+                    .rounded(px(radii::BADGE))
+                    .bg(palette.line_subtle.to_hsla())
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative((segment.offset_pct / 100.0) as f32))
+                            .w(relative((segment.width_pct / 100.0) as f32))
+                            // A phase that took almost no time stays visible as a hairline.
+                            .min_w(px(2.0))
+                            .rounded(px(radii::BADGE))
+                            .bg(color),
+                    );
+                let value = div()
+                    .flex()
+                    .items_start()
+                    .gap(px(space::MD))
+                    .min_w_0()
+                    .child(track)
+                    .child(
+                        div()
+                            .w(px(76.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .child(ui::selectable_text(
+                                format!("wf-val-{field}"),
+                                formatted.clone(),
+                            )),
+                    );
+                ui::dl_row_copyable(
+                    format!("wf-copy-{field}"),
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::SM))
                         .min_w_0()
                         .child(
                             div()
                                 .size(px(8.0))
                                 .flex_shrink_0()
                                 .rounded(px(2.0))
-                                .bg(segment.key.color(&palette).to_hsla()),
+                                .bg(color),
                         )
-                        .child(ui::selectable_text(
-                            format!("wf-lbl-{field}"),
-                            segment.key.label(),
-                        ))
+                        .child(ui::selectable_text(format!("wf-lbl-{field}"), label))
                         .into_any_element(),
-                    ui::selectable_text(format!("wf-val-{field}"), format_ms(segment.ms))
-                        .into_any_element(),
+                    value.into_any_element(),
+                    formatted,
+                    format!("Copied {label} time"),
                     &palette,
                 )
             })
@@ -348,10 +398,23 @@ impl RenderOnce for TimingWaterfall {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .child(ui::h3("Timing", &palette))
+            .gap(px(space::MD))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .child(ui::h3("Timing", &palette))
+                    .child(
+                        div()
+                            .pb(px(space::XXS))
+                            .text_size(px(typography::H3))
+                            .text_color(palette.text_secondary.to_hsla())
+                            .child(SharedString::from(format!("Total {}", format_ms(total)))),
+                    ),
+            )
             .child(bar)
-            .child(ui::dl(rows))
+            .child(ui::dl_boxed(rows, &palette))
             .into_any_element()
     }
 }

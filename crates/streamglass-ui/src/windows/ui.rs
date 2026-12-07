@@ -9,16 +9,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase, Div, Entity,
-    IntoElement, ParentElement as _, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    Styled as _, Window, canvas, div, point,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase, Div, ElementId,
+    Entity, FontWeight, IntoElement, ParentElement as _, ScrollEvent, ScrollHandle, SharedString,
+    Stateful, Styled as _, Window, canvas, div, point,
 };
 
 use crate::bridge::{BridgeResult, UiBackendBridge};
 use crate::components::{primitives, window_header};
-use crate::theme::{ActiveStreamglassTheme, StreamglassPalette};
+use crate::theme::{ActiveStreamglassTheme, StreamglassPalette, radii, space, typography};
 
 // The shared primitives live in `crate::components`; they are re-exported here so every existing
 // `ui::…` caller keeps compiling with the same signatures.
@@ -83,10 +86,10 @@ pub fn notice_text(text: impl Into<SharedString>, p: &StreamglassPalette) -> Div
 /// `.lab-grid`: two-column responsive form grid.
 #[must_use]
 pub fn grid(children: Vec<AnyElement>) -> Div {
-    let mut rows = div().flex().flex_col().gap(px(8.0));
+    let mut rows = div().flex().flex_col().gap(px(space::MD));
     let mut iter = children.into_iter().peekable();
     while iter.peek().is_some() {
-        let mut row = div().flex().gap(px(10.0));
+        let mut row = div().flex().gap(px(space::LG));
         for _ in 0..2 {
             if let Some(child) = iter.next() {
                 row = row.child(div().flex_1().min_w(px(0.0)).child(child));
@@ -107,7 +110,7 @@ pub fn setting_summary(
 ) -> Div {
     div()
         .flex()
-        .gap(px(10.0))
+        .gap(px(space::LG))
         .items_start()
         .child(
             div()
@@ -119,7 +122,7 @@ pub fn setting_summary(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(space::XXS))
                 .child(strong(title))
                 .child(muted(body, p)),
         )
@@ -135,11 +138,11 @@ pub fn setting_summary_icon(
 ) -> Div {
     div()
         .flex()
-        .gap(px(10.0))
+        .gap(px(space::LG))
         .items_start()
         .child(
             div()
-                .pt(px(2.0))
+                .pt(px(space::XXS))
                 .flex_none()
                 .child(icon(glyph, 16.0, p.accent)),
         )
@@ -147,10 +150,230 @@ pub fn setting_summary_icon(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(space::XXS))
                 .child(strong(title))
                 .child(muted(body, p)),
         )
+}
+
+// ---------------------------------------------------------------------------
+// Form layout (Settings): aligned label column, grouped rows, switches, inline status
+// ---------------------------------------------------------------------------
+
+/// Width of the label column shared by every [`form_row`], so controls line up on one edge.
+pub const FORM_LABEL_WIDTH: f32 = 168.0;
+
+/// Pane heading: a 14px/600 title with a muted one-line description underneath.
+#[must_use]
+pub fn pane_title(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    p: &StreamglassPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::XS))
+        .pb(px(space::XS))
+        .child(
+            div()
+                .text_size(px(typography::H2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(muted(description, p))
+}
+
+/// Small uppercase-free group label above a [`form_group`] (12px/600, secondary).
+#[must_use]
+pub fn group_label(title: impl Into<SharedString>, p: &StreamglassPalette) -> Div {
+    div()
+        .mt(px(space::MD))
+        .text_size(px(typography::BASE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text_secondary.to_hsla())
+        .child(title.into())
+}
+
+/// A bordered, rounded group whose rows are separated by hairlines (macOS "inset grouped" list).
+#[must_use]
+pub fn form_group(rows: Vec<AnyElement>, p: &StreamglassPalette) -> Div {
+    let mut group = div()
+        .flex()
+        .flex_col()
+        .rounded(px(radii::CALLOUT))
+        .border_1()
+        .border_color(p.line.to_hsla())
+        .bg(p.input.to_hsla())
+        .overflow_hidden();
+    for (index, row) in rows.into_iter().enumerate() {
+        group = group.child(
+            div()
+                .when(index > 0, |d| {
+                    d.border_t_1().border_color(p.line_subtle.to_hsla())
+                })
+                .child(row),
+        );
+    }
+    group
+}
+
+fn form_row_with(
+    align_top: bool,
+    label: SharedString,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    p: &StreamglassPalette,
+) -> Div {
+    div()
+        .flex()
+        .gap(px(space::XL))
+        .px(px(space::LG))
+        .py(px(space::LG))
+        .when(align_top, |d| d.items_start())
+        .when(!align_top, |d| d.items_center())
+        .child(
+            div()
+                .w(px(FORM_LABEL_WIDTH))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(space::XXS))
+                // Optical correction: centres a 12px label on the first line of a 28px control.
+                .when(align_top, |d| d.pt(px(space::SM)))
+                .child(div().text_size(px(typography::BASE)).child(label))
+                .children(hint.map(|h| muted(h, p))),
+        )
+        .child(div().flex_1().min_w(px(0.0)).child(control))
+}
+
+/// `label (+ hint) | control` row for single-line controls (vertically centred).
+#[must_use]
+pub fn form_row(
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    p: &StreamglassPalette,
+) -> Div {
+    form_row_with(false, label.into(), hint, control, p)
+}
+
+/// [`form_row`] for tall controls (text areas, lists, button groups): the label sits at the top.
+#[must_use]
+pub fn form_row_top(
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    control: impl IntoElement,
+    p: &StreamglassPalette,
+) -> Div {
+    form_row_with(true, label.into(), hint, control, p)
+}
+
+/// `title + description | switch` row. The switch carries the accessible name.
+#[must_use]
+pub fn toggle_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    checked: bool,
+    on_change: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    p: &StreamglassPalette,
+) -> Div {
+    let label: SharedString = label.into();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(space::XL))
+        .px(px(space::LG))
+        .py(px(space::LG))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(space::XXS))
+                .child(div().text_size(px(typography::BASE)).child(label.clone()))
+                .children(hint.map(|h| muted(h, p))),
+        )
+        .child(
+            Switch::new(id)
+                .checked(checked)
+                .small()
+                .accessibility_label(label)
+                .on_change(on_change),
+        )
+}
+
+/// `title + description | action` row: the action (a button) sits on the right.
+#[must_use]
+pub fn action_row(
+    label: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    action: impl IntoElement,
+    p: &StreamglassPalette,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(space::XL))
+        .px(px(space::LG))
+        .py(px(space::LG))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(space::XXS))
+                .child(div().text_size(px(typography::BASE)).child(label.into()))
+                .children(hint.map(|h| muted(h, p))),
+        )
+        .child(div().flex_none().child(action))
+}
+
+fn status_line(
+    glyph: IconName,
+    tone: crate::theme::Color,
+    text: impl Into<SharedString>,
+    text_color: crate::theme::Color,
+) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(space::SM))
+        .text_size(px(11.5))
+        .text_color(text_color.to_hsla())
+        .child(div().pt(px(1.0)).flex_none().child(icon(glyph, 12.0, tone)))
+        .child(div().flex_1().min_w(px(0.0)).child(text.into()))
+}
+
+/// Error line with a leading alert glyph (`role=alert`).
+#[must_use]
+pub fn inline_error(text: impl Into<SharedString>, p: &StreamglassPalette) -> Div {
+    status_line(IconName::CircleAlert, p.danger, text, p.danger)
+}
+
+/// Success line with a leading check glyph.
+#[must_use]
+pub fn inline_success(text: impl Into<SharedString>, p: &StreamglassPalette) -> Div {
+    status_line(IconName::CircleCheck, p.q_ok, text, p.text_secondary)
+}
+
+/// Neutral status line with a leading info glyph.
+#[must_use]
+pub fn inline_notice(text: impl Into<SharedString>, p: &StreamglassPalette) -> Div {
+    status_line(IconName::Info, p.accent, text, p.text_secondary)
+}
+
+/// Write text to the clipboard and confirm with the shared "Copied…" toast.
+pub fn copy_with_toast(text: impl Into<String>, message: &'static str, cx: &mut App) {
+    copy_text(text, cx);
+    let store = crate::store(cx);
+    store.update(cx, |s, cx| {
+        s.push_toast(crate::bridge::Toast::new(message), None);
+        cx.notify();
+    });
 }
 
 /// Single-line text input state.

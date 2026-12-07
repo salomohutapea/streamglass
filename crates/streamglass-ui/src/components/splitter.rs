@@ -3,8 +3,8 @@
 //! - [`SplitterAxis`], [`clamp_size`], [`dragged_size`] and [`SplitterState`] are pure math (unit
 //!   tested): clamping to `[min, max]`, converting pointer travel into a new size, keyboard
 //!   steps and double-click reset to the default.
-//! - [`Splitter`] builds the 5px handle element: idle `--line`, accent on hover and while
-//!   dragging, `col-resize` / `row-resize` cursor, optional focus handle + key context so arrow
+//! - [`Splitter`] builds the 5px handle element: idle `--line`, light accent on hover and keyboard
+//!   focus, stronger accent while pressed/dragging, `col-resize` / `row-resize` cursor, optional focus handle + key context so arrow
 //!   keys can resize it, and an optional double-click reset.
 
 use crate::zoom::{self, px};
@@ -15,6 +15,7 @@ use gpui_kit::{
     Styled as _, Window, div,
 };
 
+use super::primitives::focus_ring_shadow;
 use crate::theme::{StreamglassPalette, metrics};
 
 /// Which way the handle resizes.
@@ -229,9 +230,13 @@ impl Splitter {
         palette: &StreamglassPalette,
     ) -> Stateful<Div> {
         let vertical = self.axis == SplitterAxis::Vertical;
-        let accent = palette.splitter_hover().to_hsla();
+        let palette_copy = *palette;
+        let hover = palette.splitter_hover().to_hsla();
+        // Pressed / dragging reads stronger than hover so the grab is acknowledged immediately.
+        let pressed = palette.splitter_active().to_hsla();
+        let focus_bg = palette.splitter_hover().to_hsla();
         let idle = if self.dragging {
-            palette.splitter_hover()
+            palette.splitter_active()
         } else {
             palette.line
         }
@@ -246,6 +251,7 @@ impl Splitter {
             handle = handle.key_context(context);
         }
         if let Some(focus) = self.focus {
+            let focus = focus.tab_stop(true);
             let on_press = focus.clone();
             handle = handle
                 .track_focus(&focus)
@@ -257,7 +263,10 @@ impl Splitter {
             handle = handle.on_double_click(move |_, window, cx| reset(window, cx));
         }
         handle
-            .hover(move |style| style.bg(accent))
+            .hover(move |style| style.bg(hover))
+            .active(move |style| style.bg(pressed))
+            // Keyboard focus (arrow keys resize) must be visible, not only on hover.
+            .focus_visible(move |style| style.bg(focus_bg).shadow(focus_ring_shadow(&palette_copy)))
             .on_drag(payload, |_, _, _, cx: &mut App| -> Entity<SplitterGhost> {
                 cx.new(|_| SplitterGhost)
             })

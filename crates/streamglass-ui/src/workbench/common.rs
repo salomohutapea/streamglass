@@ -176,6 +176,7 @@ pub(crate) fn toggle_proxy(cx: &mut App) {
             update_store(cx, true, |s, _| {
                 s.snapshot.settings = std::sync::Arc::new(settings);
                 s.busy = false;
+                s.action_error = None;
             });
         },
     );
@@ -282,6 +283,43 @@ pub(crate) fn copy_text(text: String, toast: &str, cx: &mut App) {
     });
 }
 
+/// Shell environment export command for HTTP/HTTPS proxy usage (`export http_proxy=… https_proxy=…`).
+pub(crate) fn proxy_shell_exports(address: &str) -> String {
+    let address = address.trim();
+    if address.is_empty() {
+        return String::new();
+    }
+    format!("export http_proxy=http://{address} https_proxy=http://{address}")
+}
+
+/// Copy the proxy `host:port` address to the clipboard and show a confirmation toast.
+pub(crate) fn copy_proxy_address(address: &str, cx: &mut App) {
+    let address = address.trim();
+    if address.is_empty() {
+        return;
+    }
+    copy_text(address.to_string(), &format!("Copied {address}"), cx);
+}
+
+/// Copy shell proxy export commands to the clipboard and show a confirmation toast.
+pub(crate) fn copy_proxy_shell_exports(address: &str, cx: &mut App) {
+    let exports = proxy_shell_exports(address);
+    if exports.is_empty() {
+        return;
+    }
+    copy_text(exports, "Copied shell proxy exports", cx);
+}
+
+/// Open Settings directly on the Proxy section.
+pub(crate) fn open_proxy_settings(cx: &mut App) {
+    route(
+        UtilityWindowRoute::Settings {
+            section: Some(crate::bridge::SettingsSection::Proxy),
+        },
+        cx,
+    );
+}
+
 /// Whether ⌘C / "Export cURL" may run for this row (`copySelectedCurl`): a decrypted request
 /// with no native text selection taking precedence.
 pub(crate) fn can_copy_curl(row: Option<&streamglass_core::StateRow>, text_selected: bool) -> bool {
@@ -311,11 +349,21 @@ fn save_payload(payload: crate::bridge::ExportPayload, cx: &mut App) {
         let Ok(Ok(Some(path))) = path.await else {
             return;
         };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&payload.suggested_name)
+            .to_string();
         let written = cx
             .background_spawn(async move { std::fs::write(&path, &payload.bytes) })
             .await;
-        if let Err(error) = written {
-            cx.update(|cx| report_error(BridgeError::Io(error.to_string()), cx));
+        match written {
+            Ok(()) => cx.update(|cx| {
+                update_store(cx, false, |s, _| {
+                    s.push_toast(Toast::new(format!("Saved {filename}")), None);
+                });
+            }),
+            Err(error) => cx.update(|cx| report_error(BridgeError::Io(error.to_string()), cx)),
         }
     })
     .detach();
@@ -581,5 +629,14 @@ mod tests {
         assert_eq!(drag_capture_ids("r2", &selection, &rows), vec!["r2"]);
         assert_eq!(drag_capture_label(&rows[0], 1).as_ref(), "GET /one");
         assert_eq!(drag_capture_label(&rows[0], 2).as_ref(), "2 requests");
+    }
+
+    #[test]
+    fn proxy_shell_exports_formats_http_and_https_vars() {
+        assert_eq!(
+            proxy_shell_exports("127.0.0.1:9090"),
+            "export http_proxy=http://127.0.0.1:9090 https_proxy=http://127.0.0.1:9090"
+        );
+        assert_eq!(proxy_shell_exports("  "), "");
     }
 }

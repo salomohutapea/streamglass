@@ -13,6 +13,30 @@ pub struct PreparedJson {
     pub is_json: bool,
 }
 
+/// Lightweight body syntax classification for the JSON body editor toolbar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JsonBodyStatus {
+    Empty,
+    ValidJson,
+    InvalidJson(String),
+    PlainText,
+}
+
+/// Inspect an editable body string for live JSON syntax feedback.
+pub(crate) fn inspect_json_body(value: &str) -> JsonBodyStatus {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return JsonBodyStatus::Empty;
+    }
+    match serde_json::from_str::<serde::de::IgnoredAny>(trimmed) {
+        Ok(_) => JsonBodyStatus::ValidJson,
+        Err(err) if trimmed.starts_with(['{', '[']) => {
+            JsonBodyStatus::InvalidJson(format!("Line {}, col {}", err.line(), err.column()))
+        }
+        Err(_) => JsonBodyStatus::PlainText,
+    }
+}
+
 /// Indentation depth cap (`'  '.repeat(Math.min(depth, 100))`).
 const MAX_INDENT_DEPTH: usize = 100;
 
@@ -197,6 +221,17 @@ pub fn header_pairs_value(pairs: &[(String, String)]) -> Value {
     )
 }
 
+/// Format ordered header `(name, value)` pairs as pretty-printed JSON (`[["Name", "value"]]`),
+/// matching [`format_header_pairs`] byte-for-byte while preserving duplicates and order.
+pub fn serialize_header_pairs(pairs: &[(String, String)]) -> String {
+    serde_json::to_string_pretty(&header_pairs_value(pairs)).unwrap_or_else(|_| "[]".into())
+}
+
+/// True when `text` parses as the exact same ordered `(name, value)` pairs as `pairs`.
+pub fn header_pairs_equal_json(text: &str, pairs: &[(String, String)]) -> bool {
+    parse_header_pairs(text).as_deref() == Ok(pairs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +294,90 @@ mod tests {
             header_pairs_value(&[("a".into(), "b".into())]),
             json!([["a", "b"]])
         );
+    }
+
+    #[test]
+    fn inspect_json_body_classifies_empty_valid_invalid_and_plain() {
+        assert_eq!(inspect_json_body("   "), JsonBodyStatus::Empty);
+        assert_eq!(inspect_json_body(r#"{"a": 1}"#), JsonBodyStatus::ValidJson);
+        assert_eq!(inspect_json_body("hello world"), JsonBodyStatus::PlainText);
+        match inspect_json_body("{\n  \"a\": \n}") {
+            JsonBodyStatus::InvalidJson(pos) => assert!(pos.contains("Line"), "{pos}"),
+            other => panic!("expected InvalidJson, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn header_pairs_round_trip_preserves_duplicates_and_order() {
+        let pairs = vec![
+            ("Set-Cookie".to_string(), "a=1; Path=/".to_string()),
+            ("X-Trace".to_string(), "first".to_string()),
+            ("Set-Cookie".to_string(), "b=2; HttpOnly".to_string()),
+            ("X-Trace".to_string(), "second".to_string()),
+            ("Set-Cookie".to_string(), "a=1; Path=/".to_string()),
+        ];
+        let json_text = serialize_header_pairs(&pairs);
+        assert_eq!(parse_header_pairs(&json_text).unwrap(), pairs);
+        assert_eq!(
+            json_text,
+            format_header_pairs(Some(&header_pairs_value(&pairs)))
+        );
+    }
+
+    #[test]
+    fn header_pairs_round_trip_preserves_empty_values_and_names() {
+        let empty_list: Vec<(String, String)> = Vec::new();
+        assert_eq!(serialize_header_pairs(&empty_list), "[]");
+        assert_eq!(parse_header_pairs("[]").unwrap(), empty_list);
+
+        let pairs = vec![
+            ("X-Empty-Value".to_string(), String::new()),
+            (String::new(), "orphan-value".to_string()),
+            (String::new(), String::new()),
+        ];
+        let json_text = serialize_header_pairs(&pairs);
+        assert_eq!(parse_header_pairs(&json_text).unwrap(), pairs);
+    }
+
+    #[test]
+    fn header_pairs_round_trip_preserves_unicode_and_json_escapes() {
+        let pairs = vec![
+            ("X-Greeting".to_string(), "café crème 🚀".to_string()),
+            ("X-日本語".to_string(), "テスト値".to_string()),
+            (
+                "X-Escaped".to_string(),
+                "quote \" slash \\ line\nbreak\ttab".to_string(),
+            ),
+        ];
+        let json_text = serialize_header_pairs(&pairs);
+        assert_eq!(parse_header_pairs(&json_text).unwrap(), pairs);
+    }
+
+    #[test]
+    fn header_pairs_rejects_invalid_json_and_compares_equality() {
+        for bad in [
+            "",
+            "   ",
+            "{}",
+            "[[1, \"v\"]]",
+            "[[\"only-name\"]]",
+            "[[\"a\", \"b\", \"c\"]]",
+        ] {
+            assert_eq!(parse_header_pairs(bad), Err(HEADERS_ERROR.to_string()));
+            assert!(!header_pairs_equal_json(bad, &[]));
+        }
+
+        let pairs = vec![
+            ("Accept".to_string(), "application/json".to_string()),
+            ("Accept".to_string(), "text/plain".to_string()),
+        ];
+        assert!(header_pairs_equal_json(
+            "[[\"Accept\",\"application/json\"],[\"Accept\",\"text/plain\"]]",
+            &pairs
+        ));
+        assert!(!header_pairs_equal_json(
+            "[[\"Accept\",\"text/plain\"],[\"Accept\",\"application/json\"]]",
+            &pairs
+        ));
     }
 }

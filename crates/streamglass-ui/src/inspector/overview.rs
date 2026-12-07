@@ -11,7 +11,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, FontWeight, IntoElement, ParentElement as _,
+    AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Styled as _, div,
 };
 use streamglass_core::{CaptureRecord, HttpMessage, TlsFailureInfo};
@@ -22,7 +22,12 @@ use super::ui;
 use super::{InspectorPanel, TimingWaterfall};
 use crate::bridge::{ToolId, UtilityWindowRoute};
 use crate::state::{AppStore, InspectorTab, format_duration};
-use crate::theme::ActiveStreamglassTheme;
+use crate::theme::{ActiveStreamglassTheme, StreamglassPalette, radii, space, typography};
+
+/// Hover group of one custom-field block (reveals its per-value copy buttons).
+const FIELD_GROUP: &str = "inspector-custom-field";
+/// Hover group of one header line (row tint plus copy button).
+const HEADER_ROW_GROUP: &str = "inspector-header-row";
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -210,6 +215,33 @@ fn device_label(record: &CaptureRecord, store: &AppStore) -> (String, String) {
 // Views
 // ---------------------------------------------------------------------------
 
+/// Danger-tinted callout for an engine error, so a failure stands out from the muted facts
+/// around it instead of reading as one more line of text.
+fn error_callout(id: &'static str, text: String, palette: &StreamglassPalette) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(space::SM))
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .rounded(px(radii::CARD))
+        .border_1()
+        .border_color(palette.danger.opacity(0.35).to_hsla())
+        .bg(palette.danger.opacity(0.08).to_hsla())
+        .child(div().pt(px(space::XXS)).flex_shrink_0().child(ui::icon(
+            IconName::TriangleAlert,
+            13.0,
+            palette.danger,
+        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(ui::selectable_error_text(id, text, palette)),
+        )
+        .into_any_element()
+}
+
 impl InspectorPanel {
     /// `CustomFieldsSection`: engine-extracted fields read from this tab's content.
     pub(crate) fn render_custom_fields(
@@ -245,19 +277,38 @@ impl InspectorPanel {
                     .map(|(j, value)| {
                         let text =
                             custom_fields::pretty_value(value).unwrap_or_else(|| value.clone());
-                        ui::selectable_mono(format!("ov-cf-{i}-val-{j}"), text, cx)
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(space::XS))
+                            .child(
+                                ui::selectable_mono(format!("ov-cf-{i}-val-{j}"), text.clone(), cx)
+                                    .flex_1(),
+                            )
+                            .child(ui::hover_copy_button(
+                                format!("ov-cf-{i}-copy-{j}"),
+                                text,
+                                format!("Copied {}", field.name),
+                                FIELD_GROUP,
+                                &palette,
+                            ))
                             .into_any_element()
                     })
                     .collect();
                 div()
+                    .group(FIELD_GROUP)
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(space::XXS))
+                    .pb(px(space::SM))
+                    .when(i + 1 < shown.len(), |d| {
+                        d.border_b_1().border_color(palette.line_subtle.to_hsla())
+                    })
                     .child(
                         div()
                             .flex()
                             .items_baseline()
-                            .gap(px(8.0))
+                            .gap(px(space::MD))
                             .child(
                                 ui::selectable_text(
                                     format!("ov-cf-{i}-name"),
@@ -267,7 +318,7 @@ impl InspectorPanel {
                             )
                             .child(
                                 ui::selectable_muted(format!("ov-cf-{i}-loc"), location, &palette)
-                                    .text_size(px(11.0)),
+                                    .text_size(px(typography::BADGE)),
                             ),
                     )
                     .when(!state.is_empty(), |d| {
@@ -280,7 +331,7 @@ impl InspectorPanel {
                     .children(values)
                     .children(custom_fields::values_note(field).map(|n| {
                         ui::selectable_muted(format!("ov-cf-{i}-note"), n, &palette)
-                            .text_size(px(10.0))
+                            .text_size(px(typography::INSPECTOR_PILL))
                     }))
                     .into_any_element()
             })
@@ -291,6 +342,7 @@ impl InspectorPanel {
                 .ghost()
                 .small()
                 .cursor_pointer()
+                .tooltip("Edit in Tools ▸ Custom Fields")
                 .on_click(cx.listener(move |_, _, _, cx| {
                     crate::request_route(
                         UtilityWindowRoute::Tools {
@@ -336,18 +388,25 @@ impl InspectorPanel {
         let body = open.then(|| {
             if headers.is_empty() {
                 return ui::selectable_muted(format!("hdr-{key}-empty"), "No headers", &palette)
+                    .pl(px(space::XL))
                     .into_any_element();
             }
+            let hover_fill = palette.hover.opacity(0.55).to_hsla();
             div()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
-                .pl(px(16.0))
+                .pl(px(space::XL))
                 .children(headers.iter().enumerate().map(|(i, (name, value))| {
                     div()
+                        .group(HEADER_ROW_GROUP)
                         .flex()
-                        .gap(px(8.0))
+                        .items_start()
+                        .gap(px(space::MD))
                         .min_w_0()
+                        .px(px(space::XS))
+                        .py(px(space::XXS))
+                        .rounded(px(radii::BADGE))
+                        .group_hover(HEADER_ROW_GROUP, move |s| s.bg(hover_fill))
                         .child(
                             ui::selectable_text(
                                 format!("hdr-{key}-k-{i}"),
@@ -361,6 +420,13 @@ impl InspectorPanel {
                             ui::selectable_mono(format!("hdr-{key}-v-{i}"), value.clone(), cx)
                                 .flex_1(),
                         )
+                        .child(ui::hover_copy_button(
+                            format!("hdr-{key}-copy-{i}"),
+                            format!("{name}: {value}"),
+                            format!("Copied {name}"),
+                            HEADER_ROW_GROUP,
+                            &palette,
+                        ))
                 }))
                 .into_any_element()
         });
@@ -396,7 +462,7 @@ impl InspectorPanel {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(ui::icon(IconName::TriangleAlert, 15.0, color))
                     .child(ui::selectable_text(
@@ -408,7 +474,7 @@ impl InspectorPanel {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(4.0))
+                    .gap(px(space::XS))
                     .child(ui::selectable_text(
                         "ov-tls-desc",
                         if server {
@@ -424,11 +490,12 @@ impl InspectorPanel {
                     )),
             )
             .children(hints.into_iter().enumerate().map(|(i, hint)| {
-                ui::selectable_text(format!("ov-tls-hint-{i}"), format!("• {hint}")).pl(px(8.0))
+                ui::selectable_text(format!("ov-tls-hint-{i}"), format!("• {hint}"))
+                    .pl(px(space::MD))
             }))
             .when(!host.is_empty(), |d| {
                 d.child(
-                    div().flex().gap(px(6.0)).child(
+                    div().flex().gap(px(space::SM)).child(
                         Button::new("tls-stop-inspecting")
                             .label(format!("Stop inspecting {host}"))
                             .disabled(busy)
@@ -463,7 +530,7 @@ impl InspectorPanel {
         let value = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .min_w_0()
             .child(ui::icon(IconName::Smartphone, 12.0, palette.muted))
             .child(ui::selectable_text(format!("{prefix}-dev-v"), name))
@@ -472,7 +539,7 @@ impl InspectorPanel {
                 |d| {
                     d.child(
                         ui::selectable_muted(format!("{prefix}-dev-local"), "local", &palette)
-                            .text_size(px(10.0)),
+                            .text_size(px(typography::INSPECTOR_PILL)),
                     )
                 },
             );
@@ -494,34 +561,29 @@ impl InspectorPanel {
 
         // Connection.
         children.push(ui::h3("Connection", &palette).into_any_element());
-        let url = record.url.clone();
-        let url_value = div()
-            .flex()
-            .items_start()
-            .gap(px(4.0))
-            .min_w_0()
-            .child(
-                ui::selectable_text("ov-url-val", SharedString::from(record.url.clone())).flex_1(),
-            )
-            .child(
-                Button::new("copy-url")
-                    .icon(IconName::Copy)
-                    .ghost()
-                    .small()
-                    .cursor_pointer()
-                    .tooltip("Copy URL")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                        this.toast("Copied URL".into(), cx);
-                    })),
-            );
+        // The URL is the one value people copy constantly, so its row carries the hover copy
+        // button (same affordance as every other row) instead of a permanent button.
+        let url_value = ui::selectable_text("ov-url-val", SharedString::from(record.url.clone()))
+            .font_family(ui::mono_font(cx))
+            .text_size(px(typography::CODE - 1.0));
+        let method_color = palette.method_color(&record.method);
+        let method_value = ui::selectable_text("ov-method-v", record.method.clone())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(method_color.to_hsla());
         let mut rows = vec![
-            ui::dl_row_element(
+            ui::dl_row_copyable(
+                "ov-url-copy",
                 ui::selectable_text("ov-url-k", "URL").into_any_element(),
                 url_value.into_any_element(),
+                record.url.clone(),
+                "Copied URL",
                 &palette,
             ),
-            ui::selectable_dl_row("ov-method", "Method", record.method.clone(), &palette),
+            ui::dl_row_element(
+                ui::selectable_text("ov-method-k", "Method").into_any_element(),
+                method_value.into_any_element(),
+                &palette,
+            ),
         ];
         if record.ssl_inspected == Some(true) {
             rows.push(ui::selectable_dl_row(
@@ -539,12 +601,30 @@ impl InspectorPanel {
                 &palette,
             ));
         }
-        rows.push(ui::selectable_dl_row(
-            "ov-status",
-            "Status",
-            record
-                .status_code
-                .map_or_else(|| "Waiting".to_string(), |s| s.to_string()),
+        // Status leads with a dot in the same colour as the header pill and the table row.
+        let status_text = record
+            .status_code
+            .map_or_else(|| "Waiting".to_string(), ui::format_status_with_reason);
+        let status_color = super::panel::summary_status_color(record, &palette);
+        rows.push(ui::dl_row_copyable(
+            "ov-status-copy",
+            ui::selectable_text("ov-status-k", "Status").into_any_element(),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .min_w_0()
+                .child(
+                    div()
+                        .size(px(7.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(status_color.to_hsla()),
+                )
+                .child(ui::selectable_text("ov-status-v", status_text.clone()))
+                .into_any_element(),
+            status_text,
+            "Copied Status",
             &palette,
         ));
         rows.push(ui::selectable_dl_row(
@@ -566,9 +646,7 @@ impl InspectorPanel {
             ));
         }
         if let Some(error) = record.error.as_ref().filter(|e| !e.is_empty()) {
-            children.push(
-                ui::selectable_error_text("ov-error", error.clone(), &palette).into_any_element(),
-            );
+            children.push(error_callout("ov-error", error.clone(), &palette));
         }
 
         // Retention notices: capture limits never truncate forwarded data.
@@ -590,7 +668,7 @@ impl InspectorPanel {
                 div()
                     .flex()
                     .items_start()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .child(ui::icon(IconName::Info, 13.0, palette.muted))
                     .child(
                         ui::selectable_muted(format!("ov-notice-{i}"), notice, &palette).flex_1(),
@@ -694,7 +772,7 @@ impl InspectorPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .children(children)
             .into_any_element()
     }
@@ -718,7 +796,7 @@ impl InspectorPanel {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
+                        .gap(px(space::LG))
                         .child(ui::icon(IconName::LockKeyhole, 19.0, palette.muted).flex_shrink_0())
                         .child(
                             div()
@@ -726,7 +804,7 @@ impl InspectorPanel {
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(2.0))
+                                .gap(px(space::XXS))
                                 .child(
                                     ui::selectable_text("tun-card-title", "Encrypted HTTPS connection")
                                         .font_weight(FontWeight::SEMIBOLD),
@@ -759,14 +837,16 @@ impl InspectorPanel {
             ui::selectable_dl_row("tun-conn", "Connection", connection, &palette),
         ];
         self.identity_rows("tun", record, &mut rows, cx);
-        children.push(ui::dl_boxed(rows, &palette).mt(px(8.0)).into_any_element());
+        children.push(
+            ui::dl_boxed(rows, &palette)
+                .mt(px(space::SM))
+                .into_any_element(),
+        );
         if let Some(failure) = &record.tls_failure {
             children.push(self.render_tls_failure(failure, &host, cx));
         }
         if let Some(error) = record.error.as_ref().filter(|e| !e.is_empty()) {
-            children.push(
-                ui::selectable_error_text("tun-error", error.clone(), &palette).into_any_element(),
-            );
+            children.push(error_callout("tun-error", error.clone(), &palette));
         }
         if let Some(reason) = record
             .interruption_reason
@@ -788,8 +868,8 @@ impl InspectorPanel {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .pt(px(6.0))
+                .gap(px(space::SM))
+                .pt(px(space::SM))
                 .child(ui::selectable_muted("tun-msg-1", message, &palette))
                 .child(ui::selectable_muted(
                     "tun-msg-2",
@@ -800,7 +880,7 @@ impl InspectorPanel {
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap(px(6.0))
+                        .gap(px(space::SM))
                         .child(
                             Button::new("tunnel-inspection")
                                 .label(if enabled {
@@ -830,7 +910,7 @@ impl InspectorPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .children(children)
             .into_any_element()
     }

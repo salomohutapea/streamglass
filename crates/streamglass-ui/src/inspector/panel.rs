@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,11 +21,12 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, DispatchPhase, Div,
-    DragMoveEvent, ElementId, Entity, FontWeight, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, ScrollEvent, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, anchored, canvas,
-    deferred, div, point,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, ClipboardItem,
+    Context, DispatchPhase, Div, DragMoveEvent, ElementId, Entity, FocusHandle, FontWeight, Image,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    ScrollEvent, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, anchored, canvas, deferred, div, ease_out_quint,
+    point,
 };
 use streamglass_core::{CaptureRecord, PendingGate, SettingsUpdate, StateRow};
 
@@ -35,9 +37,9 @@ use super::{json_format, overview, sse_view, ui};
 use crate::actions::{self, contexts};
 use crate::bridge::{ExportKind, SettingsSection, SetupPage, Toast, UtilityWindowRoute};
 use crate::components::{
-    GlassSpec, HoverExpandTracker, expand_icon_button, expand_icon_button_glass, glass,
-    glass_capsule, glass_scope_begin, glass_scope_sweep, motion as ui_motion, window_drag_root,
-    window_header_frame,
+    GlassSpec, HoverExpandTracker, expand_icon_button, expand_icon_button_glass,
+    focus_ring_inset_shadow, focusable_button, glass, glass_capsule, glass_scope_begin,
+    glass_scope_sweep, motion as ui_motion, window_drag_root, window_header_frame,
 };
 use crate::menu::MenuWindowRole;
 use crate::overlays::walkthrough;
@@ -45,7 +47,7 @@ use crate::prefs::InspectorPosition;
 use crate::state::{AppStore, InspectorTab, StoreEvent, row_device_id};
 use crate::theme::{
     ActiveStreamglassTheme, Color, StreamglassPalette, ThemeMode, metrics, motion as theme_motion,
-    typography,
+    radii, space, typography,
 };
 
 /// Key context of the inspector root.
@@ -185,20 +187,34 @@ pub fn right_top_height_px(ratio: f32, total_height: f32) -> f32 {
 }
 
 type PaneTabAction =
-    Box<dyn Fn(&mut InspectorPanel, &mut Window, &mut Context<InspectorPanel>) + 'static>;
+    Rc<dyn Fn(&mut InspectorPanel, &mut Window, &mut Context<InspectorPanel>) + 'static>;
 
 struct PaneTabSpec {
     id: SharedString,
     label: &'static str,
     count: Option<usize>,
     active: bool,
+    focus: FocusHandle,
     on_select: PaneTabAction,
+}
+
+/// Step `current` forward (`delta = 1`) or backward (`delta = -1`) through [`InspectorTab::ALL`],
+/// wrapping at either end.
+#[must_use]
+pub fn cycle_inspector_tab(current: InspectorTab, delta: isize) -> InspectorTab {
+    let len = InspectorTab::ALL.len() as isize;
+    let index = InspectorTab::ALL
+        .iter()
+        .position(|tab| *tab == current)
+        .unwrap_or(0) as isize;
+    let next = (index + delta).rem_euclid(len) as usize;
+    InspectorTab::ALL[next]
 }
 
 /// Color for the inspector's top summary status pill (`2xx` green, `3xx` blue, `4xx` amber,
 /// `5xx` red, tunnels/pending muted).
 #[must_use]
-fn summary_status_color(
+pub(super) fn summary_status_color(
     record: &CaptureRecord,
     palette: &StreamglassPalette,
 ) -> crate::theme::Color {
@@ -394,6 +410,8 @@ pub struct InspectorPanel {
     scroll: [ScrollHandle; 5],
     request_tabs_scroll: ScrollHandle,
     response_tabs_scroll: ScrollHandle,
+    request_tab_focus: [FocusHandle; RequestPaneTab::ALL.len()],
+    response_tab_focus: [FocusHandle; ResponsePaneTab::ALL.len()],
     pub(super) request_mode: BodyMode,
     pub(super) response_mode: BodyMode,
     /// Disclosures the user opened (closed by default).
@@ -412,6 +430,8 @@ pub struct InspectorPanel {
     export_open: bool,
     /// Layout menu (Right / Below / Open in window) under the header's layout button.
     layout_open: bool,
+    menu_focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
     pub(super) busy: bool,
     pub(super) image: Option<CachedImage>,
     pub(super) request_structure: Option<(String, RequestStructure)>,
@@ -511,6 +531,8 @@ impl InspectorPanel {
             scroll,
             request_tabs_scroll: ScrollHandle::new(),
             response_tabs_scroll: ScrollHandle::new(),
+            request_tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            response_tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             request_mode: BodyMode::Structured,
             response_mode: BodyMode::Structured,
             open: HashSet::new(),
@@ -526,6 +548,8 @@ impl InspectorPanel {
             decode: DecodeState::default(),
             export_open: false,
             layout_open: false,
+            menu_focus: cx.focus_handle(),
+            return_focus: None,
             busy: false,
             image: None,
             request_structure: None,
@@ -635,7 +659,9 @@ impl InspectorPanel {
     /// Switches the active inspector tab (keyboard shortcuts / menu bar) and maps it to the
     /// corresponding Proxyman-style Request or Response parameter tab.
     pub fn select_tab(&mut self, tab: InspectorTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout_open = false;
         self.export_open = false;
+        self.return_focus = None;
         self.apply_inspector_tab_to_panes(tab);
         if self.tab(cx) != tab {
             self.tab_epoch = self.tab_epoch.wrapping_add(1);
@@ -660,6 +686,11 @@ impl InspectorPanel {
         cx.notify();
     }
 
+    fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let next = cycle_inspector_tab(self.tab(cx), delta);
+        self.select_tab(next, window, cx);
+    }
+
     /// Switch the active parameter tab in the Request pane.
     pub fn select_request_tab(
         &mut self,
@@ -667,7 +698,9 @@ impl InspectorPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.layout_open = false;
         self.export_open = false;
+        self.return_focus = None;
         if self.request_tab != tab {
             self.request_tab = tab;
             self.tab_epoch = self.tab_epoch.wrapping_add(1);
@@ -700,7 +733,9 @@ impl InspectorPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.layout_open = false;
         self.export_open = false;
+        self.return_focus = None;
         if self.response_tab != tab {
             self.response_tab = tab;
             self.tab_epoch = self.tab_epoch.wrapping_add(1);
@@ -899,7 +934,9 @@ impl InspectorPanel {
             generation: self.decode.generation + 1,
             ..DecodeState::default()
         };
+        self.layout_open = false;
         self.export_open = false;
+        self.return_focus = None;
         self.image = None;
         self.request_structure = None;
         self._reload = None;
@@ -1240,7 +1277,9 @@ impl InspectorPanel {
 
     /// Export the record (Export cURL / request / response / SSE stream) to a chosen file.
     fn export(&mut self, kind: ExportKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout_open = false;
         self.export_open = false;
+        self.return_focus = None;
         let Some(record) = self.display_record(cx) else {
             return;
         };
@@ -1283,7 +1322,9 @@ impl InspectorPanel {
 
     /// "Export all (.zip)": cURL, request, response and SSE events of this record in one ZIP.
     fn export_bundle(&mut self, cx: &mut Context<Self>) {
+        self.layout_open = false;
         self.export_open = false;
+        self.return_focus = None;
         let Some(record) = self.display_record(cx) else {
             return;
         };
@@ -1292,6 +1333,46 @@ impl InspectorPanel {
         }
         crate::workbench::common::export_bundle(vec![record.id.clone()], cx);
         cx.notify();
+    }
+
+    fn toggle_layout_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout_open {
+            self.close_menus(true, window, cx);
+        } else {
+            self.open_menu(true, window, cx);
+        }
+    }
+
+    fn toggle_export_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_open {
+            self.close_menus(true, window, cx);
+        } else {
+            self.open_menu(false, window, cx);
+        }
+    }
+
+    fn open_menu(&mut self, layout: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let current = window.focused(cx);
+        if current.as_ref().is_none_or(|h| h != &self.menu_focus) {
+            self.return_focus = current;
+        }
+        self.layout_open = layout;
+        self.export_open = !layout;
+        self.menu_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_menus(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = self.layout_open || self.export_open;
+        self.layout_open = false;
+        self.export_open = false;
+        let prev = self.return_focus.take();
+        if restore_focus && let Some(handle) = prev {
+            handle.focus(window, cx);
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     // --- rendering ------------------------------------------------------------------------
@@ -1340,67 +1421,93 @@ impl InspectorPanel {
                     ),
                 ];
                 deferred(
-                    anchored().snap_to_window_with_margin(px(8.0)).child(
-                        div()
-                            .id("inspector-layout-menu")
-                            .mt(px(28.0))
-                            .w(px(170.0))
-                            .p(px(4.0))
-                            .flex()
-                            .flex_col()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(palette.line.to_hsla())
-                            .bg(palette.raised.to_hsla())
-                            .shadow_md()
-                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                this.layout_open = false;
-                                cx.notify();
-                            }))
-                            .children(items.into_iter().map(
-                                |(id, icon, label, checked, enabled)| {
-                                    let fg = if enabled { palette.text } else { palette.muted };
-                                    div()
-                                        .id(id)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .px(px(8.0))
-                                        .py(px(5.0))
-                                        .rounded(px(5.0))
-                                        .text_color(fg.to_hsla())
-                                        .child(ui::icon(icon, 13.0, fg))
-                                        .child(div().flex_1().child(label))
-                                        .when(checked, |d| {
-                                            d.child(ui::icon(IconName::Check, 12.0, palette.text))
-                                        })
-                                        .when(enabled, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.bg(palette.hover.to_hsla()))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.layout_open = false;
-                                                    // Re-choosing the active position would hide
-                                                    // the inspector; a menu pick shouldn't.
-                                                    if checked {
-                                                        cx.notify();
-                                                        return;
-                                                    }
-                                                    match id {
-                                                        "layout-right" => this.choose_position(
-                                                            InspectorPosition::Right,
-                                                            cx,
-                                                        ),
-                                                        "layout-below" => this.choose_position(
-                                                            InspectorPosition::Below,
-                                                            cx,
-                                                        ),
-                                                        _ => this.detach(cx),
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                        })
-                                },
-                            )),
+                    anchored().snap_to_window_with_margin(px(space::MD)).child(
+                        div().mt(px(28.0)).child(ui_motion::fade_slide_down(
+                            div()
+                                .id("inspector-layout-menu")
+                                .track_focus(&self.menu_focus)
+                                .w(px(170.0))
+                                .p(px(space::XS))
+                                .flex()
+                                .flex_col()
+                                .rounded(px(radii::POPUP_MENU))
+                                .border_1()
+                                .border_color(palette.line.to_hsla())
+                                .bg(palette.raised.to_hsla())
+                                .shadow_md()
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if event.keystroke.key == "escape"
+                                            && !event.keystroke.modifiers.modified()
+                                        {
+                                            this.close_menus(true, window, cx);
+                                            cx.stop_propagation();
+                                            window.prevent_default();
+                                        }
+                                    },
+                                ))
+                                // Skip when the press lands on the trigger itself, otherwise the
+                                // click that follows would immediately re-open the menu.
+                                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                    if !this.header_hover.is_hovered("inspector-layout") {
+                                        this.close_menus(false, window, cx);
+                                    }
+                                }))
+                                .children(items.into_iter().map(
+                                    |(id, icon, label, checked, enabled)| {
+                                        let fg = if enabled { palette.text } else { palette.muted };
+                                        div()
+                                            .id(id)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(space::MD))
+                                            .px(px(space::MD))
+                                            .py(px(space::SM))
+                                            .rounded(px(radii::COLUMN_MENU_ITEM))
+                                            .text_color(fg.to_hsla())
+                                            .child(ui::icon(icon, 13.0, fg))
+                                            .child(div().flex_1().child(label))
+                                            .when(checked, |d| {
+                                                d.child(ui::icon(
+                                                    IconName::Check,
+                                                    12.0,
+                                                    palette.text,
+                                                ))
+                                            })
+                                            .when(enabled, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(palette.hover.to_hsla()))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.close_menus(true, window, cx);
+                                                            // Re-choosing the active position would hide
+                                                            // the inspector; a menu pick shouldn't.
+                                                            if checked {
+                                                                return;
+                                                            }
+                                                            match id {
+                                                                "layout-right" => this
+                                                                    .choose_position(
+                                                                        InspectorPosition::Right,
+                                                                        cx,
+                                                                    ),
+                                                                "layout-below" => this
+                                                                    .choose_position(
+                                                                        InspectorPosition::Below,
+                                                                        cx,
+                                                                    ),
+                                                                _ => this.detach(cx),
+                                                            }
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                            })
+                                    },
+                                )),
+                            "inspector-layout-menu-in",
+                            theme_motion::MENU_SLIDE_PX,
+                            theme_motion::MENU_IN_MS,
+                        )),
                     ),
                 )
                 .with_priority(1)
@@ -1430,10 +1537,8 @@ impl InspectorPanel {
                         )
                         .child(ui::icon(IconName::ChevronDown, 10.0, chevron))
                         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.layout_open = !this.layout_open;
-                            this.export_open = false;
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_layout_menu(window, cx);
                         })),
                     )
                     .children(menu)
@@ -1452,42 +1557,80 @@ impl InspectorPanel {
                     (None, "Export all (.zip)"),
                 ];
                 deferred(
-                    anchored().snap_to_window_with_margin(px(8.0)).child(
-                        div()
-                            .mt(px(28.0))
-                            .w(px(170.0))
-                            .p(px(4.0))
-                            .flex()
-                            .flex_col()
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(palette.line.to_hsla())
-                            .bg(palette.raised.to_hsla())
-                            .shadow_md()
-                            .children(items.into_iter().map(|(kind, label)| {
-                                let enabled = exportable;
-                                div()
-                                    .id(SharedString::from(format!("export-{label}")))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .text_color(if enabled {
-                                        palette.text.to_hsla()
-                                    } else {
-                                        palette.muted.to_hsla()
-                                    })
-                                    .when(enabled, |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.bg(palette.hover.to_hsla()))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                match kind {
-                                                    Some(kind) => this.export(kind, window, cx),
-                                                    None => this.export_bundle(cx),
-                                                }
-                                            }))
-                                    })
-                                    .child(label)
-                            })),
+                    anchored().snap_to_window_with_margin(px(space::MD)).child(
+                        div().mt(px(28.0)).child(ui_motion::fade_slide_down(
+                            div()
+                                .id("inspector-export-menu")
+                                .track_focus(&self.menu_focus)
+                                .w(px(170.0))
+                                .p(px(space::XS))
+                                .flex()
+                                .flex_col()
+                                .rounded(px(radii::POPUP_MENU))
+                                .border_1()
+                                .border_color(palette.line.to_hsla())
+                                .bg(palette.raised.to_hsla())
+                                .shadow_md()
+                                .on_key_down(cx.listener(
+                                    |this, event: &KeyDownEvent, window, cx| {
+                                        if event.keystroke.key == "escape"
+                                            && !event.keystroke.modifiers.modified()
+                                        {
+                                            this.close_menus(true, window, cx);
+                                            cx.stop_propagation();
+                                            window.prevent_default();
+                                        }
+                                    },
+                                ))
+                                // Clicking elsewhere dismisses the menu (the Layout menu already did).
+                                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                    if this.export_open
+                                        && !this.header_hover.is_hovered("inspector-export")
+                                    {
+                                        this.close_menus(false, window, cx);
+                                    }
+                                }))
+                                .children(items.into_iter().map(|(kind, label)| {
+                                    let enabled = exportable;
+                                    div()
+                                        .id(SharedString::from(format!("export-{label}")))
+                                        .px(px(space::MD))
+                                        .py(px(space::SM))
+                                        .rounded(px(radii::COLUMN_MENU_ITEM))
+                                        .text_color(if enabled {
+                                            palette.text.to_hsla()
+                                        } else {
+                                            palette.muted.to_hsla()
+                                        })
+                                        .when(enabled, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(palette.hover.to_hsla()))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.close_menus(true, window, cx);
+                                                        match kind {
+                                                            Some(kind) => {
+                                                                this.export(kind, window, cx)
+                                                            }
+                                                            None => this.export_bundle(cx),
+                                                        }
+                                                    },
+                                                ))
+                                        })
+                                        .when(!enabled, |d| {
+                                            d.tooltip(|window, cx| {
+                                                Tooltip::new(
+                                                    "Only decrypted requests can be exported",
+                                                )
+                                                .build(window, cx)
+                                            })
+                                        })
+                                        .child(label)
+                                })),
+                            "inspector-export-menu-in",
+                            theme_motion::MENU_SLIDE_PX,
+                            theme_motion::MENU_IN_MS,
+                        )),
                     ),
                 )
                 .with_priority(1)
@@ -1509,10 +1652,8 @@ impl InspectorPanel {
                         .tooltip(|window, cx| {
                             Tooltip::new("Export selected request").build(window, cx)
                         })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.export_open = !this.export_open;
-                            this.layout_open = false;
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_export_menu(window, cx);
                         })),
                     )
                     .children(menu)
@@ -1556,8 +1697,8 @@ impl InspectorPanel {
             .min_w_0()
             .overflow_hidden()
             .justify_between()
-            .gap(px(8.0))
-            .pr(px(8.0))
+            .gap(px(space::MD))
+            .pr(px(space::MD))
         } else {
             div()
                 .id("inspector-pane-header")
@@ -1570,8 +1711,8 @@ impl InspectorPanel {
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
-                .pl(px(10.0))
+                .gap(px(space::MD))
+                .pl(px(space::LG))
                 .pr(px(crate::workbench::toolbar::ToolbarLayout::for_width(
                     window_width,
                 )
@@ -1587,8 +1728,8 @@ impl InspectorPanel {
                 .flex()
                 .flex_shrink_0()
                 .items_center()
-                .gap(px(2.0))
-                .p(px(2.0))
+                .gap(px(space::XXS))
+                .p(px(space::XXS))
                 .rounded_full()
                 .children(buttons),
         ));
@@ -1628,7 +1769,7 @@ impl InspectorPanel {
             .min_w_0()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .overflow_hidden()
             .child(method_pill)
             .child(status_pill)
@@ -1640,8 +1781,8 @@ impl InspectorPanel {
         let palette = ActiveStreamglassTheme::palette(cx);
         let font_size = typography::CODE - 0.5;
         let width = self.panel_width.unwrap_or(TWO_ROW_HEADER_BELOW);
-        // Mono advance is ~0.6em; reserve padding, gap and the copy button.
-        let max_chars = ((width - 20.0 - 8.0 - 22.0) / (font_size * 0.6))
+        // Mono advance is ~0.6em; reserve padding (2 × LG), gap and the copy button.
+        let max_chars = ((width - 2.0 * space::LG - space::MD - 22.0) / (font_size * 0.6))
             .floor()
             .max(8.0) as usize;
         let full_url = record.url.clone();
@@ -1669,8 +1810,8 @@ impl InspectorPanel {
             .min_w_0()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .px(px(10.0))
+            .gap(px(space::MD))
+            .px(px(space::LG))
             .bg(palette.raised.opacity(0.35).to_hsla())
             .border_t_1()
             .border_b_1()
@@ -1684,7 +1825,7 @@ impl InspectorPanel {
                     .tooltip(move |window, cx| Tooltip::new(tooltip_url.clone()).build(window, cx))
                     .child(text),
             )
-            .child(
+            .child(focusable_button(
                 div()
                     .id("insp-strip-copy-url")
                     .size(px(22.0))
@@ -1692,7 +1833,7 @@ impl InspectorPanel {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(5.0))
+                    .rounded(px(radii::COLUMN_MENU_ITEM))
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.hover.to_hsla()))
                     .child(ui::icon(IconName::Copy, 12.0, palette.text_secondary))
@@ -1701,7 +1842,8 @@ impl InspectorPanel {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
                         this.toast("Copied URL".into(), cx);
                     })),
-            )
+                &palette,
+            ))
             .into_any_element()
     }
 
@@ -1742,11 +1884,11 @@ impl InspectorPanel {
         let method_pill = div()
             .id("insp-summary-method")
             .h(px(20.0))
-            .px(px(7.0))
+            .px(px(space::MD))
             .flex()
             .items_center()
             .flex_shrink_0()
-            .rounded(px(4.0))
+            .rounded(px(radii::BADGE))
             .border_1()
             .border_color(method_color.opacity(0.50).to_hsla())
             .bg(method_color.opacity(0.16).to_hsla())
@@ -1757,12 +1899,12 @@ impl InspectorPanel {
         let status_pill = div()
             .id("insp-summary-status")
             .h(px(20.0))
-            .px(px(7.0))
+            .px(px(space::MD))
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(space::XS))
             .flex_shrink_0()
-            .rounded(px(4.0))
+            .rounded(px(radii::BADGE))
             .border_1()
             .border_color(status_color.opacity(0.55).to_hsla())
             .bg(status_color.opacity(0.20).to_hsla())
@@ -1824,7 +1966,7 @@ impl InspectorPanel {
             .min_w_0()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .overflow_hidden()
             .child(method_pill)
             .child(status_pill)
@@ -1848,7 +1990,7 @@ impl InspectorPanel {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .px(px(10.0))
+                    .px(px(space::LG))
                     .bg(palette.raised.opacity(0.35).to_hsla())
                     .border_b_1()
                     .border_color(palette.line.to_hsla())
@@ -1869,8 +2011,8 @@ impl InspectorPanel {
             strips.push(
                 div()
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::LG))
+                    .py(px(space::XS))
                     .bg(palette.q_warn.opacity(0.10).to_hsla())
                     .border_b_1()
                     .border_color(palette.line.to_hsla())
@@ -1880,7 +2022,7 @@ impl InspectorPanel {
                             format!("{warning}{suffix}"),
                             &palette,
                         )
-                        .text_size(px(11.0)),
+                        .text_size(px(typography::BANNER)),
                     )
                     .into_any_element(),
             );
@@ -1905,6 +2047,7 @@ impl InspectorPanel {
         let text_color = palette.text.to_hsla();
         let muted = palette.muted.to_hsla();
         let hover_bg = palette.hover.to_hsla();
+        let count_fill = palette.line_subtle.to_hsla();
         let wheel_scroll = tabs_scroll.clone();
         let horizontal_wheel_overlay = canvas(
             |_, _, _| {},
@@ -1938,14 +2081,19 @@ impl InspectorPanel {
         )
         .absolute()
         .size_full();
+        let tab_nav: Vec<(FocusHandle, PaneTabAction)> = tabs
+            .iter()
+            .map(|spec| (spec.focus.clone(), Rc::clone(&spec.on_select)))
+            .collect();
+        let key_scroll = tabs_scroll.clone();
         div()
-            .h(px(30.0))
+            .h(px(PANE_TAB_BAR_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
-            .px(px(10.0))
+            .gap(px(space::MD))
+            .px(px(space::LG))
             .bg(palette.raised.opacity(0.45).to_hsla())
             .border_b_1()
             .border_color(palette.line.to_hsla())
@@ -1957,13 +2105,13 @@ impl InspectorPanel {
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(space::XS))
                     .overflow_hidden()
                     .child(
                         div()
                             .flex_shrink_0()
-                            .pr(px(6.0))
-                            .text_size(px(12.0))
+                            .pr(px(space::SM))
+                            .text_size(px(typography::BASE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(text_color)
                             .child(title),
@@ -1973,7 +2121,7 @@ impl InspectorPanel {
                             .w(px(1.0))
                             .h(px(13.0))
                             .flex_shrink_0()
-                            .mr(px(2.0))
+                            .mr(px(space::XXS))
                             .bg(palette.line.to_hsla()),
                     )
                     .child(
@@ -1994,23 +2142,60 @@ impl InspectorPanel {
                                     .track_scroll(&tabs_scroll)
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(space::XS))
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &KeyDownEvent, window, cx| {
+                                            if event.keystroke.modifiers.modified() {
+                                                return;
+                                            }
+                                            let Some(current_ix) = tab_nav
+                                                .iter()
+                                                .position(|(h, _)| h.is_focused(window))
+                                            else {
+                                                return;
+                                            };
+                                            let len = tab_nav.len();
+                                            let next_ix = match event.keystroke.key.as_str() {
+                                                "left" => (current_ix + len - 1) % len,
+                                                "right" => (current_ix + 1) % len,
+                                                "home" => 0,
+                                                "end" => len - 1,
+                                                _ => return,
+                                            };
+                                            let (next_focus, select) = &tab_nav[next_ix];
+                                            next_focus.focus(window, cx);
+                                            key_scroll.scroll_to_item(next_ix);
+                                            select(this, window, cx);
+                                            cx.stop_propagation();
+                                            window.prevent_default();
+                                        },
+                                    ))
                                     .children(tabs.into_iter().map(move |spec| {
                                         let PaneTabSpec {
                                             id,
                                             label,
                                             count,
                                             active,
+                                            focus,
                                             on_select,
                                         } = spec;
+                                        let focus = focus.tab_stop(active);
+                                        let palette_copy = palette;
                                         div()
                                             .id(id)
+                                            .track_focus(&focus)
+                                            .on_any_mouse_down(|_, window, _| {
+                                                window.prevent_default()
+                                            })
+                                            .focus_visible(move |s| {
+                                                s.shadow(focus_ring_inset_shadow(&palette_copy))
+                                            })
                                             .h_full()
-                                            .px(px(6.0))
+                                            .px(px(space::SM))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
+                                            .gap(px(space::XS))
                                             .cursor_pointer()
                                             .border_b_2()
                                             .border_color(if active {
@@ -2018,7 +2203,7 @@ impl InspectorPanel {
                                             } else {
                                                 gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
                                             })
-                                            .text_size(px(11.5))
+                                            .text_size(px(typography::INSPECTOR_TAB))
                                             .font_weight(if active {
                                                 FontWeight::SEMIBOLD
                                             } else {
@@ -2035,9 +2220,19 @@ impl InspectorPanel {
                                             }))
                                             .child(label)
                                             .when_some(count.filter(|c| *c > 0), |d, c| {
+                                                // Count chip: a faint capsule so the number reads as
+                                                // metadata, not part of the label.
                                                 d.child(
                                                     div()
-                                                        .text_size(px(10.0))
+                                                        .min_w(px(16.0))
+                                                        .h(px(14.0))
+                                                        .px(px(space::XS))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(px(radii::PILL))
+                                                        .bg(count_fill)
+                                                        .text_size(px(typography::INSPECTOR_PILL))
                                                         .text_color(if active {
                                                             accent
                                                         } else {
@@ -2062,7 +2257,7 @@ impl InspectorPanel {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .child(ui::icon(IconName::Pause, 14.0, palette.q_warn))
                     .child(
                         ui::selectable_text(
@@ -2136,11 +2331,15 @@ impl InspectorPanel {
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.scroll[index])
-            .pt(px(10.0))
-            .px(px(12.0))
-            .pb(px(16.0))
+            .pt(px(space::LG))
+            .px(px(space::LG))
+            .pb(px(space::XL))
             .child(ui_motion::fade_slide_up(
-                div().flex().flex_col().gap(px(8.0)).children(children),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::MD))
+                    .children(children),
                 ElementId::NamedInteger(
                     SharedString::from(format!("inspector-tab-anim-{index}")),
                     self.tab_epoch,
@@ -2164,7 +2363,8 @@ impl InspectorPanel {
         let active = self.request_tab;
         let tabs = RequestPaneTab::ALL
             .into_iter()
-            .map(|tab| {
+            .enumerate()
+            .map(|(ix, tab)| {
                 let count = match tab {
                     RequestPaneTab::Headers => Some(req_headers_count),
                     RequestPaneTab::Query => Some(query_count),
@@ -2176,7 +2376,8 @@ impl InspectorPanel {
                     label: tab.label(),
                     count,
                     active: tab == active,
-                    on_select: Box::new(
+                    focus: self.request_tab_focus[ix].clone(),
+                    on_select: Rc::new(
                         move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                             this.select_request_tab(tab, window, cx);
                         },
@@ -2210,8 +2411,8 @@ impl InspectorPanel {
         let pane_scroll = self.scroll[scroll_idx].clone();
         let inner: AnyElement = match active {
             RequestPaneTab::Overview => div()
-                .p(px(10.0))
-                .pb(px(16.0))
+                .p(px(space::LG))
+                .pb(px(space::XL))
                 .child(self.render_overview(record, cx))
                 .into_any_element(),
             RequestPaneTab::Headers => self.render_request_headers(record, &pane_scroll, cx),
@@ -2269,7 +2470,8 @@ impl InspectorPanel {
         let active = self.response_tab;
         let tabs = ResponsePaneTab::ALL
             .into_iter()
-            .map(|tab| {
+            .enumerate()
+            .map(|(ix, tab)| {
                 let count = match tab {
                     ResponsePaneTab::Headers => Some(resp_headers_count),
                     ResponsePaneTab::SetCookie => Some(set_cookie_count),
@@ -2282,7 +2484,8 @@ impl InspectorPanel {
                     label: tab.label(),
                     count,
                     active: tab == active,
-                    on_select: Box::new(
+                    focus: self.response_tab_focus[ix].clone(),
+                    on_select: Rc::new(
                         move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                             this.select_response_tab(tab, window, cx);
                         },
@@ -2293,13 +2496,13 @@ impl InspectorPanel {
         let format_badge = response_format_badge(record).map(|fmt| {
             div()
                 .flex_shrink_0()
-                .px(px(5.0))
-                .py(px(1.5))
-                .rounded(px(3.0))
+                .px(px(space::SM))
+                .py(px(space::XXS))
+                .rounded(px(radii::BADGE))
                 .border_1()
                 .border_color(palette.line.to_hsla())
                 .bg(palette.panel.to_hsla())
-                .text_size(px(10.0))
+                .text_size(px(typography::INSPECTOR_PILL))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_secondary.to_hsla())
                 .child(fmt)
@@ -2332,8 +2535,8 @@ impl InspectorPanel {
             ResponsePaneTab::Raw => self.render_response_raw(record, cx),
             ResponsePaneTab::Events => self.render_events(record, true, window, cx),
             ResponsePaneTab::Console => div()
-                .p(px(10.0))
-                .pb(px(16.0))
+                .p(px(space::LG))
+                .pb(px(space::XL))
                 .child(self.render_console(record, cx))
                 .into_any_element(),
         };
@@ -2398,13 +2601,13 @@ impl InspectorPanel {
             out.push(
                 div()
                     .flex_none()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(px(space::LG))
+                    .py(px(space::SM))
                     .border_b_1()
                     .border_color(palette.line.to_hsla())
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .children(banners)
                     .into_any_element(),
             );
@@ -2661,6 +2864,8 @@ impl InspectorPanel {
 const PANE_HEADER_HEIGHT: f32 = 44.0;
 /// URL strip under the header in two-row mode.
 const URL_STRIP_HEIGHT: f32 = 30.0;
+/// Height of the Request / Response pane tab bars.
+const PANE_TAB_BAR_HEIGHT: f32 = 30.0;
 /// Docked inspector width below which the header uses two rows.
 const TWO_ROW_HEADER_BELOW: f32 = 520.0;
 
@@ -2743,6 +2948,100 @@ fn header_button(
         )
 }
 
+/// Keyboard-key chip for the empty-state hints.
+fn key_chip(label: &'static str, palette: &StreamglassPalette) -> Div {
+    div()
+        .min_w(px(20.0))
+        .h(px(20.0))
+        .px(px(space::SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(radii::BADGE))
+        .border_1()
+        .border_color(palette.line_strong.to_hsla())
+        .bg(palette.raised.to_hsla())
+        .text_size(px(typography::INSPECTOR_PILL))
+        .text_color(palette.text_secondary.to_hsla())
+        .child(label)
+}
+
+/// Empty state shown while no request is selected: what the pane is for, plus the two shortcuts
+/// that make it useful (move through the list, jump between tabs).
+fn render_no_selection(palette: &StreamglassPalette) -> AnyElement {
+    let hint = |keys: Vec<&'static str>, text: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .children(keys.into_iter().map(|k| key_chip(k, palette)))
+            .child(
+                div()
+                    .text_size(px(typography::BADGE))
+                    .text_color(palette.muted.to_hsla())
+                    .child(text),
+            )
+    };
+    ui_motion::fade_in(
+        div()
+            .id("inspector-empty")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(space::LG))
+            .px(px(space::XXL))
+            .py(px(space::XXXL))
+            .text_center()
+            .child(
+                div()
+                    .size(px(44.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(palette.line.to_hsla())
+                    .bg(palette.raised.opacity(0.6).to_hsla())
+                    .child(ui::icon(IconName::Braces, 20.0, palette.muted)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::XS))
+                    .child(
+                        div()
+                            .text_size(px(typography::H2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(palette.text.to_hsla())
+                            .child("No request selected"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(260.0))
+                            .text_color(palette.muted.to_hsla())
+                            .child("Select a request in the list to see its headers, body, timing and events."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .child(hint(vec!["↑", "↓"], "Move through requests"))
+                    .child(hint(vec!["⌘", "1–5"], "Switch inspector tab")),
+            ),
+        "inspector-empty-in",
+        theme_motion::CONTENT_SWAP_MS,
+    )
+    .into_any_element()
+}
+
 /// Minimal record from a table row, shown until the detail arrives.
 #[must_use]
 pub fn record_from_row(row: &StateRow) -> CaptureRecord {
@@ -2787,7 +3086,28 @@ impl Render for InspectorPanel {
         let body: Vec<AnyElement> = match &record {
             Some(record) if record.kind != "tunnel" => {
                 let mut out = self.render_summary_strips(record, cx);
-                out.extend(self.render_proxyman_split(record, horizontal, window, cx));
+                let split = self.render_proxyman_split(record, horizontal, window, cx);
+                // Selecting another request cross-fades the panes in. It starts at 55% rather
+                // than 0 so arrowing quickly through the list doesn't strobe the inspector.
+                out.push(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .children(split)
+                        .with_animation(
+                            ElementId::NamedInteger(
+                                SharedString::from("inspector-record-swap"),
+                                self.record_epoch,
+                            ),
+                            Animation::new(Duration::from_millis(theme_motion::CONTENT_SWAP_MS))
+                                .with_easing(ease_out_quint()),
+                            |el, delta| el.opacity(0.55 + 0.45 * delta),
+                        )
+                        .into_any_element(),
+                );
                 out
             }
             Some(record) => {
@@ -2795,16 +3115,7 @@ impl Render for InspectorPanel {
                 out.push(self.render_content(record, InspectorTab::Overview, true, window, cx));
                 out
             }
-            None => vec![
-                ui::empty_state(
-                    IconName::Braces,
-                    Some("Inspect a request"),
-                    "Select a request.",
-                    &palette,
-                )
-                .flex_1()
-                .into_any_element(),
-            ],
+            None => vec![render_no_selection(&palette)],
         };
         div()
             .key_context(INSPECTOR_CONTEXT)
@@ -2839,6 +3150,26 @@ impl Render for InspectorPanel {
                     this.select_tab(InspectorTab::Console, window, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|this, _: &actions::InspectPrevTab, window, cx| {
+                    this.cycle_tab(-1, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &actions::InspectNextTab, window, cx| {
+                    this.cycle_tab(1, window, cx)
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if (this.layout_open || this.export_open)
+                    && event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.modified()
+                {
+                    this.close_menus(true, window, cx);
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }))
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -3108,6 +3439,26 @@ mod tests {
                 ("Domain", "www.example.com".to_string()),
                 ("Expires", "Fri, 04 Dec 2026 07:40:27 GMT".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn cycle_inspector_tab_wraps_in_both_directions() {
+        assert_eq!(
+            cycle_inspector_tab(InspectorTab::Overview, 1),
+            InspectorTab::Request
+        );
+        assert_eq!(
+            cycle_inspector_tab(InspectorTab::Console, 1),
+            InspectorTab::Overview
+        );
+        assert_eq!(
+            cycle_inspector_tab(InspectorTab::Overview, -1),
+            InspectorTab::Console
+        );
+        assert_eq!(
+            cycle_inspector_tab(InspectorTab::Response, -1),
+            InspectorTab::Request
         );
     }
 }

@@ -10,19 +10,27 @@ use gpui_kit::{
     MouseButton, ParentElement as _, SharedString, Stateful, Styled as _, div,
 };
 
-use crate::components::{aux_window_header_with_right, motion, window_header_frame};
+use crate::components::{self, aux_window_header_with_right, motion, window_header_frame};
 
 use crate::theme::{
-    ActiveStreamglassTheme, BannerTone, BreakpointStage, StreamglassPalette, metrics, radii,
-    typography,
+    BannerTone, BreakpointStage, Color, HttpMethodTone, StreamglassPalette, metrics,
+    motion as theme_motion, radii, space, typography,
 };
 
 /// Monospace family for code-like text (URL patterns, flow ids, headers).
 pub fn mono_font(cx: &App) -> SharedString {
-    cx.try_global::<ActiveStreamglassTheme>()
-        .map(|theme| theme.mono_font)
-        .unwrap_or(typography::MONO_FONT_FALLBACK)
-        .into()
+    components::mono_font(cx)
+}
+
+/// Method color that maintains contrast on a selected row (`palette.selection`).
+pub(super) fn method_color_selected(palette: &StreamglassPalette, method: &str) -> Color {
+    match HttpMethodTone::from_method(method) {
+        HttpMethodTone::Get => palette.selection_get,
+        HttpMethodTone::Post => palette.selection_post,
+        HttpMethodTone::Put => palette.selection_put,
+        HttpMethodTone::Delete => palette.selection_danger,
+        HttpMethodTone::Other => palette.selection_muted,
+    }
 }
 
 /// Engine stage string (`request` / `response` / `event`) to the themed stage.
@@ -43,7 +51,7 @@ pub fn stage_label(stage: &str) -> &'static str {
     }
 }
 
-fn stage_icon(stage: BreakpointStage) -> IconName {
+pub(super) fn stage_icon(stage: BreakpointStage) -> IconName {
     match stage {
         BreakpointStage::Request => IconName::ArrowUpRight,
         BreakpointStage::Response => IconName::ArrowDownLeft,
@@ -60,8 +68,8 @@ pub fn stage_badge(stage: &str, compact: bool, palette: &StreamglassPalette) -> 
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(3.0))
-        .px(px(if compact { 3.0 } else { 6.0 }))
+        .gap(px(space::XS))
+        .px(px(if compact { space::XS } else { space::SM }))
         .h(px(18.0))
         .rounded(px(radii::BADGE))
         .border_1()
@@ -69,6 +77,7 @@ pub fn stage_badge(stage: &str, compact: bool, palette: &StreamglassPalette) -> 
         .bg(Hsla::from(palette.stage_fill(kind)))
         .text_color(color)
         .text_size(px(typography::BADGE))
+        .font_weight(FontWeight::SEMIBOLD)
         .child(Icon::new(stage_icon(kind)).size(px(11.0)).text_color(color));
     if compact {
         badge
@@ -89,16 +98,16 @@ pub fn window_header(
 }
 
 /// `window-header` with the trailing element right after the title (`Breakpoint rules ⊕`),
-/// matching Electron's rule-editor header where the "applies to all devices" globe sits ~15px
-/// beside the title instead of at the far edge.
+/// matching Electron's rule-editor header where the "applies to all devices" globe sits beside
+/// the title instead of at the far edge.
 pub fn window_header_inline(
     title: impl Into<SharedString>,
     trailing: impl IntoElement,
     palette: &StreamglassPalette,
 ) -> Stateful<Div> {
     window_header_frame("window-header", metrics::WINDOW_HEADER_HEIGHT, palette)
-        .gap(px(15.0))
-        .pr(px(16.0))
+        .gap(px(space::LG))
+        .pr(px(space::XL))
         .child(
             div()
                 .text_size(px(typography::WINDOW_HEADER_TITLE))
@@ -109,7 +118,7 @@ pub fn window_header_inline(
             div()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(space::MD))
                 .text_color(Hsla::from(palette.muted))
                 .child(trailing),
         )
@@ -122,30 +131,11 @@ pub fn banner(
     actions: Vec<AnyElement>,
     palette: &StreamglassPalette,
 ) -> Div {
-    let icon = match tone {
-        BannerTone::Error => IconName::CircleAlert,
-        BannerTone::Warn => IconName::TriangleAlert,
-        BannerTone::Info => IconName::Info,
-    };
-    let tone_color: Hsla = palette.banner_tone(tone).into();
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(8.0))
-        .py(px(metrics::BANNER_PADDING.0))
-        .px(px(metrics::BANNER_PADDING.1))
-        .bg(Hsla::from(palette.banner_fill(tone)))
-        .border_b_1()
-        .border_color(Hsla::from(palette.banner_border(tone)))
-        .text_size(px(typography::BANNER))
-        .child(Icon::new(icon).size(px(14.0)).text_color(tone_color))
-        .child(div().flex_1().min_w_0().child(message.into()))
-        .children(actions)
+    components::banner(tone, message, actions, palette)
 }
 
-/// A labelled form control (`<label>Name<input/></label>`): 12px primary-text label, 7px gap to
-/// the control (Electron's label sits ~7px above a 30px input).
+/// A labelled form control (`<label>Name<input/></label>`): 12px medium secondary-text label
+/// with 6px spacing above the control.
 pub fn field(
     label: impl Into<SharedString>,
     control: impl IntoElement,
@@ -154,23 +144,63 @@ pub fn field(
     div()
         .flex()
         .flex_col()
-        .gap(px(7.0))
+        .gap(px(space::SM))
         .min_w_0()
         .child(
             div()
                 .text_size(px(typography::BASE))
-                .text_color(Hsla::from(palette.text))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Hsla::from(palette.text_secondary))
                 .child(label.into()),
         )
         .child(control)
+}
+
+/// Inline validation error shown immediately beneath an invalid form control.
+pub(super) fn field_error(message: impl Into<SharedString>, palette: &StreamglassPalette) -> Div {
+    let danger: Hsla = palette.danger.into();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(space::XS))
+        .text_size(px(typography::H3))
+        .text_color(danger)
+        .child(
+            Icon::new(IconName::CircleAlert)
+                .size(px(12.0))
+                .text_color(danger),
+        )
+        .child(div().min_w_0().child(message.into()))
+}
+
+/// Subtle muted helper text beneath a form control.
+pub(super) fn field_hint(message: impl Into<SharedString>, palette: &StreamglassPalette) -> Div {
+    div()
+        .text_size(px(typography::H3))
+        .text_color(Hsla::from(palette.muted))
+        .child(message.into())
 }
 
 /// Electron's `input`/`select` frame: a visible 1px `--line-strong` border on the input fill, so
 /// control edges stay readable on the panel. The focus ring (`ring`) is applied by the input
 /// itself after this refinement.
 pub fn bordered_input(input: Input, palette: &StreamglassPalette) -> Input {
+    bordered_input_invalid(input, false, palette)
+}
+
+/// [`bordered_input`] with an optional invalid-state danger border.
+pub(super) fn bordered_input_invalid(
+    input: Input,
+    invalid: bool,
+    palette: &StreamglassPalette,
+) -> Input {
+    let border = if invalid {
+        palette.danger
+    } else {
+        palette.line_strong
+    };
     input
-        .border_color(Hsla::from(palette.line_strong))
+        .border_color(Hsla::from(border))
         .bg(Hsla::from(palette.input))
 }
 
@@ -180,23 +210,20 @@ pub fn section_heading(
     trailing: impl IntoElement,
     palette: &StreamglassPalette,
 ) -> Div {
+    components::section_heading(title, trailing, palette)
+}
+
+/// Framed segmented-control container shared by mode toggles (Body raw/decoded, Headers table/JSON).
+pub(super) fn segmented_frame(palette: &StreamglassPalette) -> Div {
     div()
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .text_size(px(typography::BASE))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title.into()),
-        )
-        .child(
-            div()
-                .text_color(Hsla::from(palette.muted))
-                .text_size(px(typography::H3))
-                .child(trailing),
-        )
+        .gap(px(space::XXS))
+        .p(px(space::XXS))
+        .rounded(px(radii::BUTTON))
+        .border_1()
+        .border_color(Hsla::from(palette.line))
+        .bg(Hsla::from(palette.raised))
 }
 
 /// Footer bar (`editor-window-footer`): actions aligned right.
@@ -206,9 +233,9 @@ pub fn footer(palette: &StreamglassPalette) -> Div {
         .flex()
         .items_center()
         .justify_end()
-        .gap(px(8.0))
-        .px(px(16.0))
-        .py(px(10.0))
+        .gap(px(space::MD))
+        .px(px(space::XL))
+        .py(px(space::MD))
         .border_t_1()
         .border_color(Hsla::from(palette.line))
         .bg(Hsla::from(palette.sidebar))
@@ -230,34 +257,62 @@ pub fn is_double_click(event: &ClickEvent) -> bool {
     }
 }
 
-/// Muted empty-state block (`.rule-empty`): a dim icon over a muted 12px paragraph with a gentle
-/// entrance (reduced-motion safe through [`motion`]).
+/// Muted empty-state block (`.rule-empty`): a framed icon over a semibold title and optional
+/// muted detail line with a gentle entrance (reduced-motion safe through [`motion`]).
 pub fn empty_state(
     icon: IconName,
     title: impl Into<SharedString>,
     detail: Option<SharedString>,
     palette: &StreamglassPalette,
 ) -> impl IntoElement {
+    let title: SharedString = title.into();
     let muted: Hsla = palette.muted.into();
+    let anim_id = SharedString::from(format!("editor-empty-state-{title}"));
     motion::fade_slide_up(
         div()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.0))
-            .p(px(48.0))
+            .gap(px(space::MD))
+            .p(px(space::XXXL))
             .text_color(muted)
             .text_size(px(typography::BASE))
             .child(
-                Icon::new(icon)
-                    .size(px(30.0))
-                    .text_color(muted.opacity(0.7)),
+                div()
+                    .size(px(44.0))
+                    .mb(px(space::XS))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(radii::PILL))
+                    .bg(Hsla::from(palette.raised))
+                    .border_1()
+                    .border_color(Hsla::from(palette.line))
+                    .child(
+                        Icon::new(icon)
+                            .size(px(20.0))
+                            .text_color(muted.opacity(0.85)),
+                    ),
             )
-            .child(div().text_center().child(title.into()))
-            .children(detail.map(|detail| div().text_center().child(detail))),
-        "editor-empty-state",
-        6.0,
-        260,
+            .child(
+                div()
+                    .text_center()
+                    .text_size(px(typography::H2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Hsla::from(palette.text_secondary))
+                    .child(title),
+            )
+            .children(detail.map(|detail| {
+                div()
+                    .max_w(px(320.0))
+                    .text_center()
+                    .text_size(px(typography::BASE))
+                    .text_color(muted)
+                    .child(detail)
+            })),
+        anim_id,
+        theme_motion::DIALOG_SLIDE_PX,
+        theme_motion::DIALOG_IN_MS,
     )
 }

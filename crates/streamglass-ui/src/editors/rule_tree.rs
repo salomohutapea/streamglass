@@ -25,9 +25,15 @@ use gpui_kit::{
 };
 use streamglass_core::{Rule, RuleFolder};
 
-use super::widgets::{is_double_click, isolate, mono_font};
-use crate::components::TooltipText as _;
-use crate::theme::{ActiveStreamglassTheme, StreamglassPalette, metrics, radii, typography};
+use super::widgets::{
+    bordered_input, is_double_click, isolate, method_color_selected, mono_font, stage_icon,
+    stage_of,
+};
+use crate::components::{TooltipText as _, menu_shadow, motion};
+use crate::theme::{
+    ActiveStreamglassTheme, StreamglassPalette, metrics, motion as theme_motion, radii, space,
+    typography,
+};
 
 // ===========================================================================
 // Pure model
@@ -852,12 +858,46 @@ pub struct FolderForm {
     pub name: String,
 }
 
+/// Toggle `stage` (`"request"`, `"response"`, or `"event"`) in `stages`. Turning off the last
+/// active stage is refused so a rule always keeps at least one stage.
+pub fn toggle_stage_list(stages: &[String], stage: &str) -> Result<Vec<String>, &'static str> {
+    if !matches!(stage, "request" | "response" | "event") {
+        return Err("Invalid rule stage.");
+    }
+    if stages.iter().any(|s| s == stage) {
+        let remaining: Vec<String> = stages
+            .iter()
+            .filter(|s| s.as_str() != stage)
+            .cloned()
+            .collect();
+        if remaining.is_empty() {
+            return Err("At least one stage must stay active.");
+        }
+        Ok(remaining)
+    } else {
+        let mut next: Vec<String> = stages.to_vec();
+        next.push(stage.to_string());
+        next.sort_by_key(|s| match s.as_str() {
+            "request" => 0,
+            "response" => 1,
+            "event" => 2,
+            _ => 3,
+        });
+        next.dedup();
+        Ok(next)
+    }
+}
+
 /// Requests from the tree to its window.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuleTreeEvent {
     ToggleRule {
         id: String,
         enabled: bool,
+    },
+    ToggleRuleStage {
+        id: String,
+        stage: &'static str,
     },
     ToggleFolder {
         id: String,
@@ -902,21 +942,36 @@ pub struct DraggedTreeItem {
 }
 
 struct DragPreview {
+    kind: TreeItemKind,
     label: SharedString,
 }
 
 impl Render for DragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
+        let glyph = match self.kind {
+            TreeItemKind::Folder => IconName::Folder,
+            TreeItemKind::Rule => IconName::ListFilter,
+        };
         div()
-            .px(px(8.0))
-            .py(px(3.0))
-            .rounded(px(radii::BADGE))
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .px(px(space::MD))
+            .py(px(space::XS))
+            .rounded(px(radii::CARD))
             .bg(Hsla::from(palette.raised))
             .border_1()
             .border_color(Hsla::from(palette.accent))
+            .shadow(menu_shadow(palette.rule_menu_shadow))
             .text_size(px(typography::BASE))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(Hsla::from(palette.text))
+            .child(
+                Icon::new(glyph)
+                    .size(px(13.0))
+                    .text_color(Hsla::from(palette.accent)),
+            )
             .child(self.label.clone())
     }
 }
@@ -1193,17 +1248,28 @@ impl RuleTree {
 
     fn render_header(&self, cols: Cols, palette: &StreamglassPalette) -> impl IntoElement {
         // Header cells never wrap (`.rule-table th{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}`);
-        // the compact layout drops the stage labels (`th.rule-col-stage{font-size:0}`).
-        let cell = |label: &'static str| {
+        // the compact layout switches the stage labels to compact stage icons with tooltips.
+        let cell = |(key, label): (&'static str, &'static str)| {
+            let kind = stage_of(key);
             div()
+                .id(SharedString::from(format!("rule-head-{key}")))
                 .w(px(cols.stage))
                 .flex_none()
                 .flex()
+                .items_center()
                 .justify_center()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
+                .tooltip_text(label)
                 .when(!cols.compact, |d| d.child(label))
+                .when(cols.compact, |d| {
+                    d.child(
+                        Icon::new(stage_icon(kind))
+                            .size(px(11.0))
+                            .text_color(Hsla::from(palette.stage_color(kind)).opacity(0.85)),
+                    )
+                })
         };
         div()
             .h(px(metrics::COLUMN_HEADING_HEIGHT))
@@ -1212,10 +1278,10 @@ impl RuleTree {
             .items_center()
             .border_b_1()
             .border_color(Hsla::from(palette.line))
-            .bg(Hsla::from(palette.bg))
+            .bg(Hsla::from(palette.panel))
             .text_size(px(typography::COLUMN_HEADING))
-            .text_color(Hsla::from(palette.muted))
-            .font_weight(FontWeight::NORMAL)
+            .text_color(Hsla::from(palette.text_secondary))
+            .font_weight(FontWeight::MEDIUM)
             .child(
                 div()
                     .w(relative(cols.name_fraction))
@@ -1245,7 +1311,7 @@ impl RuleTree {
                     .text_ellipsis()
                     .child("Matching rule"),
             )
-            .children(STAGE_COLUMNS.map(|(_, label)| cell(label)))
+            .children(STAGE_COLUMNS.map(cell))
             .child(div().w(px(ACTIONS_COL)).flex_none())
     }
 
@@ -1262,50 +1328,68 @@ impl RuleTree {
         } else {
             "Create folder"
         };
-        div()
-            .id("rule-folder-form")
-            .h(px(34.0))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .pl(px(INDENT_BASE + depth as f32 * INDENT_STEP))
-            .pr(px(8.0))
-            .bg(Hsla::from(palette.raised))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    this.close_folder_form(cx);
-                }
-            }))
-            .child(Icon::new(IconName::Folder).size(px(13.0)))
-            .child(
-                div()
-                    .w(px(260.0))
-                    .child(Input::new(&self.folder_input).aria_label("Folder name")),
-            )
-            .child(
-                gpui_kit::component::button::Button::new("folder-form-cancel")
-                    .label("Cancel")
-                    .cursor_pointer()
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _window, cx| this.close_folder_form(cx)),
-                    ),
-            )
-            .child({
-                use gpui_kit::component::Disableable as _;
-                use gpui_kit::component::button::ButtonVariants as _;
-                gpui_kit::component::button::Button::new("folder-form-save")
-                    .label(label)
-                    .primary()
-                    .disabled(!can_save)
-                    .when(can_save, |b| b.cursor_pointer())
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _window, cx| {
+        motion::fade_slide_down(
+            div()
+                .id("rule-folder-form")
+                .h(px(36.0))
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .pl(px(INDENT_BASE + depth as f32 * INDENT_STEP))
+                .pr(px(space::MD))
+                .bg(Hsla::from(palette.raised))
+                .border_b_1()
+                .border_color(Hsla::from(palette.line))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.close_folder_form(cx);
+                    }
+                }))
+                .child(
+                    Icon::new(IconName::Folder)
+                        .size(px(14.0))
+                        .text_color(Hsla::from(palette.accent)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(120.0))
+                        .max_w(px(260.0))
+                        .child(bordered_input(
+                            Input::new(&self.folder_input)
+                                .small()
+                                .aria_label("Folder name"),
+                            palette,
+                        )),
+                )
+                .child(
+                    gpui_kit::component::button::Button::new("folder-form-cancel")
+                        .label("Cancel")
+                        .small()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.close_folder_form(cx)
+                        })),
+                )
+                .child({
+                    use gpui_kit::component::Disableable as _;
+                    use gpui_kit::component::button::ButtonVariants as _;
+                    gpui_kit::component::button::Button::new("folder-form-save")
+                        .label(label)
+                        .small()
+                        .primary()
+                        .disabled(!can_save)
+                        .when(can_save, |b| b.cursor_pointer())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                             this.submit_folder_form(cx)
-                        }),
-                    )
-            })
-            .into_any_element()
+                        }))
+                }),
+            "rule-folder-form-anim",
+            theme_motion::MENU_SLIDE_PX,
+            theme_motion::MENU_IN_MS,
+        )
+        .into_any_element()
     }
 
     fn render_row(
@@ -1344,6 +1428,22 @@ impl RuleTree {
         };
         let accent: Hsla = palette.accent.into();
         let muted: Hsla = palette.muted.into();
+        let row_enabled = match &row.item {
+            RuleRowItem::Rule(rule) => rule.is_enabled(),
+            RuleRowItem::Folder { state, .. } => *state != FolderCheckState::Off,
+        };
+        let row_primary_text: Hsla = if highlighted {
+            palette.selection_text.into()
+        } else if !row_enabled {
+            palette.muted.into()
+        } else {
+            palette.text.into()
+        };
+        let row_secondary_text: Hsla = if highlighted {
+            palette.selection_muted.into()
+        } else {
+            palette.muted.into()
+        };
         let indent = INDENT_BASE + row.depth as f32 * INDENT_STEP;
         let sortable = self.sortable();
         let disabled = self.disabled;
@@ -1363,6 +1463,7 @@ impl RuleTree {
             .w_full()
             .group("rule-row")
             .bg(Hsla::from(zebra))
+            .text_color(row_primary_text)
             .border_b_1()
             .border_color(Hsla::from(palette.line_subtle))
             .when(!disabled, |s| s.cursor_pointer())
@@ -1420,6 +1521,7 @@ impl RuleTree {
         if sortable {
             let target = item.clone();
             let kind = row.kind();
+            let row_parent = row.parent_id.clone();
             el = el
                 .on_drag(
                     DraggedTreeItem {
@@ -1428,6 +1530,7 @@ impl RuleTree {
                     },
                     |dragged, _offset, _window, cx| {
                         cx.new(|_| DragPreview {
+                            kind: dragged.item.kind,
                             label: dragged.label.clone(),
                         })
                     },
@@ -1444,11 +1547,21 @@ impl RuleTree {
                                 }
                                 return;
                             }
+                            let dragged = event.drag(cx).item.clone();
                             let height = f32::from(bounds.size.height).max(1.0);
                             let fraction =
                                 f32::from(event.event.position.y - bounds.origin.y) / height;
-                            let next =
-                                Some((target.clone(), DropZone::for_position(kind, fraction)));
+                            let zone = DropZone::for_position(kind, fraction);
+                            let invalid = dragged == target
+                                || (dragged.kind == TreeItemKind::Folder && {
+                                    let desc = folder_descendants(&this.folders, &dragged.id);
+                                    target.id == dragged.id
+                                        || desc.contains(&target.id)
+                                        || row_parent
+                                            .as_deref()
+                                            .is_some_and(|p| p == dragged.id || desc.contains(p))
+                                });
+                            let next = (!invalid).then_some((target.clone(), zone));
                             if this.drop_target != next {
                                 this.drop_target = next;
                                 cx.notify();
@@ -1482,7 +1595,7 @@ impl RuleTree {
             .pl(px(indent))
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(space::XS))
             .overflow_hidden();
 
         let name_cell = match &row.item {
@@ -1497,15 +1610,31 @@ impl RuleTree {
                 let twisty_id = id.clone();
                 let toggle_id = id.clone();
                 let state = *state;
+                let folder_icon_color = if drop == Some(DropZone::Inside) {
+                    accent
+                } else if highlighted {
+                    Hsla::from(palette.selection_icon)
+                } else {
+                    row_secondary_text
+                };
                 name_cell
                     .child(isolate(
                         div()
                             .id(SharedString::from(format!("rule-twisty-{id}")))
-                            .size(px(12.0))
+                            .size(px(16.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .when(!disabled, |d| d.cursor_pointer())
+                            .rounded(px(radii::BADGE))
+                            .when(!disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(Hsla::from(palette.hover)))
+                                    .tooltip_text(if open {
+                                        "Collapse folder"
+                                    } else {
+                                        "Expand folder"
+                                    })
+                            })
                             .child(
                                 Icon::new(if open {
                                     IconName::ChevronDown
@@ -1513,7 +1642,7 @@ impl RuleTree {
                                     IconName::ChevronRight
                                 })
                                 .size(px(12.0))
-                                .text_color(muted),
+                                .text_color(row_secondary_text),
                             )
                             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                 if !this.disabled {
@@ -1547,13 +1676,13 @@ impl RuleTree {
                             })),
                     ))
                     .child(
-                        Icon::new(if open {
+                        Icon::new(if open || drop == Some(DropZone::Inside) {
                             IconName::FolderOpen
                         } else {
                             IconName::Folder
                         })
                         .size(px(14.0))
-                        .text_color(muted),
+                        .text_color(folder_icon_color),
                     )
                     .child(
                         div()
@@ -1564,8 +1693,19 @@ impl RuleTree {
                     )
                     .child(
                         div()
+                            .flex_none()
+                            .px(px(space::XS))
+                            .h(px(15.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(radii::PILL))
+                            .bg(Hsla::from(if highlighted {
+                                palette.selection_hover
+                            } else {
+                                palette.raised
+                            }))
                             .text_size(px(typography::CELL_TIME))
-                            .text_color(muted)
+                            .text_color(row_secondary_text)
                             .child(count.to_string()),
                     )
             }
@@ -1573,7 +1713,7 @@ impl RuleTree {
                 let label = rule_label(rule);
                 let id = rule.id.clone();
                 name_cell
-                    .child(div().w(px(12.0)).flex_none())
+                    .child(div().w(px(16.0)).flex_none())
                     .child(isolate(
                         Checkbox::new(SharedString::from(format!("rule-check-{id}")))
                             .checked(rule.is_enabled())
@@ -1596,8 +1736,8 @@ impl RuleTree {
                         div()
                             .min_w_0()
                             .truncate()
-                            .when(!label.custom, |d| d.text_color(muted))
-                            .when(editing, |d| d.font_weight(FontWeight::MEDIUM))
+                            .when(!label.custom, |d| d.text_color(row_secondary_text))
+                            .when(editing, |d| d.font_weight(FontWeight::SEMIBOLD))
                             .child(label.text),
                     )
             }
@@ -1610,35 +1750,99 @@ impl RuleTree {
                 } else {
                     rule.method.clone()
                 };
+                let method_color: Hsla = if highlighted {
+                    method_color_selected(palette, &rule.method).into()
+                } else if !row_enabled {
+                    palette.muted.into()
+                } else {
+                    palette.method_color(&rule.method).into()
+                };
+                let active_stage_count = STAGE_COLUMNS
+                    .iter()
+                    .filter(|(k, _)| rule.stages.iter().any(|s| s == k))
+                    .count();
+                let dot_hover = Hsla::from(if highlighted {
+                    palette.selection_hover
+                } else {
+                    palette.hover
+                });
                 let stages: Vec<AnyElement> = STAGE_COLUMNS
                     .iter()
-                    .map(|(key, _)| {
+                    .map(|(key, stage_name)| {
+                        let key: &'static str = key;
                         let on = rule.stages.iter().any(|s| s == key);
+                        let is_last_active = on && active_stage_count <= 1;
+                        let can_toggle = !disabled && !is_last_active;
+                        let rule_id = rule.id.clone();
+                        let dot_color = Hsla::from(palette.stage_color(stage_of(key)));
+                        let off_border = if highlighted {
+                            Hsla::from(palette.selection_muted)
+                        } else {
+                            Hsla::from(palette.line_strong)
+                        };
+                        let tooltip = if is_last_active {
+                            format!("{stage_name}: active (at least one stage must stay active)")
+                        } else if on {
+                            format!("{stage_name}: active (click to turn off)")
+                        } else {
+                            format!("{stage_name}: off (click to turn on)")
+                        };
                         div()
                             .w(px(cols.stage))
+                            .h_full()
                             .flex_none()
                             .flex()
+                            .items_center()
                             .justify_center()
-                            .child(
+                            .child(isolate(
                                 div()
-                                    .size(px(7.0))
-                                    .rounded(px(radii::PILL))
-                                    .when(on, |d| d.bg(accent))
-                                    .when(!on, |d| {
-                                        d.border_1().border_color(Hsla::from(palette.line_strong))
-                                    }),
-                            )
+                                    .id(SharedString::from(format!("rule-stage-{}-{key}", row.id)))
+                                    .size(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(radii::BADGE))
+                                    .when(can_toggle, |d| {
+                                        d.cursor_pointer()
+                                            .hover(move |s| s.bg(dot_hover))
+                                            .active(|s| s.opacity(0.75))
+                                    })
+                                    .when(!can_toggle, |d| d.cursor_default())
+                                    .tooltip_text(tooltip)
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _window, cx| {
+                                            if !this.disabled && !is_last_active {
+                                                cx.emit(RuleTreeEvent::ToggleRuleStage {
+                                                    id: rule_id.clone(),
+                                                    stage: key,
+                                                });
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .size(px(7.0))
+                                            .rounded(px(radii::PILL))
+                                            .when(on, |d| {
+                                                d.bg(if row_enabled {
+                                                    dot_color
+                                                } else {
+                                                    dot_color.opacity(0.45)
+                                                })
+                                            })
+                                            .when(!on, |d| d.border_1().border_color(off_border)),
+                                    ),
+                            ))
                             .into_any_element()
                     })
                     .collect();
-                // `.rule-method{font:600 10px mono;color:var(--accent)}`.
                 let pattern = rule.pattern.clone();
                 (
                     div()
                         .font_family(mono.clone())
                         .text_size(px(typography::CELL_METHOD))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(accent)
+                        .text_color(method_color)
                         .truncate()
                         .child(method)
                         .into_any_element(),
@@ -1647,6 +1851,7 @@ impl RuleTree {
                         .font_family(mono.clone())
                         .min_w_0()
                         .truncate()
+                        .when(!row_enabled && !highlighted, |d| d.text_color(muted))
                         .tooltip_text(pattern.clone())
                         .child(pattern)
                         .into_any_element(),
@@ -1655,7 +1860,18 @@ impl RuleTree {
             }
             RuleRowItem::Folder { .. } => (
                 div().into_any_element(),
-                div().into_any_element(),
+                if drop == Some(DropZone::Inside) {
+                    div()
+                        .flex()
+                        .items_center()
+                        .text_size(px(typography::CELL_TIME))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(accent)
+                        .child("Drop inside")
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                },
                 (0..3)
                     .map(|_| div().w(px(cols.stage)).flex_none().into_any_element())
                     .collect(),
@@ -1664,6 +1880,12 @@ impl RuleTree {
 
         let actions = {
             let menu_row = row.clone();
+            let action_hover = Hsla::from(if highlighted {
+                palette.selection_hover
+            } else {
+                palette.hover
+            });
+            let danger_hover = Hsla::from(palette.danger.mix(palette.bg, 16.0));
             let more = isolate(
                 div()
                     .id(SharedString::from(format!(
@@ -1676,11 +1898,13 @@ impl RuleTree {
                     .justify_center()
                     .rounded(px(radii::BADGE))
                     .cursor_pointer()
-                    .hover(|s| s.bg(Hsla::from(palette.hover)))
+                    .hover(move |s| s.bg(action_hover))
+                    .active(|s| s.opacity(0.75))
+                    .tooltip_text("More actions")
                     .child(
                         Icon::new(IconName::Ellipsis)
                             .size(px(14.0))
-                            .text_color(muted),
+                            .text_color(row_secondary_text),
                     )
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1703,8 +1927,14 @@ impl RuleTree {
                             .justify_center()
                             .rounded(px(radii::BADGE))
                             .cursor_pointer()
-                            .hover(|s| s.bg(Hsla::from(palette.hover)))
-                            .child(Icon::new(IconName::Plus).size(px(14.0)).text_color(muted))
+                            .hover(move |s| s.bg(action_hover))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip_text("Add rule in folder")
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(px(14.0))
+                                    .text_color(row_secondary_text),
+                            )
                             .on_click(cx.listener(move |_, _: &ClickEvent, _window, cx| {
                                 cx.emit(RuleTreeEvent::AddRule(Some(id.clone())));
                             })),
@@ -1721,12 +1951,16 @@ impl RuleTree {
                             .justify_center()
                             .rounded(px(radii::BADGE))
                             .cursor_pointer()
-                            .hover(|s| s.bg(Hsla::from(palette.hover)))
-                            .child(
-                                Icon::new(IconName::Trash)
-                                    .size(px(13.0))
-                                    .text_color(Hsla::from(palette.danger)),
-                            )
+                            .hover(move |s| s.bg(danger_hover))
+                            .active(|s| s.opacity(0.75))
+                            .tooltip_text("Delete rule")
+                            .child(Icon::new(IconName::Trash).size(px(13.0)).text_color(
+                                Hsla::from(if highlighted {
+                                    palette.selection_danger
+                                } else {
+                                    palette.danger
+                                }),
+                            ))
                             .on_click(cx.listener(move |_, _: &ClickEvent, _window, cx| {
                                 cx.emit(RuleTreeEvent::DeleteRule(id.clone()));
                             })),
@@ -1747,34 +1981,53 @@ impl RuleTree {
                 .flex()
                 .items_center()
                 .justify_end()
-                .gap(px(2.0))
-                .pr(px(6.0))
+                .gap(px(space::XXS))
+                .pr(px(space::SM))
                 .when(!always, |d| {
                     d.invisible().group_hover("rule-row", |s| s.visible())
                 })
                 .when(!disabled, |d| d.child(first).child(second))
         };
 
-        let drop_indicator = drop.map(|zone| {
-            let left = indent
-                + if zone == DropZone::Inside {
-                    INDENT_STEP
-                } else {
-                    0.0
-                };
-            let bar = div()
-                .absolute()
-                .left(px(left))
-                .right(px(0.0))
-                .h(px(2.0))
-                .bg(accent);
-            match zone {
-                DropZone::Before => bar.top(px(0.0)).into_any_element(),
-                DropZone::After | DropZone::Inside => bar.bottom(px(0.0)).into_any_element(),
+        let drop_indicator = drop.and_then(|zone| match zone {
+            DropZone::Inside => None,
+            DropZone::Before | DropZone::After => {
+                let line = div()
+                    .absolute()
+                    .left(px(indent))
+                    .right(px(space::MD))
+                    .h(px(2.0))
+                    .bg(accent)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-3.0))
+                            .top(px(-2.0))
+                            .size(px(6.0))
+                            .rounded(px(radii::PILL))
+                            .bg(accent),
+                    );
+                Some(match zone {
+                    DropZone::Before => line.top(px(0.0)).into_any_element(),
+                    DropZone::After => line.bottom(px(0.0)).into_any_element(),
+                    DropZone::Inside => unreachable!(),
+                })
             }
         });
 
-        el.child(name_cell)
+        let editing_bar = editing.then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(2.0))
+                .bg(accent)
+                .into_any_element()
+        });
+
+        el.children(editing_bar)
+            .child(name_cell)
             .child(
                 div()
                     .w(px(cols.method))
@@ -1787,7 +2040,7 @@ impl RuleTree {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .pr(px(8.0))
+                    .pr(px(space::MD))
                     .overflow_hidden()
                     .child(pattern_cell),
             )
@@ -1806,24 +2059,54 @@ impl RuleTree {
         let row = self.rows.iter().find(|r| r.tree_ref() == menu.row)?.clone();
         let item = row.tree_ref();
         let muted: Hsla = palette.muted.into();
-        let entry = |id: &'static str,
-                     label: SharedString,
-                     trailing: Option<SharedString>,
-                     danger: bool| {
+        let selection: Hsla = palette.selection.into();
+        let selection_text: Hsla = palette.selection_text.into();
+        let danger_color: Hsla = palette.danger.into();
+        let danger_hover: Hsla = palette.danger.mix(palette.bg, 14.0).into();
+        let divider = || {
             div()
-                .id(id)
-                .h(px(26.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .rounded(px(radii::COLUMN_MENU_ITEM))
-                .cursor_pointer()
-                .hover(|s| s.bg(Hsla::from(palette.selection)))
-                .when(danger, |d| d.text_color(Hsla::from(palette.danger)))
-                .child(label)
-                .children(trailing.map(|t| div().text_color(muted).child(t)))
+                .my(px(space::XS))
+                .mx(px(space::SM))
+                .h(px(1.0))
+                .bg(Hsla::from(palette.line_subtle))
+                .into_any_element()
+        };
+        let entry =
+            |id: &'static str, label: SharedString, trailing: Option<AnyElement>, danger: bool| {
+                div()
+                    .id(id)
+                    .h(px(26.0))
+                    .px(px(space::MD))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::LG))
+                    .rounded(px(radii::COLUMN_MENU_ITEM))
+                    .cursor_pointer()
+                    .when(!danger, |d| {
+                        d.hover(move |s| s.bg(selection).text_color(selection_text))
+                    })
+                    .when(danger, |d| {
+                        d.text_color(danger_color)
+                            .hover(move |s| s.bg(danger_hover))
+                    })
+                    .child(label)
+                    .children(trailing)
+            };
+        let key_hint = |text: &'static str| {
+            div()
+                .text_size(px(typography::CELL_TIME))
+                .text_color(muted)
+                .child(text)
+                .into_any_element()
+        };
+        let check_mark = |on: bool| {
+            on.then(|| {
+                Icon::new(IconName::Check)
+                    .size(px(12.0))
+                    .text_color(Hsla::from(palette.accent))
+                    .into_any_element()
+            })
         };
 
         let mut items: Vec<AnyElement> = Vec::new();
@@ -1918,12 +2201,22 @@ impl RuleTree {
             }
         }
 
+        items.push(divider());
         let moving = menu.moving;
         items.push(
             entry(
                 "menu-move-to",
                 "Move to".into(),
-                Some(if moving { "▾" } else { "▸" }.into()),
+                Some(
+                    Icon::new(if moving {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(px(12.0))
+                    .text_color(muted)
+                    .into_any_element(),
+                ),
                 false,
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -1935,15 +2228,16 @@ impl RuleTree {
             .into_any_element(),
         );
         if moving {
-            let check = |on: bool| on.then(|| SharedString::from("✓"));
+            let excluded = (item.kind == TreeItemKind::Folder)
+                .then(|| folder_descendants(&self.folders, &item.id));
             items.push(
                 entry(
                     "menu-move-top",
                     "Top level".into(),
-                    check(menu.parent_id.is_none()),
+                    check_mark(menu.parent_id.is_none()),
                     false,
                 )
-                .pl(px(22.0))
+                .pl(px(space::XXL))
                 .on_click(cx.listener({
                     let item = item.clone();
                     move |this, _: &ClickEvent, _w, cx| {
@@ -1957,7 +2251,12 @@ impl RuleTree {
                 .into_any_element(),
             );
             for (ix, folder) in self.folders.iter().enumerate() {
-                if item.kind == TreeItemKind::Folder && folder.id == item.id {
+                if item.kind == TreeItemKind::Folder
+                    && (folder.id == item.id
+                        || excluded
+                            .as_ref()
+                            .is_some_and(|desc| desc.contains(&folder.id)))
+                {
                     continue;
                 }
                 let path = folder_path(&self.folders, &folder.id);
@@ -1967,17 +2266,19 @@ impl RuleTree {
                     div()
                         .id(("menu-move-folder", ix))
                         .h(px(26.0))
-                        .pl(px(22.0))
-                        .pr(px(10.0))
+                        .pl(px(space::XXL))
+                        .pr(px(space::MD))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap(px(space::LG))
                         .rounded(px(radii::COLUMN_MENU_ITEM))
                         .cursor_pointer()
-                        .hover(|s| s.bg(Hsla::from(palette.selection)))
+                        .hover(move |s| s.bg(selection).text_color(selection_text))
                         .child(div().truncate().max_w(px(240.0)).child(path))
-                        .children(check(menu.parent_id.as_deref() == Some(folder.id.as_str())))
+                        .children(check_mark(
+                            menu.parent_id.as_deref() == Some(folder.id.as_str()),
+                        ))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                             this.close_menu(cx);
                             cx.emit(RuleTreeEvent::MoveTo {
@@ -1996,7 +2297,7 @@ impl RuleTree {
             ] {
                 let item = item.clone();
                 items.push(
-                    entry(id, label.into(), Some(keys.into()), false)
+                    entry(id, label.into(), Some(key_hint(keys)), false)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                             this.close_menu(cx);
                             cx.emit(RuleTreeEvent::Step {
@@ -2008,6 +2309,7 @@ impl RuleTree {
                 );
             }
         }
+        items.push(divider());
         let (delete_label, event) = match row.kind() {
             TreeItemKind::Folder => (
                 "Delete folder…",
@@ -2024,26 +2326,38 @@ impl RuleTree {
                 .into_any_element(),
         );
 
-        let panel = div()
-            .id("rule-menu")
-            .min_w(px(190.0))
-            .p(px(4.0))
-            .flex()
-            .flex_col()
-            .rounded(px(radii::POPUP_MENU))
-            .border_1()
-            .border_color(Hsla::from(palette.line))
-            .bg(Hsla::from(palette.raised))
-            .shadow_lg()
-            .text_size(px(typography::CONTEXT_MENU))
-            .occlude()
-            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _w, cx| this.close_menu(cx)))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close_menu(cx);
-                }
-            }))
-            .children(items);
+        let kind_tag = if row.kind() == TreeItemKind::Folder {
+            "f"
+        } else {
+            "r"
+        };
+        let panel = motion::fade_slide_down(
+            div()
+                .id("rule-menu")
+                .min_w(px(200.0))
+                .p(px(space::XS))
+                .flex()
+                .flex_col()
+                .rounded(px(radii::POPUP_MENU))
+                .border_1()
+                .border_color(Hsla::from(palette.line_strong))
+                .bg(Hsla::from(palette.raised))
+                .shadow(menu_shadow(palette.rule_menu_shadow))
+                .text_size(px(typography::CONTEXT_MENU))
+                .occlude()
+                .on_mouse_down_out(
+                    cx.listener(|this, _: &MouseDownEvent, _w, cx| this.close_menu(cx)),
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _w, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_menu(cx);
+                    }
+                }))
+                .children(items),
+            SharedString::from(format!("rule-menu-{kind_tag}-{}", row.id)),
+            theme_motion::MENU_SLIDE_PX,
+            theme_motion::MENU_IN_MS,
+        );
         Some(
             deferred(
                 anchored()
@@ -2059,6 +2373,9 @@ impl RuleTree {
 
 impl Render for RuleTree {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.drop_target.is_some() && !cx.has_active_drag() {
+            self.drop_target = None;
+        }
         let palette = ActiveStreamglassTheme::palette(cx);
         let mono = mono_font(cx);
         let form = self.folder_form.clone();
@@ -2626,5 +2943,21 @@ pub(crate) mod tests {
         );
         assert_eq!(replaced.len(), 4);
         assert_eq!(replaced[3].pattern, "*new");
+    }
+
+    #[test]
+    fn toggle_stage_list_updates_in_canonical_order_and_refuses_last_stage() {
+        let stages = vec!["request".to_string()];
+        assert!(toggle_stage_list(&stages, "request").is_err());
+        let with_resp = toggle_stage_list(&stages, "response").unwrap();
+        assert_eq!(with_resp, vec!["request", "response"]);
+        let with_sse = toggle_stage_list(&with_resp, "event").unwrap();
+        assert_eq!(with_sse, vec!["request", "response", "event"]);
+        let without_req = toggle_stage_list(&with_sse, "request").unwrap();
+        assert_eq!(without_req, vec!["response", "event"]);
+        let only_sse = toggle_stage_list(&without_req, "response").unwrap();
+        assert_eq!(only_sse, vec!["event"]);
+        assert!(toggle_stage_list(&only_sse, "event").is_err());
+        assert!(toggle_stage_list(&only_sse, "unknown").is_err());
     }
 }

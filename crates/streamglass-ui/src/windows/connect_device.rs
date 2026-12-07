@@ -39,7 +39,7 @@ use crate::bridge::{
     BridgeError, BridgeResult, SettingsSection, SetupPage, UiBackendBridge, UtilityWindowRoute,
 };
 use crate::menu::MenuWindowRole;
-use crate::theme::{Color, StreamglassPalette, typography};
+use crate::theme::{Color, StreamglassPalette, radii, space, typography};
 
 /// Phone setup site / certificate page port is served by the engine; the QR encodes its URL.
 pub const QR_QUIET_ZONE: usize = 2;
@@ -413,7 +413,7 @@ fn segmented(
     let mut seg = div()
         .flex()
         .flex_none()
-        .rounded(px(7.0))
+        .rounded(px(radii::SELECTED_ROW))
         .border_1()
         .border_color(p.line_strong.to_hsla())
         .overflow_hidden();
@@ -421,9 +421,10 @@ fn segmented(
         seg = seg.child(
             div()
                 .id(SharedString::from(format!("{id}-{label}")))
-                .px(px(10.0))
+                .px(px(space::LG))
+                // 5px: optical correction so the 12px label centres in a 26px segment.
                 .py(px(5.0))
-                .text_size(px(12.0))
+                .text_size(px(typography::BASE))
                 .cursor_pointer()
                 .when(index + 1 < count, |d| {
                     d.border_r_1().border_color(p.line.to_hsla())
@@ -459,10 +460,10 @@ fn disclosure_row(
         .id(id)
         .flex()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(space::MD))
         .min_h(px(40.0))
-        .px(px(12.0))
-        .py(px(8.0))
+        .px(px(space::LG))
+        .py(px(space::MD))
         .cursor_pointer()
         .hover(|s| s.bg(p.hover.to_hsla()))
         .child(ui::icon(
@@ -490,7 +491,7 @@ fn section_box(summary: Stateful<Div>, body: Option<AnyElement>, p: &Streamglass
     div()
         .flex()
         .flex_col()
-        .rounded(px(9.0))
+        .rounded(px(radii::CALLOUT))
         .border_1()
         .border_color(p.line.to_hsla())
         .bg(p.input.to_hsla())
@@ -511,12 +512,30 @@ fn qr_card(matrix: QrMatrix, outer: f32, p: &StreamglassPalette) -> Div {
         .size(px(outer))
         .flex_none()
         .p(px(5.0))
-        .rounded(px(6.0))
+        .rounded(px(radii::CARD))
         .border_1()
         .border_color(p.line.to_hsla())
         .bg(p.qr_background.to_hsla())
         .overflow_hidden()
         .child(qr_element(matrix, outer - 12.0, p))
+}
+
+/// What the window is doing while a device-service call runs (shown under the tabs).
+pub fn busy_label(key: &str) -> &'static str {
+    match key {
+        "mac-enable-proxy" => "Turning on Mac capture…",
+        "mac-restore-proxy" => "Restoring the saved proxy settings…",
+        "mac-trust-ca" => "Trusting the certificate… macOS may ask for permission.",
+        "lan-on" => "Turning on local network access…",
+        "site" | "inventory" => "Starting the setup page…",
+        "pair" => "Starting wireless pairing…",
+        "pair-cancel" => "Cancelling pairing…",
+        "revert-all" => "Reverting proxies set by Streamglass…",
+        "connect-all" => "Connecting devices…",
+        "options" => "Saving options…",
+        k if k.starts_with("sim-") || k.starts_with("android-") => "Working with the device…",
+        _ => "Working…",
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -748,10 +767,10 @@ impl ConnectDeviceWindow {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(8.0))
+            .gap(px(space::MD))
             .min_h(px(48.0))
-            .px(px(12.0))
-            .py(px(8.0))
+            .px(px(space::LG))
+            .py(px(space::MD))
             .child(
                 div()
                     .flex_1()
@@ -788,7 +807,7 @@ impl ConnectDeviceWindow {
         div()
             .size(px(18.0))
             .flex_none()
-            .rounded(px(9.0))
+            .rounded_full()
             .flex()
             .items_center()
             .justify_center()
@@ -810,9 +829,9 @@ impl ConnectDeviceWindow {
     ) -> Div {
         div()
             .flex()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .items_start()
-            .py(px(9.0))
+            .py(px(space::LG))
             .child(Self::step_mark(tone, number, p))
             .child(
                 div()
@@ -837,10 +856,10 @@ impl ConnectDeviceWindow {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(5.0))
-            .px(px(8.0))
+            .gap(px(space::SM))
+            .px(px(space::MD))
             .py(px(3.0))
-            .rounded(px(6.0))
+            .rounded(px(radii::BUTTON))
             .border_1()
             .border_color(p.line.to_hsla())
             .bg(p.raised.to_hsla())
@@ -852,6 +871,8 @@ impl ConnectDeviceWindow {
 
     fn copy_button(id: &str, label: &str, text: String) -> Button {
         let label_owned = label.to_string();
+        // "Copy IP:port" -> "Copied IP:port" so the toast says what landed on the clipboard.
+        let toast = format!("Copied {}", label.trim_start_matches("Copy "));
         Button::new(SharedString::from(id.to_string()))
             .label(label_owned)
             .small()
@@ -860,10 +881,28 @@ impl ConnectDeviceWindow {
                 ui::copy_text(text.clone(), cx);
                 let store = crate::store(cx);
                 store.update(cx, |s, cx| {
-                    s.push_toast(crate::bridge::Toast::new("Copied to clipboard"), None);
+                    s.push_toast(crate::bridge::Toast::new(toast.clone()), None);
                     cx.notify();
                 });
             })
+    }
+
+    /// A mono value that copies itself on click (address, endpoint): hover tint + tooltip.
+    fn copyable_code(
+        id: impl Into<SharedString>,
+        text: String,
+        p: &StreamglassPalette,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let value = text.clone();
+        div()
+            .id(id.into())
+            .cursor_pointer()
+            .rounded(px(radii::BADGE))
+            .hover(|s| s.bg(p.hover.to_hsla()))
+            .tooltip_text("Click to copy")
+            .child(ui::code(text, p, cx))
+            .on_click(move |_, _, cx| ui::copy_with_toast(value.clone(), "Copied address", cx))
     }
 
     fn open_tls_settings(cx: &mut App) {
@@ -907,15 +946,16 @@ impl ConnectDeviceWindow {
             format!("Turn on Web proxy (HTTP) and Secure web proxy (HTTPS). For both, set the server to 127.0.0.1 and the port to {port}."),
             "Click OK. If these settings are locked, ask Tech Support to set the proxy.".to_string(),
         ];
-        let mut list = div().flex().flex_col().gap(px(4.0));
+        let mut list = div().flex().flex_col().gap(px(space::XS));
         for (index, step) in steps.into_iter().enumerate() {
             list = list.child(
                 div()
                     .flex()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .child(
                         div()
                             .flex_none()
+                            .w(px(space::XL))
                             .child(SharedString::from(format!("{}.", index + 1))),
                     )
                     .child(
@@ -929,10 +969,10 @@ impl ConnectDeviceWindow {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(8.0))
+            .gap(px(space::MD))
+            .px(px(space::LG))
+            .py(px(space::LG))
+            .rounded(px(radii::CALLOUT))
             .border_1()
             .border_color(p.line.to_hsla())
             .bg(p.selection.to_hsla())
@@ -957,7 +997,7 @@ impl ConnectDeviceWindow {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .child(
                         Button::new("manual-proxy-open")
                             .primary()
@@ -1039,7 +1079,12 @@ impl ConnectDeviceWindow {
                 },
                 6.0,
             ))
-            .child(ui::code(endpoint.clone(), &p, cx))
+            .child(Self::copyable_code(
+                "mac-endpoint",
+                endpoint.clone(),
+                &p,
+                cx,
+            ))
             .child(div().child(if monitor {
                 "· Monitor on"
             } else {
@@ -1091,9 +1136,9 @@ impl ConnectDeviceWindow {
         let info = div()
             .flex()
             .items_start()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .py(px(8.0))
+            .gap(px(space::MD))
+            .px(px(space::LG))
+            .py(px(space::MD))
             .bg(p.selection.to_hsla())
             .text_size(px(11.0))
             .child(div().pt(px(1.0)).flex_none().child(ui::icon(IconName::Info, 13.0, p.accent)))
@@ -1167,6 +1212,7 @@ impl ConnectDeviceWindow {
                 Button::new("mac-tls")
                     .px(px(12.0))
                     .label("TLS allowlist")
+                    .tooltip("Choose which domains are decrypted (Settings › HTTPS / TLS)")
                     .cursor_pointer()
                     .on_click(|_, _, cx| Self::open_tls_settings(cx)),
             );
@@ -1340,12 +1386,12 @@ impl ConnectDeviceWindow {
         div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::MD))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .rounded(px(8.0))
+                    .rounded(px(radii::CALLOUT))
                     .border_1()
                     .border_color(line)
                     .overflow_hidden()
@@ -1382,21 +1428,34 @@ impl ConnectDeviceWindow {
 
     // --- Real device ---------------------------------------------------------------
 
-    /// `.ds-proxy-endpoint > span`: `Proxy host <code>` on a raised, bordered chip.
-    fn endpoint_pill(label: &'static str, value: String, p: &StreamglassPalette, cx: &App) -> Div {
+    /// `.ds-proxy-endpoint > span`: `Proxy host <code>` on a raised, bordered chip. Click copies
+    /// the value (the phone's proxy form needs host and port typed in by hand).
+    fn endpoint_pill(
+        id: &'static str,
+        label: &'static str,
+        value: String,
+        p: &StreamglassPalette,
+        cx: &App,
+    ) -> Stateful<Div> {
+        let copied = value.clone();
         div()
+            .id(id)
             .flex()
             .flex_none()
             .items_baseline()
-            .gap(px(8.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
+            .gap(px(space::MD))
+            .px(px(space::MD))
+            .py(px(space::XS))
+            .rounded(px(radii::BUTTON))
             .border_1()
             .border_color(p.line_strong.to_hsla())
             .bg(p.raised.to_hsla())
             .text_size(px(11.0))
             .text_color(p.text_secondary.to_hsla())
+            .cursor_pointer()
+            .hover(|s| s.bg(p.hover.to_hsla()))
+            .tooltip_text(format!("Copy proxy {}", label.trim_start_matches("Proxy ")))
+            .on_click(move |_, _, cx| ui::copy_with_toast(copied.clone(), "Copied proxy value", cx))
             .child(label)
             .child(
                 div()
@@ -1445,18 +1504,30 @@ impl ConnectDeviceWindow {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(9.0))
-            .rounded(px(8.0))
+            .gap(px(space::LG))
+            .px(px(space::LG))
+            .py(px(space::MD))
+            .rounded(px(radii::CALLOUT))
             .border_1()
             .border_color(p.line.to_hsla())
             .bg(p.input.to_hsla())
             .text_color(p.text_secondary.to_hsla())
             .child(ui::icon(IconName::Wifi, 18.0, p.text_secondary))
             .when(lan_on, |d| {
-                d.child(Self::endpoint_pill("Proxy host", host.clone(), &p, cx))
-                    .child(Self::endpoint_pill("Proxy port", port.to_string(), &p, cx))
+                d.child(Self::endpoint_pill(
+                    "pill-host",
+                    "Proxy host",
+                    host.clone(),
+                    &p,
+                    cx,
+                ))
+                .child(Self::endpoint_pill(
+                    "pill-port",
+                    "Proxy port",
+                    port.to_string(),
+                    &p,
+                    cx,
+                ))
                     .child(div().flex_1())
                     .child(ui::chip("Local network access on", p.q_ok, &p))
             })
@@ -1481,17 +1552,17 @@ impl ConnectDeviceWindow {
 
         // `.ds-qrcol`: 128px column with a 104px QR and a centred caption.
         let qr_column = div()
-            .w(px(128.0))
+            .w(px(144.0))
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .items_center()
             .children(
                 setup_url
                     .clone()
                     .and_then(|url| qr_matrix(&url))
-                    .map(|m| qr_card(m, 104.0, &p)),
+                    .map(|m| qr_card(m, 128.0, &p)),
             )
             .when(setup_url.is_none(), |d| {
                 d.child(div().w_full().text_center().child(ui::muted(
@@ -1549,7 +1620,7 @@ impl ConnectDeviceWindow {
             "Settings › Wi-Fi › ⓘ › Configure Proxy › Manual"
         };
         let mut has_waiting = false;
-        let mut approvals = div().flex().flex_col().gap(px(4.0));
+        let mut approvals = div().flex().flex_col().gap(px(space::XS));
         for req in lan_requests
             .iter()
             .filter(|r| !r.denied || addresses.is_empty() || addresses.contains(&r.address))
@@ -1563,8 +1634,13 @@ impl ConnectDeviceWindow {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(ui::code(req.address.clone(), &p, cx))
+                    .gap(px(space::SM))
+                    .child(Self::copyable_code(
+                        SharedString::from(format!("lan-addr-{}", req.address)),
+                        req.address.clone(),
+                        &p,
+                        cx,
+                    ))
                     .children(name.map(|n| ui::muted(n, &p)))
                     .when(req.denied, |d| d.child(ui::muted("was refused", &p)))
                     .child(
@@ -1627,8 +1703,8 @@ impl ConnectDeviceWindow {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(ui::code(address.clone(), &p, cx))
+                            .gap(px(space::SM))
+                            .child(Self::copyable_code("step-address", address.clone(), &p, cx))
                             .child(Self::copy_button("copy-addr", "Copy address", address)),
                     )
                     .child(approvals),
@@ -1719,6 +1795,37 @@ impl ConnectDeviceWindow {
                 }),
             &p,
         ));
+        // Progress: how many steps the live captures have verified so far. Steps 2 and 3 both
+        // wait on HTTPS evidence (the certificate itself can't be observed from the Mac).
+        let total_steps = steps.len();
+        let verified_steps = usize::from(lan_on && evidence.traffic)
+            + if https_tone == StepTone::Ok { 2 } else { 0 }
+            + usize::from(metro_running && evidence.metro)
+            + usize::from(evidence.traffic);
+        let all_verified = verified_steps >= total_steps;
+        let progress = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::MD))
+            .py(px(space::MD))
+            .border_b_1()
+            .border_color(p.line_subtle.to_hsla())
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text_secondary.to_hsla())
+                    .child("Setup checklist"),
+            )
+            .child(if all_verified {
+                ui::chip("All set", p.q_ok, &p)
+            } else {
+                ui::muted(
+                    format!("{verified_steps} of {total_steps} verified by live traffic"),
+                    &p,
+                )
+            });
         // `.ds-guide`: steps separated by hairlines inside one bordered panel.
         let last = steps.len().saturating_sub(1);
         let mut guide = div()
@@ -1726,12 +1833,13 @@ impl ConnectDeviceWindow {
             .flex_col()
             .flex_1()
             .min_w(px(280.0))
-            .px(px(14.0))
-            .py(px(4.0))
-            .rounded(px(9.0))
+            .px(px(space::XL))
+            .py(px(space::XS))
+            .rounded(px(radii::CALLOUT))
             .border_1()
             .border_color(p.line_strong.to_hsla())
-            .bg(p.input.to_hsla());
+            .bg(p.input.to_hsla())
+            .child(progress);
         for (index, step) in steps.into_iter().enumerate() {
             guide = guide.child(if index < last {
                 step.border_b_1().border_color(p.line_subtle.to_hsla())
@@ -1740,9 +1848,9 @@ impl ConnectDeviceWindow {
             });
         }
 
-        let mut col = div().flex().flex_col().gap(px(12.0)).child(lan_bar);
+        let mut col = div().flex().flex_col().gap(px(space::LG)).child(lan_bar);
         if phones.len() > 1 {
-            let mut picker = div().flex().flex_wrap().gap(px(4.0)).child(
+            let mut picker = div().flex().flex_wrap().gap(px(space::XS)).child(
                 Button::new("phone-any")
                     .small()
                     .label("Any phone")
@@ -1775,7 +1883,7 @@ impl ConnectDeviceWindow {
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(14.0))
+                    .gap(px(space::XL))
                     .items_start()
                     .child(qr_column)
                     .child(guide),
@@ -1828,9 +1936,9 @@ impl ConnectDeviceWindow {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .pb(px(12.0))
+            .gap(px(space::MD))
+            .px(px(space::LG))
+            .pb(px(space::LG))
             .child(ui::muted(
                 "On the phone: Developer options › Wireless debugging › Pair device with QR code.",
                 &p,
@@ -1906,7 +2014,7 @@ impl ConnectDeviceWindow {
         };
         let metro = inv.metro.mode == MetroMode::Always
             || (inv.metro.mode == MetroMode::Auto && inv.metro.running);
-        let mut col = div().flex().flex_col().gap(px(12.0)).child(div().text_color(p.text_secondary.to_hsla()).child(if android {
+        let mut col = div().flex().flex_col().gap(px(space::LG)).child(div().text_color(p.text_secondary.to_hsla()).child(if android {
             "Emulators connect through adb. No Wi-Fi or local network access needed."
         } else {
             "Simulators share this Mac’s network. Connect installs the certificate and turns on this Mac’s proxy."
@@ -1966,6 +2074,9 @@ impl ConnectDeviceWindow {
                 .collect()
         };
         let connect_all_disabled = self.busy.is_some() || targets.is_empty();
+        // "Connect all" only earns its place with two or more unconnected devices; a single
+        // device has its own Connect button.
+        let show_connect_all = targets.len() > 1;
         let watching = format!(
             "{}{}",
             if android {
@@ -2000,10 +2111,10 @@ impl ConnectDeviceWindow {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.0))
-                    .px(px(16.0))
-                    .py(px(22.0))
-                    .rounded(px(9.0))
+                    .gap(px(space::XS))
+                    .px(px(space::XL))
+                    .py(px(space::XXL))
+                    .rounded(px(radii::CALLOUT))
                     .border_1()
                     .border_dashed()
                     .border_color(p.line_strong.to_hsla())
@@ -2033,35 +2144,37 @@ impl ConnectDeviceWindow {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            Button::new("connect-all")
-                                .primary()
-                                .px(px(12.0))
-                                .label(if self.is_busy("connect-all") {
-                                    "Connecting…"
-                                } else {
-                                    "Connect all"
-                                })
-                                .disabled(connect_all_disabled)
-                                .when(!connect_all_disabled, |b| b.cursor_pointer())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let targets = targets.clone();
-                                    this.run(
-                                        "connect-all",
-                                        move |b| {
-                                            let mut last = json!({});
-                                            for (id, platform) in targets {
-                                                last = b.devices_connect(
-                                                    json!({ "platform": platform, "id": id }),
-                                                )?;
-                                            }
-                                            Ok(last)
-                                        },
-                                        cx,
-                                    );
-                                })),
-                        )
+                        .gap(px(space::LG))
+                        .when(show_connect_all, |d| {
+                            d.child(
+                                Button::new("connect-all")
+                                    .primary()
+                                    .px(px(12.0))
+                                    .label(if self.is_busy("connect-all") {
+                                        "Connecting…"
+                                    } else {
+                                        "Connect all"
+                                    })
+                                    .disabled(connect_all_disabled)
+                                    .when(!connect_all_disabled, |b| b.cursor_pointer())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let targets = targets.clone();
+                                        this.run(
+                                            "connect-all",
+                                            move |b| {
+                                                let mut last = json!({});
+                                                for (id, platform) in targets {
+                                                    last = b.devices_connect(
+                                                        json!({ "platform": platform, "id": id }),
+                                                    )?;
+                                                }
+                                                Ok(last)
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
                         .child(div().flex_1())
                         .child(
                             div()
@@ -2131,7 +2244,7 @@ impl ConnectDeviceWindow {
         } else {
             p.line_strong
         };
-        let mut pills = div().flex().flex_wrap().gap(px(5.0));
+        let mut pills = div().flex().flex_wrap().gap(px(space::SM));
         if let Some(c) = &connection {
             pills = pills
                 .child(Self::pill("Proxy", step_tone(&c.proxy.status), &p))
@@ -2175,10 +2288,10 @@ impl ConnectDeviceWindow {
         );
         div()
             .flex()
-            .gap(px(12.0))
-            .px(px(14.0))
-            .py(px(12.0))
-            .rounded(px(9.0))
+            .gap(px(space::LG))
+            .px(px(space::XL))
+            .py(px(space::LG))
+            .rounded(px(radii::CALLOUT))
             .border_1()
             .border_color(border.to_hsla())
             .bg(p.input.to_hsla())
@@ -2224,7 +2337,13 @@ impl ConnectDeviceWindow {
                             .child(SharedString::from(subtitle)),
                     )
                     .child(pills)
-                    .children(detail.map(|d| ui::muted(d, &p))),
+                    .children(detail.map(|d| {
+                        if failed {
+                            ui::inline_error(d, &p)
+                        } else {
+                            ui::muted(d, &p)
+                        }
+                    })),
             )
             .child(
                 div()
@@ -2437,15 +2556,15 @@ impl ConnectDeviceWindow {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .px(px(12.0))
-                    .pb(px(12.0))
+                    .gap(px(space::MD))
+                    .px(px(space::LG))
+                    .pb(px(space::LG))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::MD))
                             .child(div().text_color(p.text_secondary.to_hsla()).child("React Native / Metro"))
                             .child(segmented("metro", modes, &p))
                             .child(div().flex_1().min_w(px(180.0)).child(ui::muted("Wi-Fi guidance appears only while Metro runs on :8081. Always also shows Metro on automated setup cards.", &p))),
@@ -2487,7 +2606,7 @@ impl ConnectDeviceWindow {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .child(section_box(options_row, options_body, &p))
             .child(section_box(help_row, help_body, &p))
             .into_any_element()
@@ -2520,17 +2639,17 @@ impl Render for ConnectDeviceWindow {
             } else {
                 "Emulator"
             };
-            let mut tabs = div().flex().gap(px(2.0));
+            let mut tabs = div().flex().gap(px(space::XXS));
             for (automated, label) in [(false, "Real device"), (true, automated_label)] {
                 let selected = is_automated(self.page) == automated;
                 tabs = tabs.child(
                     div()
                         .id(SharedString::from(format!("subtab-{label}")))
-                        .px(px(11.0))
-                        .pt(px(7.0))
-                        .pb(px(8.0))
+                        .px(px(space::LG))
+                        .pt(px(space::SM))
+                        .pb(px(space::MD))
                         .cursor_pointer()
-                        .text_size(px(12.0))
+                        .text_size(px(typography::BASE))
                         .border_b_2()
                         .border_color(if selected {
                             p.accent.to_hsla()
@@ -2555,7 +2674,7 @@ impl Render for ConnectDeviceWindow {
             .flex()
             .flex_none()
             .items_end()
-            .gap(px(12.0))
+            .gap(px(space::LG))
             .min_h(px(36.0))
             .border_b_1()
             .border_color(p.line.to_hsla())
@@ -2577,7 +2696,12 @@ impl Render for ConnectDeviceWindow {
         // Switching platform or sub-tab replays a short fade/slide (the id is the page; typing or
         // inventory pushes on one page never restart it). Reduced motion shows the end state.
         let body = crate::components::motion::fade_slide_up(
-            div().w_full().flex().flex_col().gap(px(12.0)).child(body),
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::LG))
+                .child(body),
             SharedString::from(format!("ds-page-{}", page_key(self.page))),
             6.0,
             crate::theme::motion::DETAILS_MS,
@@ -2596,6 +2720,7 @@ impl Render for ConnectDeviceWindow {
             && (self.show_manual_proxy || monitor_denied))
             .then(|| self.render_manual_proxy(self.manual_proxy_denied || monitor_denied, cx));
         let busy = self.busy.is_some();
+        let busy_key = self.busy.clone();
         crate::components::window_drag_root(
             div()
                 .key_context(contexts::AUX_WINDOW)
@@ -2616,16 +2741,52 @@ impl Render for ConnectDeviceWindow {
                         .flex_1()
                         .min_h(px(0.0))
                         .overflow_y_scroll()
-                        .p(px(20.0))
+                        .p(px(space::XXL))
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(space::LG))
                         .child(navigation)
+                        .when_some(busy_key.clone(), |d, key| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::MD))
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary.to_hsla())
+                                    .child(crate::components::motion::pulse(
+                                        div().size(px(7.0)).rounded_full().bg(p.accent.to_hsla()),
+                                        "ds-busy-dot",
+                                        Animation::new(Duration::from_millis(900))
+                                            .with_easing(pulsating_between(0.3, 1.0)),
+                                        0.7,
+                                        |el, d| el.opacity(d),
+                                    ))
+                                    .child(busy_label(&key)),
+                            )
+                        })
+                        // Errors and notices slide in once per message (id includes the text).
                         .when(!self.error.is_empty(), |d| {
-                            d.child(ui::error_text(self.error.clone(), &p))
+                            d.child(crate::components::motion::fade_slide_down(
+                                ui::inline_error(self.error.clone(), &p),
+                                SharedString::from(format!("ds-error-{}", self.error)),
+                                space::XS,
+                                crate::theme::motion::FAST_MS,
+                            ))
                         })
                         .when(!self.notice.is_empty(), |d| {
-                            d.child(ui::notice_text(self.notice.clone(), &p))
+                            // A trailing ellipsis marks progress ("Rebooting…"); anything else is a result.
+                            let line = if self.notice.ends_with('…') {
+                                ui::inline_notice(self.notice.clone(), &p)
+                            } else {
+                                ui::inline_success(self.notice.clone(), &p)
+                            };
+                            d.child(crate::components::motion::fade_slide_down(
+                                line,
+                                SharedString::from(format!("ds-notice-{}", self.notice)),
+                                space::XS,
+                                crate::theme::motion::FAST_MS,
+                            ))
                         })
                         .children(manual_proxy)
                         .child(body),

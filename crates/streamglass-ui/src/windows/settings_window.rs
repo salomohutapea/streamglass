@@ -10,13 +10,12 @@
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, Div, Entity, FocusHandle,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use streamglass_core::{LanPendingRequest, Settings, SettingsUpdate};
@@ -26,7 +25,7 @@ use crate::actions::{CloseAuxWindow, contexts};
 use crate::bridge::{ApprovalDecision, McpStatus, SettingsSection};
 use crate::menu::MenuWindowRole;
 use crate::state::StoreEvent;
-use crate::theme::{StreamglassPalette, ThemeMode, metrics};
+use crate::theme::{StreamglassPalette, ThemeMode, metrics, radii, space, typography};
 
 /// Proxy port bounds (`aria-invalid` outside them).
 pub const PORT_MIN: u16 = 1024;
@@ -65,6 +64,18 @@ impl SettingsSection {
             Self::Export => "Export",
             Self::Agent => "Agent (MCP)",
             Self::Appearance => "Appearance",
+        }
+    }
+
+    /// Navigation glyph.
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::Proxy => IconName::Network,
+            Self::Tls => IconName::ShieldCheck,
+            Self::Storage => IconName::Archive,
+            Self::Export => IconName::ArrowDownToLine,
+            Self::Agent => IconName::Bot,
+            Self::Appearance => IconName::Palette,
         }
     }
 }
@@ -263,6 +274,7 @@ pub fn lan_forget(address: String, cx: &mut App) {
 /// `LanDeviceList`: waiting (Deny / Allow device), approved (with expiry, ×) and refused (Allow).
 pub fn lan_device_list(id_prefix: &str, cx: &App) -> AnyElement {
     let p = ui::palette(cx);
+    let mono = ui::mono(cx);
     let store = crate::store(cx).read(cx);
     let settings = &store.snapshot.settings.settings;
     let names = &store.device_names;
@@ -270,22 +282,24 @@ pub fn lan_device_list(id_prefix: &str, cx: &App) -> AnyElement {
     let ttl = store.snapshot.lan_device_ttl_seconds;
     let now = now_seconds();
     let label = |address: &str, p: &StreamglassPalette| {
-        let mut d = div()
-            .flex()
-            .flex_col()
-            .child(div().child(SharedString::from(address.to_string())));
+        let mut d = div().flex().flex_col().child(
+            div()
+                .font_family(mono.clone())
+                .child(SharedString::from(address.to_string())),
+        );
         if let Some(name) = names.get(address).filter(|n| n.as_str() != address) {
             d = d.child(ui::muted(format!("Unverified network name: {name}"), p));
         }
         d
     };
-    let mut col = div().flex().flex_col().gap(px(6.0));
+    let mut col = div().flex().flex_col().gap(px(space::MD));
     let waiting: Vec<&LanPendingRequest> = requests.iter().filter(|r| !r.denied).collect();
     let refused: Vec<&LanPendingRequest> = requests.iter().filter(|r| r.denied).collect();
     if !waiting.is_empty() {
         col = col.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(typography::H3))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.q_warn.to_hsla())
                 .child("Waiting for approval"),
         );
@@ -295,14 +309,20 @@ pub fn lan_device_list(id_prefix: &str, cx: &App) -> AnyElement {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().child(label(&item.address, &p)))
+                    .gap(px(space::MD))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(label(&item.address, &p)),
+                    )
                     .child(
                         Button::new(SharedString::from(format!(
                             "{id_prefix}-deny-{}",
                             item.address
                         )))
                         .label("Deny")
+                        .small()
                         .cursor_pointer()
                         .on_click(move |_, _, cx| lan_decide(a1.clone(), false, cx)),
                     )
@@ -312,6 +332,7 @@ pub fn lan_device_list(id_prefix: &str, cx: &App) -> AnyElement {
                             item.address
                         )))
                         .primary()
+                        .small()
                         .label("Allow device")
                         .cursor_pointer()
                         .on_click(move |_, _, cx| lan_decide(a2.clone(), true, cx)),
@@ -337,12 +358,12 @@ pub fn lan_device_list(id_prefix: &str, cx: &App) -> AnyElement {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().child(label(address, &p)))
+                    .gap(px(space::MD))
+                    .child(div().flex_1().min_w(px(0.0)).child(label(address, &p)))
                     .when(!expiry.is_empty(), |d| d.child(ui::muted(expiry, &p)))
                     .child(
                         Button::new(SharedString::from(format!("{id_prefix}-forget-{address}")))
-                            .label("×")
+                            .icon(Icon::new(IconName::X))
                             .small()
                             .ghost()
                             .tooltip("Remove device")
@@ -355,7 +376,8 @@ pub fn lan_device_list(id_prefix: &str, cx: &App) -> AnyElement {
     if !refused.is_empty() {
         col = col.child(
             div()
-                .text_size(px(11.0))
+                .text_size(px(typography::H3))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.muted.to_hsla())
                 .child("Refused"),
         );
@@ -365,8 +387,13 @@ pub fn lan_device_list(id_prefix: &str, cx: &App) -> AnyElement {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(div().flex_1().child(label(&item.address, &p)))
+                    .gap(px(space::MD))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(label(&item.address, &p)),
+                    )
                     .child(
                         Button::new(SharedString::from(format!(
                             "{id_prefix}-reallow-{}",
@@ -628,98 +655,187 @@ impl SettingsWindow {
         let Some(draft) = self.draft.clone() else {
             return ui::muted("Connecting to Streamglass…", &p).into_any_element();
         };
-        let store = crate::store(cx).read(cx);
-        let snapshot = &store.snapshot;
-        let expiry = snapshot.settings.settings.lan_device_expiry;
-        let lan_addresses = if snapshot.lan_addresses.is_empty() {
-            "None".to_string()
-        } else {
-            snapshot.lan_addresses.join(", ")
+        let (expiry, lan_addresses, running, listen_port, connected) = {
+            let store = crate::store(cx).read(cx);
+            let snapshot = &store.snapshot;
+            (
+                snapshot.settings.settings.lan_device_expiry,
+                snapshot.lan_addresses.clone(),
+                snapshot.settings.proxy_running,
+                snapshot.settings.settings.proxy_port,
+                store.connected,
+            )
         };
         let port_error = draft.port_error();
-        let running = snapshot.settings.proxy_running;
-        let dl = |k: &'static str, v: String| {
-            div()
-                .flex()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .w(px(110.0))
-                        .text_color(p.text_secondary.to_hsla())
-                        .child(k),
+        let port_field = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .child(div().w(px(140.0)).child(Input::new(&self.port)))
+            .child(match port_error {
+                Some(error) => ui::inline_error(error, &p),
+                None => ui::muted(PORT_HINT, &p),
+            });
+        let network = ui::form_group(
+            vec![
+                ui::form_row_top("Proxy port", None, port_field, &p).into_any_element(),
+                ui::toggle_row(
+                    "lan-enabled",
+                    "Allow devices on the local network",
+                    Some(LAN_HINT.into()),
+                    draft.lan_enabled,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        if let Some(d) = this.draft.as_mut() {
+                            d.lan_enabled = *checked;
+                        }
+                        cx.notify();
+                    }),
+                    &p,
                 )
-                .child(div().child(SharedString::from(v)))
+                .into_any_element(),
+                ui::toggle_row(
+                    "lan-expiry",
+                    "Forget approved devices after 24 hours",
+                    Some(
+                        "Office and shared Wi-Fi reassign addresses, so an old approval could pass to another device. Applies immediately; allowing a device again starts a new 24-hour window."
+                            .into(),
+                    ),
+                    expiry,
+                    cx.listener(|this, checked: &bool, _, cx| this.set_expiry(*checked, cx)),
+                    &p,
+                )
+                .into_any_element(),
+            ],
+            &p,
+        );
+        let devices = ui::form_group(
+            vec![
+                div()
+                    .px(px(space::LG))
+                    .py(px(space::LG))
+                    .child(lan_device_list("settings", cx))
+                    .into_any_element(),
+            ],
+            &p,
+        );
+        let destinations = ui::form_group(
+            vec![ui::form_row_top(
+                "LAN destinations",
+                Some("One per line".into()),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::XS))
+                    .child(Textarea::new(&self.destinations).h(px(72.0)))
+                    .child(ui::muted(
+                        "Private hosts, IPs or CIDR ranges that approved devices may reach. Blocked by default: this Mac, private and VPN ranges. Simulators and adb reverse are not restricted.",
+                        &p,
+                    )),
+                &p,
+            )
+            .into_any_element()],
+            &p,
+        );
+        let dot = |color: crate::theme::Color| {
+            // 8px status dot (optical size matches the 12px row text).
+            div()
+                .size(px(space::MD))
+                .flex_none()
+                .rounded_full()
+                .bg(color.to_hsla())
         };
+        let listener_value = div()
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .child(dot(if running { p.q_ok } else { p.muted }))
+            .child(SharedString::from(if running {
+                format!("Listening on port {listen_port}")
+            } else {
+                "Stopped".to_string()
+            }));
+        let addresses_text = if lan_addresses.is_empty() {
+            "None".to_string()
+        } else {
+            lan_addresses.join(", ")
+        };
+        let copy_addresses = (!lan_addresses.is_empty()).then(|| {
+            let text = lan_addresses.join(", ");
+            Button::new("settings-copy-lan")
+                .icon(Icon::new(IconName::Copy))
+                .small()
+                .ghost()
+                .tooltip("Copy LAN addresses")
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    ui::copy_with_toast(text.clone(), "Copied LAN addresses", cx)
+                })
+        });
+        let status = ui::form_group(
+            vec![
+                ui::form_row("Listener", None, listener_value, &p).into_any_element(),
+                ui::form_row(
+                    "LAN addresses",
+                    None,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .child(
+                            div()
+                                .min_w(px(0.0))
+                                .font_family(ui::mono(cx))
+                                .text_size(px(typography::CODE))
+                                .child(SharedString::from(addresses_text)),
+                        )
+                        .children(copy_addresses),
+                    &p,
+                )
+                .into_any_element(),
+                ui::form_row(
+                    "Backend",
+                    None,
+                    SharedString::from(if connected {
+                        "In-process engine"
+                    } else {
+                        "Disconnected"
+                    }),
+                    &p,
+                )
+                .into_any_element(),
+            ],
+            &p,
+        );
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(ui::field(
-                "Proxy port",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(div().w_full().child(Input::new(&self.port)))
-                    .child(match port_error {
-                        Some(error) => ui::error_text(error, &p),
-                        None => ui::muted(PORT_HINT, &p),
-                    }),
+            .gap(px(space::LG))
+            .child(ui::pane_title(
+                "Proxy",
+                "How devices and apps reach Streamglass.",
                 &p,
             ))
+            .child(network)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .child(Checkbox::new("lan-enabled").label("Allow devices on the local network").checked(draft.lan_enabled).cursor_pointer().on_click(
-                        cx.listener(|this, checked: &bool, _, cx| {
-                            if let Some(d) = this.draft.as_mut() {
-                                d.lan_enabled = *checked;
-                            }
-                            cx.notify();
-                        }),
-                    ))
-                    .child(ui::muted(LAN_HINT, &p)),
-            )
-            .child(ui::divider(&p))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(ui::setting_summary_icon(
-                        IconName::ShieldCheck,
-                        "Approved devices",
+                    .gap(px(space::SM))
+                    .child(ui::group_label("Approved devices", &p))
+                    .child(ui::muted(
                         "Only these devices can use the proxy over the network. A new one is refused until you allow it.",
                         &p,
                     ))
-                    .child(lan_device_list("settings", cx)),
+                    .when(!draft.lan_enabled, |d| {
+                        d.child(ui::inline_notice(
+                            "Local network access is off, so no device can connect until you turn it on.",
+                            &p,
+                        ))
+                    })
+                    .child(devices),
             )
-            .child(Checkbox::new("lan-expiry").label("Forget approved devices after 24 hours").checked(expiry).cursor_pointer().on_click(cx.listener(
-                |this, checked: &bool, _, cx| this.set_expiry(*checked, cx),
-            )))
-            .child(ui::muted(
-                "Office and shared Wi-Fi reassign addresses, so an old approval could pass to another device. Applies immediately; allowing a device again starts a new 24-hour window.",
-                &p,
-            ))
-            .child(ui::field(
-                "LAN destinations",
-                div().flex().flex_col().gap(px(4.0)).child(Textarea::new(&self.destinations).h(px(72.0))).child(ui::muted(
-                    "Private hosts, IPs or CIDR ranges that approved devices may reach, one per line. Blocked by default: this Mac, private and VPN ranges. Simulators and adb reverse are not restricted.",
-                    &p,
-                )),
-                &p,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(dl("Proxy port", if running { snapshot.settings.settings.proxy_port.to_string() } else { "Stopped".into() }))
-                    .child(dl("LAN addresses", lan_addresses))
-                    .child(dl("Backend", if store.connected { "In-process engine".into() } else { "Disconnected".into() })),
-            )
+            .child(destinations)
+            .child(div().flex().flex_col().gap(px(space::SM)).child(ui::group_label("Status", &p)).child(status))
             .into_any_element()
     }
 
@@ -728,17 +844,22 @@ impl SettingsWindow {
         if self.draft.is_none() {
             return ui::muted("Connecting to Streamglass…", &p).into_any_element();
         }
-        let mut rows = div().flex().flex_col().gap(px(6.0));
+        let mut rows = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::SM))
+            .px(px(space::LG))
+            .py(px(space::LG));
         for (index, state) in self.domains.iter().enumerate() {
             rows = rows.child(
                 div()
                     .flex()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .items_center()
                     .child(div().flex_1().child(Input::new(state)))
                     .child(
                         Button::new(SharedString::from(format!("tls-remove-{index}")))
-                            .label("×")
+                            .icon(Icon::new(IconName::X))
                             .small()
                             .ghost()
                             .tooltip("Remove domain")
@@ -752,52 +873,72 @@ impl SettingsWindow {
                     ),
             );
         }
+        if self.domains.is_empty() {
+            rows = rows.child(ui::muted(
+                "No domains yet. Add one to inspect its HTTPS traffic.",
+                &p,
+            ));
+        }
+        rows = rows.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::MD))
+                .pt(px(space::XS))
+                .child(
+                    Button::new("tls-add")
+                        .icon(Icon::new(IconName::Plus))
+                        .label("Add domain")
+                        .small()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let row = this.push_domain_row(None, String::new(), window, cx);
+                            row.update(cx, |s, cx| s.focus(window, cx));
+                            cx.notify();
+                        })),
+                )
+                .child(ui::muted(
+                    "One per row. *.example.com matches subdomains.",
+                    &p,
+                )),
+        );
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(ui::setting_summary_icon(
-                IconName::ShieldCheck,
-                "HTTPS inspection",
+            .gap(px(space::LG))
+            .child(ui::pane_title(
+                "HTTPS / TLS",
                 "Only these domains are decrypted. Others show the destination only.",
                 &p,
             ))
-            .child(ui::field("TLS domain allowlist", rows, &p))
-            // `+ Add domain` is full width; the setup button below stays compact.
             .child(
-                Button::new("tls-add")
-                    .icon(Icon::new(IconName::Plus))
-                    .label("Add domain")
-                    .w_full()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let row = this.push_domain_row(None, String::new(), window, cx);
-                        row.update(cx, |s, cx| s.focus(window, cx));
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::SM))
+                    .child(ui::group_label("TLS domain allowlist", &p))
+                    .child(ui::form_group(vec![rows.into_any_element()], &p)),
             )
-            .child(ui::muted(
-                "One per row. *.example.com matches subdomains.",
+            .child(ui::form_group(
+                vec![
+                    ui::action_row(
+                        "Set up devices",
+                        Some("Trust the certificate on each device to inspect HTTPS.".into()),
+                        Button::new("tls-setup")
+                            .label("Connect a device…")
+                            .cursor_pointer()
+                            .on_click(|_, _, cx| {
+                                crate::request_route(
+                                    crate::bridge::UtilityWindowRoute::ConnectDevice { page: None },
+                                    cx,
+                                )
+                            }),
+                        &p,
+                    )
+                    .into_any_element(),
+                ],
                 &p,
             ))
-            .child(ui::muted(
-                "Trust the certificate on each device to inspect HTTPS.",
-                &p,
-            ))
-            .child(
-                div().flex().child(
-                    Button::new("tls-setup")
-                        .label("Device and certificate setup…")
-                        .px(px(12.0))
-                        .cursor_pointer()
-                        .on_click(|_, _, cx| {
-                            crate::request_route(
-                                crate::bridge::UtilityWindowRoute::ConnectDevice { page: None },
-                                cx,
-                            )
-                        }),
-                ),
-            )
             .into_any_element()
     }
 
@@ -806,7 +947,7 @@ impl SettingsWindow {
         let Some(draft) = self.draft.clone() else {
             return ui::muted("Connecting to Streamglass…", &p).into_any_element();
         };
-        let mut choices = div().flex().flex_wrap().gap(px(4.0));
+        let mut choices = div().flex().flex_wrap().gap(px(space::XS));
         for (mib, label) in STORAGE_CHOICES {
             choices = choices.child(
                 Button::new(SharedString::from(format!("storage-{mib}")))
@@ -822,29 +963,49 @@ impl SettingsWindow {
                     })),
             );
         }
-        div()
+        let keep = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(ui::setting_summary_icon(
-                IconName::Archive,
-                "Inspected HTTPS captures",
-                "Up to 5000 captures. Oldest unpinned are dropped when full.",
-                &p,
-            ))
-            .child(ui::field("Keep up to", choices, &p))
+            .gap(px(space::SM))
+            .child(choices)
             .child(ui::muted(
                 format!(
                     "About {} large (5 MB) responses. Lowering the limit drops the oldest captures on save; other traffic has its own 256 MiB budget.",
                     large_response_estimate(draft.inspected_storage_mib)
                 ),
                 &p,
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(space::LG))
+            .child(ui::pane_title(
+                "Storage",
+                "Inspected HTTPS captures: up to 5000. The oldest unpinned are dropped when full.",
+                &p,
             ))
-            .child(
-                div().flex().child(Button::new("storage-clear").label("Clear all captures…").px(px(12.0)).danger().cursor_pointer().on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(crate::actions::ClearCaptures), cx);
-                })),
-            )
+            .child(ui::form_group(
+                vec![ui::form_row_top("Keep up to", None, keep, &p).into_any_element()],
+                &p,
+            ))
+            .child(ui::form_group(
+                vec![
+                    ui::action_row(
+                        "Clear all captures",
+                        None,
+                        Button::new("storage-clear")
+                            .label("Clear all captures…")
+                            .danger()
+                            .cursor_pointer()
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(crate::actions::ClearCaptures), cx);
+                            }),
+                        &p,
+                    )
+                    .into_any_element(),
+                ],
+                &p,
+            ))
             .into_any_element()
     }
 
@@ -856,133 +1017,237 @@ impl SettingsWindow {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(ui::setting_summary_icon(
-                IconName::ArrowDownToLine,
-                "Request, response, and SSE export",
+            .gap(px(space::LG))
+            .child(ui::pane_title(
+                "Export",
                 "Choose whether exported files contain only the body or include headers, status codes, and event fields.",
                 &p,
             ))
-            .child(
-                Checkbox::new("export-include-metadata")
-                    .label("Include metadata properties in exports")
-                    .checked(draft.export_include_metadata)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                        if let Some(d) = this.draft.as_mut() {
-                            d.export_include_metadata = *checked;
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(ui::muted(
-                "Off by default: exports contain only the body or SSE event data. When enabled, exports include URL, method, status code, headers, and SSE event metadata, with JSON bodies formatted as JSON objects.",
+            .child(ui::form_group(
+                vec![
+                    ui::toggle_row(
+                        "export-include-metadata",
+                        "Include metadata properties in exports",
+                        Some(
+                            "Off by default: exports contain only the body or SSE event data. When enabled, exports include URL, method, status code, headers, and SSE event metadata, with JSON bodies formatted as JSON objects."
+                                .into(),
+                        ),
+                        draft.export_include_metadata,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            if let Some(d) = this.draft.as_mut() {
+                                d.export_include_metadata = *checked;
+                            }
+                            cx.notify();
+                        }),
+                        &p,
+                    )
+                    .into_any_element(),
+                ],
                 &p,
             ))
             .into_any_element()
+    }
+
+    /// A mono value in a bordered chip with an optional copy button (MCP URL / token).
+    fn mono_value(
+        id: &'static str,
+        value: String,
+        copy: Option<(&'static str, &'static str)>,
+        p: &StreamglassPalette,
+        cx: &App,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .pl(px(space::MD))
+            .pr(px(space::XS))
+            .py(px(space::XS))
+            .rounded(px(radii::INPUT))
+            .border_1()
+            .border_color(p.line.to_hsla())
+            .bg(p.raised.to_hsla())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .font_family(ui::mono(cx))
+                    .text_size(px(typography::CODE))
+                    .child(SharedString::from(value.clone())),
+            )
+            .children(copy.map(|(tooltip, toast)| {
+                Button::new(id)
+                    .icon(Icon::new(IconName::Copy))
+                    .small()
+                    .ghost()
+                    .tooltip(tooltip)
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| ui::copy_with_toast(value.clone(), toast, cx))
+            }))
     }
 
     fn render_agent(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let mcp = self.mcp.clone();
         let running = mcp.as_ref().is_some_and(|m| m.running);
-        let status = match &mcp {
-            None => "Checking…",
-            Some(m) if m.running => "Running",
-            Some(_) => "Stopped",
+        let hint = if self.mcp_busy {
+            "Updating…"
+        } else {
+            match &mcp {
+                None => "Checking…",
+                Some(m) if m.running => "Running. Agents connect with the URL and token below.",
+                Some(_) => "Stopped. Off until you enable it; runs only while the app is open.",
+            }
         };
-        let toggle_disabled = mcp.is_none() || self.mcp_busy;
+        let warning = div()
+            .flex()
+            .items_start()
+            .gap(px(space::MD))
+            .p(px(space::MD))
+            .rounded(px(radii::CALLOUT))
+            .border_1()
+            .border_color(p.q_warn.mix(p.line, 45.0).to_hsla())
+            .bg(p.q_warn.mix(p.bg, 10.0).to_hsla())
+            .text_size(px(11.5))
+            .child(
+                div()
+                    .pt(px(1.0))
+                    .flex_none()
+                    .child(ui::icon(IconName::TriangleAlert, 14.0, p.q_warn)),
+            )
+            .child(div().flex_1().min_w(px(0.0)).child(
+                "Agents can read captured requests, cookies and tokens, and may send them to their provider.",
+            ));
         let mut col = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(10.0))
-                    .items_center()
-                    .child(div().size(px(9.0)).rounded(px(5.0)).bg(if running { p.signal_online.to_hsla() } else { p.muted.to_hsla() }))
-                    .child(div().flex().flex_col().child(ui::strong("AI agent MCP")).child(ui::muted(status, &p))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.0))
-                    .child(div().pt(px(1.0)).flex_none().child(ui::icon(IconName::TriangleAlert, 14.0, p.muted)))
-                    .child(div().flex_1().min_w(px(0.0)).child(ui::muted(
-                        "Agents can read captured requests, cookies and tokens, and may send them to their provider.",
-                        &p,
-                    ))),
-            )
-            .child(ui::muted(
-                "Off until you enable it, and runs only while the app is open. Streamglass asks you before an agent sends requests, redirects traffic, unlocks HTTPS sites, runs new JavaScript or loads a workspace.",
+            .gap(px(space::LG))
+            .child(ui::pane_title(
+                "Agent (MCP)",
+                "Let AI agents read your captures through a local MCP server.",
                 &p,
             ))
-            .child(
-                div().flex().child(
-                    Button::new("mcp-toggle")
-                        .label(if self.mcp_busy { "Updating…" } else if running { "Disable MCP server" } else { "Enable MCP server" })
-                        .px(px(12.0))
-                        .disabled(toggle_disabled)
-                        .when(!toggle_disabled, |b| b.cursor_pointer())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mcp_call(cx, move |b| b.mcp_set_enabled(!running), "");
-                        })),
-                ),
-            );
-        if let Some(m) = &mcp {
-            let mono = ui::mono(cx);
-            col = col
-                .child(ui::field(
-                    "URL",
-                    div().px(px(8.0)).py(px(4.0)).rounded(px(5.0)).border_1().border_color(p.line.to_hsla()).bg(p.input.to_hsla()).font_family(mono.clone()).child(SharedString::from(if m.url.is_empty() { "—".to_string() } else { m.url.clone() })),
-                    &p,
-                ))
-                .child(ui::field(
-                    "Bearer token",
-                    div().px(px(8.0)).py(px(4.0)).rounded(px(5.0)).border_1().border_color(p.line.to_hsla()).bg(p.input.to_hsla()).font_family(mono).child(SharedString::from(if m.token_masked.is_empty() { "••••••••".to_string() } else { m.token_masked.clone() })),
-                    &p,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.0))
-                        .child(Button::new("mcp-copy").label("Copy config").px(px(12.0)).cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                            ui::spawn_bridge(cx, |b| b.mcp_copy_config(), |this: &mut Self, result, cx| match result {
-                                Ok(text) => {
-                                    ui::copy_text(text, cx);
-                                    this.mcp_feedback = "HTTP copied.".into();
-                                }
-                                Err(_) => this.mcp_feedback = "Could not copy.".into(),
-                            });
-                            let _ = this;
-                        })))
-                        .child(Button::new("mcp-rotate").label("Rotate token").px(px(12.0)).disabled(self.mcp_busy).when(!self.mcp_busy, |b| b.cursor_pointer()).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.mcp_call(cx, |b| b.mcp_rotate_token(), "Token rotated. Update your connected clients with the new config.");
-                            },
-                        ))),
-                );
-            if !m.redirect_approvals.is_empty() {
-                let mut list = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .pt(px(2.0))
-                    .child(ui::strong("Previous redirect approvals"))
-                    .child(ui::muted(
-                        "These saved servers no longer grant approval. Streamglass now asks for the specific redirect.",
+            .child(warning)
+            .child(ui::form_group(
+                vec![
+                    ui::toggle_row(
+                        "mcp-enabled",
+                        "MCP server",
+                        Some(hint.into()),
+                        running,
+                        cx.listener(|this, on: &bool, _, cx| {
+                            if this.mcp.is_none() || this.mcp_busy {
+                                return;
+                            }
+                            let on = *on;
+                            this.mcp_call(
+                                cx,
+                                move |b| b.mcp_set_enabled(on),
+                                if on {
+                                    "MCP server enabled."
+                                } else {
+                                    "MCP server disabled."
+                                },
+                            );
+                        }),
                         &p,
-                    ));
+                    )
+                    .into_any_element(),
+                ],
+                &p,
+            ))
+            .child(ui::muted(
+                "Streamglass asks you before an agent sends requests, redirects traffic, unlocks HTTPS sites, runs new JavaScript or loads a workspace.",
+                &p,
+            ));
+        if let Some(m) = &mcp {
+            let url = if m.url.is_empty() {
+                "—".to_string()
+            } else {
+                m.url.clone()
+            };
+            let url_copy = (!m.url.is_empty()).then_some(("Copy URL", "Copied MCP URL"));
+            let token = if m.token_masked.is_empty() {
+                "••••••••".to_string()
+            } else {
+                m.token_masked.clone()
+            };
+            let buttons = div()
+                .flex()
+                .gap(px(space::MD))
+                .px(px(space::LG))
+                .py(px(space::LG))
+                .child(
+                    Button::new("mcp-copy")
+                        .label("Copy config")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            ui::spawn_bridge(
+                                cx,
+                                |b| b.mcp_copy_config(),
+                                |this: &mut Self, result, cx| match result {
+                                    Ok(text) => {
+                                        ui::copy_text(text, cx);
+                                        this.mcp_feedback = "Config copied to clipboard.".into();
+                                    }
+                                    Err(_) => this.mcp_feedback = "Could not copy.".into(),
+                                },
+                            );
+                            let _ = this;
+                        })),
+                )
+                .child(
+                    Button::new("mcp-rotate")
+                        .label("Rotate token")
+                        .disabled(self.mcp_busy)
+                        .when(!self.mcp_busy, |b| b.cursor_pointer())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.mcp_call(
+                                cx,
+                                |b| b.mcp_rotate_token(),
+                                "Token rotated. Update your connected clients with the new config.",
+                            );
+                        })),
+                );
+            col = col
+                .child(ui::group_label("Connection", &p))
+                .child(ui::form_group(
+                    vec![
+                        ui::form_row(
+                            "URL",
+                            None,
+                            Self::mono_value("mcp-copy-url", url, url_copy, &p, cx),
+                            &p,
+                        )
+                        .into_any_element(),
+                        ui::form_row(
+                            "Bearer token",
+                            None,
+                            Self::mono_value("mcp-token", token, None, &p, cx),
+                            &p,
+                        )
+                        .into_any_element(),
+                        buttons.into_any_element(),
+                    ],
+                    &p,
+                ));
+            if !m.redirect_approvals.is_empty() {
+                let mut rows: Vec<AnyElement> = Vec::new();
                 for target in m.redirect_approvals.clone() {
                     let t = target.clone();
-                    list = list.child(
+                    rows.push(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().child(ui::code(target.clone(), &p, cx)))
+                            .gap(px(space::MD))
+                            .px(px(space::LG))
+                            .py(px(space::MD))
+                            .child(div().flex_1().min_w(px(0.0)).child(ui::code(
+                                target.clone(),
+                                &p,
+                                cx,
+                            )))
                             .child(
                                 Button::new(SharedString::from(format!("mcp-forget-{target}")))
                                     .label("Remove")
@@ -993,18 +1258,30 @@ impl SettingsWindow {
                                         let t = t.clone();
                                         this.mcp_call(cx, move |b| b.mcp_forget_redirect(t), "");
                                     })),
-                            ),
+                            )
+                            .into_any_element(),
                     );
                 }
-                col = col.child(ui::divider(&p)).child(list);
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::SM))
+                        .child(ui::group_label("Previous redirect approvals", &p))
+                        .child(ui::muted(
+                            "These saved servers no longer grant approval. Streamglass now asks for the specific redirect.",
+                            &p,
+                        ))
+                        .child(ui::form_group(rows, &p)),
+                );
             }
         }
         if !self.mcp_error.is_empty() {
-            col = col.child(ui::error_text(self.mcp_error.clone(), &p));
+            col = col.child(ui::inline_error(self.mcp_error.clone(), &p));
         }
         let feedback = self.mcp_feedback.clone();
         col.when(!feedback.is_empty(), |d| {
-            d.child(ui::notice_text(feedback, &p))
+            d.child(ui::inline_success(feedback, &p))
         })
         .into_any_element()
     }
@@ -1023,97 +1300,82 @@ impl SettingsWindow {
                     .cursor_pointer()
                     .on_click(move |_, _, cx| crate::zoom::change(change, cx))
             };
+        let theme_control = div()
+            .flex()
+            .gap(px(space::XS))
+            .child(
+                Button::new("theme-dark")
+                    .icon(Icon::new(IconName::Moon))
+                    .label("Dark")
+                    .small()
+                    .selected(theme == ThemeMode::Dark)
+                    .cursor_pointer()
+                    .on_click(|_, _, cx| crate::set_theme(ThemeMode::Dark, cx)),
+            )
+            .child(
+                Button::new("theme-light")
+                    .icon(Icon::new(IconName::Sun))
+                    .label("Light")
+                    .small()
+                    .selected(theme == ThemeMode::Light)
+                    .cursor_pointer()
+                    .on_click(|_, _, cx| crate::set_theme(ThemeMode::Light, cx)),
+            );
+        let zoom_control = div()
+            .flex()
+            .gap(px(space::XS))
+            .items_center()
+            .child(zoom_step("zoom-out", "−", crate::prefs::ZoomChange::Out))
+            .child(zoom_step(
+                "zoom-reset",
+                "Actual size",
+                crate::prefs::ZoomChange::Reset,
+            ))
+            .child(zoom_step("zoom-in", "+", crate::prefs::ZoomChange::In))
+            .child(
+                div()
+                    .min_w(px(40.0))
+                    .pl(px(space::XS))
+                    .child(ui::muted(format!("{:.0}%", zoom * 100.0), &p)),
+            );
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            .child(ui::field(
-                "Theme",
-                div()
-                    .flex()
-                    .gap(px(4.0))
-                    .child(
-                        Button::new("theme-dark")
-                            .label("Dark")
-                            .small()
-                            .selected(theme == ThemeMode::Dark)
-                            .cursor_pointer()
-                            .on_click(|_, _, cx| crate::set_theme(ThemeMode::Dark, cx)),
-                    )
-                    .child(
-                        Button::new("theme-light")
-                            .label("Light")
-                            .small()
-                            .selected(theme == ThemeMode::Light)
-                            .cursor_pointer()
-                            .on_click(|_, _, cx| crate::set_theme(ThemeMode::Light, cx)),
-                    ),
+            .gap(px(space::LG))
+            .child(ui::pane_title(
+                "Appearance",
+                "Theme, interface zoom and window chrome.",
                 &p,
             ))
-            .child(ui::field(
-                "Interface zoom",
-                div()
-                    .flex()
-                    .gap(px(4.0))
-                    .items_center()
-                    .child(zoom_step("zoom-out", "−", crate::prefs::ZoomChange::Out))
-                    .child(zoom_step(
-                        "zoom-reset",
-                        "Actual size",
-                        crate::prefs::ZoomChange::Reset,
-                    ))
-                    .child(zoom_step("zoom-in", "+", crate::prefs::ZoomChange::In))
-                    .child(ui::muted(format!("{:.0}%", zoom * 100.0), &p)),
-                &p,
-            ))
-            .child(ui::field(
-                "Liquid Glass chrome",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .child(
-                                Button::new("glass-chrome-on")
-                                    .label("On")
-                                    .small()
-                                    .selected(glass_chrome)
-                                    .cursor_pointer()
-                                    .on_click(|_, _, cx| {
-                                        let store = crate::store(cx);
-                                        store.update(cx, |s, cx| {
-                                            s.set_glass_chrome(true);
-                                            cx.emit(crate::state::StoreEvent::Changed);
-                                            cx.notify();
-                                        });
-                                        cx.refresh_windows();
-                                    }),
-                            )
-                            .child(
-                                Button::new("glass-chrome-off")
-                                    .label("Off")
-                                    .small()
-                                    .selected(!glass_chrome)
-                                    .cursor_pointer()
-                                    .on_click(|_, _, cx| {
-                                        let store = crate::store(cx);
-                                        store.update(cx, |s, cx| {
-                                            s.set_glass_chrome(false);
-                                            cx.emit(crate::state::StoreEvent::Changed);
-                                            cx.notify();
-                                        });
-                                        crate::components::glass::park_all_windows(cx);
-                                        cx.refresh_windows();
-                                    }),
-                            ),
-                    )
-                    .child(ui::muted(
-                        "Uses macOS Liquid Glass / translucency on toolbar capsules and floating surfaces; falls back automatically under Reduce Transparency.",
+            .child(ui::form_group(
+                vec![
+                    ui::form_row("Theme", None, theme_control, &p).into_any_element(),
+                    ui::form_row("Interface zoom", None, zoom_control, &p).into_any_element(),
+                    ui::toggle_row(
+                        "glass-chrome",
+                        "Liquid Glass chrome",
+                        Some(
+                            "Uses macOS Liquid Glass / translucency on toolbar capsules and floating surfaces; falls back automatically under Reduce Transparency."
+                                .into(),
+                        ),
+                        glass_chrome,
+                        |on: &bool, _window: &mut Window, cx: &mut App| {
+                            let on = *on;
+                            let store = crate::store(cx);
+                            store.update(cx, |s, cx| {
+                                s.set_glass_chrome(on);
+                                cx.emit(crate::state::StoreEvent::Changed);
+                                cx.notify();
+                            });
+                            if !on {
+                                crate::components::glass::park_all_windows(cx);
+                            }
+                            cx.refresh_windows();
+                        },
                         &p,
-                    )),
+                    )
+                    .into_any_element(),
+                ],
                 &p,
             ))
             .into_any_element()
@@ -1124,15 +1386,15 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(cx);
         let compact = window.viewport_size().width < px(metrics::SETTINGS_NAV_HORIZONTAL_AT);
-        let mut nav = div().flex().gap(px(2.0)).bg(p.sidebar.to_hsla());
+        let mut nav = div().flex().gap(px(space::XXS)).bg(p.sidebar.to_hsla());
         nav = if compact {
-            nav.flex_row().flex_wrap().p(px(8.0))
+            nav.flex_row().flex_wrap().p(px(space::MD))
         } else {
             nav.flex_col()
                 .w(px(metrics::SETTINGS_NAV_WIDTH))
                 .flex_none()
-                .px(px(8.0))
-                .py(px(12.0))
+                .px(px(space::MD))
+                .py(px(space::LG))
         };
         for section in SettingsSection::ALL {
             let selected = self.section == section;
@@ -1142,20 +1404,29 @@ impl Render for SettingsWindow {
                         "settings-nav-{}",
                         section.label()
                     )))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .text_size(px(11.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .h(px(metrics::NAV_ROW_MIN_HEIGHT))
+                    .flex_none()
+                    .px(px(space::MD))
+                    .rounded(px(radii::BUTTON))
+                    .text_size(px(typography::TOOLBAR_LABEL))
                     .cursor_pointer()
                     .when(selected, |d| {
                         d.bg(p.selection.to_hsla())
                             .text_color(p.selection_text.to_hsla())
                     })
                     .when(!selected, |d| {
-                        d.text_color(p.muted.to_hsla())
-                            .hover(|s| s.bg(p.hover.to_hsla()))
+                        d.text_color(p.text_secondary.to_hsla())
+                            .hover(|s| s.bg(p.hover.to_hsla()).text_color(p.text.to_hsla()))
                     })
-                    .child(section.label())
+                    .child(ui::icon(
+                        section.icon(),
+                        14.0,
+                        if selected { p.selection_icon } else { p.muted },
+                    ))
+                    .child(div().min_w(px(0.0)).truncate().child(section.label()))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_section(section, cx))),
             );
         }
@@ -1170,12 +1441,15 @@ impl Render for SettingsWindow {
         // Switching sections replays a short fade/slide; the id changes per section so typing or
         // engine pushes inside one section never restart it. Reduced motion shows the end state.
         let pane = crate::components::motion::fade_slide_up(
-            div().w_full().child(pane),
+            div().w_full().max_w(px(680.0)).child(pane),
             SharedString::from(format!("settings-pane-{}", self.section.label())),
             6.0,
             crate::theme::motion::DETAILS_MS,
         );
-        let port_ok = self.collect_draft(cx).is_some_and(|d| d.port().is_some());
+        let collected = self.collect_draft(cx);
+        let port_ok = collected.as_ref().is_some_and(|d| d.port().is_some());
+        let baseline = crate::store(cx).read(cx).snapshot.settings.settings.clone();
+        let dirty = collected.as_ref().is_some_and(|d| d.is_dirty(&baseline));
         let body = div()
             .flex_1()
             .min_h(px(0.0))
@@ -1195,11 +1469,49 @@ impl Render for SettingsWindow {
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .px(px(22.0))
-                    .py(px(18.0))
+                    .px(px(space::XXXL))
+                    .py(px(space::XXL))
                     .child(pane),
             );
-        let save_disabled = self.busy || !port_ok;
+        let save_disabled = self.busy || !port_ok || !dirty;
+        // Footer status: why Save is unavailable (a bad port is easy to miss on another pane), or
+        // that there are pending edits.
+        let leading = if !port_ok && self.draft.is_some() {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::MD))
+                .child(ui::inline_error("Proxy port is invalid.", &p))
+                .when(self.section != SettingsSection::Proxy, |d| {
+                    d.child(
+                        Button::new("settings-fix-port")
+                            .small()
+                            .ghost()
+                            .label("Go to Proxy")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_section(SettingsSection::Proxy, cx)
+                            })),
+                    )
+                })
+        } else if dirty {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::SM))
+                .text_size(px(typography::H3))
+                .text_color(p.text_secondary.to_hsla())
+                // 6px accent dot (optical size for 11px text).
+                .child(
+                    div()
+                        .size(px(space::SM))
+                        .rounded_full()
+                        .bg(p.accent.to_hsla()),
+                )
+                .child("Unsaved changes")
+        } else {
+            div()
+        };
         crate::components::window_drag_root(
             div()
                 .key_context(contexts::AUX_WINDOW)
@@ -1217,18 +1529,20 @@ impl Render for SettingsWindow {
                 .when(!self.error.is_empty(), |d| {
                     d.child(
                         div()
-                            .px(px(16.0))
-                            .py(px(6.0))
-                            .child(ui::error_text(self.error.clone(), &p)),
+                            .px(px(space::XL))
+                            .py(px(space::SM))
+                            .child(ui::inline_error(self.error.clone(), &p)),
                     )
                 })
                 .child(body)
                 .child(
                     crate::components::WindowFooter::new(&p)
+                        .leading(leading)
                         // Cancel closes through the window it is clicked in, so it never goes
                         // through a stale handle.
-                        .child(crate::components::cancel_button(
+                        .child(ui::close_button(
                             "settings-cancel",
+                            if dirty { "Cancel" } else { "Close" },
                             |_, window, cx| crate::components::close_current_window(window, cx),
                         ))
                         .child(crate::components::primary_button(

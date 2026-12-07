@@ -81,6 +81,12 @@ Breakpoint gates have no timeout. They wait until continued or dropped by the us
 
 Map Local and network conditions also honor pause.Map Remote, Rewrite and Block follow the same rule: nothing applies while paused, and a flow marked pass-through never receives them. Their order is Block, Map Local, Map Remote, request Rewrite, upstream, response Rewrite; response body replacement is limited to complete UTF-8 non-SSE bodies of at most 8 MiB (compressed bodies are decoded with the bounded decoder, and the decoded size counts) and otherwise forwards the original bytes.  An unsent mapped response returns to the origin path when pause releases its response gate; network waits are cancelled. Do not add a separate toggle that appears paused while an engine tool still alters traffic.
 
+The Breakpoints queue rail has two bulk actions. **Continue all unmodified** releases each queued live gate that has no local draft edits, sequentially and with progress, by sending a Continue with no value, so the engine forwards the original message byte for byte; edited gates stay paused with their drafts. **Drop all** asks for confirmation inside the window, then drops every live gate (Disconnected entries stay until dismissed). A gate that closes or is resolved elsewhere mid-run is counted as already closed and skipped; an engine error is reported and the run continues, except that an unavailable engine stops it. While a bulk run or the confirmation is open, single-gate Continue/Drop and the auto-close are paused. Both actions work only on live gates, so pass-through is unaffected.
+
+Request and response headers in the Breakpoints editor can be edited as a **Table** (add, edit and remove rows) or as raw **JSON** `[["Name", "value"]]` pairs. The table serializes exactly like the engine's header JSON, so duplicate names, order, empty values and Unicode survive switching modes; invalid JSON keeps the editor in JSON mode and shows the error inline instead of switching.
+
+Paused window keyboard: ⌘↵ continues, ⇧⌘⌫ drops the selected gate (only while it is still held), and ↑/↓ step through the queued gates when focus isn't in a text field. In the rule editor ⌘S or ⌘↵ saves.
+
 Gate tokens are the authority for Continue/Drop. Reject stale or duplicate resolutions, including concurrent UI/MCP submissions. Continue should apply the current validated draft, support Command+Enter, and close the editor after success. Validation failures must leave the editor open with its draft intact. Closing the editor alone is not a resolution.
 
 The inspector stays read-only; edits use detached windows. Request context remains available beside response/event editing, and prior SSE events remain read-only and copyable. Request/Response tabs add read-only structured views (query, form, multipart, cookies, Set-Cookie, image preview via data URL) with a Structured/Raw toggle; records carry `requestSize`/`responseSize` (decoded bytes, null if unknown) plus `...Encoded` sizes.
@@ -163,6 +169,12 @@ or presses Enter. No search query is sent to the backend or saved in workspaces.
 Cmd+F within a code editor retains its editor Find behavior rather than focusing
 the Tools navigation search.
 
+## Rule editor preview and stage dots
+
+The Breakpoints and Scripts rule editor shows a live preview under Method and URL wildcard: "Matches N of M recent captures", where M is at most the newest 500 captures in the UI store. It uses the engine matcher `streamglass_core::matches_pattern_method` (so wildcard and method semantics can't drift), skips encrypted tunnels because rules can't intercept them, and lists up to five distinct matching `METHOD url` samples on request. Evaluation is debounced (`SEARCH_DEBOUNCE_MS`) and runs on the background executor; a generation counter drops stale results. Empty, over-long (more than 4,096 characters, the engine limit) and no-capture states have their own messages. The preview is advisory and never blocks saving.
+
+The Request, Response and SSE dots on a rule row toggle that stage directly. The change saves through the same `rulesRevision`-checked rule write as the enable switch: on a conflict the app refreshes, re-applies the requested on/off state to the fresh rule (so another client's changes are kept) and retries once. The last active stage can't be turned off (the dot is disabled with an explanatory tooltip). Clicking a dot doesn't select the row or start a drag.
+
 ## Traffic column sizing
 
 Dragging a column title before or after another title reorders the visible columns;
@@ -205,13 +217,35 @@ Fresh installs start with the inspector below the table (`inspectorPosition` def
 
 ## Selection menu
 
-While two or more rows are selected, a menu panel sits in the bottom-left corner of the traffic table. It offers the parts of the row context menu that work on several rows: Copy as cURL (⌘C), Pin or Unpin, Save to sidebar or Remove from Saved, Export, and Delete N requests (⌫, with undo). The header shows "N selected" and an × that clears the selection, as does Esc. Hovering (or clicking) Export opens a flyout to its right with Everything (.zip), cURL, Requests, Responses and SSE streams; it closes 160ms after the pointer leaves both, so the pointer can cross from the item to the flyout. It's a plain panel, not glass.
+While two or more rows are selected, a menu panel sits in the bottom-left corner of the traffic table. It offers the parts of the row context menu that work on several rows: Copy as cURL (⌘C), Pin or Unpin (⌘D), Save to sidebar or Remove from Saved, Export, and Delete N requests (⌫ or ⌘⌫, with undo). The header shows "N selected" and an × that clears the selection, as does Esc. Hovering (or clicking) Export opens a flyout to its right with Everything (.zip), cURL, Requests, Responses and SSE streams; it closes 160ms after the pointer leaves both, so the pointer can cross from the item to the flyout. It's a plain panel, not glass.
 
 Exporting several rows always produces one file. Everything is the existing all-formats ZIP. A single format is a ZIP of that format for each capture (`export_record_bundle_formats`); encrypted tunnels are skipped, and a capture that can't produce the format (for example no SSE events) is listed in `NOT_EXPORTED.txt` instead. The row context menu's Export submenu and File ▸ Export Selected follow the same rule, and one row still exports as a plain file. Redacted export stays single-row.
 
 ## Table empty state
 
-The empty-state card in the traffic table fits the height of the table body. With 250px or more it shows the icon, title, description and button. From 150px it drops the icon, and below that it shows only the title and button. It's clipped to the table body, so it never draws over the column header or filter bar.
+The empty-state card in the traffic table fits the height of the table body. With 250px or more it shows the icon, title, description and button. From 150px it drops the icon, and below that it shows only the title and button. It's clipped to the table body, so it never draws over the column header or filter bar. When a filter or search hides every request, the card reads "No matching requests" with a **Clear filters** button; the button appears only while a filter is active.
+
+## Table keyboard and context menu
+
+Table shortcuts (bound in the `TRAFFIC_TABLE` context in `crates/streamglass-ui/src/actions.rs`; `SHORTCUTS` feeds the shortcut sheet): ↑/↓ move, ⌘↑/⌘↓ jump to the first or last row, ⇧↑/⇧↓ extend, ⌘A select all, ↵ or Space open the focused request, ⌘D pin or unpin (Space no longer pins), ⌘⌫ or ⌫ delete, ⌘C copy as cURL. Workbench shortcuts: ⌘L clear all requests (asks first), ⌘R edit and resend, ⇧⌘C copy as cURL, ⌘Z undo delete, ⌥⌘S / ⌥⌘I toggle the sidebar / inspector, ⇧⌘B Breakpoint rules. ⌘[ and ⌘] step to the previous or next inspector tab (Overview, Request, Response, SSE Events, Console, wrapping), in the main window and the detached inspector; they're also in the Inspect menu. ⌘↵ in the filter bar adds a search condition. These are contextual, so they don't shadow text inputs or code editors. The row context menu has **Copy URL** (**Copy URLs** with several rows selected).
+
+When the table doesn't have focus (and no row menu is open), selected rows use a neutral inactive fill (`traffic_selection_inactive`) with a muted left bar instead of the accent selection. The check is made once per rendered batch, so the list stays virtualized. A focused table with nothing selected draws a thin perimeter outline under the header. Inside the inspector, the Request and Response parameter tab strips are keyboard-reachable: Tab reaches the active tab, ←/→ move between tabs (wrapping), and Home/End jump to the first or last. Esc closes the inspector's Layout and Export menus and returns focus to where it was, without clearing the table selection. Splitters, column headers and resizers, and the inspector's icon buttons show a focus ring only for keyboard focus, and clicking them with the pointer neither shows the ring nor takes keyboard focus from the table.
+
+## Overlay exit motion and dialog focus
+
+Dismissing the command palette, shortcut sheet, welcome tour, walkthrough, confirmation dialogs, MCP approval and LAN prompts, and toasts plays a 120ms fade-out (`motion::EXIT_MS`; dialogs and the palette also slide 8px). The overlay state is cleared immediately and the exit is a render-only copy (`closing_overlay`, `closing_prompt`, `closing_toasts` in `AppStore`): a copy ignores input and doesn't occlude, and a generation counter means a stale timer can't remove a newer overlay. Opening an overlay while one is closing (`AppStore::open_overlay`) replaces it at once. With reduced motion there is no closing phase, so nothing lingers.
+
+Behavior never waits on the animation. A confirmation's callback runs once, as the dialog closes. MCP approval and LAN Allow/Deny decisions go to the engine immediately and the prompt then fades out; a prompt that disappears because it expired or was resolved elsewhere fades out too. Enter never activates Allow on a security prompt (Esc denies). Confirmation dialogs keep their rule: Enter cancels a destructive dialog and confirms any other (a focused Cancel button keeps its own Enter).
+
+Tab and Shift+Tab stay inside the open confirmation, security prompt, shortcut sheet and dialog frames, with a visible focus ring on the buttons, and focus returns to the previously focused element when the overlay closes.
+
+## Toolbar overflow and proxy address menu
+
+When the window is narrow enough to hide toolbar items, a **⋯** button appears at the end of the trailing capsule and opens a menu with exactly the hidden controls (`ToolbarLayout::hidden_items`): Export all captures and Clear all requests (≤680px), Welcome tour and Theme (≤760px), and the proxy address actions (≤1180px, or when the status capsule shows only the state). Items run the same actions as the toolbar buttons, including their disabled state while there are no requests or the app is busy. Esc, an outside click, or choosing an item closes the menu (Esc doesn't clear the table selection).
+
+Clicking the proxy address in the status capsule opens a menu with **Copy address** (`host:port`), **Copy shell exports** (`export http_proxy=http://host:port https_proxy=http://host:port`) and **Open Proxy settings…**. The footer shows capture status, request count and active-tool chips only; it has no proxy address.
+
+Quick-filter pills show a live count next to their label when it is above zero (for example `5xx 3`). Counts cover the rows visible under every filter except the quick filters themselves, so a pill's count matches what it will show. They're computed in one pass and memoized by traffic revision and filter scope in `FilterBar`, never per frame.
 
 ## Update banner
 
@@ -221,9 +255,11 @@ preference. Resizing splitters is immediate and does not start this animation.
 
 ## Sidebar controls
 
-Devices keep a stable order: a device holds its position for the session regardless of which one sent the latest
+The collapsed rail has a warning-tinted **Paused** entry that shows the paused count and jumps to the oldest paused record. Devices keep a stable order: a device holds its position for the session regardless of which one sent the latest
 request, and a new device is appended (oldest first request first on initial load). Use `stable_device_order` in
 `crates/streamglass-ui/src/state.rs`; do not derive display order from record order.
+
+An unpinned, collapsed sidebar rail waits 140ms of hover intent before expanding, so moving the pointer across it doesn't flash the panel open; leaving the expanded panel collapses it at once, and pinning cancels a pending expand.
 
 The pin/collapse header button has a full-row hit target even though only its
 icon carries pressed styling. Device action buttons use a separate inline group:
@@ -264,3 +300,11 @@ either window is open, the main window holds back its device approval popup beca
 both show approval requests inline. Height changes inside Connect a device animate
 over 200 ms unless reduced motion is requested. Workbench shortcuts apply when
 the main window has focus.
+
+Settings enables **Save settings** only while the draft differs from the saved settings, and the LAN and MCP options are switch rows. Deleting a saved codec asks for confirmation first.
+
+Confirmation dialogs: Esc cancels. Enter cancels a destructive (danger) dialog and confirms any other, so a stray Enter never destroys data.
+
+Window size and position are remembered per window kind (Main, Breakpoints, Scripts, Paused, Settings, Connect a device, Tools) in `ui-preferences.json` and restored on launch, clamped to the visible area of the saved display (centered on the primary display if it is gone; maximized windows reopen maximized). Detached inspector and About windows are not remembered.
+
+The footer's capture status (Recording / Paused / Stopped) is clickable and toggles capture like the toolbar pill (⌘⇧P); the footer has no proxy address (see Toolbar overflow and proxy address menu). The inspector's Overview, Sizes, Applied rules and header rows show a copy button on hover.

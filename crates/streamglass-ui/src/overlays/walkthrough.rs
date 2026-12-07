@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use super::OverlayHost;
 use super::onboarding;
-use crate::theme::{metrics, radii, typography};
+use crate::theme::{metrics, motion, radii, space, typography};
 use crate::windows::ui;
 
 /// Re-measure cadence while the walkthrough is open.
@@ -89,8 +89,8 @@ pub const STOPS: [WalkthroughStop; 9] = [
         targets: &[targets::ADDRESS],
         sidebar: false,
         title: "Proxy address",
-        text: "Point a device or app at this address; click it to open Proxy settings. The state \
-               next to it also toggles capture.",
+        text: "Point a device or app at this address; click it to copy the address or shell \
+               exports, or open Proxy settings. The state next to it also toggles capture.",
         empty_text: None,
     },
     WalkthroughStop {
@@ -488,7 +488,7 @@ impl OverlayHost {
                     .border_1()
                     .border_color(p.accent.to_hsla()),
                 "walk-spot-pulse",
-                Animation::new(Duration::from_millis(1600))
+                Animation::new(Duration::from_millis(motion::SSE_PULSE_MS))
                     .with_easing(pulsating_between(0.45, 1.0)),
                 0.8,
                 |el, d| el.opacity(d),
@@ -509,12 +509,12 @@ impl OverlayHost {
             .w(px(tip_w))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            // `.walk-tip`: `--raised`, 10px radius, 14px 16px 12px.
-            .pt(px(14.0))
-            .px(px(16.0))
-            .pb(px(12.0))
-            .rounded(px(10.0))
+            .gap(px(space::MD))
+            // `.walk-tip`: `--raised`, 10px radius (optical: one step under the 12px dialog).
+            .pt(px(space::XL))
+            .px(px(space::XL))
+            .pb(px(space::LG))
+            .rounded(px(radii::DIALOG - 2.0))
             .border_1()
             .border_color(p.line_strong.to_hsla())
             .bg(p.raised.to_hsla())
@@ -529,7 +529,8 @@ impl OverlayHost {
             )
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(px(typography::BASE))
+                    .line_height(px(18.0))
                     .text_color(p.muted.to_hsla())
                     .child(text),
             )
@@ -537,8 +538,8 @@ impl OverlayHost {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .pt(px(4.0))
+                    .gap(px(space::SM))
+                    .pt(px(space::XS))
                     .child(
                         div()
                             .flex_1()
@@ -555,7 +556,7 @@ impl OverlayHost {
                     .when(index > 0, |d| {
                         d.child(
                             Button::new("walk-back")
-                                .px(px(12.0))
+                                .px(px(space::LG))
                                 .label("Back")
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -565,7 +566,7 @@ impl OverlayHost {
                     })
                     .child(
                         Button::new("walk-next")
-                            .px(px(12.0))
+                            .px(px(space::LG))
                             .primary()
                             .label(if last { "Done" } else { "Next" })
                             .cursor_pointer()
@@ -580,8 +581,12 @@ impl OverlayHost {
             )
             .with_animation(
                 SharedString::from(format!("walk-tip-{index}-{}", self.overlay_epoch)),
-                Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                move |el, d| el.opacity(d).top(px(top + 6.0 * (1.0 - d))),
+                Animation::new(Duration::from_millis(motion::CONTENT_SWAP_MS))
+                    .with_easing(ease_out_quint()),
+                move |el, d| {
+                    el.opacity(d)
+                        .top(px(top + motion::MENU_SLIDE_PX * (1.0 - d)))
+                },
             );
         root.child(tip).into_any_element()
     }

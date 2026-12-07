@@ -13,10 +13,11 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FontWeight,
+    AnyElement, App, AppContext as _, Context, Div, Entity, EventEmitter, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, PromptLevel, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
@@ -26,11 +27,12 @@ use streamglass_platform::workspaces::WorkspaceList;
 
 use super::compare_diff::{child_path, ignored};
 use super::daily_tools::disclosure;
-use super::tools_window::tool_empty;
 use super::ui;
 use crate::bridge::{ExportKind, ToolId};
 use crate::components::TooltipText as _;
 use crate::components::editor_support;
+use crate::components::motion::fade_slide_down;
+use crate::theme::{Color, StreamglassPalette, motion, radii, space, typography};
 
 /// Captures one batch replay may send (`MAX_REPLAY`).
 pub const MAX_REPLAY: usize = 20;
@@ -561,6 +563,82 @@ pub fn line_gutter(count: usize) -> String {
 // View
 // ---------------------------------------------------------------------------
 
+/// Centered empty state: glyph, title, one-line explanation and an optional primary action.
+fn empty_card(
+    glyph: IconName,
+    title: &'static str,
+    body: &'static str,
+    action: Option<AnyElement>,
+    p: &StreamglassPalette,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(space::MD))
+        .p(px(space::XXXL))
+        .rounded(px(radii::CARD))
+        .border_1()
+        .border_color(p.line_subtle.to_hsla())
+        .bg(p.panel.to_hsla())
+        .child(ui::icon(glyph, 24.0, p.muted))
+        .child(
+            div()
+                .text_size(px(typography::CONFIRM_TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title),
+        )
+        .child(
+            div()
+                .max_w(px(360.0))
+                .text_center()
+                .text_size(px(typography::BASE))
+                .text_color(p.muted.to_hsla())
+                .child(body),
+        )
+        .children(action.map(|a| div().pt(px(space::XS)).child(a)))
+}
+
+/// Tinted status row (`glyph + message`); callers append a dismiss button when needed.
+fn tone_banner(
+    glyph: IconName,
+    tone: Color,
+    text: impl Into<SharedString>,
+    p: &StreamglassPalette,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(space::MD))
+        .p(px(space::MD))
+        .rounded(px(radii::CALLOUT))
+        .border_1()
+        .border_color(tone.mix(p.line, 45.0).to_hsla())
+        .bg(tone.mix(p.bg, 10.0).to_hsla())
+        .text_size(px(typography::TOOLBAR_LABEL))
+        .child(div().flex_none().child(ui::icon(glyph, 14.0, tone)))
+        .child(div().flex_1().min_w(px(0.0)).child(text.into()))
+}
+
+/// Bordered, rounded row used by list items (workspaces, codecs).
+fn list_row(active: bool, p: &StreamglassPalette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(space::MD))
+        .px(px(space::MD))
+        .py(px(space::SM))
+        .rounded(px(radii::CARD))
+        .border_1()
+        .border_color(if active {
+            p.accent.mix(p.line, 45.0).to_hsla()
+        } else {
+            p.line.to_hsla()
+        })
+        .bg(p.panel.to_hsla())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ReplayResult {
     source: String,
@@ -691,7 +769,12 @@ impl TestingToolsPanel {
         let sc_method = ui::input(window, cx, "*", "");
         let sc_number = ui::input(window, cx, "", "");
         let new_field = ui::input(window, cx, "Field name", "");
+        let workspace_name = ui::input(window, cx, "Workspace name", "");
         let mut subs = vec![
+            // The Save button's enabled state follows the typed name.
+            cx.subscribe(&workspace_name, |_: &mut Self, _, _: &InputEvent, cx| {
+                cx.notify()
+            }),
             cx.subscribe(&query, |_: &mut Self, _, _: &InputEvent, cx| cx.notify()),
             cx.observe(&crate::store(cx), |_: &mut Self, _, cx| cx.notify()),
             cx.subscribe_in(
@@ -758,7 +841,7 @@ impl TestingToolsPanel {
                 active_id: None,
                 workspaces: Vec::new(),
             },
-            workspace_name: ui::input(window, cx, "Workspace name", ""),
+            workspace_name,
             renaming: None,
             rename: ui::input(window, cx, "New workspace name", ""),
             codecs: Vec::new(),
@@ -1323,6 +1406,7 @@ impl TestingToolsPanel {
             Pick::Share => self.share_id.iter().cloned().collect(),
         };
         let errors_only = self.pick_errors;
+        let filtering = errors_only || !query.trim().is_empty();
         let (focused, rows): (Option<String>, Vec<(String, String, String, Option<u16>)>) = {
             let store = crate::store(cx).read(cx);
             let rows = store
@@ -1339,42 +1423,83 @@ impl TestingToolsPanel {
                 .collect();
             (store.selection.focused_id.clone(), rows)
         };
+        let capped = rows.len() >= 200;
         let mut list = div()
             .id(SharedString::from(format!("pick-{pick:?}")))
-            .max_h(px(170.0))
+            .max_h(px(176.0))
+            // `overflow_hidden` sets both axes, so it must precede the scroll-axis override.
+            .overflow_hidden()
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.picker_scroll)
             .flex()
             .flex_col()
-            .rounded(px(6.0))
+            .rounded(px(radii::CARD))
             .border_1()
             .border_color(p.line.to_hsla());
         if rows.is_empty() {
-            list = list.child(tool_empty(IconName::Search, "No captures", &p));
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(space::SM))
+                    .py(px(space::XL))
+                    .px(px(space::LG))
+                    .child(ui::icon(IconName::Search, 16.0, p.muted))
+                    .child(ui::muted(
+                        if filtering {
+                            "No matching captures"
+                        } else {
+                            "No captures yet — capture some traffic first"
+                        },
+                        &p,
+                    ))
+                    .when(filtering, |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!("pick-reset-{pick:?}")))
+                                .small()
+                                .label("Reset filter")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    ui::set_input(&this.query, "", window, cx);
+                                    this.pick_errors = false;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
         }
         for (index, (id, method, url, status)) in rows.into_iter().enumerate() {
             let order = chosen.iter().position(|c| *c == id);
+            let selected = order.is_some();
             let row_id = id.clone();
+            let tip = format!("{method} {url}");
             list = list.child(
                 div()
                     .id(SharedString::from(format!("pick-{pick:?}-{id}")))
                     .flex()
-                    .gap(px(8.0))
-                    .px(px(8.0))
-                    .h(px(24.0))
+                    .gap(px(space::MD))
+                    .px(px(space::MD))
+                    .h(px(26.0))
                     .flex_none()
                     .items_center()
-                    .text_size(px(11.5))
+                    .text_size(px(typography::TOOLBAR_LABEL))
                     .cursor_pointer()
-                    .bg(if order.is_some() {
+                    .tooltip_text(tip)
+                    .bg(if selected {
                         p.selection.to_hsla()
                     } else if index % 2 == 1 {
                         p.row_b.to_hsla()
                     } else {
                         p.row_a.to_hsla()
                     })
-                    .hover(|s| s.bg(p.row_hover.to_hsla()))
+                    .when(selected, |d| {
+                        d.text_color(p.selection_text.to_hsla())
+                            .hover(|s| s.bg(p.selection_hover.to_hsla()))
+                    })
+                    .when(!selected, |d| d.hover(|s| s.bg(p.row_hover.to_hsla())))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_pick(pick, row_id.clone(), window, cx)
                     }))
@@ -1383,7 +1508,11 @@ impl TestingToolsPanel {
                             div()
                                 .flex_none()
                                 .w(px(18.0))
-                                .text_color(p.muted.to_hsla())
+                                .text_color(if selected {
+                                    p.selection_muted.to_hsla()
+                                } else {
+                                    p.muted.to_hsla()
+                                })
                                 .child(SharedString::from(
                                     order.map(|o| (o + 1).to_string()).unwrap_or_default(),
                                 )),
@@ -1393,6 +1522,7 @@ impl TestingToolsPanel {
                         div()
                             .flex_none()
                             .w(px(52.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(p.method_color(&method).to_hsla())
                             .child(SharedString::from(method)),
                     )
@@ -1406,6 +1536,9 @@ impl TestingToolsPanel {
                     .child(
                         div()
                             .flex_none()
+                            .w(px(36.0))
+                            .flex()
+                            .justify_end()
                             .text_color(p.status_color(status).to_hsla())
                             .child(SharedString::from(
                                 status.map(|s| s.to_string()).unwrap_or_else(|| "—".into()),
@@ -1417,13 +1550,14 @@ impl TestingToolsPanel {
         let controls = div()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(space::SM))
             .child(div().flex_1().min_w(px(0.0)).child(Input::new(&self.query)))
             .child(
                 Button::new(SharedString::from(format!("pick-errors-{pick:?}")))
                     .label("Errors")
                     .small()
                     .selected(errors_only)
+                    .tooltip("Only failed captures and 4xx/5xx responses")
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.pick_errors = !this.pick_errors;
@@ -1434,6 +1568,11 @@ impl TestingToolsPanel {
                 Button::new(SharedString::from(format!("pick-use-{pick:?}")))
                     .label("Use selected")
                     .small()
+                    .tooltip(if focused.is_some() {
+                        "Use the request selected in the main window"
+                    } else {
+                        "Select a request in the main window first"
+                    })
                     .disabled(focused.is_none())
                     .when(focused.is_some(), |b| b.cursor_pointer())
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1451,9 +1590,15 @@ impl TestingToolsPanel {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(space::SM))
                 .child(controls)
-                .child(ui::nested_scroll_box(self.picker_scroll.clone(), list)),
+                .child(ui::nested_scroll_box(self.picker_scroll.clone(), list))
+                .when(capped, |d| {
+                    d.child(ui::muted(
+                        "Showing the first 200 matches — refine the search to narrow it down.",
+                        &p,
+                    ))
+                }),
             &p,
         )
         .into_any_element()
@@ -1461,10 +1606,49 @@ impl TestingToolsPanel {
 
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let mut col = div().flex().flex_col().gap(px(6.0));
+        if self.results.is_empty() {
+            return div().into_any_element();
+        }
+        let mut col = div().flex().flex_col().gap(px(space::MD)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::MD))
+                .pt(px(space::XS))
+                .child(ui::strong("Results"))
+                .child(ui::muted(format!("{} sent", self.results.len()), &p))
+                .child(div().flex_1())
+                .child(
+                    Button::new("replay-clear-results")
+                        .label("Clear")
+                        .small()
+                        .ghost()
+                        .tooltip("Dismiss these results")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.results.clear();
+                            cx.notify();
+                        })),
+                ),
+        );
         for (i, r) in self.results.iter().enumerate() {
-            let mut card = ui::card(&p).child(ui::strong(r.label.clone()));
-            match &r.result {
+            let label = SharedString::from(r.label.clone());
+            let title = |tag: AnyElement| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label.clone()),
+                    )
+                    .child(tag)
+            };
+            let (card, key) = match &r.result {
                 Ok(new_id) => {
                     let row = crate::store(cx)
                         .read(cx)
@@ -1488,16 +1672,15 @@ impl TestingToolsPanel {
                     };
                     let (open_id, cmp_left, cmp_right) =
                         (new_id.clone(), r.source.clone(), new_id.clone());
-                    card = card
-                        .child(
-                            div()
-                                .text_color(p.status_color(status).to_hsla())
-                                .child(SharedString::from(summary)),
-                        )
+                    let card = ui::card(&p)
+                        .child(title(
+                            ui::pill(summary, p.status_color(status), &p).into_any_element(),
+                        ))
                         .child(
                             div()
                                 .flex()
-                                .gap(px(6.0))
+                                .flex_wrap()
+                                .gap(px(space::SM))
                                 .child(
                                     Button::new(SharedString::from(format!("replay-open-{i}")))
                                         .label("Open")
@@ -1510,8 +1693,10 @@ impl TestingToolsPanel {
                                 )
                                 .child(
                                     Button::new(SharedString::from(format!("replay-cmp-{i}")))
+                                        .icon(IconName::GitCompare)
                                         .label("Compare with original")
                                         .small()
+                                        .tooltip("Diff the replayed response against the original")
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.emit(TestingEvent::Compare {
@@ -1521,17 +1706,28 @@ impl TestingToolsPanel {
                                         })),
                                 ),
                         );
+                    (card, new_id.clone())
                 }
-                Err(e) => card = card.child(ui::error_text(e.clone(), &p)),
-            }
-            col = col.child(card);
+                Err(e) => {
+                    let card = ui::card(&p)
+                        .child(title(ui::pill("Failed", p.danger, &p).into_any_element()))
+                        .child(ui::inline_error(e.clone(), &p));
+                    (card, format!("err-{}", r.source))
+                }
+            };
+            col = col.child(fade_slide_down(
+                card,
+                SharedString::from(format!("replay-result-{i}-{key}")),
+                motion::MENU_SLIDE_PX,
+                motion::CONTENT_SWAP_MS,
+            ));
         }
         col.into_any_element()
     }
 
     fn render_replay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let mut col = div().flex().flex_col().gap(px(10.0)).min_w(px(0.0));
+        let mut col = div().flex().flex_col().gap(px(space::LG)).min_w(px(0.0));
         col = col.child(self.render_picker(
             &format!(
                 "Captures to replay ({}/{MAX_REPLAY})",
@@ -1541,7 +1737,15 @@ impl TestingToolsPanel {
             cx,
         ));
         match (self.replay_ids.len(), &self.draft) {
-            (0, _) => col = col.child(tool_empty(IconName::Send, "Choose a capture to replay", &p)),
+            (0, _) => {
+                col = col.child(empty_card(
+                    IconName::Send,
+                    "Choose a capture to replay",
+                    "Pick a request above, tweak its method, URL, headers or body, and send it again. Select several captures to replay them as an ordered batch.",
+                    None,
+                    &p,
+                ))
+            }
             (1, Some(draft)) => {
                 let body_text = self.r_body.read(cx).value().to_string();
                 let body_replaced = if self.base64_mode {
@@ -1553,8 +1757,8 @@ impl TestingToolsPanel {
                 let send_disabled =
                     self.busy || blocked || ui::value_of(&self.r_url, cx).trim().is_empty();
                 col = col
-                    .when(draft.encrypted, |d| d.child(ui::callout("Encrypted tunnels cannot be replayed. Add the host to the TLS allowlist and capture it again.", p.q_warn, &p)))
-                    .when(draft.body_unavailable, |d| d.child(ui::callout("The original body was not retained. Replace it before sending.", p.q_warn, &p)))
+                    .when(draft.encrypted, |d| d.child(tone_banner(IconName::TriangleAlert, p.q_warn, "Encrypted tunnels cannot be replayed. Add the host to the TLS allowlist and capture it again.", &p)))
+                    .when(draft.body_unavailable, |d| d.child(tone_banner(IconName::TriangleAlert, p.q_warn, "The original body was not retained. Replace it before sending.", &p)))
                     .child(ui::grid(vec![
                         ui::field("Method", Input::new(&self.r_method), &p).into_any_element(),
                         ui::field("Destination URL", Input::new(&self.r_url), &p).into_any_element(),
@@ -1565,7 +1769,7 @@ impl TestingToolsPanel {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(space::SM))
                             .child(disclosure("replay-headers", self.headers_open, format!("Request headers ({})", header_line_count(&self.r_headers.read(cx).value())), &p).on_click(cx.listener(|this, _, _, cx| {
                                 this.headers_open = !this.headers_open;
                                 cx.notify();
@@ -1588,7 +1792,7 @@ impl TestingToolsPanel {
                         "Body format",
                         div()
                             .flex()
-                            .gap(px(4.0))
+                            .gap(px(space::XS))
                             .child(Button::new("body-text").label("Text / JSON").small().selected(!self.base64_mode).cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.toggle_body_mode(false, window, cx))))
                             .child(Button::new("body-b64").label("Base64 / binary").small().selected(self.base64_mode).cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.toggle_body_mode(true, window, cx)))),
                         &p,
@@ -1607,60 +1811,137 @@ impl TestingToolsPanel {
                         &p,
                     ))
                     .child(
-                        div().flex().flex_none().gap(px(8.0)).child(
-                            Button::new("replay-send")
-                                .primary()
-                                .px(px(14.0))
-                                .label(if self.busy { "Sending…" } else { "Send request" })
-                                .disabled(send_disabled)
-                                .when(!send_disabled, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _, _, cx| this.send_single(cx))),
-                        ),
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(space::MD))
+                            .child(
+                                Button::new("replay-send")
+                                    .primary()
+                                    .icon(IconName::Send)
+                                    .px(px(space::LG))
+                                    .label(if self.busy { "Sending…" } else { "Send request" })
+                                    .disabled(send_disabled)
+                                    .when(!send_disabled, |b| b.cursor_pointer())
+                                    .on_click(cx.listener(|this, _, _, cx| this.send_single(cx))),
+                            )
+                            .child(ui::muted(
+                                "Sends a new request; the original capture is left unchanged.",
+                                &p,
+                            )),
                     );
             }
             (n, _) if n > 1 => {
                 let ids = self.replay_ids.clone();
                 col = col.child(
-                    Button::new("replay-all")
-                        .primary()
-                        .px(px(14.0))
-                        .label(SharedString::from(if self.busy {
-                            "Sending…".to_string()
-                        } else {
-                            format!("Replay all ({n})")
-                        }))
-                        .disabled(self.busy)
-                        .when(!self.busy, |b| b.cursor_pointer())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.results.clear();
-                            this.send_ids(ids.clone(), cx);
-                        })),
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .child(
+                            Button::new("replay-all")
+                                .primary()
+                                .icon(IconName::Send)
+                                .px(px(space::LG))
+                                .label(SharedString::from(if self.busy {
+                                    "Sending…".to_string()
+                                } else {
+                                    format!("Replay all ({n})")
+                                }))
+                                .disabled(self.busy)
+                                .when(!self.busy, |b| b.cursor_pointer())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.results.clear();
+                                    this.send_ids(ids.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("replay-clear-selection")
+                                .label("Clear selection")
+                                .ghost()
+                                .disabled(self.busy)
+                                .when(!self.busy, |b| b.cursor_pointer())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.replay_ids.clear();
+                                    this.load_replay_draft(window, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(ui::muted(
+                            "Requests are sent unchanged, in the order shown.",
+                            &p,
+                        )),
                 );
-                let mut list = div().flex().flex_col().gap(px(4.0));
+                let mut list = div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(radii::CARD))
+                    .border_1()
+                    .border_color(p.line.to_hsla())
+                    .overflow_hidden();
                 for (i, id) in self.replay_ids.clone().into_iter().enumerate() {
                     let label = Self::record_label(&id, cx);
+                    let (send_id, remove_id) = (id.clone(), id);
                     list = list.child(
                         div()
+                            .id(SharedString::from(format!("replay-row-{i}")))
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(ui::muted(format!("{}.", i + 1), &p))
+                            .gap(px(space::MD))
+                            .px(px(space::MD))
+                            .py(px(space::XS))
+                            .bg(if i % 2 == 1 {
+                                p.row_b.to_hsla()
+                            } else {
+                                p.row_a.to_hsla()
+                            })
+                            .hover(|s| s.bg(p.row_hover.to_hsla()))
+                            .tooltip_text(label.clone())
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(20.0))
+                                    .text_size(px(typography::TOOLBAR_LABEL))
+                                    .text_color(p.muted.to_hsla())
+                                    .child(SharedString::from(format!("{}.", i + 1))),
+                            )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .overflow_hidden()
-                                    .text_size(px(11.5))
-                                    .child(SharedString::from(label.clone())),
+                                    .truncate()
+                                    .text_size(px(typography::TOOLBAR_LABEL))
+                                    .child(SharedString::from(label)),
                             )
                             .child(
                                 Button::new(SharedString::from(format!("replay-one-{i}")))
                                     .label("Send")
                                     .small()
+                                    .tooltip("Send only this request")
                                     .disabled(self.busy)
                                     .when(!self.busy, |b| b.cursor_pointer())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_ids(vec![id.clone()], cx)
+                                        this.send_ids(vec![send_id.clone()], cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("replay-drop-{i}")))
+                                    .icon(IconName::X)
+                                    .small()
+                                    .ghost()
+                                    .tooltip("Remove from the batch")
+                                    .disabled(self.busy)
+                                    .when(!self.busy, |b| b.cursor_pointer())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_pick(
+                                            Pick::Replay,
+                                            remove_id.clone(),
+                                            window,
+                                            cx,
+                                        )
                                     })),
                             ),
                     );
@@ -1669,7 +1950,10 @@ impl TestingToolsPanel {
             }
             _ => {}
         }
-        col.child(self.render_results(cx)).into_any_element()
+        if !self.results.is_empty() {
+            col = col.child(self.render_results(cx));
+        }
+        col.into_any_element()
     }
 
     /// `Response preview`: status, header count, duration and the formatted body of the capture
@@ -1680,9 +1964,11 @@ impl TestingToolsPanel {
             .as_ref()
             .filter(|_| self.mock_id.is_some())
         else {
-            return tool_empty(
+            return empty_card(
                 IconName::PackagePlus,
                 "Pick a capture to preview its response",
+                "The mock answers matching requests with this capture's status, headers and body.",
+                None,
                 p,
             )
             .into_any_element();
@@ -1690,7 +1976,7 @@ impl TestingToolsPanel {
         ui::card(p)
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(typography::H3))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.muted.to_hsla())
                     .child("Response preview"),
@@ -1717,7 +2003,7 @@ impl TestingToolsPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .min_w(px(0.0))
             .child(self.render_picker("Capture to mock", Pick::Mock, cx))
             .child(self.render_mock_preview(&p, cx))
@@ -1725,13 +2011,20 @@ impl TestingToolsPanel {
             .child(
                 div()
                     .flex()
-                    .gap(px(8.0))
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::MD))
                     .child(
                         Button::new("mock-save")
                             .primary()
-                            .px(px(14.0))
+                            .icon(IconName::PackagePlus)
+                            .px(px(space::LG))
                             .label("Save capture as mock")
-                            .tooltip("Creates a disabled Map Local rule")
+                            .tooltip(if self.mock_id.is_some() {
+                                "Creates a disabled Map Local rule"
+                            } else {
+                                "Pick a capture first"
+                            })
                             .disabled(save_disabled)
                             .when(!save_disabled, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1774,8 +2067,8 @@ impl TestingToolsPanel {
                     .when(self.mock_saved, |d| {
                         d.child(
                             Button::new("mock-open")
-                                .small()
                                 .label("Open in Map Local")
+                                .tooltip("Review and enable the new rule")
                                 .cursor_pointer()
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     cx.emit(TestingEvent::OpenTool(ToolId::MapLocal))
@@ -1789,7 +2082,7 @@ impl TestingToolsPanel {
     fn render_share(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         // `Redact` box: a bordered group with a three-column checkbox grid.
-        let mut fields = div().flex().flex_wrap().gap_y(px(4.0));
+        let mut fields = div().flex().flex_wrap().gap_y(px(space::XS));
         for (i, name) in self.share_fields.clone().into_iter().enumerate() {
             let checked = self.share_checked.contains(&name);
             fields = fields.child(
@@ -1817,48 +2110,81 @@ impl TestingToolsPanel {
             .as_ref()
             .and_then(|v| serde_json::to_string_pretty(v).ok());
         let redact_box = ui::card(&p)
-            .gap(px(8.0))
+            .gap(px(space::MD))
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.muted.to_hsla())
-                    .child("Redact"),
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .child(
+                        div()
+                            .text_size(px(typography::H3))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.muted.to_hsla())
+                            .child("Redact"),
+                    )
+                    .child(div().flex_1())
+                    .child(ui::muted(
+                        format!(
+                            "{} of {} fields",
+                            self.share_checked.len(),
+                            self.share_fields.len()
+                        ),
+                        &p,
+                    )),
             )
             .child(fields)
+            .child(ui::divider(&p))
             .child(
                 div()
                     .flex()
                     .items_end()
-                    .gap(px(6.0))
+                    .gap(px(space::SM))
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(0.0))
                             .max_w(px(260.0))
-                            .child(ui::field("Field name", Input::new(&self.new_field), &p)),
+                            .child(ui::field(
+                                "Add a field name",
+                                Input::new(&self.new_field),
+                                &p,
+                            )),
                     )
                     .child(
                         Button::new("redact-add")
+                            .icon(IconName::Plus)
                             .label("Add")
+                            .tooltip("Also redact this header, query or JSON field name")
                             .cursor_pointer()
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.add_share_field(window, cx)),
                             ),
                     ),
             );
+        let has_preview = pretty.is_some();
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .min_w(px(0.0))
-            .child(ui::callout(
-                "⚠ Redaction is by field name; check for other secrets",
+            .child(tone_banner(
+                IconName::TriangleAlert,
                 p.q_warn,
+                "Redaction is by field name; check the preview for other secrets before sharing.",
                 &p,
             ))
             .child(self.render_picker("Capture to share", Pick::Share, cx))
             .child(redact_box)
+            .when(!has_preview, |d| {
+                d.child(empty_card(
+                    IconName::Share2,
+                    "Pick a capture to preview the redacted export",
+                    "Nothing leaves this Mac until you export; the preview shows exactly what would be written.",
+                    None,
+                    &p,
+                ))
+            })
             .when_some(pretty, |d, text| {
                 let warnings: Vec<String> = redacted
                     .as_ref()
@@ -1875,61 +2201,64 @@ impl TestingToolsPanel {
                     "streamglass-redacted-{}.json",
                     self.share_id.clone().unwrap_or_default()
                 );
-                d.children(warnings.into_iter().map(|w| ui::callout(w, p.q_warn, &p)))
-                    .child(
-                        div().h(px(300.0)).flex_none().overflow_hidden().child(
-                            editor_support::wrap_editor(
-                                &self.share_preview_editor,
-                                Editor::new(&self.share_preview_editor)
-                                    .readonly(true)
-                                    .h(px(300.0))
-                                    .aria_label("Redacted capture preview"),
-                                self.parent_scroll.clone(),
-                            ),
+                d.children(
+                    warnings
+                        .into_iter()
+                        .map(|w| tone_banner(IconName::TriangleAlert, p.q_warn, w, &p)),
+                )
+                .child(
+                    div().h(px(300.0)).flex_none().overflow_hidden().child(
+                        editor_support::wrap_editor(
+                            &self.share_preview_editor,
+                            Editor::new(&self.share_preview_editor)
+                                .readonly(true)
+                                .h(px(300.0))
+                                .aria_label("Redacted capture preview"),
+                            self.parent_scroll.clone(),
                         ),
-                    )
-                    .child(
-                        div().child(
-                            Button::new("share-export")
-                                .primary()
-                                .px(px(14.0))
-                                .label("Export redacted capture")
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    super::daily_tools::save_payload(
-                                        name.clone(),
-                                        bytes.clone(),
-                                        cx,
-                                    )
-                                }),
-                        ),
-                    )
+                    ),
+                )
+                .child(
+                    div().flex().items_center().gap(px(space::MD)).child(
+                        Button::new("share-export")
+                            .primary()
+                            .icon(IconName::Download)
+                            .px(px(space::LG))
+                            .label("Export redacted capture")
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                super::daily_tools::save_payload(name.clone(), bytes.clone(), cx)
+                            }),
+                    ),
+                )
             })
             .into_any_element()
     }
 
     fn render_scenarios(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
-        let mut gallery = div().flex().flex_wrap().gap(px(8.0));
+        let mut gallery = div().flex().flex_wrap().gap(px(space::MD));
         for (key, title, hint) in SCENARIO_TEMPLATES {
-            // `.scenario-gallery`: `repeat(auto-fill, minmax(210px, 1fr))`; the hint is a tooltip.
+            // `.scenario-gallery`: `repeat(auto-fill, minmax(210px, 1fr))`.
             gallery = gallery.child(
                 ui::card(&p)
                     .id(SharedString::from(format!("scenario-card-{key}")))
                     .flex_1()
                     .min_w(px(210.0))
-                    .tooltip_text(hint)
                     .child(
                         div()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
                     )
+                    .child(ui::muted(hint, &p))
                     .child(
-                        div().flex().child(
+                        div().flex().pt(px(space::XS)).child(
                             Button::new(SharedString::from(format!("scenario-add-{key}")))
+                                .icon(IconName::Plus)
                                 .label("Add")
                                 .small()
+                                .tooltip(format!("Add “{title}” to this draft"))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let rule = fresh_scenario(key);
@@ -1941,51 +2270,46 @@ impl TestingToolsPanel {
                     ),
             );
         }
-        let mut list = div().flex().flex_col().gap(px(6.0));
+        let mut list = div().flex().flex_col().gap(px(space::MD));
         if self.scenarios.is_empty() {
-            list = list.child(tool_empty(IconName::FlaskConical, "No scenarios", &p));
+            list = list.child(empty_card(
+                IconName::FlaskConical,
+                "No scenarios yet",
+                "Add a template above to simulate stream failures such as disconnects, slow events or a one-off HTTP error.",
+                None,
+                &p,
+            ));
         }
         for rule in self.scenarios.clone() {
             let open = self.open_scenario.as_deref() == Some(rule.id.as_str());
             let (toggle_id, enable_id, delete_id) =
                 (rule.id.clone(), rule.id.clone(), rule.id.clone());
-            let mut card = ui::card(&p).child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("scenario-toggle-{}", rule.id)))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(rule.name.clone()),
-                            )
-                            .child(div().truncate().child(ui::muted(
-                                format!(
-                                    "{} · {} {}",
-                                    behavior_label(&rule.action),
-                                    rule.method,
-                                    rule.pattern
-                                ),
-                                &p,
+            let mut card = ui::card(&p)
+                .when(open, |d| {
+                    d.border_color(p.accent.mix(p.line, 45.0).to_hsla())
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .child(
+                            Switch::new(SharedString::from(format!(
+                                "scenario-enabled-{}",
+                                rule.id
                             )))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let next = (!open).then(|| toggle_id.clone());
-                                this.open_scenario(next, window, cx);
-                            })),
-                    )
-                    .child(
-                        Checkbox::new(SharedString::from(format!("scenario-enabled-{}", rule.id)))
-                            .label("Enabled")
+                            .small()
                             .checked(rule.enabled)
+                            .accessibility_label(format!(
+                                "{} {}",
+                                if rule.enabled { "Disable" } else { "Enable" },
+                                rule.name
+                            ))
+                            .tooltip(if rule.enabled {
+                                "Disable scenario"
+                            } else {
+                                "Enable scenario"
+                            })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, on: &bool, _, cx| {
                                 this.scenarios
@@ -1994,24 +2318,83 @@ impl TestingToolsPanel {
                                     .for_each(|r| r.enabled = *on);
                                 cx.notify();
                             })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("scenario-del-{}", rule.id)))
-                            .label("Delete scenario")
-                            .small()
-                            .ghost()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.scenarios.retain(|r| r.id != delete_id);
-                                if this.open_scenario.as_deref() == Some(delete_id.as_str()) {
-                                    this.open_scenario = None;
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            );
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("scenario-toggle-{}", rule.id)))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px(px(space::XS))
+                                .py(px(space::XXS))
+                                .rounded(px(radii::BADGE))
+                                .hover(|s| s.bg(p.hover.to_hsla()))
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::MD))
+                                .child(div().flex_none().child(ui::icon(
+                                    if open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    },
+                                    13.0,
+                                    p.muted,
+                                )))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if rule.enabled {
+                                                    p.text.to_hsla()
+                                                } else {
+                                                    p.muted.to_hsla()
+                                                })
+                                                .child(rule.name.clone()),
+                                        )
+                                        .child(
+                                            ui::muted(
+                                                format!(
+                                                    "{} · {} {}",
+                                                    behavior_label(&rule.action),
+                                                    rule.method,
+                                                    rule.pattern
+                                                ),
+                                                &p,
+                                            )
+                                            .min_w(px(0.0))
+                                            .truncate(),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let next = (!open).then(|| toggle_id.clone());
+                                    this.open_scenario(next, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("scenario-del-{}", rule.id)))
+                                .label("Delete")
+                                .small()
+                                .ghost()
+                                .tooltip("Remove from this draft (Save scenarios to apply, Revert to undo)")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.scenarios.retain(|r| r.id != delete_id);
+                                    if this.open_scenario.as_deref() == Some(delete_id.as_str()) {
+                                        this.open_scenario = None;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
             if open {
-                let mut behaviors = div().flex().flex_wrap().gap(px(4.0));
+                let mut behaviors = div().flex().flex_wrap().gap(px(space::XS));
                 for (key, ..) in SCENARIO_TEMPLATES {
                     let id = rule.id.clone();
                     behaviors = behaviors.child(
@@ -2044,9 +2427,20 @@ impl TestingToolsPanel {
                     fields
                         .push(ui::field(label, Input::new(&self.sc_number), &p).into_any_element());
                 }
-                card = card
+                let editor = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::MD))
+                    .pt(px(space::MD))
+                    .child(ui::divider(&p))
                     .child(ui::field("Behavior", behaviors, &p))
                     .child(ui::grid(fields));
+                card = card.child(fade_slide_down(
+                    editor,
+                    SharedString::from(format!("scenario-editor-{}", rule.id)),
+                    motion::MENU_SLIDE_PX,
+                    motion::CONTENT_SWAP_MS,
+                ));
             }
             list = list.child(card);
         }
@@ -2055,39 +2449,35 @@ impl TestingToolsPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .min_w(px(0.0))
-            .child(gallery)
+            .child(ui::field("Add from a template", gallery, &p))
             .child(list)
             .child(
-                Button::new("scenarios-save")
-                    .primary()
-                    .w_full()
-                    .label(if self.busy {
-                        "Saving…"
-                    } else {
-                        "Save scenarios"
-                    })
-                    .disabled(action_disabled)
-                    .when(!action_disabled, |b| b.cursor_pointer())
-                    .on_click(cx.listener(|this, _, _, cx| this.save_scenarios(cx))),
-            )
-            .when(dirty, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.q_warn.to_hsla())
-                                .child("Unsaved changes"),
-                        )
-                        .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .pt(px(space::MD))
+                    .border_t_1()
+                    .border_color(p.line_subtle.to_hsla())
+                    .child(
+                        Button::new("scenarios-save")
+                            .primary()
+                            .px(px(space::LG))
+                            .label(if self.busy {
+                                "Saving…"
+                            } else {
+                                "Save scenarios"
+                            })
+                            .disabled(action_disabled)
+                            .when(!action_disabled, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| this.save_scenarios(cx))),
+                    )
+                    .when(dirty, |d| {
+                        d.child(
                             Button::new("scenarios-revert")
-                                .small()
+                                .px(px(space::LG))
                                 .label("Revert")
                                 .disabled(self.busy)
                                 .when(!self.busy, |b| b.cursor_pointer())
@@ -2096,43 +2486,52 @@ impl TestingToolsPanel {
                                     this.open_scenario = None;
                                     cx.notify();
                                 })),
-                        ),
-                )
-            })
+                        )
+                        .child(ui::pill("Unsaved changes", p.q_warn, &p))
+                    }),
+            )
             .into_any_element()
     }
 
     fn render_workspaces(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let name_empty = ui::value_of(&self.workspace_name, cx).trim().is_empty();
-        let mut list = div().flex().flex_col().gap(px(4.0));
+        let mut list = div().flex().flex_col().gap(px(space::SM));
         if self.workspaces.workspaces.is_empty() {
-            list = list.child(tool_empty(IconName::Layers, "No workspaces", &p));
+            list = list.child(empty_card(
+                IconName::Layers,
+                "No workspaces yet",
+                "Save your rules, mocks, scenarios and network profile as a named workspace, then switch setups in one click. Captures are preserved when you switch.",
+                None,
+                &p,
+            ));
         }
         for w in self.workspaces.workspaces.clone() {
             let active = self.workspaces.active_id.as_deref() == Some(w.id.as_str());
             let renaming = self.renaming.as_deref() == Some(w.id.as_str());
-            let mut row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(p.line.to_hsla());
+            let mut row = list_row(active, &p);
             row = if renaming {
-                row.child(div().flex_1().child(Input::new(&self.rename).small()))
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&self.rename).small()),
+                )
             } else {
                 row.child(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
                         .flex()
-                        .gap(px(6.0))
+                        .gap(px(space::MD))
                         .items_center()
-                        .child(ui::strong(w.name.clone()))
-                        .child(ui::muted(w.updated_at.clone(), &p)),
+                        .child(
+                            div()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(SharedString::from(w.name.clone())),
+                        )
+                        .child(ui::muted(w.updated_at.clone(), &p).flex_none()),
                 )
             };
             row = row.when(active, |d| d.child(ui::chip("Active", p.q_ok, &p)));
@@ -2214,14 +2613,16 @@ impl TestingToolsPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
+            .min_w(px(0.0))
             .child(ui::field("Workspace name", Input::new(&self.workspace_name), &p))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(Button::new("ws-save").primary().px(px(14.0)).label("Save current configuration").disabled(ws_save_disabled).when(!ws_save_disabled, |b| b.cursor_pointer()).on_click(cx.listener(
+                    .gap(px(space::MD))
+                    .child(Button::new("ws-save").primary().icon(IconName::Plus).px(px(space::LG)).label("Save current configuration").disabled(ws_save_disabled).when(!ws_save_disabled, |b| b.cursor_pointer()).on_click(cx.listener(
                         |this, _, window, cx| {
                             let name = ui::value_of(&this.workspace_name, cx).trim().to_string();
                             ui::set_input(&this.workspace_name, "", window, cx);
@@ -2239,47 +2640,100 @@ impl TestingToolsPanel {
         let mut col = div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .min_w(px(0.0))
             .child(
                 div()
-                    .id("codec-heading")
-                    .tooltip_text("Decode encrypted or encoded bodies. Keys stay in memory for this session and are never exported.")
-                    .child(ui::h2("Body codecs")),
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(space::XXS))
+                            .child(ui::h2("Body codecs"))
+                            .child(ui::muted(
+                                "Decode encrypted or encoded bodies. Keys stay in memory for this session and are never exported.",
+                                &p,
+                            )),
+                    )
+                    .when(self.codec.is_none() && !self.codecs.is_empty(), |d| {
+                        d.child(
+                            Button::new("codec-add")
+                                .icon(IconName::Plus)
+                                .px(px(space::LG))
+                                .label("Add codec")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.edit_codec(Some(new_codec()), window, cx)
+                                })),
+                        )
+                    }),
             );
         let Some(codec) = self.codec.clone() else {
-            col = col.child(
-                div().child(
-                    Button::new("codec-add")
-                        .px(px(12.0))
-                        .label("Add codec")
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.edit_codec(Some(new_codec()), window, cx)
-                        })),
-                ),
-            );
             if self.codecs.is_empty() {
-                col = col.child(tool_empty(IconName::Binary, "No codecs", &p));
+                col = col.child(empty_card(
+                    IconName::Binary,
+                    "No codecs yet",
+                    "Add a codec to decode AES-encrypted, base64 or custom-encoded request and response bodies in the inspector.",
+                    Some(
+                        Button::new("codec-empty-add")
+                            .primary()
+                            .icon(IconName::Plus)
+                            .px(px(space::LG))
+                            .label("Add codec")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.edit_codec(Some(new_codec()), window, cx)
+                            }))
+                            .into_any_element(),
+                    ),
+                    &p,
+                ));
             }
             for c in self.codecs.clone() {
                 let (edit, delete) = (c.clone(), c.id.clone());
+                let delete_name = c.name.clone();
                 col = col.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .border_1()
-                        .border_color(p.line.to_hsla())
-                        .child(div().flex_1().child(SharedString::from(format!(
-                            "{} · {} · {}",
-                            c.name,
-                            c.kind,
-                            if c.enabled { "enabled" } else { "disabled" }
-                        ))))
+                    list_row(false, &p)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if c.enabled {
+                                            p.text.to_hsla()
+                                        } else {
+                                            p.muted.to_hsla()
+                                        })
+                                        .child(SharedString::from(c.name.clone())),
+                                )
+                                .child(
+                                    ui::muted(
+                                        format!(
+                                            "{} · {}",
+                                            c.kind,
+                                            if c.pattern.is_empty() { "*" } else { c.pattern.as_str() }
+                                        ),
+                                        &p,
+                                    )
+                                    .min_w(px(0.0))
+                                    .truncate(),
+                                ),
+                        )
+                        .child(ui::pill(
+                            if c.enabled { "Enabled" } else { "Disabled" },
+                            if c.enabled { p.q_ok } else { p.muted },
+                            &p,
+                        ))
                         .child(
                             Button::new(SharedString::from(format!("codec-edit-{}", c.id)))
                                 .small()
@@ -2296,14 +2750,29 @@ impl TestingToolsPanel {
                                 .label("Delete")
                                 .disabled(self.busy)
                                 .when(!self.busy, |b| b.cursor_pointer())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let next: Vec<CodecProfile> = this
-                                        .codecs
-                                        .iter()
-                                        .filter(|c| c.id != delete)
-                                        .cloned()
-                                        .collect();
-                                    this.save_codecs(next, cx);
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    let delete = delete.clone();
+                                    let answer = window.prompt(
+                                        PromptLevel::Warning,
+                                        &format!("Delete the codec {delete_name}?"),
+                                        Some("Bodies that matched it are shown undecoded again. Its session key is discarded."),
+                                        &["Delete", "Cancel"],
+                                        cx,
+                                    );
+                                    cx.spawn(async move |this, cx| {
+                                        if answer.await == Ok(0) {
+                                            let _ = this.update(cx, |this, cx| {
+                                                let next: Vec<CodecProfile> = this
+                                                    .codecs
+                                                    .iter()
+                                                    .filter(|c| c.id != delete)
+                                                    .cloned()
+                                                    .collect();
+                                                this.save_codecs(next, cx);
+                                            });
+                                        }
+                                    })
+                                    .detach();
                                 })),
                         ),
                 );
@@ -2315,7 +2784,7 @@ impl TestingToolsPanel {
                      current: &str,
                      set: fn(&mut CodecProfile, &str),
                      cx: &mut Context<Self>| {
-            let mut row = div().flex().flex_wrap().gap(px(4.0));
+            let mut row = div().flex().flex_wrap().gap(px(space::XS));
             for value in values {
                 row = row.child(
                     Button::new(SharedString::from(format!("{prefix}-{value}")))
@@ -2334,7 +2803,18 @@ impl TestingToolsPanel {
             row
         };
         let saved = self.codecs.iter().any(|c| c.id == codec.id);
-        col = col
+        let editor = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::LG))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .child(ui::strong(if saved { "Edit codec" } else { "New codec" }))
+                    .when(!saved, |d| d.child(ui::pill("Unsaved", p.q_warn, &p))),
+            )
             .child(ui::grid(vec![
                 ui::field("Name", Input::new(&self.c_name), &p).into_any_element(),
                 ui::field("URL wildcard", Input::new(&self.c_pattern), &p).into_any_element(),
@@ -2343,43 +2823,51 @@ impl TestingToolsPanel {
             .child(ui::field("Format", chips("codec-kind", &CODEC_KINDS, &codec.kind, |c, v| c.kind = v.into(), cx), &p))
             .child(ui::field("Compression", chips("codec-comp", &CODEC_COMPRESSIONS, &codec.compression, |c, v| c.compression = v.into(), cx), &p))
             .child(ui::field("Key format", chips("codec-keyfmt", &CODEC_KEY_FORMATS, &codec.key_format, |c, v| c.key_format = v.into(), cx), &p))
-            .child(Checkbox::new("codec-enabled").label("Enabled").checked(codec.enabled).cursor_pointer().on_click(cx.listener(|this, on: &bool, _, cx| {
-                if let Some(c) = this.codec.as_mut() {
-                    c.enabled = *on;
-                }
-                cx.notify();
-            })))
-            .child(Checkbox::new("codec-allow-edit").label("Allow response re-encoding").checked(codec.allow_editing).cursor_pointer().on_click(cx.listener(|this, on: &bool, _, cx| {
-                if let Some(c) = this.codec.as_mut() {
-                    c.allow_editing = *on;
-                }
-                cx.notify();
-            })))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::MD))
+                    .child(
+                        Switch::new("codec-enabled")
+                            .small()
+                            .label("Enabled")
+                            .checked(codec.enabled)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                if let Some(c) = this.codec.as_mut() {
+                                    c.enabled = *on;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Switch::new("codec-allow-edit")
+                            .small()
+                            .label("Allow response re-encoding")
+                            .checked(codec.allow_editing)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                if let Some(c) = this.codec.as_mut() {
+                                    c.allow_editing = *on;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
             .when(codec.kind == "custom-js", |d| {
                 d.child(ui::muted("(body, headers, context) => text · sandboxed, no files or network · source is exported, keep secrets out", &p))
-                    .child(ui::field("Decode function", div().h(px(130.0)).child(editor_support::wrap_editor(&self.c_decode, Editor::new(&self.c_decode).h(px(130.0)), self.parent_scroll.clone())), &p))
-                    .child(ui::field("Encode function", div().h(px(130.0)).child(editor_support::wrap_editor(&self.c_encode, Editor::new(&self.c_encode).h(px(130.0)), self.parent_scroll.clone())), &p))
+                    .child(ui::field("Decode function", div().h(px(130.0)).flex_none().overflow_hidden().child(editor_support::wrap_editor(&self.c_decode, Editor::new(&self.c_decode).h(px(130.0)).aria_label("Decode function"), self.parent_scroll.clone())), &p))
+                    .child(ui::field("Encode function", div().h(px(130.0)).flex_none().overflow_hidden().child(editor_support::wrap_editor(&self.c_encode, Editor::new(&self.c_encode).h(px(130.0)).aria_label("Encode function"), self.parent_scroll.clone())), &p))
             })
             .when(codec.kind.starts_with("aes-"), |d| {
                 d.child(ui::muted("AES profiles read base64(IV + ciphertext), optionally gzip. CBC/CTR cannot verify a key or plaintext.", &p))
             })
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.0))
-                    .child(Button::new("codec-cancel").px(px(14.0)).label("Cancel").cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.edit_codec(None, window, cx))))
-                    .child(Button::new("codec-save").primary().px(px(14.0)).label("Save codec").disabled(self.busy).when(!self.busy, |b| b.cursor_pointer()).on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(codec) = this.collect_codec(cx) {
-                            let next = upsert_codec(&this.codecs, codec);
-                            this.save_codecs(next, cx);
-                        }
-                    }))),
-            )
             .when(codec.kind.starts_with("aes-") && saved, |d| {
                 let id = codec.id.clone();
                 d.child(ui::field(
                     "Session key",
-                    div().flex().gap(px(6.0)).child(div().flex_1().child(Input::new(&self.c_key))).child(Button::new("codec-key").px(px(12.0)).label("Set key").disabled(self.busy).when(!self.busy, |b| b.cursor_pointer()).on_click(
+                    div().flex().gap(px(space::SM)).child(div().flex_1().min_w(px(0.0)).child(Input::new(&self.c_key))).child(Button::new("codec-key").icon(IconName::KeyRound).px(px(space::LG)).label("Set key").tooltip("Held in memory for this session only").disabled(self.busy).when(!self.busy, |b| b.cursor_pointer()).on_click(
                         cx.listener(move |this, _, window, cx| {
                             let key = ui::value_of(&this.c_key, cx);
                             ui::set_input(&this.c_key, "", window, cx);
@@ -2396,7 +2884,29 @@ impl TestingToolsPanel {
                     )),
                     &p,
                 ))
-            });
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .pt(px(space::MD))
+                    .border_t_1()
+                    .border_color(p.line_subtle.to_hsla())
+                    .child(Button::new("codec-save").primary().px(px(space::LG)).label("Save codec").disabled(self.busy).when(!self.busy, |b| b.cursor_pointer()).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(codec) = this.collect_codec(cx) {
+                            let next = upsert_codec(&this.codecs, codec);
+                            this.save_codecs(next, cx);
+                        }
+                    })))
+                    .child(Button::new("codec-cancel").px(px(space::LG)).label("Cancel").cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.edit_codec(None, window, cx)))),
+            );
+        col = col.child(fade_slide_down(
+            editor,
+            SharedString::from(format!("codec-editor-{}", codec.id)),
+            motion::MENU_SLIDE_PX,
+            motion::CONTENT_SWAP_MS,
+        ));
         col.into_any_element()
     }
 }
@@ -2424,13 +2934,39 @@ impl Render for TestingToolsPanel {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(space::LG))
             .min_w(px(0.0))
             .when(!self.error.is_empty(), |d| {
-                d.child(ui::error_text(self.error.clone(), &p))
+                d.child(
+                    tone_banner(IconName::CircleAlert, p.danger, self.error.clone(), &p).child(
+                        Button::new("testing-err-dismiss")
+                            .icon(IconName::X)
+                            .small()
+                            .ghost()
+                            .tooltip("Dismiss")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.error.clear();
+                                cx.notify();
+                            })),
+                    ),
+                )
             })
             .when(!self.notice.is_empty(), |d| {
-                d.child(ui::notice_text(self.notice.clone(), &p))
+                d.child(
+                    tone_banner(IconName::CircleCheck, p.q_ok, self.notice.clone(), &p).child(
+                        Button::new("testing-notice-dismiss")
+                            .icon(IconName::X)
+                            .small()
+                            .ghost()
+                            .tooltip("Dismiss")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.notice.clear();
+                                cx.notify();
+                            })),
+                    ),
+                )
             })
             .child(body)
     }

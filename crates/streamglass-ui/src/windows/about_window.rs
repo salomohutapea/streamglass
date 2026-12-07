@@ -4,8 +4,10 @@
 //! tagline, a bordered list of four links (52px rows) and the copyright footer. The version comes
 //! from `UiBackendBridge::about_info`, falling back to this crate's version.
 
+use crate::components::TooltipText as _;
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -18,7 +20,7 @@ use super::ui;
 use crate::actions::{CloseAuxWindow, contexts};
 use crate::components;
 use crate::menu::MenuWindowRole;
-use crate::theme::{Color, metrics, radii, typography};
+use crate::theme::{Color, metrics, radii, space, typography};
 
 /// `(label, hint, url, glyph)` in order.
 pub const ABOUT_LINKS: [(&str, &str, &str, &str); 4] = [
@@ -119,13 +121,15 @@ impl AboutWindow {
                 Some((name, version, license, source))
             });
 
+        let entries: Vec<_> = entries.collect();
+        let count = entries.len();
         div()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
-            .px(px(24.0))
-            .gap(px(8.0))
+            .px(px(space::XXXL))
+            .gap(px(space::MD))
             .child(
                 div()
                     .flex()
@@ -134,6 +138,7 @@ impl AboutWindow {
                     .child(
                         Button::new("about-back")
                             .ghost()
+                            .icon(Icon::new(IconName::ChevronLeft))
                             .label("Back")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_licenses = false;
@@ -156,23 +161,30 @@ impl AboutWindow {
                             })),
                     ),
             )
-            .child(ui::strong("Third-party licenses"))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(ui::strong("Third-party licenses"))
+                    .child(ui::muted(format!("{count} components"), &p)),
+            )
             .child(
                 div()
                     .id("about-license-list")
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scroll()
-                    .children(entries.enumerate().map(
+                    .children(entries.into_iter().enumerate().map(
                         |(index, (name, version, license, source))| {
                             div()
-                                .py(px(8.0))
+                                .py(px(space::MD))
                                 .border_b_1()
                                 .border_color(p.line.to_hsla())
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(8.0))
+                                .gap(px(space::MD))
                                 .child(
                                     div()
                                         .min_w(px(0.0))
@@ -213,7 +225,7 @@ impl Render for AboutWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(cx);
         let mut links = div()
-            .mx(px(24.0))
+            .mx(px(space::XXXL))
             .flex()
             .flex_col()
             .rounded(px(radii::ABOUT_LINKS))
@@ -225,10 +237,10 @@ impl Render for AboutWindow {
                 div()
                     .id(SharedString::from(format!("about-link-{i}")))
                     .h(px(52.0))
-                    .px(px(16.0))
+                    .px(px(space::XL))
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(space::LG))
                     .cursor_pointer()
                     .when(i > 0, |d| d.border_t_1().border_color(p.line.to_hsla()))
                     .hover(|s| s.bg(p.hover.to_hsla()))
@@ -240,6 +252,7 @@ impl Render for AboutWindow {
                     )
                     .child(
                         div()
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .gap(px(3.0))
@@ -247,21 +260,61 @@ impl Render for AboutWindow {
                             .child(ui::strong(label))
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .truncate()
+                                    .text_size(px(typography::H3))
                                     .text_color(p.muted.to_hsla())
                                     .child(hint),
                             ),
-                    ),
+                    )
+                    // Links open in the browser / mail client: say so with the trailing glyph.
+                    .child(div().flex_none().child(ui::icon(
+                        IconName::ExternalLink,
+                        12.0,
+                        p.muted,
+                    ))),
             );
         }
+        // Same row anatomy as the links so the list reads as one set; this one stays in-window.
         links = links.child(
-            Button::new("about-third-party-licenses")
-                .ghost()
-                .label("Third-party licenses")
+            div()
+                .id("about-third-party-licenses")
+                .h(px(52.0))
+                .px(px(space::XL))
+                .flex()
+                .items_center()
+                .gap(px(space::LG))
+                .cursor_pointer()
+                .border_t_1()
+                .border_color(p.line.to_hsla())
+                .hover(|s| s.bg(p.hover.to_hsla()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.show_licenses = true;
                     cx.notify();
-                })),
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(ui::icon(IconName::FileText, 16.0, p.accent)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(ui::strong("Third-party licenses"))
+                        .child(
+                            div()
+                                .text_size(px(typography::H3))
+                                .text_color(p.muted.to_hsla())
+                                .child("Open-source components Streamglass is built with"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .child(ui::icon(IconName::ChevronRight, 12.0, p.muted)),
+                ),
         );
         let licenses = self
             .show_licenses
@@ -272,8 +325,15 @@ impl Render for AboutWindow {
             div()
                 .key_context(contexts::AUX_WINDOW)
                 .track_focus(&self.focus)
-                .on_action(cx.listener(|_, _: &CloseAuxWindow, window, cx| {
-                    components::close_current_window(window, cx);
+                .on_action(cx.listener(|this, _: &CloseAuxWindow, window, cx| {
+                    // Escape steps back out of the licenses list before it closes the window.
+                    if this.show_licenses {
+                        this.show_licenses = false;
+                        this.notices_copied = false;
+                        cx.notify();
+                    } else {
+                        components::close_current_window(window, cx);
+                    }
                 }))
                 .size_full()
                 .flex()
@@ -293,46 +353,68 @@ impl Render for AboutWindow {
                 )
                 .when_some(licenses, |d, licenses| d.child(licenses))
                 .when(!self.show_licenses, |d| {
-                    d.child(
+                    let version = version_label(&self.version);
+                    let copy_text =
+                        format!("Streamglass {}", version.trim_start_matches("Version "));
+                    d.child(components::motion::fade_slide_up(
                         div()
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(6.0))
-                            .pt(px(10.0))
-                            .pb(px(20.0))
+                            .gap(px(space::SM))
+                            .pt(px(space::MD))
+                            .pb(px(space::XXL))
                             .child(logo_tile())
                             .child(
                                 div()
-                                    .mt(px(10.0))
+                                    .mt(px(space::MD))
                                     .text_size(px(typography::ABOUT_TITLE))
                                     .font_weight(FontWeight(650.0))
                                     .child("Streamglass"),
                             )
                             .child(
+                                // Click copies "Streamglass 2.0.1" for bug reports.
                                 div()
-                                    .min_h(px(15.0))
-                                    .text_size(px(12.0))
+                                    .id("about-version")
+                                    .min_h(px(18.0))
+                                    .px(px(space::SM))
+                                    .rounded(px(radii::BADGE))
+                                    .text_size(px(typography::BASE))
                                     .text_color(p.muted.to_hsla())
-                                    .child(SharedString::from(version_label(&self.version))),
+                                    .when(!version.is_empty(), |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.bg(p.hover.to_hsla()))
+                                            .tooltip_text("Copy version for a bug report")
+                                            .on_click(move |_, _, cx| {
+                                                ui::copy_with_toast(
+                                                    copy_text.clone(),
+                                                    "Copied version",
+                                                    cx,
+                                                )
+                                            })
+                                    })
+                                    .child(SharedString::from(version)),
                             )
                             .child(
                                 div()
-                                    .mt(px(6.0))
+                                    .mt(px(space::SM))
                                     .max_w(px(220.0))
                                     .text_center()
-                                    .text_size(px(12.0))
+                                    .text_size(px(typography::BASE))
                                     .text_color(p.muted.to_hsla())
                                     .child(TAGLINE),
                             ),
-                    )
+                        "about-hero",
+                        8.0,
+                        crate::theme::motion::DIALOG_IN_MS,
+                    ))
                     .child(links)
                     .child(div().flex_1())
                 })
                 .child(
                     div()
-                        .px(px(24.0))
-                        .py(px(16.0))
+                        .px(px(space::XXXL))
+                        .py(px(space::XL))
                         .flex()
                         .justify_center()
                         .text_size(px(10.0))
