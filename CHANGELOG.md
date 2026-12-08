@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-08
+
 ### Added
 
 - Keyboard shortcuts: ⌘D pins or unpins in the table, ⌘⌫ deletes, ⌘↑/⌘↓ jump to the first or last row, ⌘L clears all requests, ⌘R edits and resends, ⇧⌘C copies as cURL, ⌘Z undoes a delete, ⌥⌘S / ⌥⌘I toggle the sidebar / inspector, ⇧⌘B opens Breakpoint rules, ⌘↵ adds a search condition, ⇧⌘⌫ drops the paused request, ↑/↓ moves through the paused queue, ⌘S or ⌘↵ saves in the rule editor, and ↵ or Space opens the focused request.
