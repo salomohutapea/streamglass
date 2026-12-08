@@ -342,7 +342,7 @@ standard library copyright and license notices.
 | semver | 1.0.28 | MIT OR Apache-2.0 | [Source](https://crates.io/api/v1/crates/semver/1.0.28/download) |
 | serde | 1.0.229 | MIT OR Apache-2.0 | [Source](https://crates.io/api/v1/crates/serde/1.0.229/download) |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | [Source](https://crates.io/api/v1/crates/serde_core/1.0.229/download) |
-| serde_json | 1.0.154 | MIT OR Apache-2.0 | [Source](https://crates.io/api/v1/crates/serde_json/1.0.154/download) |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | [Source](https://crates.io/api/v1/crates/serde_json/1.0.157/download) |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | [Source](https://crates.io/api/v1/crates/serde_path_to_error/0.1.20/download) |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 | [Source](https://crates.io/api/v1/crates/serde_urlencoded/0.7.1/download) |
 | sha1 | 0.10.7 | MIT OR Apache-2.0 | [Source](https://crates.io/api/v1/crates/sha1/0.10.7/download) |
@@ -469,7 +469,7 @@ standard library copyright and license notices.
 - `semver@1.0.28/LICENSE-APACHE`
 - `serde@1.0.229/LICENSE-APACHE`
 - `serde_core@1.0.229/LICENSE-APACHE`
-- `serde_json@1.0.154/LICENSE-APACHE`
+- `serde_json@1.0.157/LICENSE-APACHE`
 - `serde_path_to_error@0.1.20/LICENSE-APACHE`
 - `serde_urlencoded@0.7.1/LICENSE-APACHE`
 - `thiserror@2.0.21/LICENSE-APACHE`
@@ -694,7 +694,7 @@ standard library copyright and license notices.
 - `semver@1.0.28/LICENSE-MIT`
 - `serde@1.0.229/LICENSE-MIT`
 - `serde_core@1.0.229/LICENSE-MIT`
-- `serde_json@1.0.154/LICENSE-MIT`
+- `serde_json@1.0.157/LICENSE-MIT`
 - `serde_path_to_error@0.1.20/LICENSE-MIT`
 - `smol@2.0.2/LICENSE-MIT`
 - `smol_str@0.3.7/LICENSE-MIT`
