@@ -79,7 +79,7 @@ Every mutation uses the app's authenticated HTTP API and existing validators. Ru
 
 ## Actions that need your approval
 
-Some tools can send traffic or widen what Streamglass can read, so they wait for you to click **Allow** in a dialog in the main window. **Deny** is the default. An unanswered request is refused after 120 seconds, and at most 8 can wait at once. A refused call returns an error beginning "Declined in Streamglass", and the client should not retry without asking you.
+Some tools can send traffic or widen what Streamglass can read, so they wait for you to click **Allow** in a dialog in the main window. When a new approval request arrives, Streamglass activates itself, unminimizes and focuses the main window (or bounces its Dock icon if macOS prevents activation), and ignores Enter and Space on **Allow** briefly (~1 second after auto-activation; Enter never activates **Allow**) so keystrokes typed in another app cannot approve a request by accident. **Deny** stays the default (Esc denies) and clicking **Allow** with the pointer works immediately. An unanswered request is refused after 120 seconds, and at most 8 can wait at once. A refused call returns an error beginning "Declined in Streamglass", and the client should not retry without asking you.
 
 | Action | When approval is required |
 | --- | --- |

@@ -617,7 +617,7 @@ impl Render for WorkbenchRoot {
         let (layout, inspector_will_hide) = self.layout(window, cx);
         let (pinned, shown) = {
             let s = self.store.read(cx);
-            (s.prefs.sidebar_pinned, s.filtered_count())
+            (s.prefs.sidebar_pinned, s.stable_filtered_count())
         };
 
         let traffic = div()

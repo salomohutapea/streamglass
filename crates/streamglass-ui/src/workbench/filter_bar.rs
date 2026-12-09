@@ -127,7 +127,9 @@ pub fn apply_saved_view(filters: &mut TrafficFilters, view: &SavedFilter) {
     search.scope = scope_from_api(&view.scope);
     search.mode = mode_from_api(&view.mode);
     search.conditions = conditions_from_view(view);
-    search.matching_ids = None;
+    if !search.any_conditions() {
+        search.clear_results();
+    }
     filters.quick.protocols = view
         .protocols
         .iter()
@@ -387,7 +389,7 @@ pub fn compute_quick_filter_counts_for_store(store: &AppStore) -> QuickFilterCou
         .map(|p| p.ids.iter().map(String::as_str).collect())
         .unwrap_or_default();
     let f = &store.filters;
-    let search_active = f.search.any_conditions();
+    let search_constrains = f.search.any_conditions() && !f.search.is_initial_pending();
 
     compute_quick_filter_counts(
         store
@@ -408,7 +410,7 @@ pub fn compute_quick_filter_counts_for_store(store: &AppStore) -> QuickFilterCou
                         .as_deref()
                         .is_none_or(|d| crate::state::row_device_id(row) == d)
                     && crate::state::matches_library(row, f.library)
-                    && (!search_active
+                    && (!search_constrains
                         || f.search
                             .matching_ids
                             .as_ref()
@@ -429,13 +431,14 @@ struct QuickCountsKey {
     device: Option<String>,
     application: Option<String>,
     domain: Option<DomainFilter>,
-    search_active: bool,
+    search_constrains: bool,
     search_matching_ids: Option<HashSet<String>>,
 }
 
 impl QuickCountsKey {
     fn from_store(s: &AppStore) -> Self {
-        let search_active = s.filters.search.any_conditions();
+        let search_constrains =
+            s.filters.search.any_conditions() && !s.filters.search.is_initial_pending();
         Self {
             revision: s.snapshot.revision,
             records_ptr: Arc::as_ptr(&s.snapshot.records) as usize,
@@ -447,17 +450,18 @@ impl QuickCountsKey {
             device: s.filters.device.clone(),
             application: s.filters.application.clone(),
             domain: s.filters.domain.clone(),
-            search_active,
-            search_matching_ids: search_active
+            search_constrains,
+            search_matching_ids: search_constrains
                 .then(|| s.filters.search.matching_ids.clone())
                 .flatten(),
         }
     }
 
     fn matches(&self, s: &AppStore) -> bool {
-        let search_active = s.filters.search.any_conditions();
+        let search_constrains =
+            s.filters.search.any_conditions() && !s.filters.search.is_initial_pending();
         let pending_delete = s.pending_delete.as_ref().map(|p| (p.tick, p.ids.len()));
-        let matching_ids = if search_active {
+        let matching_ids = if search_constrains {
             s.filters.search.matching_ids.as_ref()
         } else {
             None
@@ -472,8 +476,146 @@ impl QuickCountsKey {
             && self.device == s.filters.device
             && self.application == s.filters.application
             && self.domain == s.filters.domain
-            && self.search_active == search_active
+            && self.search_constrains == search_constrains
             && self.search_matching_ids.as_ref() == matching_ids
+    }
+}
+
+/// Parameters for a newly scheduled engine search task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchStart {
+    pub generation: u64,
+    pub request: crate::bridge::SearchRequest,
+    /// Only `true` when the user changed the query/filters (never on background traffic refreshes).
+    pub show_indicator_after_delay: bool,
+}
+
+/// Outcome of folding a completed engine search into [`crate::state::SearchState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchCompletion {
+    /// Whether any observable search field changed and views should be notified.
+    pub store_changed: bool,
+    /// Whether newer traffic arrived while the search was running and needs a silent re-run.
+    pub needs_background_rerun: bool,
+}
+
+/// Pure scheduling state machine for debounced engine searches and delayed searching indicators.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchScheduleState {
+    pub generation: u64,
+    pub scheduled: Option<crate::bridge::SearchRequest>,
+    pub in_flight: bool,
+    pub is_user_change: bool,
+    pub last_revision: u64,
+    pub started_revision: u64,
+}
+
+impl SearchScheduleState {
+    #[must_use]
+    pub fn new(initial_revision: u64) -> Self {
+        Self {
+            last_revision: initial_revision,
+            ..Self::default()
+        }
+    }
+
+    /// Decide whether store sync requires scheduling or cancelling a search.
+    pub fn needs_schedule(
+        &mut self,
+        revision: u64,
+        active: bool,
+        request: &crate::bridge::SearchRequest,
+    ) -> bool {
+        let new_traffic = revision != self.last_revision;
+        self.last_revision = revision;
+        if active {
+            self.scheduled.as_ref() != Some(request) || (new_traffic && !self.in_flight)
+        } else {
+            self.scheduled.is_some()
+        }
+    }
+
+    /// Begin a search (or clear results if no conditions remain). Returns `(start, store_changed)`.
+    pub fn begin(
+        &mut self,
+        search: &mut crate::state::SearchState,
+        revision: u64,
+    ) -> (Option<SearchStart>, bool) {
+        self.generation = self.generation.wrapping_add(1);
+        if !search.any_conditions() {
+            self.scheduled = None;
+            self.in_flight = false;
+            self.is_user_change = false;
+            let had_state = search.matching_ids.is_some()
+                || search.settled_request.is_some()
+                || search.searching
+                || search.warning.is_some()
+                || search.error.is_some();
+            search.clear_results();
+            return (None, had_state);
+        }
+        let request = search.request();
+        let is_user_change = !search.is_settled_for_current();
+        self.scheduled = Some(request.clone());
+        self.in_flight = true;
+        self.is_user_change = is_user_change;
+        self.started_revision = revision;
+        // Never flash the searching indicator immediately; reset if an earlier slow query set it.
+        let store_changed = std::mem::replace(&mut search.searching, false);
+        (
+            Some(SearchStart {
+                generation: self.generation,
+                request,
+                show_indicator_after_delay: is_user_change,
+            }),
+            store_changed,
+        )
+    }
+
+    /// Fire when the indicator delay elapses after a search begins executing.
+    /// Returns `true` iff `search.searching` transitioned `false -> true`.
+    pub fn on_indicator_delay_elapsed(
+        &self,
+        generation: u64,
+        search: &mut crate::state::SearchState,
+    ) -> bool {
+        if self.generation != generation
+            || !self.in_flight
+            || !self.is_user_change
+            || !search.any_conditions()
+            || search.is_settled_for_current()
+            || search.searching
+        {
+            return false;
+        }
+        search.searching = true;
+        true
+    }
+
+    /// Fold a finished search response for `generation` into `search`.
+    pub fn complete(
+        &mut self,
+        generation: u64,
+        sent: crate::bridge::SearchRequest,
+        result: Result<crate::bridge::SearchResponse, String>,
+        search: &mut crate::state::SearchState,
+    ) -> SearchCompletion {
+        if self.generation == generation {
+            self.in_flight = false;
+        }
+        if search.request() != sent {
+            return SearchCompletion {
+                store_changed: false,
+                needs_background_rerun: false,
+            };
+        }
+        let store_changed = search.apply_result(sent, result);
+        let needs_background_rerun =
+            self.generation == generation && self.last_revision != self.started_revision;
+        SearchCompletion {
+            store_changed,
+            needs_background_rerun,
+        }
     }
 }
 
@@ -489,8 +631,8 @@ pub struct FilterBar {
     last_quick_max_x: f32,
     hover: common::HoverExpandTracker,
     search_task: Option<Task<()>>,
-    last_revision: u64,
-    scheduled: Option<crate::bridge::SearchRequest>,
+    search_indicator_task: Option<Task<()>>,
+    schedule: SearchScheduleState,
     quick_counts: Option<(QuickCountsKey, QuickFilterCounts)>,
     _subscriptions: Vec<Subscription>,
     condition_subscriptions: Vec<Subscription>,
@@ -535,8 +677,8 @@ impl FilterBar {
             last_quick_max_x: 0.0,
             hover: common::HoverExpandTracker::calm(),
             search_task: None,
-            last_revision,
-            scheduled: None,
+            search_indicator_task: None,
+            schedule: SearchScheduleState::new(last_revision),
             quick_counts: None,
             _subscriptions: subscriptions,
             condition_subscriptions: Vec::new(),
@@ -620,54 +762,73 @@ impl FilterBar {
     }
 
     fn schedule_search(&mut self, cx: &mut Context<Self>) {
-        let request = self.store.read(cx).filters.search.request();
-        let active = self.store.read(cx).filters.search.any_conditions();
-        if !active {
-            self.search_task = None;
-            self.scheduled = None;
-            common::update_store(cx, false, |s, _| {
-                let search = &mut s.filters.search;
-                search.matching_ids = None;
-                search.searching = false;
-                search.warning = None;
-                search.error = None;
-            });
+        self.search_task = None;
+        self.search_indicator_task = None;
+        let revision = self.store.read(cx).snapshot.revision;
+        let start = self.store.update(cx, |s, cx| {
+            let (start, changed) = self.schedule.begin(&mut s.filters.search, revision);
+            if changed {
+                cx.emit(StoreEvent::Changed);
+                cx.notify();
+            }
+            start
+        });
+        let Some(start) = start else {
             return;
-        }
-        self.scheduled = Some(request.clone());
-        common::update_store(cx, false, |s, _| s.filters.search.searching = true);
+        };
+        let generation = start.generation;
+        let request = start.request;
+        let show_indicator = start.show_indicator_after_delay;
         self.search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(motion::SEARCH_DEBOUNCE_MS))
                 .await;
-            let Ok(bridge) = this.update(cx, |_, cx| crate::bridge(cx)) else {
+            let Ok(bridge) = this.update(cx, |this, cx| {
+                if show_indicator {
+                    this.search_indicator_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(motion::SEARCH_INDICATOR_DELAY_MS))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.search_indicator_task = None;
+                            this.store.update(cx, |s, cx| {
+                                if this
+                                    .schedule
+                                    .on_indicator_delay_elapsed(generation, &mut s.filters.search)
+                                {
+                                    cx.emit(StoreEvent::Changed);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }));
+                }
+                crate::bridge(cx)
+            }) else {
                 return;
             };
             let sent = request.clone();
             let result = cx
-                .background_spawn(async move { bridge.search(request) })
+                .background_spawn(async move { bridge.search(request).map_err(|e| e.to_string()) })
                 .await;
             this.update(cx, |this, cx| {
-                this.search_task = None;
-                common::update_store(cx, false, |s, _| {
-                    let search = &mut s.filters.search;
-                    if search.request() != sent {
-                        return; // stale: a newer query is pending
+                if this.schedule.generation == generation {
+                    this.search_task = None;
+                    this.search_indicator_task = None;
+                }
+                let completion = this.store.update(cx, |s, cx| {
+                    let completion =
+                        this.schedule
+                            .complete(generation, sent, result, &mut s.filters.search);
+                    if completion.store_changed {
+                        cx.emit(StoreEvent::Changed);
+                        cx.notify();
                     }
-                    search.searching = false;
-                    match result {
-                        Ok(response) => {
-                            search.matching_ids =
-                                Some(response.ids.into_iter().collect::<HashSet<_>>());
-                            search.warning = response.warning;
-                            search.error = None;
-                        }
-                        Err(error) => {
-                            search.matching_ids = Some(HashSet::new());
-                            search.error = Some(error.to_string());
-                        }
-                    }
+                    completion
                 });
+                if completion.needs_background_rerun {
+                    this.schedule_search(cx);
+                }
             })
             .ok();
         }));
@@ -736,15 +897,8 @@ impl FilterBar {
                 input.update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
             }
         }
-        let new_traffic = revision != self.last_revision;
-        self.last_revision = revision;
         self.refresh_quick_counts(cx);
-        if active
-            && (self.scheduled.as_ref() != Some(&request)
-                || (new_traffic && self.search_task.is_none()))
-        {
-            self.schedule_search(cx);
-        } else if !active && self.scheduled.is_some() {
+        if self.schedule.needs_schedule(revision, active, &request) {
             self.schedule_search(cx);
         }
     }
@@ -1546,7 +1700,7 @@ impl FilterBar {
                 ))
                 .child(self.text_field(
                     &self.query,
-                    search.searching,
+                    search.show_searching_indicator(),
                     query_focused,
                     has_error,
                     !search.text.is_empty(),
@@ -1719,7 +1873,7 @@ impl FilterBar {
         if !s.has_active_filters() && warning.is_none() && error.is_none() {
             return None;
         }
-        let shown = s.filtered_count();
+        let shown = s.displayed_filtered_count();
         let total = s.snapshot.records.len();
         let parts = s.filter_summary_parts();
         let has_filters = s.has_active_filters();
@@ -1751,12 +1905,15 @@ impl FilterBar {
                                     .flex()
                                     .gap(px(space::XS))
                                     .child(SharedString::from("Showing"))
-                                    .child(
-                                        div()
+                                    .child(match shown {
+                                        Some(count) => div()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(palette.text.to_hsla())
-                                            .child(SharedString::from(shown.to_string())),
-                                    )
+                                            .child(SharedString::from(count.to_string())),
+                                        None => div()
+                                            .text_color(palette.muted.to_hsla())
+                                            .child(SharedString::from("—")),
+                                    })
                                     .child(SharedString::from(format!(
                                         "of {total}{}",
                                         parts.iter().map(|p| format!(" · {p}")).collect::<String>()
@@ -2058,5 +2215,218 @@ mod tests {
         assert_eq!(scoped.protocol(Protocol::Https), 1);
         assert_eq!(scoped.protocol(Protocol::Http), 0);
         assert_eq!(scoped.tls_errors(), 1);
+    }
+
+    #[test]
+    fn quick_filter_counts_stay_stable_while_initial_search_pending() {
+        use crate::bridge::{shared_rows, synthetic_row};
+
+        let mut store = AppStore::default();
+        let mut snap = store.snapshot.clone();
+        snap.records = shared_rows([
+            synthetic_row("r1", "GET", "https://api.example.com/v1", 1.0),
+            synthetic_row("r2", "POST", "http://api.example.com/v2", 2.0),
+        ]);
+        store.apply_snapshot(snap);
+
+        // Entering a first query before matching_ids lands must not flash pill counts to 0.
+        store.filters.search.text = "v1".into();
+        let pending = compute_quick_filter_counts_for_store(&store);
+        assert_eq!(pending.protocol(Protocol::Https), 1);
+        assert_eq!(pending.protocol(Protocol::Http), 1);
+
+        // Once the search settles, pill counts reflect matching_ids.
+        let req = store.filters.search.request();
+        store.filters.search.apply_result(
+            req,
+            Ok(crate::bridge::SearchResponse {
+                ids: vec!["r1".into()],
+                warning: None,
+            }),
+        );
+        let settled = compute_quick_filter_counts_for_store(&store);
+        assert_eq!(settled.protocol(Protocol::Https), 1);
+        assert_eq!(settled.protocol(Protocol::Http), 0);
+    }
+
+    #[test]
+    fn search_schedule_never_shows_indicator_on_background_traffic() {
+        let mut search = crate::state::SearchState {
+            open: true,
+            text: "nomatch".into(),
+            ..Default::default()
+        };
+        let mut schedule = SearchScheduleState::new(1);
+
+        // Initial user query: indicator delayed, not shown immediately.
+        let (start, changed) = schedule.begin(&mut search, 1);
+        let start = start.expect("active query starts search");
+        assert!(!changed);
+        assert!(start.show_indicator_after_delay);
+        assert!(!search.searching);
+
+        // Fast completion before delay elapses: never shows "Searching…".
+        let done = schedule.complete(
+            start.generation,
+            start.request.clone(),
+            Ok(crate::bridge::SearchResponse {
+                ids: Vec::new(),
+                warning: None,
+            }),
+            &mut search,
+        );
+        assert!(done.store_changed);
+        assert!(!done.needs_background_rerun);
+        assert!(search.is_settled_for_current());
+        assert!(!search.searching);
+        // A late delay callback for that generation is ignored.
+        assert!(!schedule.on_indicator_delay_elapsed(start.generation, &mut search));
+        assert!(!search.searching);
+
+        // New background traffic arrives (revision 1 -> 2, same query).
+        let req = search.request();
+        assert!(schedule.needs_schedule(2, true, &req));
+        let (bg_start, bg_changed) = schedule.begin(&mut search, 2);
+        let bg_start = bg_start.expect("background re-eval runs");
+        assert!(!bg_changed);
+        assert!(
+            !bg_start.show_indicator_after_delay,
+            "background refresh must not arm the searching indicator"
+        );
+        assert!(!search.searching);
+        assert!(!schedule.on_indicator_delay_elapsed(bg_start.generation, &mut search));
+        assert!(!search.show_searching_indicator());
+
+        // Background re-eval with still-empty result changes nothing (no redraw).
+        let bg_done = schedule.complete(
+            bg_start.generation,
+            bg_start.request,
+            Ok(crate::bridge::SearchResponse {
+                ids: Vec::new(),
+                warning: None,
+            }),
+            &mut search,
+        );
+        assert!(!bg_done.store_changed);
+        assert!(!search.searching);
+
+        // Background re-eval when a matching request finally arrives updates results cleanly.
+        assert!(schedule.needs_schedule(3, true, &req));
+        let (match_start, _) = schedule.begin(&mut search, 3);
+        let match_start = match_start.unwrap();
+        assert!(!match_start.show_indicator_after_delay);
+        let match_done = schedule.complete(
+            match_start.generation,
+            match_start.request,
+            Ok(crate::bridge::SearchResponse {
+                ids: vec!["r3".into()],
+                warning: None,
+            }),
+            &mut search,
+        );
+        assert!(match_done.store_changed);
+        assert_eq!(search.matching_ids, Some(HashSet::from(["r3".to_string()])));
+    }
+
+    #[test]
+    fn search_schedule_shows_indicator_only_after_delay_on_user_query_change() {
+        let mut search = crate::state::SearchState {
+            open: true,
+            text: "first".into(),
+            ..Default::default()
+        };
+        let mut schedule = SearchScheduleState::new(1);
+
+        // Settle "first" with 0 matches.
+        let (s1, _) = schedule.begin(&mut search, 1);
+        let s1 = s1.unwrap();
+        schedule.complete(
+            s1.generation,
+            s1.request,
+            Ok(crate::bridge::SearchResponse {
+                ids: Vec::new(),
+                warning: None,
+            }),
+            &mut search,
+        );
+
+        // User changes query to "second": not immediately searching, delay armed.
+        search.text = "second".into();
+        let (s2, changed) = schedule.begin(&mut search, 1);
+        let s2 = s2.unwrap();
+        assert!(!changed);
+        assert!(s2.show_indicator_after_delay);
+        assert!(!search.searching);
+        assert!(!search.show_searching_indicator());
+
+        // Indicator delay elapses while "second" is still running.
+        assert!(schedule.on_indicator_delay_elapsed(s2.generation, &mut search));
+        assert!(search.searching);
+        assert!(search.show_searching_indicator());
+
+        // User edits to "third" before "second" returns: clears indicator & bumps generation.
+        search.text = "third".into();
+        let (s3, changed) = schedule.begin(&mut search, 1);
+        let s3 = s3.unwrap();
+        assert!(changed);
+        assert!(!search.searching);
+        assert!(!schedule.on_indicator_delay_elapsed(s2.generation, &mut search));
+
+        // Stale response for "second" is ignored.
+        let stale = schedule.complete(
+            s2.generation,
+            s2.request,
+            Ok(crate::bridge::SearchResponse {
+                ids: vec!["stale".into()],
+                warning: None,
+            }),
+            &mut search,
+        );
+        assert!(!stale.store_changed);
+        assert_eq!(search.matching_ids, Some(HashSet::new()));
+
+        // Fast response for "third" settles without ever showing the indicator.
+        let done = schedule.complete(
+            s3.generation,
+            s3.request.clone(),
+            Ok(crate::bridge::SearchResponse {
+                ids: vec!["r9".into()],
+                warning: None,
+            }),
+            &mut search,
+        );
+        assert!(done.store_changed);
+        assert!(!search.searching);
+        assert_eq!(search.settled_request, Some(s3.request));
+    }
+
+    #[test]
+    fn search_schedule_reruns_silently_when_traffic_arrives_mid_search() {
+        let mut search = crate::state::SearchState {
+            open: true,
+            text: "needle".into(),
+            ..Default::default()
+        };
+        let mut schedule = SearchScheduleState::new(1);
+        let (s1, _) = schedule.begin(&mut search, 1);
+        let s1 = s1.unwrap();
+
+        // Traffic rev 2 arrives while rev 1 search is still running: does not restart mid-flight.
+        assert!(!schedule.needs_schedule(2, true, &s1.request));
+
+        // When rev 1 completes, schedule requests one silent background re-run for rev 2.
+        let done = schedule.complete(
+            s1.generation,
+            s1.request,
+            Ok(crate::bridge::SearchResponse {
+                ids: Vec::new(),
+                warning: None,
+            }),
+            &mut search,
+        );
+        assert!(done.needs_background_rerun);
+        let (s2, _) = schedule.begin(&mut search, 2);
+        let s2 = s2.unwrap();
+        assert!(!s2.show_indicator_after_delay);
     }
 }

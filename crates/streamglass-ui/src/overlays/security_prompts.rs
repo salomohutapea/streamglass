@@ -7,7 +7,7 @@
 //! open (`App.tsx`). Neither prompt closes on a backdrop click.
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
@@ -126,6 +126,101 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+/// Grace period after auto-activating Streamglass for a newly arrived MCP approval during which
+/// keyboard activation (Enter or Space) of Allow is ignored so stray keystrokes typed in another
+/// app cannot accidentally approve the request. Mouse clicks and Deny/Esc remain immediate.
+pub const AUTO_ACTIVATION_KEY_GUARD: Duration = Duration::from_secs(1);
+
+/// Tracks the post-auto-activation grace window for keyboard Allow confirmation.
+#[derive(Debug, Default, Clone)]
+pub struct AutoActivationKeyGuard {
+    guarded_until: Option<Instant>,
+}
+
+impl AutoActivationKeyGuard {
+    /// Arm (or extend) the keyboard Allow grace period from `now`.
+    pub fn arm(&mut self, now: Instant) {
+        let until = now + AUTO_ACTIVATION_KEY_GUARD;
+        self.guarded_until = Some(match self.guarded_until {
+            Some(existing) if existing > until => existing,
+            _ => until,
+        });
+    }
+
+    /// Returns `true` while `now` is still inside the grace period.
+    #[must_use]
+    pub fn is_active(&self, now: Instant) -> bool {
+        self.guarded_until.is_some_and(|until| now < until)
+    }
+
+    /// Clear any active grace period (for example when no approvals remain).
+    pub fn clear(&mut self) {
+        self.guarded_until = None;
+    }
+
+    /// Returns `true` if `event` on an Allow button should be ignored at `now`.
+    ///
+    /// Enter never activates Allow on a security prompt. Space is also ignored while the
+    /// auto-activation grace period is active. Pointer clicks are never blocked.
+    #[must_use]
+    pub fn should_ignore_allow_click(&self, event: &ClickEvent, now: Instant) -> bool {
+        match event {
+            ClickEvent::Keyboard(k) => match k.button {
+                KeyboardButton::Enter => true,
+                KeyboardButton::Space => self.is_active(now),
+            },
+            ClickEvent::Mouse(_) | ClickEvent::Touch(_) => false,
+        }
+    }
+
+    /// Returns `true` if a raw key-down on a focused Allow button should be swallowed at `now`.
+    #[must_use]
+    pub fn should_block_allow_key(&self, key: &str, modified: bool, now: Instant) -> bool {
+        if modified {
+            return false;
+        }
+        match key {
+            "enter" => true,
+            "space" | " " => self.is_active(now),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct GlobalAutoActivationKeyGuard(AutoActivationKeyGuard);
+impl Global for GlobalAutoActivationKeyGuard {}
+
+/// Arm the post-auto-activation keyboard Allow guard when a new MCP approval raises the window.
+pub(crate) fn arm_auto_activation_guard(cx: &mut App) {
+    cx.default_global::<GlobalAutoActivationKeyGuard>()
+        .0
+        .arm(Instant::now());
+}
+
+/// Clear the post-auto-activation keyboard Allow guard once no MCP approvals remain.
+pub(crate) fn clear_auto_activation_guard(cx: &mut App) {
+    if cx.has_global::<GlobalAutoActivationKeyGuard>() {
+        cx.global_mut::<GlobalAutoActivationKeyGuard>().0.clear();
+    }
+}
+
+fn should_ignore_allow_click(event: &ClickEvent, cx: &App) -> bool {
+    let now = Instant::now();
+    cx.try_global::<GlobalAutoActivationKeyGuard>()
+        .map(|g| g.0.should_ignore_allow_click(event, now))
+        .unwrap_or_else(|| AutoActivationKeyGuard::default().should_ignore_allow_click(event, now))
+}
+
+fn should_block_allow_key(key: &str, modified: bool, cx: &App) -> bool {
+    let now = Instant::now();
+    cx.try_global::<GlobalAutoActivationKeyGuard>()
+        .map(|g| g.0.should_block_allow_key(key, modified, now))
+        .unwrap_or_else(|| {
+            AutoActivationKeyGuard::default().should_block_allow_key(key, modified, now)
+        })
+}
+
 /// Ids/addresses with a decision in flight.
 #[derive(Default)]
 struct PromptBusy(HashSet<String>);
@@ -154,7 +249,7 @@ pub fn decide_approval(id: String, decision: ApprovalDecision, cx: &mut App) {
             cx.default_global::<PromptBusy>().0.remove(&id);
             let reduce = cx.reduce_motion();
             let store = crate::store(cx);
-            let closing_gen = store.update(cx, |s, cx| {
+            let (closing_gen, remaining_empty) = store.update(cx, |s, cx| {
                 let mut closing_gen = None;
                 match result {
                     Ok(()) => {
@@ -170,8 +265,11 @@ pub fn decide_approval(id: String, decision: ApprovalDecision, cx: &mut App) {
                     Err(error) => s.action_error = Some(error),
                 }
                 cx.notify();
-                closing_gen
+                (closing_gen, s.approvals.is_empty())
             });
+            if remaining_empty {
+                clear_auto_activation_guard(cx);
+            }
             if let Some(closing_gen) = closing_gen {
                 super::host::schedule_finish_closing_prompt(closing_gen, cx);
             }
@@ -268,10 +366,14 @@ impl OverlayHost {
             .tab_stop(false)
             .tab_group()
             .capture_key_down(cx.listener(move |_, event: &KeyDownEvent, window, cx| {
-                // Never allow Enter to activate a focused Allow button on security prompts.
-                if !event.keystroke.modifiers.modified()
-                    && event.keystroke.key == "enter"
-                    && allow_focus.is_focused(window)
+                // Never allow Enter (and Space during the post-auto-activation grace period) to
+                // activate a focused Allow button on security prompts.
+                if allow_focus.is_focused(window)
+                    && should_block_allow_key(
+                        &event.keystroke.key,
+                        event.keystroke.modifiers.modified(),
+                        cx,
+                    )
                 {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -511,10 +613,7 @@ impl OverlayHost {
                 .when(!busy, |b| b.cursor_pointer())
                 .when(!closing, |b| {
                     b.on_click(move |event, _, cx| {
-                        if matches!(
-                            event,
-                            ClickEvent::Keyboard(k) if k.button == KeyboardButton::Enter
-                        ) {
+                        if should_ignore_allow_click(event, cx) {
                             return;
                         }
                         decide_approval(allow_id.clone(), ApprovalDecision::Allow, cx)
@@ -675,10 +774,7 @@ impl OverlayHost {
                 .when(!busy, |b| b.cursor_pointer())
                 .when(!closing, |b| {
                     b.on_click(move |event, _, cx| {
-                        if matches!(
-                            event,
-                            ClickEvent::Keyboard(k) if k.button == KeyboardButton::Enter
-                        ) {
+                        if should_ignore_allow_click(event, cx) {
                             return;
                         }
                         decide_lan(allow_addr.clone(), ApprovalDecision::Allow, cx)
@@ -771,5 +867,63 @@ mod tests {
             "a\\u202eb\\nc\\td\\u000de"
         );
         assert_eq!(visible_line("x\u{2028}y"), "x\\u2028y");
+    }
+
+    #[test]
+    fn auto_activation_key_guard_blocks_space_for_grace_window_and_always_blocks_enter() {
+        use gpui_kit::{KeyboardClickEvent, MouseClickEvent};
+
+        let enter_click = ClickEvent::Keyboard(KeyboardClickEvent {
+            button: KeyboardButton::Enter,
+            bounds: Default::default(),
+        });
+        let space_click = ClickEvent::Keyboard(KeyboardClickEvent {
+            button: KeyboardButton::Space,
+            bounds: Default::default(),
+        });
+        let mouse_click = ClickEvent::Mouse(MouseClickEvent::default());
+
+        let t0 = Instant::now();
+        let mut guard = AutoActivationKeyGuard::default();
+
+        // Before auto-activation: Enter is still blocked, Space and mouse clicks work.
+        assert!(!guard.is_active(t0));
+        assert!(guard.should_ignore_allow_click(&enter_click, t0));
+        assert!(!guard.should_ignore_allow_click(&space_click, t0));
+        assert!(!guard.should_ignore_allow_click(&mouse_click, t0));
+        assert!(guard.should_block_allow_key("enter", false, t0));
+        assert!(!guard.should_block_allow_key("space", false, t0));
+
+        // Armed on auto-activation: Space and Enter are ignored for ~1 second; mouse clicks work.
+        guard.arm(t0);
+        assert!(guard.is_active(t0));
+        assert!(guard.should_ignore_allow_click(&enter_click, t0));
+        assert!(guard.should_ignore_allow_click(&space_click, t0));
+        assert!(!guard.should_ignore_allow_click(&mouse_click, t0));
+        assert!(guard.should_block_allow_key("enter", false, t0));
+        assert!(guard.should_block_allow_key("space", false, t0));
+        assert!(guard.should_block_allow_key(" ", false, t0));
+        assert!(!guard.should_block_allow_key("space", true, t0));
+
+        let mid = t0 + Duration::from_millis(500);
+        assert!(guard.is_active(mid));
+        assert!(guard.should_ignore_allow_click(&space_click, mid));
+        assert!(guard.should_block_allow_key("space", false, mid));
+
+        // Once the grace period expires, Space works on focused Allow, while Enter stays blocked.
+        let after = t0 + AUTO_ACTIVATION_KEY_GUARD;
+        assert!(!guard.is_active(after));
+        assert!(guard.should_ignore_allow_click(&enter_click, after));
+        assert!(!guard.should_ignore_allow_click(&space_click, after));
+        assert!(!guard.should_ignore_allow_click(&mouse_click, after));
+        assert!(guard.should_block_allow_key("enter", false, after));
+        assert!(!guard.should_block_allow_key("space", false, after));
+
+        // Clearing disarms an active guard immediately.
+        guard.arm(t0);
+        guard.clear();
+        assert!(!guard.is_active(t0));
+        assert!(!guard.should_ignore_allow_click(&space_click, t0));
+        assert!(guard.should_ignore_allow_click(&enter_click, t0));
     }
 }

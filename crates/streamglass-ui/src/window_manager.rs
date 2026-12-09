@@ -4,10 +4,13 @@
 //! [`WindowRegistry::decide`] and [`app::window_options`], tracks open handles and weak view
 //! references for existing-window navigation, keeps [`app::FocusedMenuRole`] in sync with
 //! window activation and teardown, guards closing the live Breakpoints window while traffic is
-//! held, and raises the main workbench window when an unsuppressed LAN approval arrives.
+//! held, and raises the main workbench window when an unsuppressed LAN approval or a new MCP
+//! approval request arrives.
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::{
@@ -21,9 +24,15 @@ use crate::inspector::DetachedInspectorWindow;
 use crate::menu::MenuWindowRole;
 use crate::overlays::security_prompts;
 use crate::state::{AppStore, GlobalAppStore, StoreEvent, WindowKey, WindowOpenDecision};
+use crate::theme::WindowKind;
 use crate::windows::{
     AboutWindow, ConnectDeviceWindow, SettingsWindow, ToolsWindow, WINDOW_LIMIT_MESSAGE,
 };
+
+/// Maximum resolved MCP approval IDs remembered to ignore duplicate/stale snapshots.
+const MAX_REMEMBERED_APPROVAL_IDS: usize = 256;
+/// Delay before verifying whether macOS allowed activation (falling back to a Dock bounce).
+const ATTENTION_FALLBACK_DELAY: Duration = Duration::from_millis(150);
 
 /// Map any window key to the native menu bar role used when that window is focused.
 #[must_use]
@@ -63,6 +72,50 @@ impl LanActivationTracker {
     }
 }
 
+/// Tracks seen MCP approval request IDs so only genuinely new approval requests activate the app
+/// and focus the main window (never re-renders, countdown ticks, resolutions, or already-shown
+/// requests).
+#[derive(Debug, Default)]
+pub struct McpApprovalActivationTracker {
+    seen: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl McpApprovalActivationTracker {
+    /// Observe pending MCP approvals from `store` and return `true` iff at least one approval has
+    /// an ID never seen before.
+    pub fn observe(&mut self, store: &AppStore) -> bool {
+        self.observe_ids(store.approvals.iter().map(|req| req.id.as_str()))
+    }
+
+    /// Observe an iterator of currently pending approval IDs and return `true` iff any ID is new.
+    pub fn observe_ids<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) -> bool {
+        let current: Vec<&str> = ids.into_iter().collect();
+        let mut has_new = false;
+        for id in &current {
+            if self.seen.insert((*id).to_string()) {
+                self.order.push_back((*id).to_string());
+                has_new = true;
+            }
+        }
+        if self.order.len() > MAX_REMEMBERED_APPROVAL_IDS {
+            let active: HashSet<&str> = current.into_iter().collect();
+            let mut remaining = self.order.len();
+            let mut kept = VecDeque::with_capacity(self.order.len());
+            while let Some(id) = self.order.pop_front() {
+                if remaining > MAX_REMEMBERED_APPROVAL_IDS && !active.contains(id.as_str()) {
+                    self.seen.remove(&id);
+                    remaining -= 1;
+                } else {
+                    kept.push_back(id);
+                }
+            }
+            self.order = kept;
+        }
+        has_new
+    }
+}
+
 /// Weak references to open singleton views (windows wrap views in a gpui-component `Root`, so
 /// handles cannot be downcast directly to the inner view entity).
 #[derive(Default)]
@@ -79,12 +132,14 @@ impl Global for ManagedViews {}
 struct WindowManagerState {
     installed: bool,
     lan: LanActivationTracker,
+    mcp_approvals: McpApprovalActivationTracker,
 }
 
 impl Global for WindowManagerState {}
 
 /// Install the store subscription that routes every `UtilityWindowRoute` and raises the main
-/// window when an unsuppressed LAN approval arrives. Idempotent per GPUI `App`.
+/// window when an unsuppressed LAN approval or a new MCP approval arrives. Idempotent per GPUI
+/// `App`.
 pub fn install(cx: &mut App) {
     if cx
         .try_global::<WindowManagerState>()
@@ -97,13 +152,29 @@ pub fn install(cx: &mut App) {
     cx.subscribe(&store, |store, event: &StoreEvent, cx| match event {
         StoreEvent::RouteRequested(_) => drain_routes(cx),
         StoreEvent::Changed => {
-            let next = security_prompts::pending_lan(store.read(cx)).map(|req| req.address.clone());
-            let should_raise = cx
-                .default_global::<WindowManagerState>()
-                .lan
-                .observe_address(next);
-            if should_raise {
+            let (next_lan, approval_ids): (Option<String>, Vec<String>) = {
+                let s = store.read(cx);
+                (
+                    security_prompts::pending_lan(s).map(|req| req.address.clone()),
+                    s.approvals.iter().map(|req| req.id.clone()).collect(),
+                )
+            };
+            let (raise_lan, raise_mcp) = {
+                let state = cx.default_global::<WindowManagerState>();
+                let lan = state.lan.observe_address(next_lan);
+                let mcp = state
+                    .mcp_approvals
+                    .observe_ids(approval_ids.iter().map(String::as_str));
+                (lan, mcp)
+            };
+            if raise_mcp {
+                security_prompts::arm_auto_activation_guard(cx);
+                activate_main_window_for_attention(cx);
+            } else if raise_lan {
                 activate_main_window(cx);
+            }
+            if approval_ids.is_empty() {
+                security_prompts::clear_auto_activation_guard(cx);
             }
         }
         _ => {}
@@ -112,7 +183,7 @@ pub fn install(cx: &mut App) {
 }
 
 /// Register the main workbench window so it participates in menu-role tracking, close cleanup,
-/// and LAN-approval activation.
+/// and approval activation.
 pub fn register_main_window<V: Render + 'static>(
     handle: AnyWindowHandle,
     view: &Entity<V>,
@@ -121,7 +192,7 @@ pub fn register_main_window<V: Render + 'static>(
     attach_lifecycle(WindowKey::Main, handle, view, true, cx);
 }
 
-/// Raise and activate the main workbench window if it is open.
+/// Raise, unminimize, and activate the main workbench window if it is open.
 pub fn activate_main_window(cx: &mut App) {
     let Some(store) = cx.try_global::<GlobalAppStore>().map(|g| g.0.clone()) else {
         return;
@@ -129,8 +200,142 @@ pub fn activate_main_window(cx: &mut App) {
     let Some(handle) = store.read(cx).windows.handle(&WindowKey::Main) else {
         return;
     };
+    macos_activation::unminimize_window_titled(WindowKind::Main.spec().title);
     cx.activate(true);
     let _ = handle.update(cx, |_, window, _| window.activate_window());
+}
+
+/// Bring Streamglass to the front for a newly arrived MCP approval: unhide/unminimize and focus
+/// the main window, and request user attention (macOS Dock bounce) if activation is not possible.
+pub fn activate_main_window_for_attention(cx: &mut App) {
+    let handle = cx
+        .try_global::<GlobalAppStore>()
+        .and_then(|g| g.0.read(cx).windows.handle(&WindowKey::Main));
+    macos_activation::unminimize_window_titled(WindowKind::Main.spec().title);
+    cx.activate(true);
+    if let Some(handle) = handle {
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+            if !window.is_window_active() {
+                window.request_attention();
+            }
+        });
+    } else {
+        macos_activation::request_user_attention_if_inactive();
+    }
+    // AppKit processes `activateIgnoringOtherApps:` and `makeKeyAndOrderFront:` asynchronously.
+    // If macOS blocks activation (for example Secure Event Input or another fullscreen Space) and
+    // an approval is still waiting, follow up with a critical Dock bounce so the user notices.
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(ATTENTION_FALLBACK_DELAY)
+            .await;
+        cx.update(|cx| {
+            let Some(store) = cx.try_global::<GlobalAppStore>().map(|g| g.0.clone()) else {
+                return;
+            };
+            if store.read(cx).approvals.is_empty() {
+                return;
+            }
+            let main_active = store
+                .read(cx)
+                .windows
+                .handle(&WindowKey::Main)
+                .and_then(|handle| {
+                    handle
+                        .update(cx, |_, window, _| window.is_window_active())
+                        .ok()
+                })
+                .unwrap_or(false);
+            if !main_active {
+                macos_activation::request_user_attention_if_inactive();
+            }
+        });
+    })
+    .detach();
+}
+
+#[cfg(target_os = "macos")]
+mod macos_activation {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2_foundation::NSString;
+
+    /// `NSRequestUserAttentionType::CriticalRequest` (`0`): bounces the Dock icon until the user
+    /// brings Streamglass forward.
+    const NS_CRITICAL_REQUEST: usize = 0;
+
+    /// Unhide Streamglass if hidden and deminiaturize any miniaturized `NSWindow` matching `title`.
+    pub(super) fn unminimize_window_titled(title: &str) {
+        let Some(app_cls) = AnyClass::get(c"NSApplication") else {
+            return;
+        };
+        let target = NSString::from_str(title);
+        // SAFETY: Called on GPUI's main thread; selectors are standard AppKit `NSApplication`,
+        // `NSArray`, `NSWindow`, and `NSString` methods.
+        unsafe {
+            let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            let Some(app_ref) = app.as_ref() else {
+                return;
+            };
+            let is_hidden: Bool = msg_send![app_ref, isHidden];
+            if is_hidden.as_bool() {
+                let nil: *const AnyObject = std::ptr::null();
+                let _: () = msg_send![app_ref, unhide: nil];
+            }
+            let windows: *mut AnyObject = msg_send![app_ref, windows];
+            let Some(windows_ref) = windows.as_ref() else {
+                return;
+            };
+            let count: usize = msg_send![windows_ref, count];
+            for idx in 0..count {
+                let win: *mut AnyObject = msg_send![windows_ref, objectAtIndex: idx];
+                let Some(win_ref) = win.as_ref() else {
+                    continue;
+                };
+                let is_mini: Bool = msg_send![win_ref, isMiniaturized];
+                if !is_mini.as_bool() {
+                    continue;
+                }
+                let win_title: *mut AnyObject = msg_send![win_ref, title];
+                let matches = if let Some(title_ref) = win_title.as_ref() {
+                    let eq: Bool = msg_send![title_ref, isEqualToString: &*target];
+                    eq.as_bool()
+                } else {
+                    false
+                };
+                if matches {
+                    let nil: *const AnyObject = std::ptr::null();
+                    let _: () = msg_send![win_ref, deminiaturize: nil];
+                }
+            }
+        }
+    }
+
+    /// Ask macOS to bounce the Dock icon (`NSApp requestUserAttention:`) when the app is inactive.
+    pub(super) fn request_user_attention_if_inactive() {
+        let Some(app_cls) = AnyClass::get(c"NSApplication") else {
+            return;
+        };
+        // SAFETY: Called on GPUI's main thread; `sharedApplication`, `isActive`, and
+        // `requestUserAttention:` are standard AppKit `NSApplication` methods.
+        unsafe {
+            let app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            let Some(app_ref) = app.as_ref() else {
+                return;
+            };
+            let is_active: Bool = msg_send![app_ref, isActive];
+            if !is_active.as_bool() {
+                let _: isize = msg_send![app_ref, requestUserAttention: NS_CRITICAL_REQUEST];
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod macos_activation {
+    pub(super) fn unminimize_window_titled(_title: &str) {}
+    pub(super) fn request_user_attention_if_inactive() {}
 }
 
 /// Drain every queued route from [`AppStore::take_routes`] and dispatch it.
@@ -540,5 +745,68 @@ mod tests {
         assert!(!tracker.observe(&store));
         store.snapshot.lan_requests.push(lan("192.0.2.12", false));
         assert!(tracker.observe(&store));
+    }
+
+    fn approval(id: &str) -> crate::bridge::ApprovalRequest {
+        crate::bridge::ApprovalRequest {
+            id: id.into(),
+            kind: crate::bridge::ApprovalKind::Send,
+            title: format!("Replay to api.example.com ({id})"),
+            details: vec![("URL".into(), "https://api.example.com/v1".into())],
+            source: None,
+            expires_at_ms: 120_000,
+        }
+    }
+
+    #[test]
+    fn mcp_approval_activation_triggers_only_on_new_approval_ids() {
+        let mut tracker = McpApprovalActivationTracker::default();
+        let mut store = AppStore::default();
+
+        // Empty list never activates.
+        assert!(!tracker.observe(&store));
+
+        // First new approval arrives -> activates once.
+        store.approvals = vec![approval("ap-1")];
+        assert!(tracker.observe(&store));
+
+        // Re-renders, countdown ticks, and unrelated store updates with same ID do not re-activate.
+        assert!(!tracker.observe(&store));
+        assert!(!tracker.observe(&store));
+
+        // Second brand-new approval arrives while the first is still pending -> activates once.
+        store.approvals.push(approval("ap-2"));
+        assert!(tracker.observe(&store));
+        assert!(!tracker.observe(&store));
+
+        // First approval resolves and ap-2 becomes frontmost -> already seen, does not re-activate.
+        store.approvals.remove(0);
+        assert!(!tracker.observe(&store));
+
+        // Queue empties -> does not activate.
+        store.approvals.clear();
+        assert!(!tracker.observe(&store));
+
+        // Stale re-delivery of an already-seen ID does not re-activate.
+        store.approvals = vec![approval("ap-1")];
+        assert!(!tracker.observe(&store));
+
+        // A genuinely new approval ID activates again.
+        store.approvals = vec![approval("ap-3")];
+        assert!(tracker.observe(&store));
+        assert!(!tracker.observe(&store));
+    }
+
+    #[test]
+    fn mcp_approval_tracker_bounds_memory_while_keeping_active_ids() {
+        let mut tracker = McpApprovalActivationTracker::default();
+        assert!(tracker.observe_ids(["active-0"]));
+        for i in 1..=300 {
+            let id = format!("ap-{i}");
+            assert!(tracker.observe_ids(["active-0", id.as_str()]));
+        }
+        // Still remembers active-0 and does not exceed the cap while pruning resolved IDs.
+        assert!(!tracker.observe_ids(["active-0"]));
+        assert!(tracker.seen.len() <= MAX_REMEMBERED_APPROVAL_IDS);
     }
 }
