@@ -892,7 +892,7 @@ fn paused_drafts_survive_gate_switches_and_disconnects() {
 
     // The connection of `a` is cut while paused: the draft is kept, read-only, until dismissed.
     model.apply_snapshot(
-        &[b.clone()],
+        std::slice::from_ref(&b),
         &[
             row_in_state("rec-a", "error", Some("Client disconnected")),
             row_in_state("rec-b", "paused", None),

@@ -31,7 +31,7 @@ use gpui_kit::{
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use streamglass_core::{
-    ApplicationInfo, CaptureAnnotation, CaptureRecord, CaptureSessionMeta, CodecProfile,
+    ApplicationInfo, BodySide, CaptureAnnotation, CaptureRecord, CaptureSessionMeta, CodecProfile,
     FolderMutation, GateResolution, HttpMessage, LanPendingRequest, PendingGate,
     ProductivityConfig, Rule, RuleFolder, RuleImportSummary, ScenarioConfig, SettingsUpdate,
     SseEvent, SseStatus, StateRow, TimingBreakdown, TlsFailureInfo, TrafficRulesConfig,
@@ -164,6 +164,9 @@ impl UiBackendBridge for HarnessBridge {
         fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()>;
         fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>>;
         fn get_record_analysis(&self, id: String) -> BridgeResult<Value>;
+        fn load_full_body(&self, id: String, side: BodySide) -> BridgeResult<String>;
+        fn load_full_body_raw(&self, id: String, side: BodySide) -> BridgeResult<Vec<u8>>;
+        fn load_all_events(&self, id: String) -> BridgeResult<Vec<SseEvent>>;
         fn search(&self, request: SearchRequest) -> BridgeResult<SearchResponse>;
         fn device_names(&self, addresses: Vec<String>) -> BridgeResult<BTreeMap<String, String>>;
         fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot>;
