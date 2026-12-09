@@ -221,7 +221,8 @@ pub fn record_snapshot(record: &CaptureRecord, scope: SearchScope) -> (Vec<Strin
                 .capture_warning
                 .as_ref()
                 .is_some_and(|w| !w.is_empty())
-                || record.event_count > record.events.len() as u64;
+                || record.event_count > record.events.len() as u64
+                || record.events_file.as_deref().is_some_and(|s| !s.is_empty());
         }
         SearchScope::Request => {
             if let Some(msg) = &record.request {
@@ -233,7 +234,7 @@ pub fn record_snapshot(record: &CaptureRecord, scope: SearchScope) -> (Vec<Strin
                 if !record.method.is_empty() {
                     texts.push(record.method.clone());
                 }
-                partial = msg.body_unavailable.unwrap_or(false);
+                partial = msg.body_unavailable.unwrap_or(false) || msg.has_stored_body();
             }
         }
         SearchScope::Response => {
@@ -243,7 +244,7 @@ pub fn record_snapshot(record: &CaptureRecord, scope: SearchScope) -> (Vec<Strin
                 if let Some(code) = record.status_code.or(msg.status_code) {
                     texts.push(code.to_string());
                 }
-                partial = msg.body_unavailable.unwrap_or(false);
+                partial = msg.body_unavailable.unwrap_or(false) || msg.has_stored_body();
             }
         }
         SearchScope::RequestHeaders => {
@@ -260,7 +261,7 @@ pub fn record_snapshot(record: &CaptureRecord, scope: SearchScope) -> (Vec<Strin
         SearchScope::RequestBody => {
             if let Some(msg) = &record.request {
                 push_message_bodies(msg, &mut texts);
-                partial = msg.body_unavailable.unwrap_or(false);
+                partial = msg.body_unavailable.unwrap_or(false) || msg.has_stored_body();
             }
         }
         SearchScope::ResponseHeaders => {
@@ -274,7 +275,7 @@ pub fn record_snapshot(record: &CaptureRecord, scope: SearchScope) -> (Vec<Strin
         SearchScope::ResponseBody => {
             if let Some(msg) = &record.response {
                 push_message_bodies(msg, &mut texts);
-                partial = msg.body_unavailable.unwrap_or(false);
+                partial = msg.body_unavailable.unwrap_or(false) || msg.has_stored_body();
             }
         }
         SearchScope::All => {
@@ -480,14 +481,17 @@ struct RecordSignature {
     status_code: Option<u16>,
     has_request: bool,
     request_unavailable: Option<bool>,
+    request_stored: Option<bool>,
     request_body_len: usize,
     request_headers_len: usize,
     has_response: bool,
     response_unavailable: Option<bool>,
+    response_stored: Option<bool>,
     response_body_len: usize,
     response_headers_len: usize,
     events_len: usize,
     event_count: u64,
+    events_file: Option<String>,
     capture_warning: Option<String>,
 }
 
@@ -500,14 +504,17 @@ impl RecordSignature {
             status_code: record.status_code,
             has_request: record.request.is_some(),
             request_unavailable: record.request.as_ref().and_then(|r| r.body_unavailable),
+            request_stored: record.request.as_ref().and_then(|r| r.body_stored),
             request_body_len: record.request.as_ref().map_or(0, |r| r.body.len()),
             request_headers_len: record.request.as_ref().map_or(0, |r| r.headers.len()),
             has_response: record.response.is_some(),
             response_unavailable: record.response.as_ref().and_then(|r| r.body_unavailable),
+            response_stored: record.response.as_ref().and_then(|r| r.body_stored),
             response_body_len: record.response.as_ref().map_or(0, |r| r.body.len()),
             response_headers_len: record.response.as_ref().map_or(0, |r| r.headers.len()),
             events_len: record.events.len(),
             event_count: record.event_count,
+            events_file: record.events_file.clone(),
             capture_warning: record.capture_warning.clone(),
         }
     }

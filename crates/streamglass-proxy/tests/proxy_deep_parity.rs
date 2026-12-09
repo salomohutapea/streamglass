@@ -1700,7 +1700,8 @@ async fn large_body_streaming_preview_breakpoint_and_oversized_upload_413() {
     let (proxy, state) = make_proxy(&dir, vec![]);
     let proxy_addr = proxy.start().await.unwrap();
 
-    // 1) Content-Length 10 MiB and chunked 10 MiB both forward 100% intact with 64 KiB preview
+    // 1) Content-Length 10 MiB and chunked 10 MiB both forward 100% intact, spill to disk with
+    //    64 KiB preview, and lazy-load the full body via `load_full_body`.
     for framing in ["length", "chunked"] {
         state.lock().discard_captures().unwrap();
         let url = format!("http://127.0.0.1:{}/large/{framing}", origin.port());
@@ -1720,13 +1721,19 @@ async fn large_body_streaming_preview_breakpoint_and_oversized_upload_413() {
         );
         let st = state.lock();
         let rec = st.records.values().next().unwrap();
-        assert!(rec.capture_warning.is_some());
+        assert_eq!(rec.capture_warning, None);
         let resp_msg = rec.response.as_ref().unwrap();
-        assert_eq!(resp_msg.body_unavailable, Some(true));
+        assert_eq!(resp_msg.body_unavailable, None);
+        assert_eq!(resp_msg.body_stored, Some(true));
+        assert!(resp_msg.body_file.is_some());
         assert_eq!(resp_msg.body_bytes, Some(expected_total as u64));
         assert_eq!(resp_msg.body_preview_bytes, Some(MAX_PREVIEW as u64));
         assert_eq!(resp_msg.body, "");
         assert_eq!(resp_msg.body_base64, "");
+        let loaded = st
+            .load_full_body(&rec.id, streamglass_core::BodySide::Response)
+            .expect("load spilled response body");
+        assert_eq!(loaded.as_ref(), expected_bytes.as_slice());
     }
 
     // 2) Unknown-length >8 MiB response breakpoint edits headers before emission, rejects body edit

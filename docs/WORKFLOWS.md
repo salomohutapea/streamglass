@@ -80,11 +80,11 @@ Scripts run in a limited QuickJS runtime without Node APIs or network access. A 
 
 ## Large responses
 
-Large REST responses and responses without a declared length stream to the client with bounded local capture. Streamglass marks the body unavailable for full-body editing/export rather than presenting its preview as a complete response. Status and header breakpoints run before forwarding starts. Body replacements are rejected explicitly on these streamed responses.
+Request and response bodies over 8 MiB (and unknown-length responses that pass 8 MiB, or compressed responses that expand past 8 MiB decoded) stream to the client unchanged while a background writer spills the raw wire bytes to disk under `<data_dir>/bodies/`. The capture row stores a 64 KiB preview plus `bodyStored: true` and full wire/decoded sizes so the traffic list and inspector open immediately. In the inspector's Body tab, click **Load full body** to read and decode the full payload lazily (folding turns off above 2 MiB and plain-text mode turns on above 8 MiB to stay responsive). Exports, Copy as cURL, Compare, Replay, and MCP `get_capture`/`export_capture` load the full stored body on demand. Status and header breakpoints still run before forwarding starts; body editing via breakpoints or rules remains unavailable above 8 MiB because the bytes are already streaming. If a body could not be retained (for example, while capture is paused or if a disk write fails), the inspector displays any captured 64 KiB preview with an explicit truncation notice instead of hiding it.
 
 SSE events up to 8 MiB can be parsed and presented for event editing; JavaScript hooks also have their own serialized input/output and memory limits. Larger unmodified events switch the remainder of the connection to byte-preserving forwarding, with a visible warning that event capture and editing are no longer active. If a matching event rule requires full-event processing, an oversized event produces an explicit editing-limit error instead of silently skipping the rule.
 
-Reaching the retained SSE capture budget stops retaining later events, not forwarding them. The inspector distinguishes retained events from observed events. Limits protect the local viewer and editor; they are not a promise of unlimited full-body capture or editing.
+When a long SSE stream exceeds the 16 MiB in-memory event budget, later events spill to `<data_dir>/bodies/<flow-id>.events.ndjson` instead of being dropped, and can be loaded on demand in the SSE tab, exported, or paged through MCP `get_capture_events`/`get_event_content`. Pause capture remains pass-through and writes nothing to disk.
 
 ## Data and security
 

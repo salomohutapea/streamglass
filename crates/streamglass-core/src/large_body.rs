@@ -14,6 +14,8 @@ pub const MAX_BUFFERED_BODY: usize = MAX_BODY; // 8 MiB
 pub const LARGE_BODY_PREVIEW_LIMIT: usize = MAX_PREVIEW; // 64 KiB
 
 pub const LARGE_BODY_WARNING: &str = "Response body was streamed unchanged; capture contains only a bounded preview. Full body export and body editing are unavailable.";
+pub const SPILL_WRITE_FAILED_WARNING_PREFIX: &str =
+    "Body was streamed unchanged, but saving the full body to disk failed";
 pub const DECODED_LIMIT_REASON: &str =
     "Decoded body exceeds the 8 MiB inspection limit; forwarded bytes are unchanged.";
 pub const STREAMED_BODY_REASON: &str = "Body was streamed; only headers are available.";

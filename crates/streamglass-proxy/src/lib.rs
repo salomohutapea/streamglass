@@ -6,6 +6,7 @@ pub mod events;
 pub mod gates;
 pub mod proxy;
 pub mod replay;
+pub mod spill;
 pub mod sse_stream;
 pub mod tls;
 mod upstream_pool;

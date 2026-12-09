@@ -6,9 +6,13 @@
 //! include the full request/response/event metadata with JSON `body`/`data` strings formatted as
 //! JSON objects/values.
 
+use std::borrow::Cow;
+use std::path::Path;
+
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
+use crate::body_store::{hydrate_message_from_disk, load_spilled_events};
 use crate::models::{CaptureRecord, CoreError};
 
 /// Formatted single-record export payload shared across the HTTP API, desktop bridge, and MCP.
@@ -255,6 +259,17 @@ pub fn export_record_bundle_formats(
     only: Option<&str>,
     include_metadata: bool,
 ) -> Result<ExportedBundle, CoreError> {
+    export_record_bundle_formats_with_bodies(items, only, include_metadata, None)
+}
+
+/// Like [`export_record_bundle_formats`], hydrating disk-spilled bodies and SSE events from
+/// `bodies_dir` when present.
+pub fn export_record_bundle_formats_with_bodies(
+    items: &[CaptureRecord],
+    only: Option<&str>,
+    include_metadata: bool,
+    bodies_dir: Option<&Path>,
+) -> Result<ExportedBundle, CoreError> {
     if let Some(fmt) = only
         && !matches!(fmt, "curl" | "request" | "response" | "events")
     {
@@ -296,7 +311,7 @@ pub fn export_record_bundle_formats(
         };
         let mut wrote = false;
         for fmt in formats {
-            match export_record_data(item, fmt, include_metadata) {
+            match export_record_data_with_bodies(item, fmt, include_metadata, bodies_dir) {
                 Ok(exported) => {
                     zip.add_file(
                         &format!("{folder}{}", exported.filename),
@@ -349,6 +364,17 @@ pub fn export_record_data(
     fmt: &str,
     include_metadata: bool,
 ) -> Result<ExportedRecord, CoreError> {
+    export_record_data_with_bodies(item, fmt, include_metadata, None)
+}
+
+/// Format a capture record export (`curl`, `request`, `response`, or `events`), lazily hydrating
+/// disk-spilled bodies or SSE events from `bodies_dir` when present.
+pub fn export_record_data_with_bodies(
+    item: &CaptureRecord,
+    fmt: &str,
+    include_metadata: bool,
+    bodies_dir: Option<&Path>,
+) -> Result<ExportedRecord, CoreError> {
     if item.kind == "tunnel" {
         return Err(CoreError::Validation(
             "SSL inspection is required to export HTTP contents from an encrypted tunnel"
@@ -357,6 +383,42 @@ pub fn export_record_data(
     }
 
     let exported_stage = if fmt == "curl" { "request" } else { fmt };
+    let hydrated: Cow<'_, CaptureRecord> = match exported_stage {
+        "request"
+            if item
+                .request
+                .as_ref()
+                .is_some_and(crate::models::HttpMessage::has_stored_body) =>
+        {
+            let mut copy = item.clone();
+            if let Some(req) = copy.request.as_mut() {
+                hydrate_message_from_disk(bodies_dir, req, fmt == "curl" || include_metadata)?;
+            }
+            Cow::Owned(copy)
+        }
+        "response"
+            if item
+                .response
+                .as_ref()
+                .is_some_and(crate::models::HttpMessage::has_stored_body) =>
+        {
+            let mut copy = item.clone();
+            if let Some(resp) = copy.response.as_mut() {
+                hydrate_message_from_disk(bodies_dir, resp, include_metadata)?;
+            }
+            Cow::Owned(copy)
+        }
+        "events" if item.events_file.as_deref().is_some_and(|s| !s.is_empty()) => {
+            let mut copy = item.clone();
+            if let (Some(dir), Some(rel)) = (bodies_dir, copy.events_file.as_deref()) {
+                let extra = load_spilled_events(dir, rel)?;
+                copy.events.extend(extra);
+            }
+            Cow::Owned(copy)
+        }
+        _ => Cow::Borrowed(item),
+    };
+    let item = hydrated.as_ref();
     if exported_stage == "request"
         && item
             .request

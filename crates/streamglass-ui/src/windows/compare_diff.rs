@@ -979,10 +979,29 @@ impl ComparePanel {
             }
             CompareSource::Capture(id) => {
                 let bridge = crate::bridge(cx);
-                let record = bridge
+                let mut record = bridge
                     .get_record_detail(id.clone())
                     .map_err(|e| e.to_string())?
                     .ok_or_else(|| "That capture is no longer available.".to_string())?;
+                if let Some(req) = record.request.as_mut()
+                    && req.has_stored_body()
+                {
+                    req.body = bridge
+                        .load_full_body(id.clone(), streamglass_core::BodySide::Request)
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(resp) = record.response.as_mut()
+                    && resp.has_stored_body()
+                {
+                    resp.body = bridge
+                        .load_full_body(id.clone(), streamglass_core::BodySide::Response)
+                        .map_err(|e| e.to_string())?;
+                }
+                if record.events_file.as_deref().is_some_and(|s| !s.is_empty()) {
+                    record.events = bridge
+                        .load_all_events(id.clone())
+                        .map_err(|e| e.to_string())?;
+                }
                 serde_json::to_value(record).map_err(|e| e.to_string())
             }
         }

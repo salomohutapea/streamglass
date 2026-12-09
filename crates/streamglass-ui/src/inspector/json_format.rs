@@ -23,6 +23,9 @@ pub const FOLDING_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 /// Pretty formatting stops once the formatted text would pass 16 MiB; the body is then shown
 /// as its raw (unformatted) text, so deep indentation cannot multiply a body's size in memory.
 pub const MAX_FORMATTED_BYTES: usize = 16 * 1024 * 1024;
+/// Above 8 MiB, skip JSON re-indentation and syntax highlighting so multi-dozen-MiB lazily loaded
+/// bodies render immediately as plain text without allocating an indented copy.
+pub const PLAIN_TEXT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 /// `jsonPage`: at most this many characters per page …
 pub const PAGE_CHARS: usize = 65_536;
 /// … or this many lines.
@@ -442,14 +445,54 @@ pub fn viewer_document(
     unavailable: bool,
     preserve_formatting: bool,
 ) -> PreparedJson {
+    viewer_document_with_preview(text, None, unavailable, preserve_formatting)
+}
+
+/// The viewer document for a body with an optional bounded `preview`.
+///
+/// - When `unavailable` is `true` and a non-empty `preview` exists, formats the preview as JSON
+///   only if it parses as valid JSON; otherwise renders raw preview text.
+/// - When `unavailable` is `true` with no preview, returns [`BODY_UNAVAILABLE`].
+/// - When `unavailable` is `false` and `text` is empty but a `preview` exists (e.g. a spilled
+///   body stored on disk before lazy loading), renders the preview immediately.
+/// - Above [`PLAIN_TEXT_LIMIT_BYTES`], skips JSON pretty-printing to keep huge bodies responsive.
+#[must_use]
+pub fn viewer_document_with_preview(
+    text: Option<&str>,
+    preview: Option<&str>,
+    unavailable: bool,
+    preserve_formatting: bool,
+) -> PreparedJson {
+    let preview = preview.filter(|p| !p.is_empty());
     if unavailable {
-        return PreparedJson::plain(BODY_UNAVAILABLE);
+        let Some(preview) = preview else {
+            return PreparedJson::plain(BODY_UNAVAILABLE);
+        };
+        let prepared = (*prepare_cached(preview)).clone();
+        return if preserve_formatting {
+            PreparedJson {
+                text: preview.to_string(),
+                is_json: prepared.is_json,
+            }
+        } else {
+            prepared
+        };
     }
-    let prepared = match text {
+    let effective = match text {
+        Some("") if preview.is_some() => preview,
+        None if preview.is_some() => preview,
+        other => other,
+    };
+    if let Some(raw) = effective
+        && raw.len() > PLAIN_TEXT_LIMIT_BYTES
+    {
+        return PreparedJson::plain(raw);
+    }
+    let prepared = match effective {
         Some(text) => (*prepare_cached(text)).clone(),
         None => PreparedJson::plain(NO_BODY),
     };
-    match text {
+    match effective {
         Some(text) if preserve_formatting => PreparedJson {
             text: text.to_string(),
             is_json: prepared.is_json,
@@ -1061,5 +1104,36 @@ mod tests {
                 ("rld".to_string(), MatchState::None),
             ]
         );
+    }
+
+    #[test]
+    fn viewer_document_shows_preview_when_unavailable_or_spilled() {
+        // Unavailable with valid JSON preview -> pretty-printed JSON.
+        let valid_preview = viewer_document_with_preview(None, Some(r#"{"a":1}"#), true, false);
+        assert!(valid_preview.is_json);
+        assert_eq!(valid_preview.text, "{\n  \"a\": 1\n}");
+
+        // Unavailable with truncated (unparseable) JSON preview -> raw text, not placeholder.
+        let truncated_preview =
+            viewer_document_with_preview(Some(""), Some(r#"{"items":[1,2,3"#), true, false);
+        assert!(!truncated_preview.is_json);
+        assert_eq!(truncated_preview.text, r#"{"items":[1,2,3"#);
+
+        // Unavailable with no preview -> placeholder.
+        let no_preview = viewer_document_with_preview(Some(""), None, true, false);
+        assert!(!no_preview.is_json);
+        assert_eq!(no_preview.text, BODY_UNAVAILABLE);
+
+        // Spilled body (bodyStored: true, unavailable: false, empty body, preview present) -> preview.
+        let spilled_preview =
+            viewer_document_with_preview(Some(""), Some(r#"{"spilled":true"#), false, false);
+        assert!(!spilled_preview.is_json);
+        assert_eq!(spilled_preview.text, r#"{"spilled":true"#);
+
+        // Huge body above PLAIN_TEXT_LIMIT_BYTES skips JSON re-indentation for responsiveness.
+        let huge = format!("{{\"k\":\"{}\"}}", "x".repeat(PLAIN_TEXT_LIMIT_BYTES));
+        let doc = viewer_document_with_preview(Some(&huge), None, false, false);
+        assert!(!doc.is_json);
+        assert_eq!(doc.text.len(), huge.len());
     }
 }

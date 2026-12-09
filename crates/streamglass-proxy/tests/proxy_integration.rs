@@ -951,8 +951,18 @@ async fn streaming_gzipped_sse_incremental_edit_and_never_truncates() {
             .unwrap();
         assert_eq!(rec.state, "complete");
         assert_eq!(rec.event_count, 35);
-        assert!(rec.capture_warning.is_some());
+        assert_eq!(rec.capture_warning, None);
         assert!(rec.events.len() < 35);
+        assert!(rec.events_file.is_some());
+        assert_eq!(
+            rec.events.len() as u64 + rec.spilled_event_count.unwrap_or(0),
+            35
+        );
+        let all_events = st
+            .load_all_events(&rec.id)
+            .expect("load spilled SSE events");
+        assert_eq!(all_events.len(), 35);
+        assert_eq!(all_events.last().unwrap().sequence, 35);
     }
 
     proxy.stop(None).await;

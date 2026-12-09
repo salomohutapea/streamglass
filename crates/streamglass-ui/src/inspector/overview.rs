@@ -137,14 +137,45 @@ pub fn rule_label(kind: &str) -> String {
     }
 }
 
-/// Retention notice when a body was shortened or not retained (never affects forwarding).
+/// Retention notice when a body is stored on disk, shortened, or not retained (never affects forwarding).
 #[must_use]
 pub fn retention_notice(label: &str, message: &HttpMessage) -> Option<String> {
+    if message.has_stored_body() {
+        let size_part = message
+            .size
+            .or(message.body_bytes)
+            .or(message.encoded_size)
+            .map(|b| format!(" ({})", format_size(Some(b as f64))))
+            .unwrap_or_default();
+        return Some(format!(
+            "{label} body{size_part} was streamed and stored on disk. Open the Body tab to load it in full; body editing via breakpoints/rules is unavailable for bodies over 8 MiB."
+        ));
+    }
     if message.body_unavailable.unwrap_or(false) {
+        let has_preview = message
+            .body_preview
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
         let reason = message
             .body_unavailable_reason
             .as_deref()
             .filter(|r| !r.is_empty());
+        if has_preview {
+            let preview_bytes = message
+                .body_preview_bytes
+                .unwrap_or_else(|| message.body_preview.as_deref().map_or(0, str::len) as u64);
+            let total_part = message
+                .body_bytes
+                .or(message.size)
+                .or(message.encoded_size)
+                .map(|b| format!(" of {}", format_size(Some(b as f64))))
+                .unwrap_or_default();
+            let reason_suffix = reason.map(|r| format!(" {r}")).unwrap_or_default();
+            return Some(format!(
+                "{label} body was not retained in full; showing a truncated preview of the first {}{total_part}.{reason_suffix} It was forwarded in full.",
+                format_size(Some(preview_bytes as f64)),
+            ));
+        }
         return Some(match reason {
             Some(reason) => {
                 format!("{label} body not retained: {reason} It was forwarded in full.")

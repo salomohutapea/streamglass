@@ -4,6 +4,7 @@
 //!
 //! Intentionally independent of GPUI and Tokio runtime assumptions.
 
+pub mod body_store;
 pub mod codecs;
 pub mod custom_fields;
 pub mod export;
@@ -26,6 +27,18 @@ pub mod zip;
 
 // Key public re-exports for downstream crates (`streamglass-proxy`, `streamglass-api`,
 // `streamglass-mcp`, `streamglass-scripts`, `streamglass-platform`, `streamglass-ui`).
+pub use body_store::{
+    BODIES_SUBDIR, BodySide, EVENTS_SPILL_SUFFIX, SESSIONS_SUBDIR, SpillProbe, bytes_to_utf8_lossy,
+    cleanup_orphan_spill_files, collect_record_live_files, copy_spill_for_session,
+    decode_body_bytes, ensure_bodies_dir, hydrate_message_from_disk, load_body_from_file,
+    load_message_full_body, load_message_raw_body, load_raw_body_from_file,
+    load_spilled_event_by_seq, load_spilled_events, load_spilled_events_page,
+    message_content_encoding, probe_spill_file, read_body_range_from_file,
+    remove_record_spill_files, remove_session_spill_dir, remove_spill_file,
+    remove_spill_files_for_id, resolve_spill_path, restrict_file_permissions,
+    sanitize_id_component, session_spill_relpath, spill_body_filename, spill_events_filename,
+    write_body_file,
+};
 pub use codecs::{
     CODEC_BODY_LIMIT, CODEC_WARNING, CodecDecodeResult, aes_gcm_decrypt, aes_gcm_encrypt,
     bounded_text, convert_codec, decode_bounded, decode_json_path_field, decode_message, key_bytes,
@@ -39,8 +52,9 @@ pub use custom_fields::{
 };
 pub use export::{
     ExportedBundle, ExportedRecord, export_filename, export_record_bundle,
-    export_record_bundle_formats, export_record_data, normalized_endpoint, parse_json_text,
-    parsed_or_raw, shell_single_quote,
+    export_record_bundle_formats, export_record_bundle_formats_with_bodies, export_record_data,
+    export_record_data_with_bodies, normalized_endpoint, parse_json_text, parsed_or_raw,
+    shell_single_quote,
 };
 pub use lan_guard::{
     DEV_SERVER_PORTS, DEVICE_REFUSED, DEVICE_TTL_SECONDS, LanClientCheckResult, LanDecisionResult,
@@ -50,8 +64,9 @@ pub use lan_guard::{
 };
 pub use large_body::{
     LARGE_BODY_PREVIEW_LIMIT, LARGE_BODY_WARNING, LargeBodyDecision, MAX_BUFFERED_BODY,
-    StreamPreviewAccumulator, body_sizes, build_message_value, decide_response_buffering,
-    decode_preview, pre_streaming_header_message, validate_streamed_header_edit,
+    SPILL_WRITE_FAILED_WARNING_PREFIX, StreamPreviewAccumulator, body_sizes, build_message_value,
+    decide_response_buffering, decode_preview, pre_streaming_header_message,
+    validate_streamed_header_edit,
 };
 pub use models::{
     AppAttributionResolver, AppAttributionResult, ApplicationInfo, AppliedRule, AssertionConfig,
@@ -121,6 +136,7 @@ pub use storage::{
     LazyPayload, LoadedCaptures, MAX_ARCHIVE_RECORD_BYTES, MAX_ARCHIVE_WIRE_BYTES,
     MAX_SESSION_BYTES, MAX_SESSIONS, MAX_STORAGE_BYTES, PersistedConfig, RecordWrite, Storage,
     WriteBackpressure, validate_archive_record, validate_session_name,
+    write_export_all_v1_json_with_bodies,
 };
 pub use timings::{
     DEFAULT_GAP_LIMIT, PauseAccumulator, RunningGapStats, TimingInput, compute_timings, gap_stats,

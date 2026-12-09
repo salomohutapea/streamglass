@@ -34,8 +34,8 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use streamglass_app::{AppRuntime, AppRuntimeOptions, RealEngineBridge};
 use streamglass_core::{
-    ApplicationInfo, CaptureRecord, HttpMessage, LARGE_BODY_PREVIEW_LIMIT, LARGE_BODY_WARNING,
-    MAX_BODY, MAX_INSPECTED_RECORDS, SearchCondition, SettingsUpdate, SseDiagnostics, SseEvent,
+    ApplicationInfo, CaptureRecord, HttpMessage, LARGE_BODY_PREVIEW_LIMIT, MAX_BODY,
+    MAX_INSPECTED_RECORDS, SearchCondition, SettingsUpdate, SseDiagnostics, SseEvent,
 };
 use streamglass_platform::runner::CommandOutput;
 use streamglass_platform::runner::testing::MockCommandRunner;
@@ -1179,10 +1179,12 @@ fn perf_workload_3_large_json_body_and_preview_bounding() {
     }
     let rec_9m = rec_9m_opt.expect("9 MiB streamed record exists");
     let resp_9m = rec_9m.response.as_ref().expect("9 MiB response exists");
-    assert_eq!(resp_9m.body_unavailable, Some(true));
+    assert_eq!(resp_9m.body_unavailable, None);
+    assert_eq!(resp_9m.body_stored, Some(true));
+    assert!(resp_9m.body_file.is_some());
     assert!(
         resp_9m.body.is_empty(),
-        "streamed body should not be retained in full"
+        "streamed body should stay lazy-loaded on disk, not inline in SQLite"
     );
     assert_eq!(resp_9m.body_bytes, Some(streamed_bytes.len() as u64));
     assert_eq!(
@@ -1193,7 +1195,7 @@ fn perf_workload_3_large_json_body_and_preview_bounding() {
         resp_9m.body_preview.as_deref().map(str::len),
         Some(LARGE_BODY_PREVIEW_LIMIT)
     );
-    assert_eq!(rec_9m.capture_warning.as_deref(), Some(LARGE_BODY_WARNING));
+    assert_eq!(rec_9m.capture_warning, None);
     let detail_9m_stats = summarize_ms(&detail_9m_samples);
 
     println!("\n[PERF WORKLOAD 3] 8 MiB JSON body & streaming preview bounding");

@@ -292,19 +292,31 @@ async fn storage_limit_warning_fallback_truncates_and_preserves_prior_events() {
     );
     wq.flush().await;
 
-    let guard = shared.lock();
-    let rec = guard.records.get("sse-limit").expect("sse-limit present");
-    assert_eq!(rec.event_count, 4);
-    assert_eq!(rec.events.len(), 2, "must truncate back to prev_len");
-    assert_eq!(rec.events[0].data.as_deref(), Some("keep-1"));
-    assert_eq!(rec.events[1].data.as_deref(), Some("keep-2"));
-    assert_eq!(
-        rec.capture_warning.as_deref(),
-        Some(
-            "SSE capture reached its storage limit; later events continue forwarding without retention."
-        )
-    );
-    drop(guard);
+    {
+        let guard = shared.lock();
+        let rec = guard.records.get("sse-limit").expect("sse-limit present");
+        assert_eq!(rec.event_count, 4);
+        assert_eq!(
+            rec.events.len(),
+            2,
+            "inline events must stay bounded at prev_len"
+        );
+        assert_eq!(rec.events[0].data.as_deref(), Some("keep-1"));
+        assert_eq!(rec.events[1].data.as_deref(), Some("keep-2"));
+        assert!(
+            rec.events_file.is_some(),
+            "overflow SSE events must spill to disk instead of dropping"
+        );
+        assert_eq!(rec.spilled_event_count, Some(2));
+        assert_eq!(
+            rec.capture_warning, None,
+            "cleanly spilled SSE events should not carry a loss warning"
+        );
+        let all_events = guard.load_all_events("sse-limit").unwrap();
+        assert_eq!(all_events.len(), 4);
+        assert_eq!(all_events[2].sequence, 3);
+        assert_eq!(all_events[3].sequence, 4);
+    }
 
     // Also verify restore-on-final-failure: if the record's base payload itself
     // exceeds MAX_CAPTURE so even the truncated retry fails, existing events
@@ -608,12 +620,14 @@ async fn fast_path_raw_chunks_handle_oversized_and_storage_limit_warnings() {
         .expect("fast-storage present");
     assert_eq!(rec_store.event_count, 3);
     assert_eq!(rec_store.events.len(), 2);
-    assert_eq!(
-        rec_store.capture_warning.as_deref(),
-        Some(
-            "SSE capture reached its storage limit; later events continue forwarding without retention."
-        )
-    );
+    assert_eq!(rec_store.spilled_event_count, Some(1));
+    assert!(rec_store.events_file.is_some());
+    assert_eq!(rec_store.capture_warning, None);
+    let all_store = guard
+        .load_all_events("fast-storage")
+        .expect("load all events including spilled");
+    assert_eq!(all_store.len(), 3);
+    assert_eq!(all_store[2].sequence, 3);
 }
 
 #[tokio::test]

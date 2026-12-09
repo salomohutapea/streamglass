@@ -31,11 +31,11 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use streamglass_core::{
-    CaptureAnnotation, CaptureRecord, CaptureSessionMeta, CodecDecodeResult, CodecProfile,
-    FolderMutation, GateResolution, HttpMessage, LanPendingRequest, MAX_RULE_BUNDLE_FILES,
-    MAX_RULES, PendingGate, ProductivityConfig, RULE_BUNDLE_FORMAT, RULE_BUNDLE_VERSION, Rule,
-    RuleFolder, RuleImportSummary, SavedFilter, ScenarioConfig, SearchCondition, SettingsUpdate,
-    StateRow, TrafficRulesConfig, TrafficToolsSummary,
+    BodySide, CaptureAnnotation, CaptureRecord, CaptureSessionMeta, CodecDecodeResult,
+    CodecProfile, FolderMutation, GateResolution, HttpMessage, LanPendingRequest,
+    MAX_RULE_BUNDLE_FILES, MAX_RULES, PendingGate, ProductivityConfig, RULE_BUNDLE_FORMAT,
+    RULE_BUNDLE_VERSION, Rule, RuleFolder, RuleImportSummary, SavedFilter, ScenarioConfig,
+    SearchCondition, SettingsUpdate, SseEvent, StateRow, TrafficRulesConfig, TrafficToolsSummary,
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::devices::QuitPrepareResult;
@@ -835,6 +835,12 @@ pub trait UiBackendBridge: Send + Sync {
     fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()>;
     /// Full record with bodies/events for the read-only inspector.
     fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>>;
+    /// Lazy-load the full decoded body text for a spilled (or in-memory) request/response body.
+    fn load_full_body(&self, id: String, side: BodySide) -> BridgeResult<String>;
+    /// Lazy-load the raw wire bytes for a spilled (or in-memory) request/response body.
+    fn load_full_body_raw(&self, id: String, side: BodySide) -> BridgeResult<Vec<u8>>;
+    /// Lazy-load all SSE events (in-memory plus any spilled NDJSON events) for a capture.
+    fn load_all_events(&self, id: String) -> BridgeResult<Vec<SseEvent>>;
     fn get_record_analysis(&self, id: String) -> BridgeResult<Value>;
     fn search(&self, request: SearchRequest) -> BridgeResult<SearchResponse>;
     /// Reverse-DNS names for LAN client addresses.
@@ -1133,6 +1139,8 @@ pub fn parse_codec_decode(value: Value) -> Result<CodecDecodeResult, String> {
 struct MockInner {
     snapshot: EngineSnapshot,
     details: HashMap<String, CaptureRecord>,
+    full_bodies: HashMap<(String, BodySide), Vec<u8>>,
+    spilled_events: HashMap<String, Vec<SseEvent>>,
     calls: Vec<String>,
     sinks: Vec<UiEventSink>,
     mcp: McpStatus,
@@ -1170,6 +1178,20 @@ impl MockBridge {
     /// Insert a full [`CaptureRecord`] detail returned by `get_record_detail` and `export_record`.
     pub fn insert_detail(&self, record: CaptureRecord) {
         self.inner.lock().details.insert(record.id.clone(), record);
+    }
+
+    /// Seed a disk-spilled full body returned by [`UiBackendBridge::load_full_body`] and
+    /// [`UiBackendBridge::load_full_body_raw`] in tests.
+    pub fn insert_full_body(&self, id: impl Into<String>, side: BodySide, body: Vec<u8>) {
+        self.inner
+            .lock()
+            .full_bodies
+            .insert((id.into(), side), body);
+    }
+
+    /// Seed spilled SSE events appended by [`UiBackendBridge::load_all_events`] in tests.
+    pub fn insert_spilled_events(&self, id: impl Into<String>, events: Vec<SseEvent>) {
+        self.inner.lock().spilled_events.insert(id.into(), events);
     }
 
     /// Replace the snapshot and broadcast [`UiEvent::StateUpdated`] to subscribers.
@@ -1345,6 +1367,61 @@ impl UiBackendBridge for MockBridge {
     fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>> {
         self.call("get_record_detail")?;
         Ok(self.inner.lock().details.get(&id).cloned())
+    }
+    fn load_full_body(&self, id: String, side: BodySide) -> BridgeResult<String> {
+        self.call("load_full_body")?;
+        let inner = self.inner.lock();
+        if let Some(raw) = inner.full_bodies.get(&(id.clone(), side)) {
+            return Ok(streamglass_core::bytes_to_utf8_lossy(raw));
+        }
+        let rec = inner.details.get(&id).ok_or_else(|| not_found("Record"))?;
+        let msg = match side {
+            BodySide::Request => rec.request.as_ref(),
+            BodySide::Response => rec.response.as_ref(),
+        }
+        .ok_or_else(|| not_found("Body"))?;
+        let bytes = streamglass_core::load_message_full_body(
+            Some(&self.data_dir.join(streamglass_core::BODIES_SUBDIR)),
+            msg,
+        )
+        .map_err(|e| BridgeError::Validation(e.to_string()))?;
+        Ok(streamglass_core::bytes_to_utf8_lossy(&bytes))
+    }
+    fn load_full_body_raw(&self, id: String, side: BodySide) -> BridgeResult<Vec<u8>> {
+        self.call("load_full_body_raw")?;
+        let inner = self.inner.lock();
+        if let Some(raw) = inner.full_bodies.get(&(id.clone(), side)) {
+            return Ok(raw.clone());
+        }
+        let rec = inner.details.get(&id).ok_or_else(|| not_found("Record"))?;
+        let msg = match side {
+            BodySide::Request => rec.request.as_ref(),
+            BodySide::Response => rec.response.as_ref(),
+        }
+        .ok_or_else(|| not_found("Body"))?;
+        let bytes = streamglass_core::load_message_raw_body(
+            Some(&self.data_dir.join(streamglass_core::BODIES_SUBDIR)),
+            msg,
+        )
+        .map_err(|e| BridgeError::Validation(e.to_string()))?;
+        Ok(bytes.to_vec())
+    }
+    fn load_all_events(&self, id: String) -> BridgeResult<Vec<SseEvent>> {
+        self.call("load_all_events")?;
+        let inner = self.inner.lock();
+        let rec = inner.details.get(&id).ok_or_else(|| not_found("Record"))?;
+        let mut events = rec.events.clone();
+        if let Some(extra) = inner.spilled_events.get(&id) {
+            events.extend(extra.iter().cloned());
+        } else if let Some(rel) = rec.events_file.as_deref().filter(|s| !s.is_empty())
+            && let Ok(extra) = streamglass_core::load_spilled_events(
+                &self.data_dir.join(streamglass_core::BODIES_SUBDIR),
+                rel,
+            )
+        {
+            events.extend(extra);
+        }
+        Ok(events)
     }
     fn get_record_analysis(&self, _id: String) -> BridgeResult<Value> {
         self.call("get_record_analysis")?;

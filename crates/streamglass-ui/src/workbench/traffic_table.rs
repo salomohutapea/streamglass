@@ -2412,13 +2412,12 @@ impl Render for TrafficTable {
         }
         let palette = ActiveStreamglassTheme::palette(cx);
         let table_focused = self.focus.is_focused(window);
-        let (columns, bulk, warning, has_selection) = {
+        let (columns, bulk, has_selection) = {
             let s = self.store.read(cx);
             let width = self.bounds.map(|b| zoom::logical(b.size.width));
             (
                 s.column_config(width),
                 s.selection.bulk_count(),
-                s.filters.search.warning.clone(),
                 s.selection.focused_id.is_some() || !s.selection.selected_ids.is_empty(),
             )
         };
@@ -2648,20 +2647,6 @@ impl Render for TrafficTable {
             .child(crate::overlays::walkthrough::walkthrough_target(
                 crate::overlays::walkthrough::targets::TABLE,
             ))
-            .when_some(warning, |el, warning| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .px(px(space::LG))
-                        .py(px(space::XS))
-                        .text_size(px(11.))
-                        .text_color(palette.q_warn.to_hsla())
-                        .bg(palette
-                            .banner_fill(crate::theme::BannerTone::Warn)
-                            .to_hsla())
-                        .child(SharedString::from(warning)),
-                )
-            })
             .child(
                 // `relative` wrapper: the empty-state overlay is positioned against the VISIBLE
                 // pane (below the 29px header), never against the scrolling content width.

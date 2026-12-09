@@ -136,6 +136,10 @@ pub struct BodyRepresentation {
     pub preview_encoding: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_stored: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_file: Option<String>,
 }
 
 /// Wire and storage representation of a captured HTTP request or response.
@@ -163,6 +167,10 @@ pub struct HttpMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_unavailable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_stored: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_truncated: Option<bool>,
     #[serde(
         default,
@@ -181,6 +189,13 @@ pub struct HttpMessage {
 }
 
 impl HttpMessage {
+    /// True when the full raw wire body is stored on disk under `<data_dir>/bodies/`.
+    #[must_use]
+    pub fn has_stored_body(&self) -> bool {
+        self.body_stored.unwrap_or(false)
+            && self.body_file.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
     /// Convert this message's body fields into a structured [`BodyRepresentation`].
     pub fn body_representation(&self) -> BodyRepresentation {
         let preview_only = self.body_unavailable.unwrap_or(false);
@@ -197,6 +212,8 @@ impl HttpMessage {
             preview_bytes: self.body_preview_bytes,
             preview_encoding: self.body_preview_encoding.clone(),
             unavailable_reason: self.body_unavailable_reason.clone(),
+            body_stored: self.body_stored,
+            body_file: self.body_file.clone(),
         }
     }
 
@@ -766,6 +783,12 @@ pub struct CaptureRecord {
     pub is_sse: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sse_diagnostics: Option<SseDiagnostics>,
+    /// Relative filename under `<data_dir>/bodies/` containing spilled SSE events (NDJSON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_file: Option<String>,
+    /// Number of SSE events written to [`Self::events_file`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spilled_event_count: Option<u64>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

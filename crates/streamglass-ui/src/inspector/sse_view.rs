@@ -426,6 +426,66 @@ impl InspectorPanel {
                 }))
         });
 
+        let spilled_banner = record
+            .events_file
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .filter(|_| !self.spilled_events_loaded)
+            .map(|_| {
+                let spilled = record.spilled_event_count.unwrap_or_else(|| {
+                    record
+                        .event_count
+                        .saturating_sub(record.events.len() as u64)
+                });
+                let summary = if let Some(err) = &self.spilled_events_error {
+                    format!("Failed to load spilled SSE events: {err}")
+                } else {
+                    format!(
+                        "Showing {} of {} events ({} stored on disk).",
+                        record.events.len(),
+                        record.event_count,
+                        spilled,
+                    )
+                };
+                let loading = self.spilled_events_loading;
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::SM))
+                    .px(px(space::LG))
+                    .py(px(space::SM))
+                    .bg(palette.accent.mix(palette.bg, 8.0).to_hsla())
+                    .border_b_1()
+                    .border_color(palette.line_subtle.to_hsla())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(ui::icon(IconName::HardDrive, 12.0, palette.accent))
+                            .child(
+                                ui::selectable_muted("sse-spilled-notice", summary, &palette)
+                                    .text_size(px(11.0)),
+                            ),
+                    )
+                    .child(
+                        Button::new("sse-load-all-events")
+                            .xsmall()
+                            .label(if loading {
+                                "Loading…"
+                            } else {
+                                "Load all events"
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.load_spilled_events(cx);
+                            })),
+                    )
+            });
+
         let warning = record.capture_warning.clone().map(|w| {
             div()
                 .flex_none()
@@ -447,6 +507,7 @@ impl InspectorPanel {
             .flex_col()
             .when(fill, |d| d.size_full().min_h_0())
             .children(status_strip)
+            .children(spilled_banner)
             .children(warning);
         if record.events.is_empty() {
             self.sse_list.detail = None;

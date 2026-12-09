@@ -30,7 +30,8 @@ use crate::approvals::{
 };
 use crate::diagnostics::{CaptureScope, diagnose_connection, matches_capture_scope};
 use crate::traffic_tools::{self, APPROVAL_SENTENCE};
-use streamglass_core::export::export_record_data;
+use streamglass_core::body_store::hydrate_message_from_disk;
+use streamglass_core::export::export_record_data_with_bodies;
 use streamglass_core::storage::now_epoch_secs;
 
 const SSE_STATUSES: &[&str] = &[
@@ -2859,14 +2860,35 @@ fn register_capture_read_tools(reg: &mut ToolRegistry) {
                 };
                 let offset = parse_offset(obj.get("offset"))?;
                 let max_chars = parse_max_chars(obj.get("maxChars"))?;
-                let detail = ctx
-                    .state
-                    .lock()
-                    .get_record_detail(&record_id, false, None)?;
                 let target = if section == "metadata" {
+                    let detail = ctx
+                        .state
+                        .lock()
+                        .get_record_detail(&record_id, false, None)?;
                     metadata_projection(detail)
                 } else {
-                    detail.get(&section).cloned().unwrap_or(Value::Null)
+                    let (mut msg_opt, bodies_dir) = {
+                        let st = ctx.state.lock();
+                        let rec = st
+                            .records
+                            .get(&record_id)
+                            .ok_or_else(|| CoreError::NotFound("Not Found".into()))?;
+                        let msg = if section == "request" {
+                            rec.request.clone()
+                        } else {
+                            rec.response.clone()
+                        };
+                        (msg, st.bodies_dir().to_path_buf())
+                    };
+                    if let Some(msg) = msg_opt.as_mut()
+                        && msg.has_stored_body()
+                    {
+                        hydrate_message_from_disk(Some(&bodies_dir), msg, false)?;
+                    }
+                    match msg_opt {
+                        Some(msg) => serde_json::to_value(&msg)?,
+                        None => Value::Null,
+                    }
                 };
                 let json_text = serde_json::to_string(&target)?;
                 let mut out = text_page(&json_text, offset, max_chars);
@@ -2900,20 +2922,18 @@ fn register_capture_read_tools(reg: &mut ToolRegistry) {
                 let after_sequence = parse_nonneg_int_opt(obj.get("afterSequence"), "afterSequence")? as u64;
                 let limit = parse_limit(obj.get("limit"))?;
                 let max_chars = parse_max_chars(obj.get("maxChars"))?;
-                let rec = ctx
-                    .state
-                    .lock()
-                    .records
-                    .get(&record_id)
-                    .cloned()
-                    .ok_or_else(|| CoreError::NotFound("Not Found".into()))?;
-                let filtered: Vec<&streamglass_core::SseEvent> = rec
-                    .events
-                    .iter()
-                    .filter(|e| e.sequence > after_sequence)
-                    .collect();
-                let selected: Vec<&streamglass_core::SseEvent> =
-                    filtered.iter().copied().take(limit).collect();
+                let (selected, has_more, observed_count, retained_count, warning) = {
+                    let st = ctx.state.lock();
+                    let rec = st
+                        .records
+                        .get(&record_id)
+                        .ok_or_else(|| CoreError::NotFound("Not Found".into()))?;
+                    let observed = rec.event_count;
+                    let retained = rec.events.len() + rec.spilled_event_count.unwrap_or(0) as usize;
+                    let warn = rec.capture_warning.clone().filter(|w| !w.is_empty());
+                    let (page, more) = st.load_events_page(&record_id, after_sequence, limit)?;
+                    (page, more, observed, retained, warn)
+                };
                 let last = selected.last().map(|e| e.sequence).unwrap_or(after_sequence);
                 let per_event_size = max_chars.min(20_000 / limit);
                 let events_json: Vec<Value> = selected
@@ -2927,11 +2947,11 @@ fn register_capture_read_tools(reg: &mut ToolRegistry) {
                 Ok(json!({
                     "events": events_json,
                     "nextSequence": last,
-                    "hasMore": filtered.len() > selected.len(),
-                    "observedEventCount": rec.event_count,
-                    "retainedEventCount": rec.events.len(),
-                    "retentionGap": rec.event_count > rec.events.len() as u64,
-                    "warning": rec.capture_warning.filter(|w| !w.is_empty()),
+                    "hasMore": has_more,
+                    "observedEventCount": observed_count,
+                    "retainedEventCount": retained_count,
+                    "retentionGap": observed_count > retained_count as u64,
+                    "warning": warning,
                 }))
             })
         }),
@@ -2960,17 +2980,7 @@ fn register_capture_read_tools(reg: &mut ToolRegistry) {
                 let sequence = parse_int(obj.get("sequence"), "sequence", 1, i64::MAX)? as u64;
                 let offset = parse_offset(obj.get("offset"))?;
                 let max_chars = parse_max_chars(obj.get("maxChars"))?;
-                let event = {
-                    let st = ctx.state.lock();
-                    let rec = st
-                        .records
-                        .get(&record_id)
-                        .ok_or_else(|| CoreError::NotFound("Not Found".into()))?;
-                    rec.events
-                        .iter()
-                        .find(|e| e.sequence == sequence)
-                        .cloned()
-                };
+                let event = ctx.state.lock().load_event(&record_id, sequence)?;
                 let Some(ev) = event else {
                     return Err(ToolDispatchError::tool_error("Event is not retained"));
                 };
@@ -3007,17 +3017,22 @@ fn register_capture_read_tools(reg: &mut ToolRegistry) {
                 }
                 let offset = parse_offset(obj.get("offset"))?;
                 let max_chars = parse_max_chars(obj.get("maxChars"))?;
-                let (rec, include_metadata) = {
+                let (rec, include_metadata, bodies_dir) = {
                     let st = ctx.state.lock();
                     let rec = st
                         .records
                         .get(&record_id)
                         .cloned()
                         .ok_or_else(|| CoreError::NotFound("Not Found".into()))?;
-                    (rec, st.settings.export_include_metadata)
+                    (
+                        rec,
+                        st.settings.export_include_metadata,
+                        st.bodies_dir().to_path_buf(),
+                    )
                 };
-                let exported = export_record_data(&rec, &format, include_metadata)
-                    .map_err(|e| ToolDispatchError::tool_error(e.to_string()))?;
+                let exported =
+                    export_record_data_with_bodies(&rec, &format, include_metadata, Some(&bodies_dir))
+                        .map_err(|e| ToolDispatchError::tool_error(e.to_string()))?;
                 let mut out = text_page(&exported.text, offset, max_chars);
                 out.insert("format".into(), json!(format));
                 Ok(Value::Object(out))

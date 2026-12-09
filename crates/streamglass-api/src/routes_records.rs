@@ -113,6 +113,10 @@ impl CustomFieldScriptRunner for ReplayFieldRunner {
 enum RawBodyPayload {
     Base64(String),
     Utf8(Vec<u8>),
+    SpillFile {
+        bodies_dir: std::path::PathBuf,
+        rel: String,
+    },
 }
 
 fn parse_after_event(query: &HashMap<String, String>) -> Result<Option<isize>, ApiError> {
@@ -265,7 +269,12 @@ pub async fn get_record_body(
             ));
         }
 
-        let payload = if !message.body_base64.is_empty() {
+        let payload = if let Some(rel) = message.body_file.as_deref().filter(|s| !s.is_empty()) {
+            RawBodyPayload::SpillFile {
+                bodies_dir: guard.bodies_dir().to_path_buf(),
+                rel: rel.to_string(),
+            }
+        } else if !message.body_base64.is_empty() {
             RawBodyPayload::Base64(message.body_base64.clone())
         } else {
             RawBodyPayload::Utf8(message.body.as_bytes().to_vec())
@@ -282,6 +291,12 @@ pub async fn get_record_body(
             .decode(&encoded)
             .map_err(|_| ApiError::invalid_request("Invalid base64 body"))?,
         RawBodyPayload::Utf8(raw) => raw,
+        RawBodyPayload::SpillFile { bodies_dir, rel } => tokio::task::spawn_blocking(move || {
+            streamglass_core::load_raw_body_from_file(&bodies_dir, &rel)
+        })
+        .await
+        .map_err(|err| ApiError::from(CoreError::Internal(format!("Read body failed: {err}"))))??
+        .to_vec(),
     };
 
     Ok((StatusCode::OK, [(CONTENT_TYPE, content_type)], bytes).into_response())
@@ -511,18 +526,35 @@ pub async fn export_record(
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiError> {
-    let (item, include_metadata) = {
+    let (item, include_metadata, bodies_dir) = {
         let guard = state.engine.lock();
         let item = guard
             .records
             .get(&id)
             .cloned()
             .ok_or_else(|| ApiError::not_found("Not Found"))?;
-        (item, guard.settings.export_include_metadata)
+        (
+            item,
+            guard.settings.export_include_metadata,
+            guard.bodies_dir().to_path_buf(),
+        )
     };
 
-    let fmt = query.get("format").map(String::as_str).unwrap_or("request");
-    let exported = streamglass_core::export_record_data(&item, fmt, include_metadata)?;
+    let fmt = query
+        .get("format")
+        .map(String::as_str)
+        .unwrap_or("request")
+        .to_string();
+    let exported = tokio::task::spawn_blocking(move || {
+        streamglass_core::export_record_data_with_bodies(
+            &item,
+            &fmt,
+            include_metadata,
+            Some(&bodies_dir),
+        )
+    })
+    .await
+    .map_err(|err| ApiError::from(CoreError::Internal(format!("Export failed: {err}"))))??;
     let disp = format!("attachment; filename=\"{}\"", exported.filename);
     Ok((
         StatusCode::OK,
@@ -538,14 +570,17 @@ pub async fn export_record(
 /// `GET /api/export-all` — streamed v1 JSON export (`backend/api.py:523-542`).
 pub async fn export_all(State(state): State<ApiState>) -> Result<Response, ApiError> {
     // Snapshot under the lock, then serialize without it so a large export never stalls the proxy.
-    let records: Vec<CaptureRecord> = {
+    let (records, bodies_dir): (Vec<CaptureRecord>, std::path::PathBuf) = {
         let guard = state.engine.lock();
-        guard.records.values().cloned().collect()
+        (
+            guard.records.values().cloned().collect(),
+            guard.bodies_dir().to_path_buf(),
+        )
     };
     let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, CoreError> {
         let refs: Vec<&CaptureRecord> = records.iter().collect();
         let mut buf = Vec::new();
-        storage::write_export_all_v1_json(&refs, &mut buf)?;
+        storage::write_export_all_v1_json_with_bodies(&refs, Some(&bodies_dir), &mut buf)?;
         Ok(buf)
     })
     .await

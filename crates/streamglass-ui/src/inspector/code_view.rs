@@ -278,7 +278,8 @@ impl CodeViewer {
         cx.notify();
     }
 
-    /// Show a body: `None` is "No body", `unavailable` is the not-retained placeholder.
+    /// Show a body: `None` is "No body", `unavailable` is the not-retained placeholder (unless a
+    /// preview is available via [`Self::show_body_with_preview`]).
     /// Large bodies are formatted off the UI thread; the previous text stays until ready.
     pub fn show_body(
         &mut self,
@@ -288,14 +289,40 @@ impl CodeViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if unavailable || text.is_none() {
+        self.show_body_with_preview(text, None, unavailable, content_type, window, cx);
+    }
+
+    /// Show a body with an optional bounded `preview` (used for spilled bodies before lazy-load
+    /// and for unavailable bodies that still carry a 64 KiB preview).
+    pub fn show_body_with_preview(
+        &mut self,
+        text: Option<&str>,
+        preview: Option<&str>,
+        unavailable: bool,
+        content_type: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preview = preview.filter(|p| !p.is_empty());
+        if unavailable || text.is_none() || (text == Some("") && preview.is_some()) {
             self._format_task = None;
             self.formatting = false;
-            let document = json_format::viewer_document(text, unavailable, false);
+            let document =
+                json_format::viewer_document_with_preview(text, preview, unavailable, false);
             self.apply(document, content_type, window, cx);
             return;
         }
         let text = text.unwrap_or_default();
+        if text.len() > json_format::PLAIN_TEXT_LIMIT_BYTES {
+            self._format_task = None;
+            self.formatting = false;
+            let document = PreparedJson {
+                text: text.to_string(),
+                is_json: false,
+            };
+            self.apply(document, None, window, cx);
+            return;
+        }
         if !json_format::needs_background_format(text) {
             self._format_task = None;
             self.formatting = false;
@@ -339,8 +366,13 @@ impl CodeViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let language = json_format::language_for(content_type, document.is_json);
-        self.aria_label = if document.is_json {
+        let huge_plain = document.text.len() > json_format::PLAIN_TEXT_LIMIT_BYTES;
+        let language = if huge_plain {
+            "plaintext"
+        } else {
+            json_format::language_for(content_type, document.is_json)
+        };
+        self.aria_label = if document.is_json && !huge_plain {
             "JSON body text".into()
         } else {
             "Body text".into()
