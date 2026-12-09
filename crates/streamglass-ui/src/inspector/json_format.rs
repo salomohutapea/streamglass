@@ -20,6 +20,9 @@ use serde_json::Value;
 pub const LARGE_BODY_BYTES: usize = 256 * 1024;
 /// Folding and bracket matching turn off above 2 MiB (`monaco-setup.ts`).
 pub const FOLDING_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Pretty formatting stops once the formatted text would pass 16 MiB; the body is then shown
+/// as its raw (unformatted) text, so deep indentation cannot multiply a body's size in memory.
+pub const MAX_FORMATTED_BYTES: usize = 16 * 1024 * 1024;
 /// `jsonPage`: at most this many characters per page …
 pub const PAGE_CHARS: usize = 65_536;
 /// … or this many lines.
@@ -331,15 +334,25 @@ fn push_indent(out: &mut String, depth: i64) {
 /// `prepareJson(string)`: pretty-print valid JSON with 2-space indent, keeping every token's
 /// exact source text; invalid JSON is returned unchanged with `is_json: false`, and an empty
 /// string becomes [`NO_BODY`].
+/// Valid JSON whose formatted text would exceed [`MAX_FORMATTED_BYTES`] is returned as its raw
+/// source text (still `is_json: true`); formatting stops as soon as the limit is passed.
 #[must_use]
 pub fn prepare_json(text: &str) -> PreparedJson {
+    prepare_json_limited(text, MAX_FORMATTED_BYTES)
+}
+
+fn prepare_json_limited(text: &str, max_formatted: usize) -> PreparedJson {
     if text.is_empty() {
         return PreparedJson::plain(NO_BODY);
     }
     if !is_valid_json(text) {
         return PreparedJson::plain(text);
     }
-    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    let raw = || PreparedJson {
+        text: text.to_string(),
+        is_json: true,
+    };
+    let mut out = String::with_capacity((text.len() + text.len() / 4).min(max_formatted));
     let mut depth: i64 = 0;
     let mut previous: &str = "";
     for range in Tokens::new(text) {
@@ -360,6 +373,9 @@ pub fn prepare_json(text: &str) -> PreparedJson {
             depth += 1;
         }
         previous = token;
+        if out.len() > max_formatted {
+            return raw();
+        }
     }
     PreparedJson {
         text: out,
@@ -871,6 +887,33 @@ mod tests {
             .unwrap();
         assert_eq!(widest, MAX_INDENT_DEPTH * 2);
         assert!(!is_valid_json(&"[".repeat(depth)));
+    }
+
+    #[test]
+    fn formatted_output_over_the_limit_falls_back_to_raw_text() {
+        let source = r#"{"a":[1,2,{"b":[3,4]}],"c":"d"}"#;
+        let formatted = prepare_json(source);
+        assert!(formatted.text.contains('\n'));
+        // Same input with a limit below its formatted size stays raw but is still JSON.
+        let limited = prepare_json_limited(source, formatted.text.len() - 1);
+        assert_eq!(limited.text, source);
+        assert!(limited.is_json);
+        // Exactly at the limit still formats.
+        assert_eq!(
+            prepare_json_limited(source, formatted.text.len()).text,
+            formatted.text
+        );
+        // Invalid input and empty input are unaffected by the limit.
+        assert_eq!(prepare_json_limited("{bad", 1), PreparedJson::plain("{bad"));
+        assert_eq!(prepare_json_limited("", 1).text, NO_BODY);
+
+        // Deep nesting multiplies size through indentation: 60k levels of `[` would need far
+        // more than the limit (each line indents up to MAX_INDENT_DEPTH levels).
+        let depth = 60_000;
+        let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let prepared = prepare_json_limited(&deep, 1024 * 1024);
+        assert_eq!(prepared.text, deep);
+        assert!(prepared.is_json);
     }
 
     #[test]

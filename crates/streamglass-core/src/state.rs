@@ -568,6 +568,36 @@ impl EngineState {
         std::mem::take(&mut self.pending_closed_lan_connections)
     }
 
+    /// The one state-level LAN expiry path: drop expired 24h device approvals and stale pending
+    /// requests, queue every connection of an expired device for closing (drain with
+    /// [`Self::take_closed_lan_connections`] and close them), and persist the pruned settings.
+    /// Returns the pending requests, the prune result and the persistence result; the queue is
+    /// filled even when persisting fails, so expiry always closes connections like manual
+    /// removal does.
+    pub fn prune_lan_devices(
+        &mut self,
+        now: f64,
+    ) -> (
+        Vec<LanPendingRequest>,
+        lan_guard::LanPruneResult,
+        Result<(), CoreError>,
+    ) {
+        let (lan_requests, prune) = self.lan_guard.summary(&mut self.settings, now);
+        for conn_id in &prune.closed_connection_ids {
+            if !self.pending_closed_lan_connections.contains(conn_id) {
+                self.pending_closed_lan_connections.push(conn_id.clone());
+            }
+        }
+        let persisted = if prune.expired_ips.is_empty() {
+            Ok(())
+        } else {
+            // Persist without advancing row revisions unless settings consumers observe it.
+            let cfg = self.persisted_snapshot();
+            self.storage.persist_config(&cfg)
+        };
+        (lan_requests, prune, persisted)
+    }
+
     fn persisted_snapshot(&self) -> PersistedConfig {
         PersistedConfig {
             settings: self.settings.clone(),
@@ -2166,18 +2196,8 @@ impl EngineState {
         }
 
         let now = storage::now_epoch_secs();
-        let (lan_requests, prune) = self.lan_guard.summary(&mut self.settings, now);
-        for conn_id in prune.closed_connection_ids {
-            if !self.pending_closed_lan_connections.contains(&conn_id) {
-                self.pending_closed_lan_connections.push(conn_id);
-            }
-        }
-        if !prune.expired_ips.is_empty() {
-            // Prune removed expired LAN devices from `settings`; persist without advancing
-            // row revisions unless settings consumers observe the snapshot.
-            let cfg = self.persisted_snapshot();
-            self.storage.persist_config(&cfg)?;
-        }
+        let (lan_requests, _prune, persisted) = self.prune_lan_devices(now);
+        persisted?;
 
         let summary_payload = StateSummaryPayload {
             settings: SummarySettings {
@@ -2411,9 +2431,23 @@ impl EngineState {
             .filter(|d| !next.lan_devices.contains(*d))
             .cloned()
             .collect();
-        let closed_connection_ids = self
+        let mut closed_connection_ids = self
             .lan_guard
             .connections_to_close_for_removed(&previous.lan_devices, &next.lan_devices);
+        // Removing an allowed destination revokes access that open LAN connections and tunnels
+        // may already rely on. Connections are tracked per client, not per destination, so
+        // close every LAN connection; clients reconnect through the current destination checks.
+        let destination_removed = previous
+            .lan_allowed_destinations
+            .iter()
+            .any(|d| !next.lan_allowed_destinations.contains(d));
+        if destination_removed {
+            for id in self.lan_guard.lan_connection_ids() {
+                if !closed_connection_ids.contains(&id) {
+                    closed_connection_ids.push(id);
+                }
+            }
+        }
 
         self.changed(None);
         evict_res?;

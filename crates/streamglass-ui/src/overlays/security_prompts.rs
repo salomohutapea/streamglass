@@ -103,6 +103,22 @@ pub fn visible_text(text: &str) -> String {
         .collect()
 }
 
+/// Like [`visible_text`], but also escapes line breaks, tabs and line/paragraph separators so
+/// the text stays on one line. Used for titles and detail labels, which are never multi-line.
+#[must_use]
+pub fn visible_line(text: &str) -> String {
+    visible_text(text)
+        .chars()
+        .map(|c| match c {
+            '\n' => "\\n".to_string(),
+            '\t' => "\\t".to_string(),
+            '\u{2028}' => "\\u2028".to_string(),
+            '\u{2029}' => "\\u2029".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -314,7 +330,7 @@ impl OverlayHost {
                         div()
                             .text_size(px(typography::H2))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(SharedString::from(visible_text(title))),
+                            .child(SharedString::from(visible_line(title))),
                     ),
             )
     }
@@ -409,7 +425,7 @@ impl OverlayHost {
                             div()
                                 .flex_none()
                                 .text_color(p.muted.to_hsla())
-                                .child(SharedString::from(visible_text(label))),
+                                .child(SharedString::from(visible_line(label))),
                         )
                         .child(if multiline {
                             value_el
@@ -750,5 +766,10 @@ mod tests {
         assert_eq!(seconds_left(10_500, 1_000), 9);
         assert_eq!(seconds_left(0, 1_000), 0);
         assert_eq!(visible_text("a\u{202e}b\nc"), "a\\u202eb\nc");
+        assert_eq!(
+            visible_line("a\u{202e}b\nc\td\re"),
+            "a\\u202eb\\nc\\td\\u000de"
+        );
+        assert_eq!(visible_line("x\u{2028}y"), "x\\u2028y");
     }
 }

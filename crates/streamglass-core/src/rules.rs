@@ -21,9 +21,9 @@ use serde_json::{Map, Value};
 use crate::lan_guard::fnmatch_case;
 use crate::large_body::{build_message_value, decode_preview};
 use crate::models::{
-    AppliedRule, BlockRule, CoreError, HeaderOp, HttpMessage, MAX_BODY, MAX_REWRITE_BODY,
-    MapLocalRule, MapRemoteRule, NetworkConditioner, RewriteRule, Rule, ScenarioConfig,
-    ScriptExecutionRequest, ScriptExecutor, SseEvent,
+    AppliedRule, BlockRule, CoreError, HeaderOp, HttpMessage, MAX_BODY, MAX_CAPTURE,
+    MAX_REWRITE_BODY, MapLocalRule, MapRemoteRule, NetworkConditioner, RewriteRule, Rule,
+    ScenarioConfig, ScriptExecutionRequest, ScriptExecutor, SseEvent,
 };
 use crate::scenarios::{self, ScenarioEventDecision};
 use crate::timings::PauseAccumulator;
@@ -790,7 +790,17 @@ fn reencode_body_if_needed(bytes: &[u8], content_encoding: &str) -> Option<Vec<u
     }
 }
 
+/// Size of `text_len` bytes after replacing `count` non-overlapping matches of a `find_len`-byte
+/// needle with `replace_len` bytes, saturating instead of overflowing.
+fn rewritten_len(text_len: usize, find_len: usize, replace_len: usize, count: usize) -> usize {
+    let removed = find_len.saturating_mul(count);
+    let added = replace_len.saturating_mul(count);
+    text_len.saturating_sub(removed).saturating_add(added)
+}
+
 /// Apply response Rewrite literal body find/replace on complete, buffered, UTF-8 non-SSE bodies
+/// within `MAX_REWRITE_BODY` (8 MiB). A rewrite whose result would exceed `MAX_CAPTURE` (32 MiB)
+/// is skipped with a note, and the original body is forwarded unchanged
 /// within `MAX_REWRITE_BODY` (8 MiB) (`traffic_rules.py:242-277`).
 pub fn rewrite_response_body(
     rewrite_rules: &[RewriteRule],
@@ -850,8 +860,22 @@ pub fn rewrite_response_body(
         }
         if let Some(text) = decoded_text {
             let count = text.matches(find).count();
+            let replace = rule.body_replace.as_deref().unwrap_or("");
+            if count > 0
+                && rewritten_len(text.len(), find.len(), replace.len(), count) > MAX_CAPTURE
+            {
+                // Bound the result before allocating: a short find with a long replacement
+                // could otherwise grow the body without limit. Forward the original unchanged.
+                ctx.note_rule(
+                    "rewrite",
+                    &rule.id,
+                    &rule.name,
+                    Some("rewritten body over 32 MiB not rewritten".to_string()),
+                );
+                continue;
+            }
             if count > 0 {
-                let replaced = text.replace(find, rule.body_replace.as_deref().unwrap_or(""));
+                let replaced = text.replace(find, replace);
                 let encoding = resp.header("content-encoding").unwrap_or("").to_string();
                 let new_wire = match reencode_body_if_needed(replaced.as_bytes(), &encoding) {
                     Some(encoded) => encoded,
@@ -1737,6 +1761,65 @@ mod tests {
             remap_path("/v10/users", Some("/v1"), Some("/staging")),
             "/v10/users"
         );
+    }
+
+    #[test]
+    fn response_rewrite_skips_results_over_capture_limit() {
+        assert_eq!(rewritten_len(10, 1, 3, 2), 14);
+        assert_eq!(rewritten_len(10, 3, 1, 2), 6);
+        assert_eq!(rewritten_len(1, 1, usize::MAX, 2), usize::MAX);
+
+        // 64 KiB of `a`, each replaced by 1 KiB: 64 MiB result, over the 32 MiB limit.
+        let body = vec![b'a'; 64 * 1024];
+        let rw = RewriteRule {
+            id: "grow".to_string(),
+            name: "Grow".to_string(),
+            enabled: true,
+            method: "*".to_string(),
+            pattern: "*".to_string(),
+            group: None,
+            phase: "response".to_string(),
+            header_ops: None,
+            status_code: None,
+            body_find: Some("a".to_string()),
+            body_replace: Some("x".repeat(1024)),
+        };
+        let r = req("https://api.example.com/x", "GET");
+        let mut ctx = FlowRuleContext::new("grow", "127.0.0.1");
+        let mut resp = Some(RuleResponse {
+            status_code: 200,
+            headers: vec![
+                ("content-type".to_string(), "text/plain".to_string()),
+                ("content-length".to_string(), body.len().to_string()),
+            ],
+            body: Some(body.clone()),
+            is_streamed: false,
+        });
+        rewrite_response_body(
+            std::slice::from_ref(&rw),
+            false,
+            &mut ctx,
+            &r,
+            resp.as_mut(),
+        );
+        let resp = resp.unwrap();
+        assert_eq!(resp.body.as_deref(), Some(body.as_slice()));
+        assert_eq!(resp.header("content-length"), Some("65536"));
+        assert_eq!(
+            ctx.applied_rules[0].detail.as_deref(),
+            Some("rewritten body over 32 MiB not rewritten")
+        );
+
+        // The same rule within the limit still applies.
+        let mut ctx_ok = FlowRuleContext::new("ok", "127.0.0.1");
+        let mut small = Some(RuleResponse {
+            status_code: 200,
+            headers: vec![("content-type".to_string(), "text/plain".to_string())],
+            body: Some(b"aa".to_vec()),
+            is_streamed: false,
+        });
+        rewrite_response_body(&[rw], false, &mut ctx_ok, &r, small.as_mut());
+        assert_eq!(small.unwrap().body.unwrap().len(), 2048);
     }
 
     #[test]

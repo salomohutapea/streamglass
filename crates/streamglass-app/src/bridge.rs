@@ -853,12 +853,19 @@ impl UiBackendBridge for RealEngineBridge {
     }
 
     fn devices_setup_site(&self, input: Value) -> BridgeResult<Value> {
-        let proxy_port =
-            runtime::effective_proxy_port(self.runtime.state().lock().settings.proxy_port);
-        let enabled = input
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let (proxy_port, lan_on) = {
+            let st = self.runtime.state().lock();
+            (
+                runtime::effective_proxy_port(st.settings.proxy_port),
+                runtime::setup_site_allowed(&st.settings),
+            )
+        };
+        // The setup page listens on every interface, so it runs only while LAN access is on.
+        let enabled = lan_on
+            && input
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
         let port = input
             .get("port")
             .and_then(Value::as_u64)

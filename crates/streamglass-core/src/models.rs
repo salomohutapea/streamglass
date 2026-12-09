@@ -2001,6 +2001,15 @@ pub struct Settings {
     pub export_include_metadata: bool,
 }
 
+impl Settings {
+    /// True when the proxy listens on every interface, so LAN devices can connect and the
+    /// LAN-facing phone setup page may run.
+    #[must_use]
+    pub fn lan_access_enabled(&self) -> bool {
+        self.listen_host == "0.0.0.0"
+    }
+}
+
 fn default_true() -> bool {
     true
 }

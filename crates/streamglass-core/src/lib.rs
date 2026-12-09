@@ -40,7 +40,7 @@ pub use custom_fields::{
 pub use export::{
     ExportedBundle, ExportedRecord, export_filename, export_record_bundle,
     export_record_bundle_formats, export_record_data, normalized_endpoint, parse_json_text,
-    parsed_or_raw,
+    parsed_or_raw, shell_single_quote,
 };
 pub use lan_guard::{
     DEV_SERVER_PORTS, DEVICE_REFUSED, DEVICE_TTL_SECONDS, LanClientCheckResult, LanDecisionResult,

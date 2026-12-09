@@ -104,13 +104,17 @@ impl EmptyDensity {
 // Pure helpers (unit-tested)
 // ---------------------------------------------------------------------------
 
-/// POSIX single-quote a shell argument (`'` → `'\''`).
+/// POSIX single-quote a shell argument (`'` → `'\''`). Delegates to the engine's helper so
+/// every "Copy as cURL" path quotes identically.
 pub fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    streamglass_core::shell_single_quote(value)
 }
 
 /// Local cURL builder, used when the engine cannot produce one (offline fallback for
-/// multi-row copies). `GET` without a body omits `-X`.
+/// multi-row copies). `GET` without a body omits `-X`. Every interpolated value (method, URL,
+/// headers, body) is shell-quoted; the body uses `--data-raw` so a leading `@` is never read as
+/// a local file name, and header lines starting with `@` (which curl reads as a file) are
+/// dropped.
 pub fn build_curl(
     method: &str,
     url: &str,
@@ -120,10 +124,17 @@ pub fn build_curl(
     let method = method.trim().to_ascii_uppercase();
     let mut parts = vec!["curl".to_string()];
     if !(method.is_empty() || method == "GET" && body.is_none()) {
-        parts.push(format!("-X {method}"));
+        parts.push(format!("-X {}", shell_quote(&method)));
     }
-    parts.push(shell_quote(url));
+    if url.starts_with('-') {
+        parts.push(format!("--url {}", shell_quote(url)));
+    } else {
+        parts.push(shell_quote(url));
+    }
     for (name, value) in headers {
+        if name.trim_start().starts_with('@') {
+            continue;
+        }
         parts.push(format!("-H {}", shell_quote(&format!("{name}: {value}"))));
     }
     if let Some(body) = body.filter(|b| !b.is_empty()) {
@@ -2707,9 +2718,27 @@ mod tests {
         );
         assert_eq!(
             cmd,
-            "curl \\\n  -X POST \\\n  'https://api.example.test/it'\\''s' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"q\":\"o'\\''k\"}'"
+            "curl \\\n  -X 'POST' \\\n  'https://api.example.test/it'\\''s' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"q\":\"o'\\''k\"}'"
         );
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn curl_fallback_quotes_method_and_never_reads_files() {
+        let cmd = build_curl(
+            "GET;rm -rf ~",
+            "https://api.example.test/v1",
+            &[
+                ("X-Note".into(), "a'b\nc".into()),
+                ("@/etc/hosts".into(), "x".into()),
+            ],
+            Some("@.ssh/id_rsa"),
+        );
+        assert!(cmd.contains("-X 'GET;RM -RF ~'"), "{cmd}");
+        assert!(cmd.contains("-H 'X-Note: a'\\''b\nc'"), "{cmd}");
+        assert!(!cmd.contains("/etc/hosts"), "{cmd}");
+        assert!(cmd.ends_with("--data-raw '@.ssh/id_rsa'"), "{cmd}");
+        assert!(build_curl("GET", "-o/tmp/x", &[], None).contains("--url '-o/tmp/x'"));
     }
 
     #[test]

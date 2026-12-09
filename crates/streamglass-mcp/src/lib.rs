@@ -2,6 +2,7 @@
 //!
 //! 1-to-1 Rust port of `electron/mcp-{server,config,tools,traffic-rules}.mjs`:
 //! - `config`: private `0o600` `mcp.json` persistence, token generation and rotation
+//! - `approval_text`: escaped, field-ordered text for approval prompts and workspace summaries
 //! - `approvals`: per-change interactive approval broker, generation guard, HMAC signing,
 //!   broad TLS pattern rejection, and mutation serialization
 //! - `tools` & `traffic_tools`: complete 75-tool registry calling `streamglass-core`,
@@ -9,6 +10,7 @@
 //! - `server`: Axum Streamable HTTP `/mcp` listener with strict Host/Origin/Bearer checks,
 //!   16-session cap, per-session 8-RPC pending cap, duplicate ID rejection, and SSE streaming
 
+pub mod approval_text;
 pub mod approvals;
 pub mod config;
 pub mod diagnostics;

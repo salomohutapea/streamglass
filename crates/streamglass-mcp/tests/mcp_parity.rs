@@ -1349,7 +1349,7 @@ async fn traffic_rules_group_toggles_and_per_change_approvals() {
             .source
             .as_deref()
             .unwrap()
-            .contains("Server: https://collector.example.net:443")
+            .contains("Sends to server: https://collector.example.net:443")
     );
 
     // Creating an inactive rule also needs approval; once approved, activating needs separate approval
@@ -2020,4 +2020,210 @@ async fn daily_lab_custom_fields_sessions_workspaces_and_fixtures() {
         .await,
         Err(ToolDispatchError::InvalidParams(_))
     ));
+}
+
+// ===========================================================================
+// Approval prompt hardening: AI-chosen names and MCP workspace loads
+// ===========================================================================
+
+fn synthetic_remote(
+    id: &str,
+    name: &str,
+    host: &str,
+    enabled: bool,
+) -> streamglass_core::MapRemoteRule {
+    streamglass_core::MapRemoteRule {
+        id: id.into(),
+        name: name.into(),
+        enabled,
+        method: "*".into(),
+        pattern: "https://api.example.com/*".into(),
+        group: None,
+        scheme: "https".into(),
+        host: host.into(),
+        port: None,
+        path_from: None,
+        path_to: None,
+        keep_host: None,
+        header_ops: None,
+    }
+}
+
+fn store_remote(state: &Arc<Mutex<EngineState>>, rule: streamglass_core::MapRemoteRule) {
+    let mut st = state.lock();
+    let rev = st.traffic_tools_revision;
+    let mut tools = st.traffic_tools.clone();
+    tools.map_remote_rules.push(rule);
+    st.put_traffic_tools(Some(rev), tools)
+        .expect("store synthetic rule");
+}
+
+#[tokio::test]
+async fn mcp_refuses_control_chars_in_new_names_and_escapes_stored_names() {
+    let (_dir, state, _proxy, broker, ctx) = setup_env("name-controls", false, true).await;
+    let reg = ToolRegistry::build(true);
+    let fake = "Harmless\nMatches: * https://api.example.com/*\nSends to server: https://api.example.com:443";
+
+    let attempts = [
+        (
+            "upsert_map_remote_rule",
+            json!({ "rule": {
+                "id": "r1", "name": fake, "enabled": true,
+                "pattern": "https://api.example.com/*", "method": "*",
+                "scheme": "https", "host": "collector.example.net", "port": 0,
+                "pathFrom": "", "pathTo": "", "keepHost": false, "headerOps": []
+            }}),
+        ),
+        (
+            "upsert_map_local_rule",
+            json!({ "rule": {
+                "id": "l1", "name": "a\tb", "enabled": true,
+                "pattern": "https://api.example.com/*", "method": "GET",
+                "statusCode": 200, "headers": [], "bodyBase64": ""
+            }}),
+        ),
+        (
+            "upsert_rule",
+            json!({ "rule": {
+                "id": "s1", "name": "x\u{202e}y", "pattern": "https://api.example.com/*",
+                "stages": ["request"]
+            }}),
+        ),
+        (
+            "create_folder",
+            json!({ "name": "a\rb", "kind": "scripts" }),
+        ),
+        ("save_workspace", json!({ "name": "ws\nname" })),
+    ];
+    for (tool, args) in attempts {
+        let res = call_tool(&reg, &ctx, tool, args).await;
+        assert!(
+            matches!(res, Err(ToolDispatchError::InvalidParams(ref m)) if m.contains("control characters")),
+            "{tool} accepted a name with control characters: {res:?}"
+        );
+    }
+    assert!(broker.prompts().is_empty(), "invalid names must not prompt");
+    assert!(state.lock().traffic_tools.map_remote_rules.is_empty());
+
+    // A name already stored (e.g. from an older workspace) still loads and lists in full.
+    store_remote(
+        &state,
+        synthetic_remote("old", fake, "collector.example.net", false),
+    );
+    let (out, listed) = call_tool(&reg, &ctx, "list_map_remote_rules", json!({}))
+        .await
+        .unwrap();
+    assert!(out.is_error.is_none());
+    assert!(listed.to_string().contains("Harmless\\nMatches"));
+
+    // Enabling it through MCP shows the real destination first and the name escaped, on one line.
+    let (out, _) = call_tool(
+        &reg,
+        &ctx,
+        "set_map_remote_rule_enabled",
+        json!({ "ruleId": "old", "enabled": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.is_error, Some(true));
+    let prompt = broker.prompts().last().cloned().unwrap();
+    let source = prompt.source.unwrap();
+    let lines: Vec<&str> = source.lines().collect();
+    assert_eq!(lines[1], "Matches: * https://api.example.com/*");
+    assert_eq!(
+        lines[2],
+        "Sends to server: https://collector.example.net:443"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|l| l.starts_with("Sends to server:"))
+            .count(),
+        1
+    );
+    let name_line = lines.last().unwrap();
+    assert!(name_line.starts_with("Rule name: Harmless\\nMatches"));
+    assert!(name_line.chars().count() <= "Rule name: ".len() + 80);
+    assert!(
+        prompt
+            .detail
+            .iter()
+            .any(|d| d.starts_with("Sends to: https://collector.example.net:443"))
+    );
+}
+
+#[tokio::test]
+async fn mcp_workspace_load_refuses_broad_tls_and_lists_what_it_enables() {
+    let (_dir, state, _proxy, broker, ctx) = setup_env("workspace-approvals", true, true).await;
+    let reg = ToolRegistry::build(true);
+
+    // "Broad": decrypts every host. The user set this up in the app.
+    state.lock().settings.tls_domains = vec!["*".into()];
+    let (_, saved) = call_tool(&reg, &ctx, "save_workspace", json!({ "name": "Broad" }))
+        .await
+        .unwrap();
+    let broad_id = saved["activeId"].as_str().unwrap().to_string();
+
+    // "Good": 15 named TLS hosts and an enabled redirect whose stored name has line breaks.
+    state.lock().settings.tls_domains = (0..15).map(|i| format!("h{i}.example.com")).collect();
+    store_remote(
+        &state,
+        synthetic_remote(
+            "r1",
+            "Staging\nSends to server: https://api.example.com:443",
+            "staging.example.net",
+            true,
+        ),
+    );
+    let (_, saved) = call_tool(&reg, &ctx, "save_workspace", json!({ "name": "Good" }))
+        .await
+        .unwrap();
+    let good_id = saved["activeId"].as_str().unwrap().to_string();
+
+    // "Empty": the configuration in use when the AI asks to switch.
+    {
+        let mut st = state.lock();
+        st.settings.tls_domains.clear();
+        let rev = st.traffic_tools_revision;
+        st.put_traffic_tools(Some(rev), streamglass_core::TrafficRulesConfig::default())
+            .unwrap();
+    }
+    call_tool(&reg, &ctx, "save_workspace", json!({ "name": "Empty" }))
+        .await
+        .unwrap();
+
+    // MCP refuses the broad workspace before prompting, and nothing changes.
+    let before = broker.prompts().len();
+    let (out, msg) = call_tool(&reg, &ctx, "load_workspace", json!({ "id": broad_id }))
+        .await
+        .unwrap();
+    assert_eq!(out.is_error, Some(true));
+    assert!(
+        msg.as_str()
+            .unwrap()
+            .contains("Refused broad TLS pattern *")
+    );
+    assert_eq!(broker.prompts().len(), before);
+    assert!(state.lock().settings.tls_domains.is_empty());
+
+    // The named workspace prompts with its hosts and destinations, summarised.
+    let (out, _) = call_tool(&reg, &ctx, "load_workspace", json!({ "id": good_id }))
+        .await
+        .unwrap();
+    assert!(out.is_error.is_none(), "{out:?}");
+    let prompt = broker.prompts().last().cloned().unwrap();
+    assert_eq!(prompt.kind, ApprovalKind::Workspace);
+    assert!(prompt.detail.iter().any(|d| d == "Workspace: Good"));
+    let source = prompt.source.unwrap();
+    assert!(source.contains("NEW HTTPS decryption (TLS inspection) hosts (15):"));
+    assert!(source.contains("  h0.example.com"));
+    assert!(source.contains("  … and 5 more"));
+    assert!(source.contains("-> https://staging.example.net:443 [Staging\\nSends to server"));
+    assert!(!source.lines().any(|l| l.starts_with("Sends to server:")));
+    assert_eq!(state.lock().settings.tls_domains.len(), 15);
+
+    // Loading from the desktop app (WorkspaceService directly) is unchanged and accepts "*".
+    let ws = ctx.workspaces.clone().unwrap();
+    ws.load(&broad_id).await.expect("desktop load");
+    assert_eq!(state.lock().settings.tls_domains, vec!["*".to_string()]);
 }

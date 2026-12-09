@@ -14,7 +14,7 @@ use streamglass_core::{
     self, AssertionConfig, CaptureAnnotation, CaptureRecord, CoreError, CustomFieldConfig,
     FieldLocation, FolderMutation, GateResolution, JourneyGroup, MapLocalRule, NetworkConditioner,
     ProductivityConfig, Rule, SavedFilter, ScenarioConfig, SearchCondition, SettingsUpdate,
-    SseStatus, TrafficRulesConfig,
+    SseStatus, TrafficRulesConfig, WorkspaceSnapshot,
 };
 use streamglass_platform::workspaces::{WorkspaceSaveInput, WorkspaceService};
 use streamglass_proxy::{
@@ -23,6 +23,7 @@ use streamglass_proxy::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::approval_text;
 use crate::approvals::broad_tls_pattern;
 use crate::approvals::{
     self, ApprovalBroker, ApprovalInput, ApprovalKind, DENIED_MESSAGE, MutationLock,
@@ -739,6 +740,39 @@ pub fn parse_req_str(
     Ok(out)
 }
 
+/// Parse a user-visible name: like [`parse_req_str`], but control, line-breaking and
+/// invisible formatting characters are refused so names cannot disguise approval prompts.
+/// Only new MCP input is checked; names already stored keep loading.
+pub fn parse_name(
+    val: Option<&Value>,
+    field: &str,
+    min: usize,
+    max: usize,
+    trim: bool,
+) -> Result<String, ToolDispatchError> {
+    let out = parse_req_str(val, field, min, max, trim)?;
+    if approval_text::has_hidden_chars(&out) {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{field} must not contain control characters, line breaks or invisible formatting characters"
+        )));
+    }
+    Ok(out)
+}
+
+/// Optional form of [`parse_name`].
+pub fn opt_name(
+    val: Option<&Value>,
+    field: &str,
+    min: usize,
+    max: usize,
+    trim: bool,
+) -> Result<Option<String>, ToolDispatchError> {
+    match val {
+        None => Ok(None),
+        Some(v) => Ok(Some(parse_name(Some(v), field, min, max, trim)?)),
+    }
+}
+
 /// Parse an optional string parameter whose UTF-16 length is within `min..=max`.
 pub fn opt_str(
     val: Option<&Value>,
@@ -830,91 +864,13 @@ where
 
     if !redirects.is_empty() || !fixtures.is_empty() || !rewrites.is_empty() {
         let mut sections = Vec::new();
-        for rule in &redirects {
-            let ops: Vec<(&str, &str)> = rule
-                .header_ops
-                .as_deref()
-                .unwrap_or(&[])
+        sections.extend(
+            redirects
                 .iter()
-                .map(|h| (h.op.as_str(), h.name.as_str()))
-                .collect();
-            let path_map = json!([
-                rule.path_from.as_deref().unwrap_or(""),
-                rule.path_to.as_deref().unwrap_or("")
-            ]);
-            let label_name = if rule.name.is_empty() {
-                &rule.id
-            } else {
-                &rule.name
-            };
-            let state_str = if rule.enabled { "enabled" } else { "disabled" };
-            sections.push(format!(
-                "Map Remote • {label_name}\nMatches: {} {}\nState: {state_str}\n\
-                 Server: {}\nPath mapping: {path_map}\nKeep original Host: {}\n\
-                 Header operations: {}",
-                if rule.method.is_empty() {
-                    "*"
-                } else {
-                    &rule.method
-                },
-                rule.pattern,
-                approvals::redirect_target(&rule.scheme, &rule.host, rule.port),
-                rule.keep_host.unwrap_or(false),
-                serde_json::to_string(&ops)?,
-            ));
-        }
-        for rule in &fixtures {
-            let label_name = if rule.name.is_empty() {
-                &rule.id
-            } else {
-                &rule.name
-            };
-            let state_str = if rule.enabled { "enabled" } else { "disabled" };
-            sections.push(format!(
-                "Map Local • {label_name}\nMatches: {} {}\nState: {state_str}\n\
-                 HTTP status: {}\nHeaders: {}\nFixture body: {}",
-                if rule.method.is_empty() {
-                    "*"
-                } else {
-                    &rule.method
-                },
-                rule.pattern,
-                rule.status_code,
-                serde_json::to_string(&rule.headers)?,
-                approvals::fixture_body_summary(&rule.body_base64),
-            ));
-        }
-        for rule in &rewrites {
-            let label_name = if rule.name.is_empty() {
-                &rule.id
-            } else {
-                &rule.name
-            };
-            let state_str = if rule.enabled { "enabled" } else { "disabled" };
-            let status_str = match rule.status_code {
-                Some(c) if c != 0 => c.to_string(),
-                _ => "unchanged".to_string(),
-            };
-            let body_repl = match rule.body_find.as_deref() {
-                Some(find) if !find.is_empty() => serde_json::to_string(&json!([
-                    find,
-                    rule.body_replace.as_deref().unwrap_or("")
-                ]))?,
-                _ => "none".to_string(),
-            };
-            let ops_json = serde_json::to_string(rule.header_ops.as_deref().unwrap_or(&[]))?;
-            sections.push(format!(
-                "Response Rewrite • {label_name}\nMatches: {} {}\nState: {state_str}\n\
-                 HTTP status: {status_str}\nHeader operations: {ops_json}\n\
-                 Body replacement: {body_repl}",
-                if rule.method.is_empty() {
-                    "*"
-                } else {
-                    &rule.method
-                },
-                rule.pattern,
-            ));
-        }
+                .map(|r| approval_text::map_remote_section(r)),
+        );
+        sections.extend(fixtures.iter().map(|r| approval_text::map_local_section(r)));
+        sections.extend(rewrites.iter().map(|r| approval_text::rewrite_section(r)));
         let source = sections.join("\n\n");
         if utf16_len(&source) > 100_000 {
             return Err(ToolDispatchError::tool_error(
@@ -926,16 +882,18 @@ where
         } else {
             ApprovalKind::Redirect
         };
+        let mut detail = vec![
+            concat!(
+                "Review every affected rule below. Redirects and replacement content may ",
+                "cause clients to send data elsewhere.",
+            )
+            .to_string(),
+        ];
+        detail.extend(approval_text::redirect_destination_lines(&redirects));
         ctx.approve(ApprovalInput {
             kind,
             title: "Change how matching traffic is handled".to_string(),
-            detail: vec![
-                concat!(
-                    "Review every affected rule below. Redirects and replacement content may ",
-                    "cause clients to send data elsewhere.",
-                )
-                .to_string(),
-            ],
+            detail,
             source: Some(source),
         })
         .await?;
@@ -945,6 +903,39 @@ where
     let mut st = ctx.state.lock();
     let (_, new_rev) = st.put_traffic_tools(Some(revision), updated)?;
     Ok(new_rev)
+}
+
+/// Hint appended when an MCP workspace load is refused for a broad TLS pattern.
+const WORKSPACE_TLS_HINT: &str =
+    "This workspace can only be loaded from the Streamglass app, not by an AI client.";
+
+/// TLS patterns in `proposed` that are not already in `current`, deduplicated, in order.
+fn added_tls_patterns<'a>(current: &[String], proposed: &'a [String]) -> Vec<&'a str> {
+    let current_set: HashSet<&str> = current.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    proposed
+        .iter()
+        .map(String::as_str)
+        .filter(|d| seen.insert(*d) && !current_set.contains(d))
+        .collect()
+}
+
+/// Refuse TLS patterns an AI client would add that are too broad (see [`broad_tls_pattern`]).
+/// Used for direct settings edits and for MCP workspace loads alike.
+fn refuse_broad_tls_additions(added: &[&str], hint: &str) -> Result<(), ToolDispatchError> {
+    let broad: Vec<String> = added
+        .iter()
+        .copied()
+        .filter(|d| broad_tls_pattern(d))
+        .map(|d| approval_text::escape_capped(d, approval_text::MAX_SUMMARY_VALUE_CHARS))
+        .collect();
+    if broad.is_empty() {
+        return Ok(());
+    }
+    Err(ToolDispatchError::tool_error(format!(
+        "Refused broad TLS pattern {}: AI clients may only unlock named sites such as api.example.com or *.example.com. {hint}",
+        broad.join(", ")
+    )))
 }
 
 async fn approve_field_scripts(
@@ -967,13 +958,30 @@ async fn approve_field_scripts(
         {
             continue;
         }
-        let mut detail = vec![format!("Field: {}", field.name)];
-        for loc in &field.locations {
+        let mut detail = Vec::new();
+        for loc in field
+            .locations
+            .iter()
+            .take(approval_text::MAX_SUMMARY_ITEMS)
+        {
             detail.push(format!(
-                "{} {} · {} {}",
-                loc.method, loc.pattern, loc.source, loc.path
+                "Reads: {} {} · {} {}",
+                approval_text::escape_capped(&loc.method, approval_text::MAX_SUMMARY_VALUE_CHARS),
+                approval_text::escape_capped(&loc.pattern, approval_text::MAX_SUMMARY_VALUE_CHARS),
+                approval_text::escape_capped(&loc.source, approval_text::MAX_SUMMARY_VALUE_CHARS),
+                approval_text::escape_capped(&loc.path, approval_text::MAX_SUMMARY_VALUE_CHARS),
             ));
         }
+        if field.locations.len() > approval_text::MAX_SUMMARY_ITEMS {
+            detail.push(format!(
+                "More locations: {}",
+                field.locations.len() - approval_text::MAX_SUMMARY_ITEMS
+            ));
+        }
+        detail.push(format!(
+            "Field: {}",
+            approval_text::rule_label(&field.name, &field.id)
+        ));
         ctx.approve(ApprovalInput {
             kind: ApprovalKind::Script,
             title: "Run JavaScript on custom field values".to_string(),
@@ -1107,7 +1115,7 @@ fn register_workspace_tools(reg: &mut ToolRegistry) {
             Box::pin(async move {
                 let obj = req_object(&args)?;
                 let id = opt_str(obj.get("id"), "id", 1, 256, false)?;
-                let name = parse_req_str(obj.get("name"), "name", 1, 100, true)?;
+                let name = parse_name(obj.get("name"), "name", 1, 100, true)?;
                 let ws = ctx
                     .workspaces
                     .as_ref()
@@ -1147,18 +1155,33 @@ fn register_workspace_tools(reg: &mut ToolRegistry) {
                 let Some(entry) = list.workspaces.iter().find(|w| w.id == id) else {
                     return Err(ToolDispatchError::tool_error("Workspace not found"));
                 };
+                let Some(config) = ws.config(&id).await else {
+                    return Err(ToolDispatchError::tool_error("Workspace not found"));
+                };
+                // Validate first so invalid workspaces never prompt the user.
+                let mut snapshot: WorkspaceSnapshot =
+                    serde_json::from_value(Value::Object(config.clone())).map_err(|_| {
+                        ToolDispatchError::tool_error("Saved workspace configuration is invalid")
+                    })?;
+                snapshot.validate()?;
+                let current_tls = ctx.state.lock().settings.tls_domains.clone();
+                refuse_broad_tls_additions(
+                    &added_tls_patterns(&current_tls, &snapshot.tls_domains),
+                    WORKSPACE_TLS_HINT,
+                )?;
                 ctx.approve(ApprovalInput {
                     kind: ApprovalKind::Workspace,
                     title: "Load a configuration workspace".into(),
                     detail: vec![
-                        format!("Workspace: {}", entry.name),
+                        format!("Workspace: {}", approval_text::prompt_name(&entry.name)),
                         concat!(
                             "Replaces the current TLS domains, rules, scripts, Map Local, ",
-                            "Map Remote, Rewrite, Block and network settings.",
+                            "Map Remote, Rewrite, Block and network settings. Everything listed ",
+                            "below takes effect as soon as you allow this.",
                         )
                         .into(),
                     ],
-                    source: None,
+                    source: Some(approval_text::workspace_summary(&snapshot, &current_tls)),
                 })
                 .await?;
                 let _guard = ctx.mutation_lock.acquire().await;
@@ -1172,7 +1195,13 @@ fn register_workspace_tools(reg: &mut ToolRegistry) {
                         "Workspace changed while awaiting approval",
                     ));
                 }
-                let updated = ws.load(&id).await?;
+                // TLS settings may have changed while the prompt was open.
+                let current_tls = ctx.state.lock().settings.tls_domains.clone();
+                refuse_broad_tls_additions(
+                    &added_tls_patterns(&current_tls, &snapshot.tls_domains),
+                    WORKSPACE_TLS_HINT,
+                )?;
+                let updated = ws.load_if_unchanged(&id, &config).await?;
                 Ok(serde_json::to_value(updated)?)
             })
         }),
@@ -1233,7 +1262,7 @@ fn register_session_tools(reg: &mut ToolRegistry) {
         Arc::new(|ctx, args, _extra| {
             Box::pin(async move {
                 let obj = req_object(&args)?;
-                let name = parse_req_str(obj.get("name"), "name", 1, 100, true)?;
+                let name = parse_name(obj.get("name"), "name", 1, 100, true)?;
                 let _guard = ctx.mutation_lock.acquire().await;
                 let meta = {
                     let mut st = ctx.state.lock();
@@ -2150,7 +2179,7 @@ fn register_replay_and_lab_tools(reg: &mut ToolRegistry) {
             Box::pin(async move {
                 let obj = args.as_object().ok_or_else(|| ToolDispatchError::invalid_params("Expected object"))?;
                 let record_id = parse_req_str(obj.get("recordId"), "recordId", 1, 256, false)?;
-                let name = parse_req_str(obj.get("name"), "name", 1, 256, true)?;
+                let name = parse_name(obj.get("name"), "name", 1, 256, true)?;
                 let timed_sse = match obj.get("timedSse") {
                     None => false,
                     Some(v) => parse_bool(Some(v), "timedSse")?,
@@ -2161,8 +2190,8 @@ fn register_replay_and_lab_tools(reg: &mut ToolRegistry) {
                     kind: ApprovalKind::Response,
                     title: "Save a captured response as a fixture".into(),
                     detail: vec![
-                        format!("Fixture: {name}"),
-                        format!("Capture ID: {record_id}"),
+                        format!("Capture ID: {}", approval_text::prompt_name(&record_id)),
+                        format!("Fixture: {}", approval_text::prompt_name(&name)),
                         "The fixture will be saved disabled for later review.".into(),
                     ],
                     source: None,
@@ -3176,13 +3205,15 @@ fn register_rule_and_gate_tools(reg: &mut ToolRegistry) {
                     let new_enabled = rule.is_enabled();
                     let scope_changed = previous.is_none_or(|p| rule_script_scope(&rule) != rule_script_scope(p));
                     if script != prev_script || (new_enabled && (!prev_enabled || scope_changed)) {
-                        let rule_label = rule
-                            .extra
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&rule.id);
-                        let method_str = if rule.method.is_empty() { "*" } else { &rule.method };
+                        let rule_label = approval_text::rule_label(
+                            rule.extra.get("name").and_then(Value::as_str).unwrap_or(""),
+                            &rule.id,
+                        );
+                        let method_str = if rule.method.is_empty() {
+                            "*".to_string()
+                        } else {
+                            approval_text::escape_line(&rule.method)
+                        };
                         let mode_str = if rule.breakpoint.unwrap_or(true) {
                             "breakpoint"
                         } else {
@@ -3192,10 +3223,10 @@ fn register_rule_and_gate_tools(reg: &mut ToolRegistry) {
                             kind: ApprovalKind::Script,
                             title: "Run JavaScript on matching traffic".into(),
                             detail: vec![
-                                format!("Rule: {rule_label}"),
-                                format!("Matches: {method_str} {}", rule.pattern),
+                                format!("Matches: {method_str} {}", approval_text::escape_line(&rule.pattern)),
                                 format!("Stages: {}", rule.stages.join(", ")),
                                 format!("Mode: {mode_str}"),
+                                format!("Rule: {rule_label}"),
                                 format!("Script ({} characters):", utf16_len(script)),
                             ],
                             source: Some(script.to_string()),
@@ -3298,7 +3329,7 @@ fn register_rule_and_gate_tools(reg: &mut ToolRegistry) {
                 let obj = args
                     .as_object()
                     .ok_or_else(|| ToolDispatchError::invalid_params("Expected object"))?;
-                let name = parse_req_str(obj.get("name"), "name", 1, 128, true)?;
+                let name = parse_name(obj.get("name"), "name", 1, 128, true)?;
                 let kind = parse_req_str(obj.get("kind"), "kind", 1, 32, false)?;
                 if !matches!(kind.as_str(), "breakpoints" | "scripts") {
                     return Err(ToolDispatchError::invalid_params("Invalid folder kind"));
@@ -3334,7 +3365,7 @@ fn register_rule_and_gate_tools(reg: &mut ToolRegistry) {
                     .as_object()
                     .ok_or_else(|| ToolDispatchError::invalid_params("Expected object"))?;
                 let folder_id = parse_req_str(obj.get("folderId"), "folderId", 1, 256, false)?;
-                let name = parse_req_str(obj.get("name"), "name", 1, 128, true)?;
+                let name = parse_name(obj.get("name"), "name", 1, 128, true)?;
                 let _guard = ctx.mutation_lock.acquire().await;
                 let folder = ctx.state.lock().update_folder(
                     &folder_id,
@@ -3602,30 +3633,11 @@ fn register_settings_and_map_local_tools(reg: &mut ToolRegistry) {
                 let prev_domains = ctx.state.lock().settings.tls_domains.clone();
 
                 if let Some(ref domains) = tls_domains {
-                    let current_set: HashSet<&str> =
-                        prev_domains.iter().map(String::as_str).collect();
-                    let mut seen = HashSet::new();
-                    let mut deduped = Vec::new();
-                    for d in domains {
-                        if seen.insert(d.as_str()) {
-                            deduped.push(d.as_str());
-                        }
-                    }
-                    let added: Vec<&str> = deduped
-                        .into_iter()
-                        .filter(|d| !current_set.contains(d))
-                        .collect();
-                    let broad: Vec<&str> = added
-                        .iter()
-                        .copied()
-                        .filter(|d| broad_tls_pattern(d))
-                        .collect();
-                    if !broad.is_empty() {
-                        return Err(ToolDispatchError::tool_error(format!(
-                            "Refused broad TLS pattern {}: AI clients may only unlock named sites such as api.example.com or *.example.com. The user can add other patterns in Settings.",
-                            broad.join(", ")
-                        )));
-                    }
+                    let added = added_tls_patterns(&prev_domains, domains);
+                    refuse_broad_tls_additions(
+                        &added,
+                        "The user can add other patterns in Settings.",
+                    )?;
                     if !added.is_empty() {
                         let source = added.join("\n");
                         if utf16_len(&source) > 100_000 {
@@ -3877,7 +3889,7 @@ fn register_settings_and_map_local_tools(reg: &mut ToolRegistry) {
                 )?;
                 let rule = MapLocalRule {
                     id: parse_req_str(r_obj.get("id"), "id", 1, 256, false)?,
-                    name: parse_req_str(r_obj.get("name"), "name", 0, 256, false)?,
+                    name: parse_name(r_obj.get("name"), "name", 0, 256, false)?,
                     enabled: parse_bool(r_obj.get("enabled"), "enabled")?,
                     pattern: parse_req_str(r_obj.get("pattern"), "pattern", 1, 4096, false)?,
                     method: parse_req_str(r_obj.get("method"), "method", 0, 64, false)?,
@@ -4302,7 +4314,7 @@ fn parse_custom_field(
         None if allow_missing_id => String::new(),
         other => parse_req_str(other, "id", 1, 128, false)?,
     };
-    let name = parse_req_str(obj.get("name"), "name", 1, 100, false)?;
+    let name = parse_name(obj.get("name"), "name", 1, 100, false)?;
     let script = opt_str(obj.get("script"), "script", 0, 16384, false)?;
     let loc_arr = obj
         .get("locations")
@@ -4656,7 +4668,7 @@ fn parse_scenario_rule(val: &Value) -> Result<ScenarioConfig, ToolDispatchError>
     };
     Ok(ScenarioConfig {
         id: parse_req_str(obj.get("id"), "id", 1, 4096, false)?,
-        name: parse_req_str(obj.get("name"), "name", 1, 4096, false)?,
+        name: parse_name(obj.get("name"), "name", 1, 4096, false)?,
         pattern: parse_req_str(obj.get("pattern"), "pattern", 1, 4096, false)?,
         method: parse_req_str(obj.get("method"), "method", 1, 4096, false)?,
         enabled: parse_bool(obj.get("enabled"), "enabled")?,
@@ -4672,7 +4684,7 @@ fn parse_user_rule(val: &Value) -> Result<Rule, ToolDispatchError> {
         .as_object()
         .ok_or_else(|| ToolDispatchError::invalid_params("rule must be object"))?;
     let id = parse_req_str(obj.get("id"), "id", 1, 256, false)?;
-    let name = opt_str(obj.get("name"), "name", 0, 256, false)?;
+    let name = opt_name(obj.get("name"), "name", 0, 256, false)?;
     let pattern = parse_req_str(obj.get("pattern"), "pattern", 1, 4096, false)?;
     let method = match obj.get("method") {
         None => "*".to_string(),

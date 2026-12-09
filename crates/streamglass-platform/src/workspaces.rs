@@ -416,8 +416,37 @@ impl WorkspaceService {
         self.persist(&mut inner, next).await
     }
 
+    /// Return the saved configuration snapshot for workspace `id` without applying it.
+    pub async fn config(&self, id: &str) -> Option<Map<String, Value>> {
+        let inner = self.lock.lock().await;
+        inner
+            .data
+            .workspaces
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.config.clone())
+    }
+
     /// Switch to the saved workspace `id`, backing up any unsaved active configuration first.
     pub async fn load(&self, id: &str) -> Result<WorkspaceList, PlatformError> {
+        self.load_inner(id, None).await
+    }
+
+    /// Like [`Self::load`], but only when workspace `id` still holds `expected`. MCP uses this
+    /// so the configuration it applies is the one the user reviewed and approved.
+    pub async fn load_if_unchanged(
+        &self,
+        id: &str,
+        expected: &Map<String, Value>,
+    ) -> Result<WorkspaceList, PlatformError> {
+        self.load_inner(id, Some(expected)).await
+    }
+
+    async fn load_inner(
+        &self,
+        id: &str,
+        expected: Option<&Map<String, Value>>,
+    ) -> Result<WorkspaceList, PlatformError> {
         let mut inner = self.lock.lock().await;
         validate_id(id)?;
         let target_config = inner
@@ -427,6 +456,11 @@ impl WorkspaceService {
             .find(|w| w.id == id)
             .map(|w| w.config.clone())
             .ok_or_else(|| PlatformError::InvalidInput("Workspace not found".to_string()))?;
+        if expected.is_some_and(|e| *e != target_config) {
+            return Err(PlatformError::InvalidInput(
+                "Workspace changed while awaiting approval".to_string(),
+            ));
+        }
 
         if inner.data.active_id.as_deref() == Some(id) {
             return Ok(Self::list_from(&inner.data));

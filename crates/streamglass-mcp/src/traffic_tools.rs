@@ -625,7 +625,7 @@ fn parse_rule_input(
         .as_object()
         .ok_or_else(|| ToolDispatchError::invalid_params("rule must be object"))?;
     let id = tools::parse_req_str(obj.get("id"), "id", 1, 256, false)?;
-    let name = tools::parse_req_str(obj.get("name"), "name", 1, 256, false)?;
+    let name = tools::parse_name(obj.get("name"), "name", 1, 256, false)?;
     let enabled = tools::parse_bool(obj.get("enabled"), "enabled")?;
     let pattern = tools::parse_req_str(obj.get("pattern"), "pattern", 1, 4096, false)?;
     let method = tools::parse_req_str(obj.get("method"), "method", 1, 64, false)?;
