@@ -630,6 +630,10 @@ impl Render for WorkbenchRoot {
             .child(self.table.clone());
 
         let content: AnyElement = if layout.hidden {
+            crate::overlays::walkthrough::unregister_walkthrough_target(
+                crate::overlays::walkthrough::targets::INSPECTOR,
+                cx,
+            );
             traffic.into_any_element()
         } else {
             match layout.position {

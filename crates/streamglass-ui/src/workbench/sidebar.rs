@@ -39,7 +39,9 @@ use crate::components::{
     GlassLayer, GlassRadius, GlassSpec, GlassStyle, fade_slide_down, glass, glass_capsule,
     glass_scope_begin, glass_scope_sweep,
 };
-use crate::overlays::walkthrough::{targets, walkthrough_holds_sidebar, walkthrough_target};
+use crate::overlays::walkthrough::{
+    targets, unregister_walkthrough_targets, walkthrough_holds_sidebar, walkthrough_target,
+};
 use crate::prefs::{DEVICE_LABEL_NAME_MAX, DeviceIcon, DeviceLabel, FavoriteKind};
 use crate::state::{
     ActiveOverlay, AppStore, DomainFilter, DomainNode, Library, StoreEvent, matches_sidebar,
@@ -2469,6 +2471,14 @@ impl Render for Sidebar {
                     .child(glass_scope_sweep("sb"))
             }
         } else {
+            unregister_walkthrough_targets(
+                &[
+                    targets::SIDEBAR_DEVICES,
+                    targets::SIDEBAR_APPLICATIONS,
+                    targets::SIDEBAR_DOMAINS,
+                ],
+                cx,
+            );
             let rail = self.render_rail(&palette, cx).into_any_element();
             root.w(px(metrics::SIDEBAR_RAIL_WIDTH))
                 .child(rail)

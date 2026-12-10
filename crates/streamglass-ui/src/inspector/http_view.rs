@@ -243,6 +243,43 @@ pub(crate) fn set_cookie_attribute_rows(cookie: &SetCookie) -> Vec<(&'static str
 /// Cap inline selectable raw body rendering so multi-megabyte payloads never stall layout.
 const RAW_BODY_INLINE_CAP: usize = 128 * 1024;
 
+fn missing_response_state<'a>(
+    record: &'a CaptureRecord,
+    loaded: bool,
+    load_error: Option<&'a str>,
+    complete_glyph: IconName,
+    complete_label: &'a str,
+) -> (IconName, &'a str, Option<&'a str>) {
+    if !loaded && load_error.is_some() {
+        return (IconName::CircleAlert, "Unavailable", load_error);
+    }
+    match record.state.as_str() {
+        "error" => (
+            IconName::CircleAlert,
+            "Request failed",
+            record
+                .error
+                .as_deref()
+                .filter(|e| !e.is_empty())
+                .or(Some("No response was received before the request failed.")),
+        ),
+        "interrupted" => (
+            IconName::CircleAlert,
+            "Request interrupted",
+            record
+                .interruption_reason
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .or(Some(
+                    "The connection was interrupted before a response arrived.",
+                )),
+        ),
+        _ if !loaded => (IconName::Clock, "Loading…", None),
+        "complete" => (complete_glyph, complete_label, None),
+        _ => (IconName::Clock, "Waiting for response…", None),
+    }
+}
+
 fn empty_pane(
     glyph: IconName,
     label: &str,
@@ -1347,6 +1384,24 @@ impl InspectorPanel {
         )
     }
 
+    fn render_missing_response(
+        &self,
+        record: &CaptureRecord,
+        complete_glyph: IconName,
+        complete_label: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let (glyph, label, detail) = missing_response_state(
+            record,
+            self.record.is_some(),
+            self.load_error.as_deref(),
+            complete_glyph,
+            complete_label,
+        );
+        empty_pane(glyph, label, detail, &palette)
+    }
+
     /// Proxyman-style Response -> Headers tab: sticky Key/Value table grid.
     pub(crate) fn render_response_headers(
         &self,
@@ -1354,11 +1409,16 @@ impl InspectorPanel {
         scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(response) = record.response.as_ref() else {
+            return self.render_missing_response(
+                record,
+                IconName::ListFilter,
+                "No Response Headers",
+                cx,
+            );
+        };
         let palette = ActiveStreamglassTheme::palette(cx);
-        let headers = record
-            .response
-            .as_ref()
-            .map_or(&[][..], |r| r.headers.as_slice());
+        let headers = response.headers.as_slice();
         if headers.is_empty() {
             return empty_pane(IconName::ListFilter, "No Response Headers", None, &palette);
         }
@@ -1388,17 +1448,20 @@ impl InspectorPanel {
         scroll: &ScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(response) = record.response.as_ref() else {
+            return self.render_missing_response(
+                record,
+                IconName::Tags,
+                "No Set-Cookie Headers",
+                cx,
+            );
+        };
         let palette = ActiveStreamglassTheme::palette(cx);
-        let raw_values: Vec<String> = record
-            .response
-            .as_ref()
-            .map(|r| {
-                http_structure::header_values(&r.headers, "set-cookie")
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let raw_values: Vec<String> =
+            http_structure::header_values(&response.headers, "set-cookie")
+                .into_iter()
+                .map(str::to_string)
+                .collect();
         let cookies = http_structure::parse_set_cookie(&raw_values);
         if cookies.is_empty() {
             return empty_pane(IconName::Tags, "No Set-Cookie Headers", None, &palette);
@@ -1655,18 +1718,11 @@ impl InspectorPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(response) = record.response.as_ref() else {
+            return self.render_missing_response(record, IconName::Braces, "Empty Body", cx);
+        };
         let palette = ActiveStreamglassTheme::palette(cx);
         let custom_fields = self.render_custom_fields(InspectorTab::Response, cx);
-        let Some(response) = record.response.as_ref() else {
-            let (glyph, label) = if self.record.is_none() && self.load_error.is_some() {
-                (IconName::CircleAlert, "Unavailable")
-            } else if self.record.is_none() {
-                (IconName::Clock, "Loading…")
-            } else {
-                (IconName::Clock, "Waiting for response…")
-            };
-            return empty_pane(glyph, label, None, &palette);
-        };
         let has_image = self.image.as_ref().is_some_and(|i| i.preview.is_some());
         let decoded_panel =
             (self.decode.shown || self.decode.error.is_some()).then(|| {
@@ -1804,17 +1860,10 @@ impl InspectorPanel {
         record: &CaptureRecord,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = ActiveStreamglassTheme::palette(cx);
         let Some(response) = record.response.as_ref() else {
-            let (glyph, label) = if self.record.is_none() && self.load_error.is_some() {
-                (IconName::CircleAlert, "Unavailable")
-            } else if self.record.is_none() {
-                (IconName::Clock, "Loading…")
-            } else {
-                (IconName::Clock, "Waiting for response…")
-            };
-            return empty_pane(glyph, label, None, &palette);
+            return self.render_missing_response(record, IconName::CodeXml, "No Response Data", cx);
         };
+        let palette = ActiveStreamglassTheme::palette(cx);
         let mono = ui::mono_font(cx);
         let proto = http_version_label(record);
         let status = response.status_code.or(record.status_code);
@@ -2242,5 +2291,39 @@ mod tests {
             .load_full_body("rec-lazy".into(), BodySide::Response)
             .expect("lazy load full body");
         assert_eq!(loaded, "{\"preview\":true,\"full\":42}");
+    }
+
+    #[test]
+    fn missing_response_state_distinguishes_errors_and_pending() {
+        let mut failed = CaptureRecord::default();
+        failed.state = "error".to_string();
+        failed.error = Some("Client disconnected".to_string());
+        let (glyph, label, detail) =
+            missing_response_state(&failed, true, None, IconName::Braces, "Empty Body");
+        assert!(matches!(glyph, IconName::CircleAlert));
+        assert_eq!(label, "Request failed");
+        assert_eq!(detail, Some("Client disconnected"));
+
+        let mut interrupted = CaptureRecord::default();
+        interrupted.state = "interrupted".to_string();
+        interrupted.interruption_reason = Some("SSL inspection enabled".to_string());
+        let (_, label, detail) =
+            missing_response_state(&interrupted, true, None, IconName::Braces, "Empty Body");
+        assert_eq!(label, "Request interrupted");
+        assert_eq!(detail, Some("SSL inspection enabled"));
+
+        let mut pending = CaptureRecord::default();
+        pending.state = "pending".to_string();
+        let (_, label, detail) =
+            missing_response_state(&pending, true, None, IconName::Braces, "Empty Body");
+        assert_eq!(label, "Waiting for response…");
+        assert_eq!(detail, None);
+
+        let mut complete = CaptureRecord::default();
+        complete.state = "complete".to_string();
+        let (_, label, detail) =
+            missing_response_state(&complete, true, None, IconName::Braces, "Empty Body");
+        assert_eq!(label, "Empty Body");
+        assert_eq!(detail, None);
     }
 }

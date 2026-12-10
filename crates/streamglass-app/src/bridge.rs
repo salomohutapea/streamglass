@@ -416,6 +416,7 @@ impl UiBackendBridge for RealEngineBridge {
             .block_on(self.runtime.proxy().apply_settings_update(update))
             .map_err(map_core_err)?;
         self.runtime.set_proxy_port(outcome.settings.proxy_port);
+        self.runtime.block_on(self.runtime.sync_setup_site());
         self.runtime.emit_state_updated();
         Ok(self.runtime.settings_snapshot())
     }

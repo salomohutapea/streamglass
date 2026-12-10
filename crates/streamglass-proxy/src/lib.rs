@@ -30,7 +30,7 @@ pub use gates::{
     GateManager, MAX_PAUSED_QUEUE_BYTES, MAX_PAUSED_QUEUE_EVENTS, PausedSseQueue,
     SandboxScriptBridge,
 };
-pub use proxy::{ProxyConfig, ProxyRuntime};
+pub use proxy::{ProxyConfig, ProxyRuntime, SetupPortProvider};
 pub use replay::{
     ReplayIterationResult, ReplayJob, ReplayManager, ReplayRequestInput, StartRepeatJobRequest,
 };

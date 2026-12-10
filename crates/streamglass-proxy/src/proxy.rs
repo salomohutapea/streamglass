@@ -18,7 +18,7 @@ use http::{
 };
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto as server_auto;
 use parking_lot::{Condvar, Mutex, RwLock};
 use rustls_pki_types::CertificateDer;
@@ -70,6 +70,46 @@ const LARGE_MAP_LOCAL_REASON: &str =
 const PAUSED_RESPONSE_REASON: &str =
     "Capture was paused; the complete response body was not retained.";
 
+/// TCP keep-alive idle and probe interval for client and upstream sockets so half-open Wi-Fi
+/// and NAT connections are detected instead of leaving requests hanging indefinitely.
+const TCP_KEEP_ALIVE_TIME: Duration = Duration::from_secs(30);
+const TCP_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// HTTP/2 PING keep-alive cadence and timeout for client and upstream H2 connections.
+const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Handshake deadlines so unreachable upstream peers or stalled TLS clients do not stay pending.
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const UPSTREAM_TLS_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn configure_tcp_keepalive(stream: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new().with_time(TCP_KEEP_ALIVE_TIME);
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "emscripten",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "illumos",
+        target_os = "ios",
+        target_os = "visionos",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "windows",
+        target_os = "cygwin",
+        target_os = "nuttx",
+    ))]
+    let keepalive = keepalive.with_interval(TCP_KEEP_ALIVE_INTERVAL);
+    let sock = socket2::SockRef::from(stream);
+    let _ = sock.set_tcp_keepalive(&keepalive);
+}
+
+/// Callback returning the bound port of Streamglass's phone setup site when it is running.
+pub type SetupPortProvider = Arc<dyn Fn() -> Option<u16> + Send + Sync>;
+
 /// Configuration options for [`ProxyRuntime`].
 #[derive(Clone)]
 pub struct ProxyConfig {
@@ -78,6 +118,7 @@ pub struct ProxyConfig {
     pub app_resolver: Option<Arc<dyn AppAttributionResolver>>,
     pub script_sandbox: Option<Arc<ScriptSandbox>>,
     pub mcp_approval_key: Option<Vec<u8>>,
+    pub setup_port_provider: Option<SetupPortProvider>,
 }
 
 impl std::fmt::Debug for ProxyConfig {
@@ -98,6 +139,7 @@ impl ProxyConfig {
             app_resolver: None,
             script_sandbox: None,
             mcp_approval_key: None,
+            setup_port_provider: None,
         }
     }
 }
@@ -635,6 +677,8 @@ pub(crate) struct ProxyInner {
     deferred_saves: Mutex<HashMap<String, Arc<DeferredSave>>>,
     /// Number of entries in `deferred_saves`, so the common case (none) skips the map lock.
     deferred_save_count: AtomicUsize,
+    /// Optional callback returning Streamglass's active phone setup-site bound port.
+    setup_port_provider: RwLock<Option<SetupPortProvider>>,
 }
 
 /// Full HTTP/1.1 + HTTP/2 forward & MITM proxy runtime.
@@ -709,9 +753,15 @@ impl ProxyRuntime {
             upstream_pools: UpstreamPools::default(),
             deferred_saves: Mutex::new(HashMap::new()),
             deferred_save_count: AtomicUsize::new(0),
+            setup_port_provider: RwLock::new(config.setup_port_provider),
         });
 
         Ok(Self { inner })
+    }
+
+    /// Attach or replace the provider that reports Streamglass's active phone setup-site port.
+    pub fn set_setup_port_provider(&self, provider: SetupPortProvider) {
+        *self.inner.setup_port_provider.write() = Some(provider);
     }
 
     pub fn state(&self) -> &SharedProxyState {
@@ -1130,6 +1180,65 @@ impl ReplayDispatcher for InnerDispatcher {
 }
 
 impl ProxyInner {
+    fn active_setup_port(&self) -> Option<u16> {
+        self.setup_port_provider
+            .read()
+            .as_ref()
+            .and_then(|provider| provider())
+    }
+
+    /// True when retained captures already show decrypted HTTPS traffic for `(client_ip, host)`.
+    /// Distinguishes HTTP/2 coalescing or speculative preconnections from post-handshake pinning.
+    fn has_decrypted_https_for_host(&self, client_ip: &str, host: &str) -> bool {
+        let st = self.state.lock();
+        st.records.values().any(|rec| {
+            rec.kind == "request"
+                && rec.ssl_inspected == Some(true)
+                && rec.is_encrypted != Some(true)
+                && rec.device == client_ip
+                && rec
+                    .host
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(host))
+        })
+    }
+
+    /// Remove recent unpinned `closed-after-handshake` tunnel records for `(client_ip, host)`
+    /// once a sibling connection carries a decrypted HTTPS request (e.g. parallel OkHttp H2 race).
+    fn clear_recent_coalesced_tunnels(&self, client_ip: &str, host: &str, now: f64) {
+        const COALESCED_WINDOW_SECS: f64 = 5.0;
+        let revision = {
+            let mut st = self.state.lock();
+            let ids: Vec<String> = st
+                .records
+                .values()
+                .filter(|rec| {
+                    rec.kind == "tunnel"
+                        && !rec.is_kept()
+                        && rec.ssl_inspected == Some(true)
+                        && rec.device == client_ip
+                        && rec
+                            .host
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(host))
+                        && rec.tls_failure.as_ref().is_some_and(|tf| {
+                            tf.likely_cause == "closed-after-handshake"
+                                && (now - tf.at).abs() <= COALESCED_WINDOW_SECS
+                        })
+                })
+                .map(|rec| rec.id.clone())
+                .collect();
+            if ids.is_empty() {
+                return;
+            }
+            for id in &ids {
+                let _ = st.delete_records(Some(id), None);
+            }
+            st.revision
+        };
+        let _ = self.events_tx.send(ProxyEvent::StateChanged { revision });
+    }
+
     fn cancel_flow(&self, flow_id: &str, reason: &str) {
         if let Some(tok) = self.flow_cancels.lock().get(flow_id) {
             tok.cancel();
@@ -2280,6 +2389,7 @@ async fn accept_loop(
         };
 
         let _ = stream.set_nodelay(true);
+        configure_tcp_keepalive(&stream);
         let client_ip = parse_address(&peer_addr.ip().to_string())
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| peer_addr.ip().to_string());
@@ -2419,6 +2529,11 @@ async fn serve_client_connection(
 
     let mut builder = server_auto::Builder::new(TokioExecutor::new());
     builder.http1().preserve_header_case(true);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+        .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
     let conn = builder.serve_connection_with_upgrades(io, service);
     tokio::pin!(conn);
 
@@ -2492,7 +2607,7 @@ async fn handle_connect_request(
         )
     })?;
 
-    if let Err(reason) = check_lan_flow_async(&inner, &client_ip, &host, port).await {
+    if let Err(reason) = check_lan_flow_async(&inner, &client_ip, &host, port, false).await {
         return Ok(plain_response(StatusCode::FORBIDDEN, &reason));
     }
 
@@ -2543,10 +2658,21 @@ async fn handle_connect_request(
 
         tokio::spawn(async move {
             let _conn_guard = conn_guard;
-            let upgraded = match upgrade_fut.await {
+            let upgraded = match tokio::select! {
+                _ = conn_cancel.cancelled() => {
+                    if let Some(tid) = tunnel_id_mitm {
+                        inner_mitm.cancel_flow(&tid, "Connection closed");
+                    }
+                    return;
+                }
+                res = upgrade_fut => res,
+            } {
                 Ok(u) => u,
                 Err(err) => {
                     tracing::debug!(error = %err, "CONNECT upgrade failed");
+                    if let Some(tid) = tunnel_id_mitm {
+                        inner_mitm.cancel_flow(&tid, &err.to_string());
+                    }
                     return;
                 }
             };
@@ -2565,7 +2691,25 @@ async fn handle_connect_request(
             };
 
             let acceptor = TlsAcceptor::from(server_cfg);
-            let tls_stream = match acceptor.accept(TokioIo::new(upgraded)).await {
+            let accept_res = tokio::select! {
+                _ = conn_cancel.cancelled() => {
+                    if let Some(tid) = tunnel_id_mitm {
+                        inner_mitm.cancel_flow(&tid, "Connection closed");
+                    }
+                    return;
+                }
+                res = tokio::time::timeout(
+                    CLIENT_TLS_HANDSHAKE_TIMEOUT,
+                    acceptor.accept(TokioIo::new(upgraded)),
+                ) => match res {
+                    Ok(inner_res) => inner_res,
+                    Err(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Client TLS handshake timed out",
+                    )),
+                },
+            };
+            let tls_stream = match accept_res {
                 Ok(s) => s,
                 Err(err) => {
                     let reason = err.to_string();
@@ -2653,6 +2797,11 @@ async fn handle_connect_request(
 
             let mut builder = server_auto::Builder::new(TokioExecutor::new());
             builder.http1().preserve_header_case(true);
+            builder
+                .http2()
+                .timer(TokioTimer::new())
+                .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+                .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT);
             let conn = builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc);
             tokio::pin!(conn);
 
@@ -2670,19 +2819,48 @@ async fn handle_connect_request(
             if requests_seen.load(Ordering::Acquire) == 0
                 && let Some(tid) = provisional_tunnel.lock().take()
             {
-                inner_mitm.update_and_announce(&tid, |rec| {
-                    if matches!(rec.state.as_str(), "error" | "interrupted") {
-                        return false;
+                if inner_mitm.has_decrypted_https_for_host(&client_ip_mitm, &host_mitm) {
+                    // This device already exchanges decrypted HTTPS requests with this host, so a
+                    // zero-request inspected socket is an unused parallel/coalesced connection
+                    // (e.g. OkHttp HTTP/2 pooling), not certificate pinning.
+                    let deleted_rev = {
+                        let mut st = inner_mitm.state.lock();
+                        if let Some(mut rec) = st.records.get(&tid).cloned() {
+                            if rec.is_kept() {
+                                if !matches!(rec.state.as_str(), "error" | "interrupted") {
+                                    rec.state = "complete".to_string();
+                                    rec.ssl_inspected = Some(true);
+                                    let _ = st.save_record(rec);
+                                }
+                                Some(st.revision)
+                            } else {
+                                let _ = st.delete_records(Some(&tid), None);
+                                Some(st.revision)
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(revision) = deleted_rev {
+                        let _ = inner_mitm
+                            .events_tx
+                            .send(ProxyEvent::StateChanged { revision });
                     }
-                    rec.state = "complete".to_string();
-                    rec.ssl_inspected = Some(true);
-                    if rec.tls_failure.is_none() {
-                        rec.tls_failure = Some(TlsFailureTracker::closed_after_handshake_info(
-                            now_epoch_secs(),
-                        ));
-                    }
-                    true
-                });
+                } else {
+                    inner_mitm.update_and_announce(&tid, |rec| {
+                        if matches!(rec.state.as_str(), "error" | "interrupted") {
+                            return false;
+                        }
+                        rec.state = "complete".to_string();
+                        rec.ssl_inspected = Some(true);
+                        if rec.tls_failure.is_none() {
+                            rec.tls_failure = Some(TlsFailureTracker::closed_after_handshake_info(
+                                now_epoch_secs(),
+                            ));
+                        }
+                        true
+                    });
+                }
             }
         });
 
@@ -2693,10 +2871,16 @@ async fn handle_connect_request(
     }
 
     // Opaque CONNECT tunnel (not allowlisted for SSL inspection)
+    let mut tunnel_cancel_on_drop = tunnel_id
+        .as_ref()
+        .map(|tid| CancelOnDrop::new(Arc::clone(&inner), tid.clone(), conn_cancel.child_token()));
     let (mut upstream_tcp, resolved_ip) =
         match connect_upstream_tcp(&inner, &conn_id, &client_ip, client_port, &host, port).await {
             Ok(pair) => pair,
             Err(err) => {
+                if let Some(guard) = tunnel_cancel_on_drop.as_mut() {
+                    guard.disarm();
+                }
                 if let Some(tid) = tunnel_id {
                     inner.cancel_flow(&tid, &err);
                 }
@@ -2732,10 +2916,23 @@ async fn handle_connect_request(
     let inner_tunnel = Arc::clone(&inner);
     tokio::spawn(async move {
         let _conn_guard = conn_guard;
-        let upgraded = match upgrade_fut.await {
+        let upgraded = match tokio::select! {
+            _ = conn_cancel.cancelled() => {
+                inner_tunnel.tunnel_tracker.remove(&_conn_guard.conn_id);
+                if let Some(tid) = tunnel_id {
+                    inner_tunnel.cancel_flow(&tid, "Connection closed");
+                }
+                return;
+            }
+            res = upgrade_fut => res,
+        } {
             Ok(u) => u,
             Err(err) => {
                 tracing::debug!(error = %err, "Opaque CONNECT upgrade failed");
+                inner_tunnel.tunnel_tracker.remove(&_conn_guard.conn_id);
+                if let Some(tid) = tunnel_id {
+                    inner_tunnel.cancel_flow(&tid, &err.to_string());
+                }
                 return;
             }
         };
@@ -2756,6 +2953,9 @@ async fn handle_connect_request(
             });
         }
     });
+    if let Some(guard) = tunnel_cancel_on_drop.as_mut() {
+        guard.disarm();
+    }
 
     Ok(Response::builder()
         .status(StatusCode::OK)
@@ -2806,7 +3006,13 @@ async fn handle_http_request(
         }
     };
 
-    if let Err(reason) = check_lan_flow_async(&inner, &client_ip, &parts.host, parts.port).await {
+    if is_https {
+        inner.clear_recent_coalesced_tunnels(&client_ip, &parts.host, now_epoch_secs());
+    }
+
+    if let Err(reason) =
+        check_lan_flow_async(&inner, &client_ip, &parts.host, parts.port, !is_https).await
+    {
         return Ok(plain_response(StatusCode::FORBIDDEN, &reason));
     }
 
@@ -5106,18 +5312,23 @@ async fn check_lan_flow_async(
     client_ip: &str,
     host: &str,
     port: u16,
+    allow_setup_site: bool,
 ) -> Result<(), String> {
     if parse_address(client_ip).is_some_and(|ip| ip.is_loopback()) {
         return Ok(());
     }
     let resolved = resolve_host_ips(host, port).await;
+    let setup_port = allow_setup_site
+        .then(|| inner.active_setup_port())
+        .flatten();
     let (res, prune, revision) = {
         let mut st = inner.state.lock();
         let mgmt_port = st.management_port;
         let mut settings_copy = st.settings.clone();
-        let (res, prune) = st.lan_guard.check_flow_with_prune(
+        let (res, prune) = st.lan_guard.check_flow_with_prune_and_setup_port(
             &mut settings_copy,
             mgmt_port,
+            setup_port,
             client_ip,
             host,
             &resolved,
@@ -5151,8 +5362,8 @@ async fn connect_upstream_tcp(
     port: u16,
 ) -> Result<(TcpStream, IpAddr), String> {
     let addr_str =
-        resolve_upstream_dial(inner, conn_id, client_ip, client_port, host, port).await?;
-    connect_upstream_dial(inner, client_ip, host, port, &addr_str).await
+        resolve_upstream_dial(inner, conn_id, client_ip, client_port, host, port, false).await?;
+    connect_upstream_dial(inner, client_ip, host, port, &addr_str, false).await
 }
 
 /// Apply Android alias routing and the pre-connect LAN-guard check, and return the `host:port`
@@ -5164,6 +5375,7 @@ async fn resolve_upstream_dial(
     client_port: u16,
     host: &str,
     port: u16,
+    allow_setup_site: bool,
 ) -> Result<String, String> {
     let mut dial_host = host
         .trim_start_matches('[')
@@ -5190,7 +5402,7 @@ async fn resolve_upstream_dial(
     }
 
     if is_lan_client_addr(client_ip) {
-        check_lan_flow_async(inner, client_ip, host, port).await?;
+        check_lan_flow_async(inner, client_ip, host, port, allow_setup_site).await?;
     }
 
     Ok(if dial_host.contains(':') {
@@ -5207,11 +5419,14 @@ async fn connect_upstream_dial(
     host: &str,
     port: u16,
     addr_str: &str,
+    allow_setup_site: bool,
 ) -> Result<(TcpStream, IpAddr), String> {
-    let stream = TcpStream::connect(addr_str)
+    let stream = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr_str))
         .await
+        .map_err(|_| format!("Upstream connect timed out ({addr_str})"))?
         .map_err(|e| format!("Upstream connect failed ({addr_str}): {e}"))?;
     let _ = stream.set_nodelay(true);
+    configure_tcp_keepalive(&stream);
     let peer = stream
         .peer_addr()
         .map_err(|e| format!("Failed to read peer address: {e}"))?;
@@ -5223,7 +5438,7 @@ async fn connect_upstream_dial(
         ));
     }
     let peer_ip = peer.ip();
-    check_upstream_peer(inner, client_ip, host, port, peer_ip)?;
+    check_upstream_peer(inner, client_ip, host, port, peer_ip, allow_setup_site)?;
     Ok((stream, peer_ip))
 }
 
@@ -5255,12 +5470,17 @@ fn check_upstream_peer(
     host: &str,
     port: u16,
     peer_ip: IpAddr,
+    allow_setup_site: bool,
 ) -> Result<(), String> {
     if is_lan_client_addr(client_ip) {
+        let setup_port = allow_setup_site
+            .then(|| inner.active_setup_port())
+            .flatten();
         let st = inner.state.lock();
-        if let Some(reason) = st.lan_guard.check_connected_peer(
+        if let Some(reason) = st.lan_guard.check_connected_peer_with_setup_port(
             &st.settings,
             st.management_port,
+            setup_port,
             client_ip,
             host,
             peer_ip,
@@ -5320,6 +5540,7 @@ async fn send_upstream(
     mut timing: Option<&mut TimingInput>,
 ) -> Result<Response<Incoming>, UpstreamFailure> {
     let is_https = parts.scheme.eq_ignore_ascii_case("https");
+    let allow_setup_site = !is_https;
     let dial = resolve_upstream_dial(
         inner,
         conn_id,
@@ -5327,6 +5548,7 @@ async fn send_upstream(
         client_port,
         &parts.host,
         parts.port,
+        allow_setup_site,
     )
     .await
     .map_err(UpstreamFailure::Connect)?;
@@ -5339,8 +5561,15 @@ async fn send_upstream(
     let pool = inner.upstream_pools.get(conn_id);
 
     if let Some((mut sender, peer_ip)) = pool.as_ref().and_then(|p| p.checkout(&key)) {
-        check_upstream_peer(inner, client_ip, &parts.host, parts.port, peer_ip)
-            .map_err(UpstreamFailure::Connect)?;
+        check_upstream_peer(
+            inner,
+            client_ip,
+            &parts.host,
+            parts.port,
+            peer_ip,
+            allow_setup_site,
+        )
+        .map_err(UpstreamFailure::Connect)?;
         if let Some(t) = timing.as_deref_mut() {
             t.connect_start_s = None;
             t.tcp_setup_s = None;
@@ -5359,6 +5588,11 @@ async fn send_upstream(
                 return Ok(resp);
             }
             Err(mut err) => {
+                if sender.is_h2()
+                    && let Some(pool) = &pool
+                {
+                    pool.evict_unready_h2(&key);
+                }
                 body = match (err.take_message(), retry_body) {
                     // Not written to the connection: safe to send on a new one.
                     (Some(unsent), _) => unsent.into_body(),
@@ -5376,10 +5610,16 @@ async fn send_upstream(
     if let Some(t) = timing.as_deref_mut() {
         t.connect_start_s = Some(now_epoch_secs());
     }
-    let (tcp_stream, peer_ip) =
-        connect_upstream_dial(inner, client_ip, &parts.host, parts.port, &dial)
-            .await
-            .map_err(UpstreamFailure::Connect)?;
+    let (tcp_stream, peer_ip) = connect_upstream_dial(
+        inner,
+        client_ip,
+        &parts.host,
+        parts.port,
+        &dial,
+        allow_setup_site,
+    )
+    .await
+    .map_err(UpstreamFailure::Connect)?;
     let _ = tcp_stream.set_nodelay(true);
     if let Some(t) = timing.as_deref_mut() {
         t.tcp_setup_s = Some(now_epoch_secs());
@@ -5392,15 +5632,22 @@ async fn send_upstream(
             .map_err(|e| UpstreamFailure::Build(std::io::Error::other(e.to_string())))?;
         let server_name = upstream_server_name(&parts.host)
             .map_err(|e| UpstreamFailure::Build(std::io::Error::other(e.to_string())))?;
-        let tls_stream = TlsConnector::from(client_cfg)
-            .connect(server_name, tcp_stream)
-            .await
-            .map_err(|e| UpstreamFailure::Tls(e.to_string()))?;
+        let tls_stream = tokio::time::timeout(
+            UPSTREAM_TLS_TIMEOUT,
+            TlsConnector::from(client_cfg).connect(server_name, tcp_stream),
+        )
+        .await
+        .map_err(|_| UpstreamFailure::Tls("Upstream TLS handshake timed out".to_string()))?
+        .map_err(|e| UpstreamFailure::Tls(e.to_string()))?;
         if let Some(t) = timing.as_deref_mut() {
             t.tls_setup_s = Some(now_epoch_secs());
         }
         if tls_stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
             let (sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+                .timer(TokioTimer::new())
+                .keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
+                .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+                .keep_alive_while_idle(true)
                 .handshake(TokioIo::new(tls_stream))
                 .await
                 .map_err(|e| UpstreamFailure::Request(e.to_string()))?;

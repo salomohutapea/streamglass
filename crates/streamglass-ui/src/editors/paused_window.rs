@@ -2799,7 +2799,7 @@ impl PausedWindow {
                         .child(div().w(px(110.0)).flex_none().child(field(
                             "Method",
                             div().font_family(mono.clone()).child(bordered_input(
-                                Input::new(&self.method).disabled(read_only),
+                                Input::new(&self.method).readonly(read_only),
                                 palette,
                             )),
                             palette,
@@ -2807,7 +2807,7 @@ impl PausedWindow {
                         .child(div().flex_1().min_w_0().child(field(
                             "URL",
                             div().font_family(mono.clone()).child(bordered_input(
-                                Input::new(&self.url).disabled(read_only),
+                                Input::new(&self.url).readonly(read_only),
                                 palette,
                             )),
                             palette,
@@ -2851,7 +2851,7 @@ impl PausedWindow {
                                 .gap(px(space::MD))
                                 .child(div().w(px(120.0)).font_family(mono.clone()).child(
                                     bordered_input_invalid(
-                                        Input::new(&self.status).disabled(read_only),
+                                        Input::new(&self.status).readonly(read_only),
                                         !status_valid,
                                         palette,
                                     ),
@@ -2873,7 +2873,7 @@ impl PausedWindow {
                         field(
                             "Event type",
                             div().font_family(mono.clone()).child(bordered_input(
-                                Input::new(&self.event).disabled(read_only),
+                                Input::new(&self.event).readonly(read_only),
                                 palette,
                             )),
                             palette,
@@ -2889,7 +2889,7 @@ impl PausedWindow {
                             .child(div().flex_1().min_w_0().child(field(
                                 "ID",
                                 div().font_family(mono.clone()).child(bordered_input(
-                                    Input::new(&self.event_id).disabled(read_only),
+                                    Input::new(&self.event_id).readonly(read_only),
                                     palette,
                                 )),
                                 palette,
@@ -2905,7 +2905,7 @@ impl PausedWindow {
                                         "Retry",
                                         div().font_family(mono.clone()).child(
                                             bordered_input_invalid(
-                                                Input::new(&self.retry).disabled(read_only),
+                                                Input::new(&self.retry).readonly(read_only),
                                                 retry_invalid,
                                                 palette,
                                             ),
@@ -3042,7 +3042,7 @@ impl PausedWindow {
                             Editor::new(&self.decoded)
                                 .h(relative(1.0))
                                 .border_color(line_strong)
-                                .disabled(!editable || read_only)
+                                .readonly(!editable || read_only)
                                 .aria_label("Decoded response body"),
                             Some(self.edit_scroll.clone()),
                         )
@@ -3132,7 +3132,7 @@ impl PausedWindow {
                             Editor::new(&self.body)
                                 .h(relative(1.0))
                                 .border_color(body_border)
-                                .disabled(locked)
+                                .readonly(locked)
                                 .aria_label(body_label),
                             Some(self.edit_scroll.clone()),
                         )
@@ -3328,7 +3328,7 @@ impl PausedWindow {
                                                             .child(bordered_input(
                                                                 Input::new(&row.name)
                                                                     .small()
-                                                                    .disabled(read_only)
+                                                                    .readonly(read_only)
                                                                     .aria_label(format!(
                                                                         "Header name {}",
                                                                         idx + 1
@@ -3344,7 +3344,7 @@ impl PausedWindow {
                                                             .child(bordered_input(
                                                                 Input::new(&row.value)
                                                                     .small()
-                                                                    .disabled(read_only)
+                                                                    .readonly(read_only)
                                                                     .aria_label(format!(
                                                                         "Header value {}",
                                                                         idx + 1
@@ -3397,7 +3397,7 @@ impl PausedWindow {
                                     Editor::new(&self.headers)
                                         .h(px(150.0))
                                         .border_color(border)
-                                        .disabled(read_only)
+                                        .readonly(read_only)
                                         .aria_label("Headers (JSON pairs)"),
                                     Some(self.edit_scroll.clone()),
                                 ),
@@ -3509,9 +3509,10 @@ impl PausedWindow {
                     )
                     .child(
                         Button::new("dismiss-ended")
-                            .label("Dismiss")
+                            .label("Dismiss ⌘↵")
                             .primary()
                             .px(px(space::XL))
+                            .tooltip("Dismiss this disconnected item (⌘↵)")
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.dismiss(window, cx)
@@ -4004,14 +4005,15 @@ impl Render for PausedWindow {
                 }),
             )
             .on_action(cx.listener(|this, _: &actions::ContinueGate, window, cx| {
-                if !this.confirm_drop_all
-                    && !this.model.busy
-                    && this
-                        .model
-                        .current()
-                        .is_some_and(|entry| entry.ended.is_none())
-                {
-                    this.resolve(GateAction::Continue, window, cx);
+                if this.confirm_drop_all || this.model.busy {
+                    return;
+                }
+                if let Some(entry) = this.model.current() {
+                    if entry.ended.is_some() {
+                        this.dismiss(window, cx);
+                    } else {
+                        this.resolve(GateAction::Continue, window, cx);
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::DropGate, window, cx| {

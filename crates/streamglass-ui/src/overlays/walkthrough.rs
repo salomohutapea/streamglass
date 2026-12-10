@@ -27,8 +27,6 @@ use crate::windows::ui;
 
 /// Re-measure cadence while the walkthrough is open.
 pub const MEASURE_EVERY: Duration = Duration::from_millis(120);
-/// Targets painted within this window of the newest registration belong to the latest frame.
-const FRAME_SLACK: Duration = Duration::from_millis(60);
 /// Tip height used for placement before layout (title + two text lines + footer).
 const TIP_HEIGHT_ESTIMATE: f32 = 150.0;
 
@@ -206,10 +204,18 @@ pub enum TipSide {
     Left,
 }
 
-/// Bounds of every target painted recently.
+fn rect_changed(a: Rect, b: Rect) -> bool {
+    (a.left - b.left).abs() > 0.5
+        || (a.top - b.top).abs() > 0.5
+        || (a.width - b.width).abs() > 0.5
+        || (a.height - b.height).abs() > 0.5
+}
+
+/// Bounds of every currently mounted walkthrough target.
 #[derive(Debug, Default)]
 pub struct WalkthroughTargets {
-    seen: HashMap<String, (Rect, Instant)>,
+    seen: HashMap<String, Rect>,
+    generation: u64,
     /// The walkthrough currently points at a sidebar stop (the sidebar should stay expanded).
     pub hold_sidebar: bool,
 }
@@ -217,22 +223,40 @@ pub struct WalkthroughTargets {
 impl Global for WalkthroughTargets {}
 
 impl WalkthroughTargets {
-    /// Records the window bounds observed for `id` at `at`.
-    pub fn register(&mut self, id: &str, rect: Rect, at: Instant) {
-        self.seen.insert(id.to_owned(), (rect, at));
+    /// Records the window bounds observed for `id`.
+    ///
+    /// Separate GPUI views repaint independently when their own state changes, so targets remain
+    /// registered across frames until explicitly cleared with [`Self::unregister`].
+    pub fn register(&mut self, id: &str, rect: Rect, _at: Instant) {
+        let changed = self
+            .seen
+            .get(id)
+            .is_none_or(|prev| rect_changed(*prev, rect));
+        if changed {
+            self.seen.insert(id.to_owned(), rect);
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
-    /// Targets visible in the latest frame (registered near the newest registration).
+    /// Removes `id` when its owning view unmounts or hides it.
+    pub fn unregister(&mut self, id: &str) {
+        if self.seen.remove(id).is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Monotonic counter bumped whenever any target is added, moved, resized, or removed.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Mounted target with non-zero layout bounds.
     fn visible(&self, id: &str) -> Option<Rect> {
-        let newest = self.seen.values().map(|(_, at)| *at).max()?;
         self.seen
             .get(id)
-            .filter(|(r, at)| {
-                newest.saturating_duration_since(*at) <= FRAME_SLACK
-                    && r.width > 1.0
-                    && r.height > 1.0
-            })
-            .map(|(r, _)| *r)
+            .copied()
+            .filter(|r| r.width > 1.0 && r.height > 1.0)
     }
 
     /// Stops that currently have something to point at (`availableStops`).
@@ -264,6 +288,23 @@ pub fn register_walkthrough_target(id: &str, bounds: Bounds<Pixels>, cx: &mut Ap
         Rect::from_bounds(bounds),
         Instant::now(),
     );
+}
+
+/// Clear a target when its owning view hides or unmounts it.
+pub fn unregister_walkthrough_target(id: &str, cx: &mut App) {
+    if cx.has_global::<WalkthroughTargets>() {
+        cx.global_mut::<WalkthroughTargets>().unregister(id);
+    }
+}
+
+/// Clear several targets at once when a container hides or collapses.
+pub fn unregister_walkthrough_targets(ids: &[&str], cx: &mut App) {
+    if cx.has_global::<WalkthroughTargets>() {
+        let targets = cx.global_mut::<WalkthroughTargets>();
+        for id in ids {
+            targets.unregister(id);
+        }
+    }
 }
 
 /// An invisible absolute marker that registers its parent's bounds under `id`; add it as a child
@@ -375,7 +416,11 @@ struct MeasureTimer(bool);
 impl Global for MeasureTimer {}
 
 fn end(cx: &mut App) {
+    let was_holding = cx.default_global::<WalkthroughTargets>().hold_sidebar;
     cx.default_global::<WalkthroughTargets>().hold_sidebar = false;
+    if was_holding {
+        crate::store(cx).update(cx, |_, cx| cx.notify());
+    }
     super::dismiss(cx);
 }
 
@@ -396,18 +441,37 @@ impl OverlayHost {
             zoom::logical(viewport.width),
             zoom::logical(viewport.height),
         );
-        let stops = cx.default_global::<WalkthroughTargets>().available_stops();
+        let (stops, targets_gen) = {
+            let targets = cx.default_global::<WalkthroughTargets>();
+            (targets.available_stops(), targets.generation())
+        };
         if !cx.default_global::<MeasureTimer>().0 {
             cx.default_global::<MeasureTimer>().0 = true;
+            let mut last_gen = targets_gen;
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(MEASURE_EVERY).await;
-                let _ = this.update(cx, |_, cx| {
-                    cx.default_global::<MeasureTimer>().0 = false;
-                    if crate::store(cx).read(cx).overlay == crate::state::ActiveOverlay::Walkthrough
-                    {
-                        cx.notify();
+                loop {
+                    cx.background_executor().timer(MEASURE_EVERY).await;
+                    let keep_going = this
+                        .update(cx, |_, cx| {
+                            if crate::store(cx).read(cx).overlay
+                                != crate::state::ActiveOverlay::Walkthrough
+                            {
+                                cx.default_global::<MeasureTimer>().0 = false;
+                                return false;
+                            }
+                            let current_gen =
+                                cx.default_global::<WalkthroughTargets>().generation();
+                            if current_gen != last_gen {
+                                last_gen = current_gen;
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
                     }
-                });
+                }
             })
             .detach();
         }
@@ -415,8 +479,16 @@ impl OverlayHost {
         let index = self.walkthrough_step.min(count.saturating_sub(1));
         let stop = stops.get(index).copied();
         let spot = stop.and_then(|s| cx.global::<WalkthroughTargets>().spot(&s, vp));
-        cx.default_global::<WalkthroughTargets>().hold_sidebar = stop.is_some_and(|s| s.sidebar);
+        let next_hold_sidebar = stop.is_some_and(|s| s.sidebar);
+        let prev_hold_sidebar = cx.default_global::<WalkthroughTargets>().hold_sidebar;
+        if next_hold_sidebar != prev_hold_sidebar {
+            cx.default_global::<WalkthroughTargets>().hold_sidebar = next_hold_sidebar;
+            cx.defer(|cx| {
+                crate::store(cx).update(cx, |_, cx| cx.notify());
+            });
+        }
         let has_records = !crate::store(cx).read(cx).snapshot.records.is_empty();
+        let last = count > 0 && index + 1 == count;
 
         let mut root = div()
             .absolute()
@@ -430,6 +502,13 @@ impl OverlayHost {
                 match event.keystroke.key.as_str() {
                     "right" => this.go_walkthrough(1, count, cx),
                     "left" => this.go_walkthrough(-1, count, cx),
+                    "enter" | "return" => {
+                        if last {
+                            end(cx);
+                        } else {
+                            this.go_walkthrough(1, count, cx);
+                        }
+                    }
                     "escape" => end(cx),
                     _ => return,
                 }
@@ -496,7 +575,6 @@ impl OverlayHost {
 
         let tip_w = metrics::WALKTHROUGH_TIP_WIDTH.min(vp.0 - metrics::OVERLAY_VIEWPORT_GUTTER);
         let (_, left, top) = place_tooltip(spot, (tip_w, TIP_HEIGHT_ESTIMATE), vp);
-        let last = index + 1 == count;
         let text = if has_records {
             stop.text
         } else {
@@ -520,7 +598,6 @@ impl OverlayHost {
             .bg(p.raised.to_hsla())
             .shadow_lg()
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .text_size(px(typography::H2))
@@ -580,7 +657,7 @@ impl OverlayHost {
                     ),
             )
             .with_animation(
-                SharedString::from(format!("walk-tip-{index}-{}", self.overlay_epoch)),
+                SharedString::from(format!("walk-tip-{}-{}", stop.id, self.overlay_epoch)),
                 Animation::new(Duration::from_millis(motion::CONTENT_SWAP_MS))
                     .with_easing(ease_out_quint()),
                 move |el, d| {
@@ -606,7 +683,7 @@ mod tests {
     }
 
     #[test]
-    fn only_targets_from_the_latest_frame_count() {
+    fn targets_persist_across_independent_view_paints_until_unregistered() {
         let t0 = Instant::now();
         let mut t = WalkthroughTargets::default();
         assert!(t.available_stops().is_empty());
@@ -629,9 +706,12 @@ mod tests {
         let ids: Vec<_> = t.available_stops().iter().map(|s| s.id).collect();
         assert_eq!(
             ids,
-            vec!["capture", "table"],
-            "stale inspector and zero-size rules skipped"
+            vec!["capture", "table", "inspector"],
+            "independently painted views stay visible; zero-size rules skipped"
         );
+        t.unregister(targets::INSPECTOR);
+        let ids_after: Vec<_> = t.available_stops().iter().map(|s| s.id).collect();
+        assert_eq!(ids_after, vec!["capture", "table"]);
     }
 
     #[test]

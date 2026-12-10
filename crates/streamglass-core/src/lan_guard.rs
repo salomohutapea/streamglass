@@ -764,11 +764,16 @@ impl LanGuard {
                 .iter()
                 .chain(translated.iter())
                 .any(|&ip| is_mac_probe(ip));
+        let is_setup_site =
+            own && policy.setup_port.is_some_and(|setup_port| {
+                port == setup_port && port != policy.management_port && port != policy.proxy_port
+            }) && parse_address(host_trimmed)
+                .is_some_and(|ip| is_mac_probe(ip) && !ip.is_loopback() && !ip.is_unspecified());
 
         if own
             && (port == policy.management_port
                 || port == policy.proxy_port
-                || !DEV_SERVER_PORTS.contains(&port))
+                || (!DEV_SERVER_PORTS.contains(&port) && !is_setup_site))
         {
             return Some(format!(
                 "Streamglass blocked a LAN device from reaching {host}:{port}: this Mac's services \
@@ -778,6 +783,7 @@ are available only on dev-server ports; proxy and management ports are always bl
 
         if own
             && port != 8081
+            && !is_setup_site
             && !(destination_allowed(&policy.allowed_destinations, host)
                 || parsed.iter().chain(translated.iter()).any(|&ip| {
                     is_mac_probe(ip)
@@ -846,6 +852,31 @@ addresses need approval in Settings → Proxy → LAN destinations."
         port: u16,
         now: f64,
     ) -> (Result<(), String>, LanPruneResult) {
+        self.check_flow_with_prune_and_setup_port(
+            settings,
+            management_port,
+            None,
+            client_addr,
+            host,
+            resolved_addrs,
+            port,
+            now,
+        )
+    }
+
+    /// Check a flow, allowing plain-HTTP requests to Streamglass's own active phone setup site.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_flow_with_prune_and_setup_port(
+        &mut self,
+        settings: &mut Settings,
+        management_port: u16,
+        setup_port: Option<u16>,
+        client_addr: &str,
+        host: &str,
+        resolved_addrs: &[IpAddr],
+        port: u16,
+        now: f64,
+    ) -> (Result<(), String>, LanPruneResult) {
         let prune = self.prune(settings, now);
         let Some(ip) = parse_address(client_addr) else {
             return (Err(DEVICE_REFUSED.to_string()), prune);
@@ -861,6 +892,7 @@ addresses need approval in Settings → Proxy → LAN destinations."
             management_port,
             proxy_port: settings.proxy_port,
             allowed_destinations: settings.lan_allowed_destinations.clone(),
+            setup_port,
         };
         if let Some(reason) = self.blocked_reason(&policy, host, resolved_addrs, port) {
             return (Err(reason), prune);
@@ -873,6 +905,29 @@ addresses need approval in Settings → Proxy → LAN destinations."
         &self,
         settings: &Settings,
         management_port: u16,
+        client_addr: &str,
+        host: &str,
+        peer_ip: IpAddr,
+        port: u16,
+    ) -> Option<String> {
+        self.check_connected_peer_with_setup_port(
+            settings,
+            management_port,
+            None,
+            client_addr,
+            host,
+            peer_ip,
+            port,
+        )
+    }
+
+    /// Anti-DNS-rebinding peer recheck allowing Streamglass's own active phone setup site.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_connected_peer_with_setup_port(
+        &self,
+        settings: &Settings,
+        management_port: u16,
+        setup_port: Option<u16>,
         client_addr: &str,
         host: &str,
         peer_ip: IpAddr,
@@ -891,6 +946,7 @@ addresses need approval in Settings → Proxy → LAN destinations."
             management_port,
             proxy_port: settings.proxy_port,
             allowed_destinations: settings.lan_allowed_destinations.clone(),
+            setup_port,
         };
         self.blocked_reason(&policy, host, &[peer_ip], port)
     }
