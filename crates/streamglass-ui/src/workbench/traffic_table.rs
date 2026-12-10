@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 
 use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context,
@@ -76,6 +77,66 @@ const EXPORT_FLYOUT_CLOSE_MS: u64 = 160;
 /// Space between the selection menu and its Export flyout.
 const BULK_FLYOUT_GAP: f32 = space::SM;
 
+/// Empty-state category shown when no traffic rows are visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyStateKind {
+    /// No filters active and no captured records yet.
+    Ready,
+    /// A brand-new search query has not produced its first settled result yet.
+    Pending,
+    /// Engine search returned an error.
+    SearchUnavailable,
+    /// Active filters or a settled search matched zero records.
+    NoMatches,
+}
+
+impl EmptyStateKind {
+    fn enter_id(self) -> &'static str {
+        match self {
+            Self::Ready => "traffic-empty-in-ready",
+            Self::Pending => "traffic-empty-in-pending",
+            Self::SearchUnavailable => "traffic-empty-in-unavailable",
+            Self::NoMatches => "traffic-empty-in-no-matches",
+        }
+    }
+}
+
+/// Resolved empty-state model for [`TrafficTable`], derived purely from [`AppStore`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmptyTableState {
+    pub kind: EmptyStateKind,
+    /// Whether to show the quiet inline searching indicator (only on slow user query changes,
+    /// never on background traffic refreshes of an already-settled query).
+    pub show_searching: bool,
+    pub can_clear: bool,
+    pub can_connect_device: bool,
+}
+
+impl EmptyTableState {
+    #[must_use]
+    pub fn from_store(store: &AppStore) -> Self {
+        let filtered = store.has_active_filters();
+        let has_records = !store.snapshot.records.is_empty();
+        let search = &store.filters.search;
+        let show_searching = search.show_searching_indicator();
+        let kind = if search.error.is_some() {
+            EmptyStateKind::SearchUnavailable
+        } else if search.is_initial_pending() {
+            EmptyStateKind::Pending
+        } else if filtered || has_records {
+            EmptyStateKind::NoMatches
+        } else {
+            EmptyStateKind::Ready
+        };
+        Self {
+            kind,
+            show_searching,
+            can_clear: kind == EmptyStateKind::NoMatches && filtered,
+            can_connect_device: kind == EmptyStateKind::Ready,
+        }
+    }
+}
+
 /// How much of the empty-state card fits in the table body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EmptyDensity {
@@ -104,13 +165,17 @@ impl EmptyDensity {
 // Pure helpers (unit-tested)
 // ---------------------------------------------------------------------------
 
-/// POSIX single-quote a shell argument (`'` → `'\''`).
+/// POSIX single-quote a shell argument (`'` → `'\''`). Delegates to the engine's helper so
+/// every "Copy as cURL" path quotes identically.
 pub fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    streamglass_core::shell_single_quote(value)
 }
 
 /// Local cURL builder, used when the engine cannot produce one (offline fallback for
-/// multi-row copies). `GET` without a body omits `-X`.
+/// multi-row copies). `GET` without a body omits `-X`. Every interpolated value (method, URL,
+/// headers, body) is shell-quoted; the body uses `--data-raw` so a leading `@` is never read as
+/// a local file name, and header lines starting with `@` (which curl reads as a file) are
+/// dropped.
 pub fn build_curl(
     method: &str,
     url: &str,
@@ -120,10 +185,17 @@ pub fn build_curl(
     let method = method.trim().to_ascii_uppercase();
     let mut parts = vec!["curl".to_string()];
     if !(method.is_empty() || method == "GET" && body.is_none()) {
-        parts.push(format!("-X {method}"));
+        parts.push(format!("-X {}", shell_quote(&method)));
     }
-    parts.push(shell_quote(url));
+    if url.starts_with('-') {
+        parts.push(format!("--url {}", shell_quote(url)));
+    } else {
+        parts.push(shell_quote(url));
+    }
     for (name, value) in headers {
+        if name.trim_start().starts_with('@') {
+            continue;
+        }
         parts.push(format!("-H {}", shell_quote(&format!("{name}: {value}"))));
     }
     if let Some(body) = body.filter(|b| !b.is_empty()) {
@@ -1885,27 +1957,8 @@ impl TrafficTable {
     /// wrapper), so it stays centered in the visible traffic pane and can never be clipped or
     /// scrolled away. Mirrors `.empty-state{position:absolute;inset:29px 15px 0;gap:12px;
     /// padding-bottom:55px}` and `.empty-state p{max-width:280px;text-align:center}`.
-    fn render_empty(&self, palette: &StreamglassPalette, cx: &App) -> impl IntoElement {
-        let s = self.store.read(cx);
-        let filtered = s.has_active_filters();
-        let (title, body) = if s.filters.search.searching {
-            ("Searching…", "Looking through captured requests.")
-        } else if s.filters.search.error.is_some() {
-            (
-                "Search unavailable",
-                "The engine could not run this search.",
-            )
-        } else if filtered || !s.snapshot.records.is_empty() {
-            (
-                "No matching requests",
-                "Adjust or clear the filters to see more traffic.",
-            )
-        } else {
-            (
-                "Ready when you are",
-                "Connect a device to see HTTP requests, HTTPS connections, and live event streams.",
-            )
-        };
+    fn render_empty(&self, palette: &StreamglassPalette, cx: &App) -> AnyElement {
+        let state = EmptyTableState::from_store(self.store.read(cx));
         // Fit the card to the pane: a short table (inspector docked below, small window) drops
         // the icon, then the description, instead of spilling over the header and filter bar.
         let avail = self
@@ -1913,17 +1966,82 @@ impl TrafficTable {
             .map_or(f32::MAX, |b| zoom::logical(b.size.height) - HEADER_HEIGHT);
         let density = EmptyDensity::for_height(avail);
         let full = density == EmptyDensity::Full;
-        // "No matches" gets its own glyph and a way out; "Searching…" and "unavailable" keep the
-        // generic activity glyph.
-        let no_matches = title == "No matching requests";
-        let can_clear = no_matches && filtered;
-        let glyph = if no_matches {
-            IconName::SearchX
-        } else {
-            IconName::Activity
+
+        if state.kind == EmptyStateKind::Pending {
+            // Brand-new query whose first result has not landed yet: stay blank during the short
+            // delay so fast searches never flash, then show a quiet inline spinner + muted text.
+            return div()
+                .id("traffic-empty")
+                .absolute()
+                .left(px(15.))
+                .right(px(15.))
+                .top(px(HEADER_HEIGHT))
+                .bottom_0()
+                .overflow_hidden()
+                .when(full, |d| d.pb(px(EMPTY_BOTTOM_PAD)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(state.show_searching, |d| {
+                    d.child(
+                        div()
+                            .id("traffic-empty-searching")
+                            .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(space::XS))
+                            .text_size(px(typography::BADGE))
+                            .text_color(palette.muted.to_hsla())
+                            .child(
+                                Spinner::new()
+                                    .icon(Icon::new(IconName::LoaderCircle))
+                                    .color(palette.muted.to_hsla())
+                                    .with_size(px(12.)),
+                            )
+                            .child(SharedString::from("Searching…")),
+                    )
+                })
+                .into_any_element();
+        }
+
+        let (title, body, glyph) = match state.kind {
+            EmptyStateKind::SearchUnavailable => (
+                "Search unavailable",
+                "The engine could not run this search.",
+                IconName::Activity,
+            ),
+            EmptyStateKind::NoMatches => (
+                "No matching requests",
+                "Adjust or clear the filters to see more traffic.",
+                IconName::SearchX,
+            ),
+            EmptyStateKind::Ready | EmptyStateKind::Pending => (
+                "Ready when you are",
+                "Connect a device to see HTTP requests, HTTPS connections, and live event streams.",
+                IconName::Activity,
+            ),
         };
-        // Keyed by the title so each state change (searching → no match → ready) eases in.
-        let enter_id = SharedString::from(format!("traffic-empty-in-{title}"));
+        let inline_searching = || {
+            div()
+                .id("traffic-empty-searching")
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(space::XS))
+                .text_size(px(typography::BADGE))
+                .text_color(palette.muted.to_hsla())
+                .child(
+                    Spinner::new()
+                        .icon(Icon::new(IconName::LoaderCircle))
+                        .color(palette.muted.to_hsla())
+                        .with_size(px(12.)),
+                )
+                .child(SharedString::from("Searching…"))
+        };
+        // Keyed only by the empty-state kind so toggling the subtle searching indicator inside
+        // `NoMatches` never swaps the block or replays `fade_in`.
+        let enter_id = SharedString::from(state.kind.enter_id());
         fade_in(
             div()
                 .id("traffic-empty")
@@ -1944,14 +2062,27 @@ impl TrafficTable {
                 .when(full, |d| d.child(icon(glyph, 30., palette.muted)))
                 .child(
                     div()
-                        .text_size(px(if full {
-                            typography::H1
-                        } else {
-                            typography::BASE + 3.
-                        }))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text.to_hsla())
-                        .child(SharedString::from(title)),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(space::SM))
+                        .child(
+                            div()
+                                .text_size(px(if full {
+                                    typography::H1
+                                } else {
+                                    typography::BASE + 3.
+                                }))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text.to_hsla())
+                                .child(SharedString::from(title)),
+                        )
+                        .when(
+                            density == EmptyDensity::Minimal
+                                && state.kind == EmptyStateKind::NoMatches
+                                && state.show_searching,
+                            |d| d.child(inline_searching()),
+                        ),
                 )
                 .when(density != EmptyDensity::Minimal, |d| {
                     d.child(
@@ -1962,7 +2093,22 @@ impl TrafficTable {
                             .child(SharedString::from(body)),
                     )
                 })
-                .when(!filtered && s.snapshot.records.is_empty(), |el| {
+                // Fixed-height quiet status slot keeps vertical height invariant when a slow
+                // user query change toggles the muted inline searching indicator.
+                .when(
+                    state.kind == EmptyStateKind::NoMatches && density != EmptyDensity::Minimal,
+                    |d| {
+                        d.child(
+                            div()
+                                .h(px(18.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(state.show_searching, |slot| slot.child(inline_searching())),
+                        )
+                    },
+                )
+                .when(state.can_connect_device, |el| {
                     el.child(focusable_button(
                         div()
                             .id("empty-connect-device")
@@ -1985,7 +2131,7 @@ impl TrafficTable {
                         palette,
                     ))
                 })
-                .when(can_clear, |el| {
+                .when(state.can_clear, |el| {
                     el.child(focusable_button(
                         div()
                             .id("empty-clear-filters")
@@ -2012,6 +2158,7 @@ impl TrafficTable {
             enter_id,
             motion::CONTENT_SWAP_MS,
         )
+        .into_any_element()
     }
 }
 
@@ -2265,13 +2412,12 @@ impl Render for TrafficTable {
         }
         let palette = ActiveStreamglassTheme::palette(cx);
         let table_focused = self.focus.is_focused(window);
-        let (columns, bulk, warning, has_selection) = {
+        let (columns, bulk, has_selection) = {
             let s = self.store.read(cx);
             let width = self.bounds.map(|b| zoom::logical(b.size.width));
             (
                 s.column_config(width),
                 s.selection.bulk_count(),
-                s.filters.search.warning.clone(),
                 s.selection.focused_id.is_some() || !s.selection.selected_ids.is_empty(),
             )
         };
@@ -2316,7 +2462,7 @@ impl Render for TrafficTable {
                 .into_any_element()
         });
         // Mounted outside the horizontally scrolling content (see `render_empty`).
-        let empty_state = empty.then(|| self.render_empty(&palette, cx).into_any_element());
+        let empty_state = empty.then(|| self.render_empty(&palette, cx));
         let rows_list = (!empty).then(|| {
             let mut list = uniform_list("traffic-rows", count, cx.processor(Self::render_rows))
                 .track_scroll(&self.scroll)
@@ -2501,20 +2647,6 @@ impl Render for TrafficTable {
             .child(crate::overlays::walkthrough::walkthrough_target(
                 crate::overlays::walkthrough::targets::TABLE,
             ))
-            .when_some(warning, |el, warning| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .px(px(space::LG))
-                        .py(px(space::XS))
-                        .text_size(px(11.))
-                        .text_color(palette.q_warn.to_hsla())
-                        .bg(palette
-                            .banner_fill(crate::theme::BannerTone::Warn)
-                            .to_hsla())
-                        .child(SharedString::from(warning)),
-                )
-            })
             .child(
                 // `relative` wrapper: the empty-state overlay is positioned against the VISIBLE
                 // pane (below the 29px header), never against the scrolling content width.
@@ -2707,9 +2839,27 @@ mod tests {
         );
         assert_eq!(
             cmd,
-            "curl \\\n  -X POST \\\n  'https://api.example.test/it'\\''s' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"q\":\"o'\\''k\"}'"
+            "curl \\\n  -X 'POST' \\\n  'https://api.example.test/it'\\''s' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"q\":\"o'\\''k\"}'"
         );
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn curl_fallback_quotes_method_and_never_reads_files() {
+        let cmd = build_curl(
+            "GET;rm -rf ~",
+            "https://api.example.test/v1",
+            &[
+                ("X-Note".into(), "a'b\nc".into()),
+                ("@/etc/hosts".into(), "x".into()),
+            ],
+            Some("@.ssh/id_rsa"),
+        );
+        assert!(cmd.contains("-X 'GET;RM -RF ~'"), "{cmd}");
+        assert!(cmd.contains("-H 'X-Note: a'\\''b\nc'"), "{cmd}");
+        assert!(!cmd.contains("/etc/hosts"), "{cmd}");
+        assert!(cmd.ends_with("--data-raw '@.ssh/id_rsa'"), "{cmd}");
+        assert!(build_curl("GET", "-o/tmp/x", &[], None).contains("--url '-o/tmp/x'"));
     }
 
     #[test]
@@ -2921,6 +3071,123 @@ mod tests {
         assert_eq!(
             RowSelectionTone::of(true, false),
             RowSelectionTone::Inactive
+        );
+    }
+
+    #[test]
+    fn empty_state_stays_settled_on_background_refresh_and_shows_inline_indicator_on_slow_change() {
+        use crate::bridge::{SearchResponse, shared_rows};
+
+        // Empty store, no filters -> Ready with Connect a device button.
+        let mut store = AppStore::default();
+        assert_eq!(
+            EmptyTableState::from_store(&store),
+            EmptyTableState {
+                kind: EmptyStateKind::Ready,
+                show_searching: false,
+                can_clear: false,
+                can_connect_device: true,
+            }
+        );
+
+        // Add records, start a brand-new query before first result arrives -> Pending.
+        let mut snap = store.snapshot.clone();
+        snap.records = shared_rows([synthetic_row("r1", "GET", "https://api.example.com/a", 1.0)]);
+        store.apply_snapshot(snap);
+        store.filters.search.text = "missing".into();
+        assert_eq!(
+            EmptyTableState::from_store(&store),
+            EmptyTableState {
+                kind: EmptyStateKind::Pending,
+                show_searching: false,
+                can_clear: false,
+                can_connect_device: false,
+            }
+        );
+
+        // If the initial search exceeds the delay, show quiet indicator in Pending.
+        store.filters.search.searching = true;
+        assert_eq!(
+            EmptyTableState::from_store(&store),
+            EmptyTableState {
+                kind: EmptyStateKind::Pending,
+                show_searching: true,
+                can_clear: false,
+                can_connect_device: false,
+            }
+        );
+
+        // Once settled with 0 matches -> NoMatches, Clear filters shown, no searching indicator.
+        let req = store.filters.search.request();
+        store.filters.search.apply_result(
+            req,
+            Ok(SearchResponse {
+                ids: Vec::new(),
+                warning: None,
+            }),
+        );
+        assert_eq!(
+            EmptyTableState::from_store(&store),
+            EmptyTableState {
+                kind: EmptyStateKind::NoMatches,
+                show_searching: false,
+                can_clear: true,
+                can_connect_device: false,
+            }
+        );
+
+        // Even if `searching` were flipped while settled for the same query, it stays suppressed.
+        store.filters.search.searching = true;
+        assert_eq!(
+            EmptyTableState::from_store(&store),
+            EmptyTableState {
+                kind: EmptyStateKind::NoMatches,
+                show_searching: false,
+                can_clear: true,
+                can_connect_device: false,
+            }
+        );
+        store.filters.search.searching = false;
+
+        // User edits query to "missing2": keeps NoMatches + Clear filters (no full swap).
+        store.filters.search.text = "missing2".into();
+        assert_eq!(
+            EmptyTableState::from_store(&store),
+            EmptyTableState {
+                kind: EmptyStateKind::NoMatches,
+                show_searching: false,
+                can_clear: true,
+                can_connect_device: false,
+            }
+        );
+
+        // After delay elapses on the new query, quiet inline searching indicator turns on inside
+        // the same NoMatches layout without dropping Clear filters.
+        store.filters.search.searching = true;
+        assert_eq!(
+            EmptyTableState::from_store(&store),
+            EmptyTableState {
+                kind: EmptyStateKind::NoMatches,
+                show_searching: true,
+                can_clear: true,
+                can_connect_device: false,
+            }
+        );
+
+        // Search error switches to SearchUnavailable.
+        let req2 = store.filters.search.request();
+        store
+            .filters
+            .search
+            .apply_result(req2, Err("engine offline".into()));
+        assert_eq!(
+            EmptyTableState::from_store(&store),
+            EmptyTableState {
+                kind: EmptyStateKind::SearchUnavailable,
+                show_searching: false,
+                can_clear: false,
+                can_connect_device: false,
+            }
         );
     }
 }

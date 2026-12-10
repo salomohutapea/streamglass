@@ -406,7 +406,7 @@ async fn export_record_all_formats_export_all_and_record_subroutes() {
     assert!(!curl_str.contains("Content-Length"));
     assert!(!curl_str.contains("Transfer-Encoding"));
     assert!(!curl_str.contains("Host:"));
-    assert!(curl_str.contains("--data-binary"));
+    assert!(curl_str.contains("--data-raw"));
 
     // Binary curl export uses printf | base64 --decode | curl ... --data-binary @-
     let (status, _, curl_bin) = srv

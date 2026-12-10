@@ -622,7 +622,9 @@ pub fn apply_view(filters: &mut TrafficFilters, view: &SavedFilter) {
             text: c.filter.clone(),
         })
         .collect();
-    s.matching_ids = None;
+    if !s.any_conditions() {
+        s.clear_results();
+    }
     s.open = !s.text.is_empty() || !s.conditions.is_empty();
     filters.quick.protocols = view
         .protocols
@@ -950,7 +952,6 @@ impl DailyToolsPanel {
             s.filters.search.scope = SearchScope::Response;
             s.filters.search.mode = MatchMode::default();
             s.filters.search.text = value;
-            s.filters.search.matching_ids = None;
             cx.emit(crate::state::StoreEvent::Changed);
             cx.notify();
         });

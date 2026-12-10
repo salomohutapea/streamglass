@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
+use bytes::Bytes;
 use flate2::Crc;
 use parking_lot::RwLock;
 use regex::Regex;
@@ -18,6 +19,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
+use crate::body_store::{
+    self, BodySide, hydrate_message_from_disk, load_message_full_body, load_message_raw_body,
+    load_spilled_event_by_seq, load_spilled_events, load_spilled_events_page,
+    read_body_range_from_file, remove_record_spill_files, remove_spill_files_for_id,
+};
 use crate::codecs;
 use crate::custom_fields::CustomFieldEngine;
 use crate::lan_guard::{self, DEVICE_TTL_SECONDS, LanGuard};
@@ -457,6 +463,7 @@ impl EngineState {
 
         let cfg = storage.load_config(default_proxy_port)?;
         let loaded = storage.load_live_captures()?;
+        let _ = storage.cleanup_orphan_spill_files();
 
         let mut loaded_records = loaded.records;
         let record_sizes = loaded.record_sizes;
@@ -561,11 +568,226 @@ impl EngineState {
         self.retention_limits
     }
 
+    /// Directory under the application data dir holding spilled body and event files.
+    #[must_use]
+    pub fn bodies_dir(&self) -> &Path {
+        self.storage.bodies_dir()
+    }
+
+    /// Remove orphan spill files not referenced by any live capture or saved session.
+    pub fn cleanup_orphan_spill_files(&self) -> usize {
+        self.storage.cleanup_orphan_spill_files()
+    }
+
+    /// Lazy-load the full decoded body bytes for a capture's request or response.
+    ///
+    /// When the body was spilled to disk (`bodyStored: true`), reads the raw wire bytes from
+    /// `<data_dir>/bodies/<bodyFile>` and decodes `Content-Encoding` (`gzip`, `deflate`, `br`,
+    /// `zstd`, or `identity`). For in-memory bodies, returns the retained body bytes.
+    pub fn load_full_body(&self, record_id: &str, side: BodySide) -> Result<Bytes, CoreError> {
+        let rec = self
+            .records
+            .get(record_id)
+            .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        let msg = match side {
+            BodySide::Request => rec.request.as_ref(),
+            BodySide::Response => rec.response.as_ref(),
+        }
+        .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        load_message_full_body(Some(self.storage.bodies_dir()), msg)
+    }
+
+    /// Lazy-load the raw wire bytes for a capture's request or response.
+    pub fn load_raw_body(&self, record_id: &str, side: BodySide) -> Result<Bytes, CoreError> {
+        let rec = self
+            .records
+            .get(record_id)
+            .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        let msg = match side {
+            BodySide::Request => rec.request.as_ref(),
+            BodySide::Response => rec.response.as_ref(),
+        }
+        .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        load_message_raw_body(Some(self.storage.bodies_dir()), msg)
+    }
+
+    /// Read a byte range `[offset, offset + len)` from the raw wire body of a capture.
+    pub fn read_raw_body_range(
+        &self,
+        record_id: &str,
+        side: BodySide,
+        offset: u64,
+        len: usize,
+    ) -> Result<Bytes, CoreError> {
+        let rec = self
+            .records
+            .get(record_id)
+            .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        let msg = match side {
+            BodySide::Request => rec.request.as_ref(),
+            BodySide::Response => rec.response.as_ref(),
+        }
+        .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        if let Some(rel) = msg.body_file.as_deref().filter(|s| !s.is_empty()) {
+            return read_body_range_from_file(self.storage.bodies_dir(), rel, offset, len);
+        }
+        let full = load_message_raw_body(Some(self.storage.bodies_dir()), msg)?;
+        let start = (offset as usize).min(full.len());
+        let end = start.saturating_add(len).min(full.len());
+        Ok(full.slice(start..end))
+    }
+
+    /// Lazy-load the full decoded body as UTF-8 text (lossy for binary payloads).
+    pub fn load_full_body_text(
+        &self,
+        record_id: &str,
+        side: BodySide,
+    ) -> Result<String, CoreError> {
+        let decoded = self.load_full_body(record_id, side)?;
+        Ok(body_store::bytes_to_utf8_lossy(&decoded))
+    }
+
+    /// Return a cloned [`CaptureRecord`] with any disk-spilled request/response bodies and
+    /// spilled SSE events hydrated into memory.
+    pub fn materialize_record(
+        &self,
+        record_id: &str,
+        include_base64: bool,
+    ) -> Result<CaptureRecord, CoreError> {
+        let mut rec = self
+            .records
+            .get(record_id)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        let dir = Some(self.storage.bodies_dir());
+        if let Some(req) = rec.request.as_mut()
+            && req.has_stored_body()
+        {
+            hydrate_message_from_disk(dir, req, include_base64)?;
+        }
+        if let Some(resp) = rec.response.as_mut()
+            && resp.has_stored_body()
+        {
+            hydrate_message_from_disk(dir, resp, include_base64)?;
+        }
+        if let Some(rel) = rec.events_file.clone().filter(|s| !s.is_empty()) {
+            let extra = load_spilled_events(self.storage.bodies_dir(), &rel)?;
+            rec.events.extend(extra);
+        }
+        Ok(rec)
+    }
+
+    /// Load a page of SSE events after `after_sequence` (up to `limit`), seamlessly reading
+    /// from the capture's spilled events file when `after_sequence` reaches beyond in-memory
+    /// events. Returns `(events, has_more)`.
+    pub fn load_events_page(
+        &self,
+        record_id: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<(Vec<SseEvent>, bool), CoreError> {
+        let rec = self
+            .records
+            .get(record_id)
+            .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        let mut out: Vec<SseEvent> = rec
+            .events
+            .iter()
+            .filter(|e| e.sequence > after_sequence)
+            .take(limit)
+            .cloned()
+            .collect();
+        let in_mem_more = rec
+            .events
+            .iter()
+            .filter(|e| e.sequence > after_sequence)
+            .nth(limit)
+            .is_some();
+        if in_mem_more {
+            return Ok((out, true));
+        }
+        let Some(rel) = rec.events_file.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok((out, false));
+        };
+        let remaining = limit.saturating_sub(out.len());
+        let cursor = out.last().map_or(after_sequence, |e| e.sequence);
+        if remaining == 0 {
+            let (probe, _) = load_spilled_events_page(self.storage.bodies_dir(), rel, cursor, 1)?;
+            return Ok((out, !probe.is_empty()));
+        }
+        let (extra, spilled_more) =
+            load_spilled_events_page(self.storage.bodies_dir(), rel, cursor, remaining)?;
+        out.extend(extra);
+        Ok((out, spilled_more))
+    }
+
+    /// Load one SSE event by sequence number from memory or the capture's spilled events file.
+    pub fn load_event(
+        &self,
+        record_id: &str,
+        sequence: u64,
+    ) -> Result<Option<SseEvent>, CoreError> {
+        let rec = self
+            .records
+            .get(record_id)
+            .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        if let Some(ev) = rec.events.iter().find(|e| e.sequence == sequence) {
+            return Ok(Some(ev.clone()));
+        }
+        if let Some(rel) = rec.events_file.as_deref().filter(|s| !s.is_empty()) {
+            return load_spilled_event_by_seq(self.storage.bodies_dir(), rel, sequence);
+        }
+        Ok(None)
+    }
+
+    /// Load all SSE events for a capture (in-memory plus any spilled NDJSON events).
+    pub fn load_all_events(&self, record_id: &str) -> Result<Vec<SseEvent>, CoreError> {
+        let rec = self
+            .records
+            .get(record_id)
+            .ok_or_else(|| CoreError::NotFound("Not Found".to_string()))?;
+        let mut events = rec.events.clone();
+        if let Some(rel) = rec.events_file.as_deref().filter(|s| !s.is_empty()) {
+            events.extend(load_spilled_events(self.storage.bodies_dir(), rel)?);
+        }
+        Ok(events)
+    }
+
     /// Drain LAN proxy connection IDs queued for closure during background pruning (such as
     /// [`Self::state_json`]).
     #[must_use]
     pub fn take_closed_lan_connections(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_closed_lan_connections)
+    }
+
+    /// The one state-level LAN expiry path: drop expired 24h device approvals and stale pending
+    /// requests, queue every connection of an expired device for closing (drain with
+    /// [`Self::take_closed_lan_connections`] and close them), and persist the pruned settings.
+    /// Returns the pending requests, the prune result and the persistence result; the queue is
+    /// filled even when persisting fails, so expiry always closes connections like manual
+    /// removal does.
+    pub fn prune_lan_devices(
+        &mut self,
+        now: f64,
+    ) -> (
+        Vec<LanPendingRequest>,
+        lan_guard::LanPruneResult,
+        Result<(), CoreError>,
+    ) {
+        let (lan_requests, prune) = self.lan_guard.summary(&mut self.settings, now);
+        for conn_id in &prune.closed_connection_ids {
+            if !self.pending_closed_lan_connections.contains(conn_id) {
+                self.pending_closed_lan_connections.push(conn_id.clone());
+            }
+        }
+        let persisted = if prune.expired_ips.is_empty() {
+            Ok(())
+        } else {
+            // Persist without advancing row revisions unless settings consumers observe it.
+            let cfg = self.persisted_snapshot();
+            self.storage.persist_config(&cfg)
+        };
+        (lan_requests, prune, persisted)
     }
 
     fn persisted_snapshot(&self) -> PersistedConfig {
@@ -1373,6 +1595,13 @@ impl EngineState {
             self.field_engine.mark_dirty(&record_id);
         }
 
+        for victim in &evict_ids {
+            if let Some(rec) = self.records.get(victim) {
+                remove_record_spill_files(self.storage.bodies_dir(), rec);
+            } else {
+                remove_spill_files_for_id(self.storage.bodies_dir(), victim);
+            }
+        }
         self.forget_records_in_memory(&evict_ids);
 
         self.changed(Some(&record_id));
@@ -1490,6 +1719,11 @@ impl EngineState {
             .collect();
 
         if !ids.is_empty() {
+            for rec_id in &ids {
+                if let Some(rec) = self.records.get(rec_id) {
+                    remove_record_spill_files(self.storage.bodies_dir(), rec);
+                }
+            }
             self.storage.delete_records(&ids)?;
             self.forget_records_in_memory(&ids);
             self.renumber_retained_seqs();
@@ -2166,18 +2400,8 @@ impl EngineState {
         }
 
         let now = storage::now_epoch_secs();
-        let (lan_requests, prune) = self.lan_guard.summary(&mut self.settings, now);
-        for conn_id in prune.closed_connection_ids {
-            if !self.pending_closed_lan_connections.contains(&conn_id) {
-                self.pending_closed_lan_connections.push(conn_id);
-            }
-        }
-        if !prune.expired_ips.is_empty() {
-            // Prune removed expired LAN devices from `settings`; persist without advancing
-            // row revisions unless settings consumers observe the snapshot.
-            let cfg = self.persisted_snapshot();
-            self.storage.persist_config(&cfg)?;
-        }
+        let (lan_requests, _prune, persisted) = self.prune_lan_devices(now);
+        persisted?;
 
         let summary_payload = StateSummaryPayload {
             settings: SummarySettings {
@@ -2411,9 +2635,23 @@ impl EngineState {
             .filter(|d| !next.lan_devices.contains(*d))
             .cloned()
             .collect();
-        let closed_connection_ids = self
+        let mut closed_connection_ids = self
             .lan_guard
             .connections_to_close_for_removed(&previous.lan_devices, &next.lan_devices);
+        // Removing an allowed destination revokes access that open LAN connections and tunnels
+        // may already rely on. Connections are tracked per client, not per destination, so
+        // close every LAN connection; clients reconnect through the current destination checks.
+        let destination_removed = previous
+            .lan_allowed_destinations
+            .iter()
+            .any(|d| !next.lan_allowed_destinations.contains(d));
+        if destination_removed {
+            for id in self.lan_guard.lan_connection_ids() {
+                if !closed_connection_ids.contains(&id) {
+                    closed_connection_ids.push(id);
+                }
+            }
+        }
 
         self.changed(None);
         evict_res?;
@@ -3174,6 +3412,15 @@ impl EngineState {
         let Some(record) = self.records.get(id) else {
             return Err(CoreError::NotFound("Not Found".to_string()));
         };
+        let needs_hydration = record
+            .response
+            .as_ref()
+            .is_some_and(HttpMessage::has_stored_body)
+            || record.events_file.as_deref().is_some_and(|s| !s.is_empty());
+        if needs_hydration {
+            let hydrated = self.materialize_record(id, true)?;
+            return scenarios::make_fixture(&hydrated, name, timed_sse);
+        }
         scenarios::make_fixture(record, name, timed_sse)
     }
 

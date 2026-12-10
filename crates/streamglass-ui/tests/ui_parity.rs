@@ -840,10 +840,10 @@ fn curl_builder_quotes_and_omits_get_flag() {
     );
     assert_eq!(
         post,
-        "curl \\\n  -X POST \\\n  'https://api.example.test/v1' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"a\":\"it'\\''s\"}'"
+        "curl \\\n  -X 'POST' \\\n  'https://api.example.test/v1' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\"a\":\"it'\\''s\"}'"
     );
     assert!(
-        build_curl("GET", "https://api.example.test/v1", &[], Some("x")).contains("-X GET"),
+        build_curl("GET", "https://api.example.test/v1", &[], Some("x")).contains("-X 'GET'"),
         "GET with a body keeps -X"
     );
     assert_eq!(
@@ -892,7 +892,7 @@ fn paused_drafts_survive_gate_switches_and_disconnects() {
 
     // The connection of `a` is cut while paused: the draft is kept, read-only, until dismissed.
     model.apply_snapshot(
-        &[b.clone()],
+        std::slice::from_ref(&b),
         &[
             row_in_state("rec-a", "error", Some("Client disconnected")),
             row_in_state("rec-b", "paused", None),

@@ -505,6 +505,21 @@ impl LanGuard {
         ids
     }
 
+    /// Every tracked connection from a non-loopback (LAN) client. Used when an allowed
+    /// destination is removed: connections and tunnels are tracked per client rather than per
+    /// destination, so all LAN connections are closed and reconnect through current checks.
+    pub fn lan_connection_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .active_connections
+            .iter()
+            .filter(|(ip, _)| parse_address(ip).is_some_and(|ip| !ip.is_loopback()))
+            .flat_map(|(_, set)| set.iter().cloned())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     pub fn requests_snapshot(&self) -> &[LanPendingRequest] {
         &self.requests
     }

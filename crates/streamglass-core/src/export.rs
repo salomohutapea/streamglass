@@ -6,9 +6,13 @@
 //! include the full request/response/event metadata with JSON `body`/`data` strings formatted as
 //! JSON objects/values.
 
+use std::borrow::Cow;
+use std::path::Path;
+
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value;
 
+use crate::body_store::{hydrate_message_from_disk, load_spilled_events};
 use crate::models::{CaptureRecord, CoreError};
 
 /// Formatted single-record export payload shared across the HTTP API, desktop bridge, and MCP.
@@ -123,6 +127,16 @@ fn normalize_file_part(value: &str, fallback: &str) -> String {
     }
 }
 
+/// POSIX single-quote one shell argument unconditionally (`'` becomes `'\''`). Every byte,
+/// including newlines, `$`, backticks and `;`, is literal inside the quotes, so the result is
+/// always exactly one argument. Shared by every "Copy as cURL" builder.
+#[must_use]
+pub fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Shell-quote `s` only when it contains a byte outside a conservative safe set. `@` is
+/// always quoted so a curl value that curl could read as a file name stands out.
 fn shlex_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
@@ -131,14 +145,20 @@ fn shlex_quote(s: &str) -> String {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+                b'_' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
             )
     });
     if safe {
         s.to_string()
     } else {
-        format!("'{}'", s.replace('\'', "'\"'\"'"))
+        shell_single_quote(s)
     }
+}
+
+/// True when curl would read `-H` / `--data-binary` style values starting with `@` from a local
+/// file. Header lines starting with `@` are dropped from exported commands.
+fn curl_header_reads_file(name: &str) -> bool {
+    name.trim_start().starts_with('@')
 }
 
 fn format_curl(item: &CaptureRecord) -> Result<ExportedRecord, CoreError> {
@@ -150,15 +170,19 @@ fn format_curl(item: &CaptureRecord) -> Result<ExportedRecord, CoreError> {
         .ok_or_else(|| CoreError::Validation("Request is unavailable".to_string()))?;
     let method = req.method.as_deref().unwrap_or(&item.method);
     let url = req.url.as_deref().unwrap_or(&item.url);
-    let mut parts = vec![
-        "curl".to_string(),
-        "-X".to_string(),
-        shlex_quote(method),
-        shlex_quote(url),
-    ];
+    let mut parts = vec!["curl".to_string(), "-X".to_string(), shlex_quote(method)];
+    // A URL that starts with `-` would otherwise be parsed as a curl option.
+    if url.starts_with('-') {
+        parts.push("--url".to_string());
+    }
+    parts.push(shlex_quote(url));
     for (key, val) in &req.headers {
         let lower = key.to_ascii_lowercase();
-        if lower != "content-length" && lower != "host" && lower != "transfer-encoding" {
+        if lower != "content-length"
+            && lower != "host"
+            && lower != "transfer-encoding"
+            && !curl_header_reads_file(key)
+        {
             parts.push("-H".to_string());
             parts.push(shlex_quote(&format!("{key}: {val}")));
         }
@@ -182,7 +206,9 @@ fn format_curl(item: &CaptureRecord) -> Result<ExportedRecord, CoreError> {
             parts.push("--data-binary".to_string());
             parts.push("@-".to_string());
         } else if let Ok(utf8) = std::str::from_utf8(&raw) {
-            parts.push("--data-binary".to_string());
+            // `--data-raw` sends the bytes as-is; `--data-binary` would treat a leading `@`
+            // as "upload this local file" (for example `@.ssh/id_rsa`).
+            parts.push("--data-raw".to_string());
             parts.push(shlex_quote(utf8));
         } else {
             let b64 = if !req.body_base64.is_empty() {
@@ -233,6 +259,17 @@ pub fn export_record_bundle_formats(
     only: Option<&str>,
     include_metadata: bool,
 ) -> Result<ExportedBundle, CoreError> {
+    export_record_bundle_formats_with_bodies(items, only, include_metadata, None)
+}
+
+/// Like [`export_record_bundle_formats`], hydrating disk-spilled bodies and SSE events from
+/// `bodies_dir` when present.
+pub fn export_record_bundle_formats_with_bodies(
+    items: &[CaptureRecord],
+    only: Option<&str>,
+    include_metadata: bool,
+    bodies_dir: Option<&Path>,
+) -> Result<ExportedBundle, CoreError> {
     if let Some(fmt) = only
         && !matches!(fmt, "curl" | "request" | "response" | "events")
     {
@@ -274,7 +311,7 @@ pub fn export_record_bundle_formats(
         };
         let mut wrote = false;
         for fmt in formats {
-            match export_record_data(item, fmt, include_metadata) {
+            match export_record_data_with_bodies(item, fmt, include_metadata, bodies_dir) {
                 Ok(exported) => {
                     zip.add_file(
                         &format!("{folder}{}", exported.filename),
@@ -327,6 +364,17 @@ pub fn export_record_data(
     fmt: &str,
     include_metadata: bool,
 ) -> Result<ExportedRecord, CoreError> {
+    export_record_data_with_bodies(item, fmt, include_metadata, None)
+}
+
+/// Format a capture record export (`curl`, `request`, `response`, or `events`), lazily hydrating
+/// disk-spilled bodies or SSE events from `bodies_dir` when present.
+pub fn export_record_data_with_bodies(
+    item: &CaptureRecord,
+    fmt: &str,
+    include_metadata: bool,
+    bodies_dir: Option<&Path>,
+) -> Result<ExportedRecord, CoreError> {
     if item.kind == "tunnel" {
         return Err(CoreError::Validation(
             "SSL inspection is required to export HTTP contents from an encrypted tunnel"
@@ -335,6 +383,42 @@ pub fn export_record_data(
     }
 
     let exported_stage = if fmt == "curl" { "request" } else { fmt };
+    let hydrated: Cow<'_, CaptureRecord> = match exported_stage {
+        "request"
+            if item
+                .request
+                .as_ref()
+                .is_some_and(crate::models::HttpMessage::has_stored_body) =>
+        {
+            let mut copy = item.clone();
+            if let Some(req) = copy.request.as_mut() {
+                hydrate_message_from_disk(bodies_dir, req, fmt == "curl" || include_metadata)?;
+            }
+            Cow::Owned(copy)
+        }
+        "response"
+            if item
+                .response
+                .as_ref()
+                .is_some_and(crate::models::HttpMessage::has_stored_body) =>
+        {
+            let mut copy = item.clone();
+            if let Some(resp) = copy.response.as_mut() {
+                hydrate_message_from_disk(bodies_dir, resp, include_metadata)?;
+            }
+            Cow::Owned(copy)
+        }
+        "events" if item.events_file.as_deref().is_some_and(|s| !s.is_empty()) => {
+            let mut copy = item.clone();
+            if let (Some(dir), Some(rel)) = (bodies_dir, copy.events_file.as_deref()) {
+                let extra = load_spilled_events(dir, rel)?;
+                copy.events.extend(extra);
+            }
+            Cow::Owned(copy)
+        }
+        _ => Cow::Borrowed(item),
+    };
+    let item = hydrated.as_ref();
     if exported_stage == "request"
         && item
             .request
@@ -699,7 +783,107 @@ mod tests {
         assert!(bin_curl.text.contains("| base64 --decode | "));
 
         assert!(export_record_data(&rec, "xml", false).is_err());
+        rec.kind = "request".into();
+        rec.request.as_mut().unwrap().body_base64.clear();
+        rec.request.as_mut().unwrap().body = "@.ssh/id_rsa".into();
+        let at_curl = export_record_data(&rec, "curl", false).unwrap();
+        assert!(
+            at_curl.text.ends_with("--data-raw '@.ssh/id_rsa'"),
+            "{}",
+            at_curl.text
+        );
+        assert!(!at_curl.text.contains("--data-binary"));
         rec.kind = "tunnel".into();
         assert!(export_record_data(&rec, "request", false).is_err());
+    }
+
+    /// Splits a generated command with a minimal POSIX parser (single quotes, double quotes and
+    /// backslashes) so tests can prove each value stays one literal argument.
+    fn posix_split(cmd: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_word = false;
+        let mut chars = cmd.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\'' => {
+                    in_word = true;
+                    for q in chars.by_ref() {
+                        if q == '\'' {
+                            break;
+                        }
+                        cur.push(q);
+                    }
+                }
+                '\\' => {
+                    in_word = true;
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        out.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                c => {
+                    assert!(
+                        !matches!(c, ';' | '|' | '&' | '$' | '`' | '"' | '(' | ')' | '<' | '>'),
+                        "unquoted metacharacter {c:?} in {cmd}"
+                    );
+                    in_word = true;
+                    cur.push(c);
+                }
+            }
+        }
+        if in_word {
+            out.push(cur);
+        }
+        out
+    }
+
+    #[test]
+    fn curl_quotes_hostile_values_as_single_arguments() {
+        let mut rec = sample_record();
+        let req = rec.request.as_mut().unwrap();
+        req.method = Some("GET;rm -rf ~".into());
+        req.url = Some("https://api.example.test/a b'$(id)".into());
+        req.headers = vec![
+            ("X-Quote".into(), "it's \"$HOME\"\nnext".into()),
+            ("@/etc/hosts".into(), "x".into()),
+        ];
+        req.body_base64.clear();
+        req.body = "line1\n'quoted' `id` $(whoami)".into();
+        let text = export_record_data(&rec, "curl", false).unwrap().text;
+        let argv = posix_split(&text);
+        assert_eq!(
+            argv,
+            vec![
+                "curl",
+                "-X",
+                "GET;rm -rf ~",
+                "https://api.example.test/a b'$(id)",
+                "-H",
+                "X-Quote: it's \"$HOME\"\nnext",
+                "--data-raw",
+                "line1\n'quoted' `id` $(whoami)",
+            ]
+        );
+
+        req_url_dash(&mut rec);
+        let text = export_record_data(&rec, "curl", false).unwrap().text;
+        assert!(text.contains(" --url -o/tmp/x"), "{text}");
+    }
+
+    fn req_url_dash(rec: &mut CaptureRecord) {
+        rec.request.as_mut().unwrap().url = Some("-o/tmp/x".into());
+    }
+
+    #[test]
+    fn shell_single_quote_always_quotes() {
+        assert_eq!(shell_single_quote(""), "''");
+        assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+        assert_eq!(shell_single_quote("GET;rm -rf ~"), "'GET;rm -rf ~'");
     }
 }

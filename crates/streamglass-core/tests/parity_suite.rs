@@ -3822,6 +3822,88 @@ mod lan_guard {
     }
 
     #[test]
+    fn removing_an_allowed_destination_closes_lan_connections() {
+        let mut state = EngineState::open_in_memory(47821).unwrap();
+        state
+            .lan_guard
+            .decide(&mut state.settings, PHONE, true, 1.0)
+            .unwrap();
+        state
+            .update_settings(
+                SettingsUpdate {
+                    lan_allowed_destinations: Some(vec![
+                        "192.168.1.40".into(),
+                        "10.0.0.0/8".into(),
+                    ]),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        state.lan_guard.register_connection("lan-tunnel", PHONE);
+        state.lan_guard.register_connection("local-1", "127.0.0.1");
+
+        // Adding a destination needs no action.
+        let added = state
+            .update_settings(
+                SettingsUpdate {
+                    lan_allowed_destinations: Some(vec![
+                        "192.168.1.40".into(),
+                        "10.0.0.0/8".into(),
+                        "172.16.0.0/12".into(),
+                    ]),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert!(added.closed_connection_ids.is_empty());
+
+        // Removing one closes LAN connections (they reconnect through current checks) but
+        // never loopback clients, and keeps the device approved.
+        let removed = state
+            .update_settings(
+                SettingsUpdate {
+                    lan_allowed_destinations: Some(vec!["10.0.0.0/8".into()]),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            removed.closed_connection_ids,
+            vec!["lan-tunnel".to_string()]
+        );
+        assert!(removed.removed_lan_devices.is_empty());
+        assert_eq!(state.settings.lan_devices, vec![PHONE.to_string()]);
+    }
+
+    #[test]
+    fn expiry_through_state_prune_queues_connections_for_closing() {
+        let mut state = EngineState::open_in_memory(47821).unwrap();
+        state
+            .lan_guard
+            .decide(&mut state.settings, PHONE, true, 1.0)
+            .unwrap();
+        state.lan_guard.register_connection("live-1", PHONE);
+        let (_, prune, persisted) = state.prune_lan_devices(2.0);
+        persisted.unwrap();
+        assert!(prune.expired_ips.is_empty());
+        assert!(state.take_closed_lan_connections().is_empty());
+
+        let (_, prune, persisted) = state.prune_lan_devices(1.0 + DEVICE_TTL_SECONDS);
+        persisted.unwrap();
+        assert_eq!(prune.expired_ips, vec![PHONE.to_string()]);
+        assert!(state.settings.lan_devices.is_empty());
+        assert_eq!(
+            state.take_closed_lan_connections(),
+            vec!["live-1".to_string()]
+        );
+        // Drained once.
+        assert!(state.take_closed_lan_connections().is_empty());
+    }
+
+    #[test]
     fn settings_validate_devices_and_destinations() {
         let mut state = EngineState::open_in_memory(47821).unwrap();
         let bad: Vec<SettingsUpdate> = vec![

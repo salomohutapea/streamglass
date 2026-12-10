@@ -12,9 +12,10 @@ use serde_json::{Value, json};
 use streamglass_core::lan_guard;
 use streamglass_core::storage;
 use streamglass_core::{
-    CaptureAnnotation, CaptureRecord, CaptureSessionMeta, CodecProfile, CoreError, FolderMutation,
-    GateResolution, HttpMessage, ProductivityConfig, Rule, RuleFolder, RuleImportSummary,
-    ScenarioConfig, SearchMode, SearchScope, SettingsUpdate, TrafficRulesConfig,
+    BodySide, CaptureAnnotation, CaptureRecord, CaptureSessionMeta, CodecProfile, CoreError,
+    FolderMutation, GateResolution, HttpMessage, ProductivityConfig, Rule, RuleFolder,
+    RuleImportSummary, ScenarioConfig, SearchMode, SearchScope, SettingsUpdate, SseEvent,
+    TrafficRulesConfig,
 };
 use streamglass_platform::device_setup::{
     DeviceConnectRequest, DeviceInventory, DeviceSetupOptionsPatch,
@@ -84,14 +85,18 @@ impl RealEngineBridge {
         serde_json::to_value(result).map_err(|e| BridgeError::Internal(e.to_string()))
     }
 
-    fn snapshot_record(&self, id: &str) -> BridgeResult<(CaptureRecord, bool)> {
+    fn snapshot_record(&self, id: &str) -> BridgeResult<(CaptureRecord, bool, PathBuf)> {
         let guard = self.runtime.state().lock();
         let item = guard
             .records
             .get(id)
             .cloned()
             .ok_or_else(|| BridgeError::NotFound("Record not found".into()))?;
-        Ok((item, guard.settings.export_include_metadata))
+        Ok((
+            item,
+            guard.settings.export_include_metadata,
+            guard.bodies_dir().to_path_buf(),
+        ))
     }
 
     fn export_fixture(&self, id: &str) -> BridgeResult<ExportPayload> {
@@ -109,12 +114,27 @@ impl RealEngineBridge {
     }
 
     fn export_redacted(&self, id: &str) -> BridgeResult<ExportPayload> {
-        let (item, _) = self.snapshot_record(id)?;
+        let (mut item, _, bodies_dir) = self.snapshot_record(id)?;
         if item.kind == "tunnel" {
             return Err(BridgeError::Validation(
                 "SSL inspection is required to export HTTP contents from an encrypted tunnel"
                     .into(),
             ));
+        }
+        if let Some(req) = item.request.as_mut()
+            && req.has_stored_body()
+        {
+            let _ = streamglass_core::hydrate_message_from_disk(Some(&bodies_dir), req, true);
+        }
+        if let Some(resp) = item.response.as_mut()
+            && resp.has_stored_body()
+        {
+            let _ = streamglass_core::hydrate_message_from_disk(Some(&bodies_dir), resp, true);
+        }
+        if let Some(rel) = item.events_file.as_deref().filter(|s| !s.is_empty())
+            && let Ok(extra) = streamglass_core::load_spilled_events(&bodies_dir, rel)
+        {
+            item.events.extend(extra);
         }
         let sanitized = runtime::sanitize_record_export(&item, &[self.runtime.api_token()]);
         let bytes = serde_json::to_vec_pretty(&sanitized)
@@ -127,9 +147,14 @@ impl RealEngineBridge {
     }
 
     fn export_formatted(&self, id: &str, fmt: &str) -> BridgeResult<ExportPayload> {
-        let (item, include_metadata) = self.snapshot_record(id)?;
-        let exported = streamglass_core::export_record_data(&item, fmt, include_metadata)
-            .map_err(map_core_err)?;
+        let (item, include_metadata, bodies_dir) = self.snapshot_record(id)?;
+        let exported = streamglass_core::export_record_data_with_bodies(
+            &item,
+            fmt,
+            include_metadata,
+            Some(&bodies_dir),
+        )
+        .map_err(map_core_err)?;
         Ok(ExportPayload {
             suggested_name: exported.filename,
             mime: exported.content_type.into(),
@@ -289,6 +314,65 @@ impl UiBackendBridge for RealEngineBridge {
     fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>> {
         let guard = self.runtime.state().lock();
         Ok(guard.records.get(&id).cloned())
+    }
+
+    fn load_full_body(&self, id: String, side: BodySide) -> BridgeResult<String> {
+        let (msg, bodies_dir) = {
+            let guard = self.runtime.state().lock();
+            let rec = guard
+                .records
+                .get(&id)
+                .ok_or_else(|| BridgeError::NotFound("Record not found".into()))?;
+            let msg = match side {
+                BodySide::Request => rec.request.clone(),
+                BodySide::Response => rec.response.clone(),
+            }
+            .ok_or_else(|| BridgeError::NotFound("Body not found".into()))?;
+            (msg, guard.bodies_dir().to_path_buf())
+        };
+        let bytes = streamglass_core::load_message_full_body(Some(&bodies_dir), &msg)
+            .map_err(map_core_err)?;
+        Ok(streamglass_core::bytes_to_utf8_lossy(&bytes))
+    }
+
+    fn load_full_body_raw(&self, id: String, side: BodySide) -> BridgeResult<Vec<u8>> {
+        let (msg, bodies_dir) = {
+            let guard = self.runtime.state().lock();
+            let rec = guard
+                .records
+                .get(&id)
+                .ok_or_else(|| BridgeError::NotFound("Record not found".into()))?;
+            let msg = match side {
+                BodySide::Request => rec.request.clone(),
+                BodySide::Response => rec.response.clone(),
+            }
+            .ok_or_else(|| BridgeError::NotFound("Body not found".into()))?;
+            (msg, guard.bodies_dir().to_path_buf())
+        };
+        let bytes = streamglass_core::load_message_raw_body(Some(&bodies_dir), &msg)
+            .map_err(map_core_err)?;
+        Ok(bytes.to_vec())
+    }
+
+    fn load_all_events(&self, id: String) -> BridgeResult<Vec<SseEvent>> {
+        let (mut events, events_file, bodies_dir) = {
+            let guard = self.runtime.state().lock();
+            let rec = guard
+                .records
+                .get(&id)
+                .ok_or_else(|| BridgeError::NotFound("Record not found".into()))?;
+            (
+                rec.events.clone(),
+                rec.events_file.clone(),
+                guard.bodies_dir().to_path_buf(),
+            )
+        };
+        if let Some(rel) = events_file.as_deref().filter(|s| !s.is_empty()) {
+            let extra =
+                streamglass_core::load_spilled_events(&bodies_dir, rel).map_err(map_core_err)?;
+            events.extend(extra);
+        }
+        Ok(events)
     }
 
     fn get_record_analysis(&self, id: String) -> BridgeResult<Value> {
@@ -853,12 +937,19 @@ impl UiBackendBridge for RealEngineBridge {
     }
 
     fn devices_setup_site(&self, input: Value) -> BridgeResult<Value> {
-        let proxy_port =
-            runtime::effective_proxy_port(self.runtime.state().lock().settings.proxy_port);
-        let enabled = input
-            .get("enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
+        let (proxy_port, lan_on) = {
+            let st = self.runtime.state().lock();
+            (
+                runtime::effective_proxy_port(st.settings.proxy_port),
+                runtime::setup_site_allowed(&st.settings),
+            )
+        };
+        // The setup page listens on every interface, so it runs only while LAN access is on.
+        let enabled = lan_on
+            && input
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
         let port = input
             .get("port")
             .and_then(Value::as_u64)
@@ -919,13 +1010,17 @@ impl UiBackendBridge for RealEngineBridge {
 
     fn export_all(&self) -> BridgeResult<ExportPayload> {
         // Snapshot under the lock, then serialize without it so exporting never stalls the proxy.
-        let snapshot: Vec<CaptureRecord> = {
+        let (snapshot, bodies_dir): (Vec<CaptureRecord>, PathBuf) = {
             let guard = self.runtime.state().lock();
-            guard.records.values().cloned().collect()
+            (
+                guard.records.values().cloned().collect(),
+                guard.bodies_dir().to_path_buf(),
+            )
         };
         let records: Vec<&CaptureRecord> = snapshot.iter().collect();
         let mut buf = Vec::new();
-        storage::write_export_all_v1_json(&records, &mut buf).map_err(map_core_err)?;
+        storage::write_export_all_v1_json_with_bodies(&records, Some(&bodies_dir), &mut buf)
+            .map_err(map_core_err)?;
         Ok(ExportPayload {
             suggested_name: "streamglass-session.json".into(),
             mime: "application/json; charset=utf-8".into(),
@@ -946,20 +1041,28 @@ impl UiBackendBridge for RealEngineBridge {
                 None => None,
             };
         // Clone under the lock, then format and compress without it.
-        let (records, include_metadata) = {
+        let (records, include_metadata, bodies_dir) = {
             let guard = self.runtime.state().lock();
             let records: Vec<CaptureRecord> = ids
                 .iter()
                 .filter_map(|id| guard.records.get(id).cloned())
                 .collect();
-            (records, guard.settings.export_include_metadata)
+            (
+                records,
+                guard.settings.export_include_metadata,
+                guard.bodies_dir().to_path_buf(),
+            )
         };
         if records.is_empty() {
             return Err(BridgeError::NotFound("Record not found".into()));
         }
-        let bundle =
-            streamglass_core::export_record_bundle_formats(&records, only, include_metadata)
-                .map_err(map_core_err)?;
+        let bundle = streamglass_core::export_record_bundle_formats_with_bodies(
+            &records,
+            only,
+            include_metadata,
+            Some(&bodies_dir),
+        )
+        .map_err(map_core_err)?;
         Ok(ExportPayload {
             suggested_name: bundle.filename,
             mime: "application/zip".into(),
@@ -968,8 +1071,8 @@ impl UiBackendBridge for RealEngineBridge {
     }
 
     fn curl_command(&self, id: String) -> BridgeResult<String> {
-        let (item, _) = self.snapshot_record(&id)?;
-        streamglass_core::export_record_data(&item, "curl", false)
+        let (item, _, bodies_dir) = self.snapshot_record(&id)?;
+        streamglass_core::export_record_data_with_bodies(&item, "curl", false, Some(&bodies_dir))
             .map(|exported| exported.text)
             .map_err(map_core_err)
     }

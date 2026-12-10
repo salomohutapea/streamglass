@@ -19,7 +19,7 @@ use gpui_kit::{
     ObjectFit, ParentElement as _, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, Window, div, img,
 };
-use streamglass_core::CaptureRecord;
+use streamglass_core::{BodySide, CaptureRecord, HttpMessage};
 
 use super::http_structure::{self, Pair, RequestStructure, SetCookie, format_size};
 use super::{BodyMode, InspectorPanel, ui};
@@ -66,6 +66,68 @@ fn http_version_label(record: &CaptureRecord) -> &str {
         .unwrap_or("HTTP/1.1")
 }
 
+/// Notice shown above the inspector body viewer for disk-spilled bodies or truncated previews.
+#[must_use]
+pub fn body_preview_notice(message: &HttpMessage, full_loaded: bool) -> Option<String> {
+    if message.has_stored_body() {
+        let total = message
+            .size
+            .or(message.body_bytes)
+            .or(message.encoded_size)
+            .map(|b| format_size(Some(b as f64)));
+        if full_loaded {
+            let size_part = total.map(|s| format!(" ({s})")).unwrap_or_default();
+            return Some(format!(
+                "Loaded full body{size_part} from disk. Body editing via breakpoints/rules is unavailable for bodies over 8 MiB."
+            ));
+        }
+        let preview_bytes = message
+            .body_preview_bytes
+            .unwrap_or_else(|| message.body_preview.as_deref().map_or(0, str::len) as u64);
+        let preview_part = if preview_bytes > 0 {
+            format!("first {}", format_size(Some(preview_bytes as f64)))
+        } else {
+            "preview".to_string()
+        };
+        let total_part = total
+            .map(|s| format!(" of {s} stored on disk"))
+            .unwrap_or_else(|| " (full body stored on disk)".to_string());
+        return Some(format!(
+            "Showing {preview_part}{total_part}. Body editing via breakpoints/rules is unavailable for bodies over 8 MiB."
+        ));
+    }
+    if message.body_unavailable.unwrap_or(false)
+        && message
+            .body_preview
+            .as_deref()
+            .is_some_and(|p| !p.is_empty())
+    {
+        let preview_bytes = message
+            .body_preview_bytes
+            .unwrap_or_else(|| message.body_preview.as_deref().map_or(0, str::len) as u64);
+        let total_part = message
+            .body_bytes
+            .or(message.size)
+            .or(message.encoded_size)
+            .map(|b| format!(" of {}", format_size(Some(b as f64))))
+            .unwrap_or_default();
+        return Some(format!(
+            "Truncated preview of the first {}{total_part}. Full body was forwarded unchanged and not retained.",
+            format_size(Some(preview_bytes as f64)),
+        ));
+    }
+    None
+}
+
+/// Button label for lazy-loading a disk-spilled body (e.g. `"Load full body (40.0 MB)"`).
+#[must_use]
+pub fn load_full_body_label(message: &HttpMessage) -> String {
+    match message.size.or(message.body_bytes).or(message.encoded_size) {
+        Some(bytes) if bytes > 0 => format!("Load full body ({})", format_size(Some(bytes as f64))),
+        _ => "Load full body".to_string(),
+    }
+}
+
 /// Render a capture's request in raw HTTP wire format (`METHOD /path HTTP/1.1\nHeaders\n\nBody`).
 #[must_use]
 pub(crate) fn format_raw_request(record: &CaptureRecord) -> String {
@@ -79,8 +141,22 @@ pub(crate) fn format_raw_request(record: &CaptureRecord) -> String {
             out.push_str(value);
             out.push('\n');
         }
-        if req.body_unavailable.unwrap_or(false) {
-            out.push_str("\n[Request body not retained; forwarded in full]");
+        if req.has_stored_body() {
+            if let Some(preview) = req.body_preview.as_deref().filter(|p| !p.is_empty()) {
+                out.push('\n');
+                out.push_str(preview);
+                out.push_str("\n\n[Showing preview; full body stored on disk]");
+            } else {
+                out.push_str("\n[Full request body stored on disk]");
+            }
+        } else if req.body_unavailable.unwrap_or(false) {
+            if let Some(preview) = req.body_preview.as_deref().filter(|p| !p.is_empty()) {
+                out.push('\n');
+                out.push_str(preview);
+                out.push_str("\n\n[Truncated preview; full request body not retained]");
+            } else {
+                out.push_str("\n[Request body not retained; forwarded in full]");
+            }
         } else if !req.body.is_empty() {
             out.push('\n');
             out.push_str(&req.body);
@@ -108,8 +184,22 @@ pub(crate) fn format_raw_response(record: &CaptureRecord) -> String {
         out.push_str(value);
         out.push('\n');
     }
-    if resp.body_unavailable.unwrap_or(false) {
-        out.push_str("\n[Response body not retained; forwarded in full]");
+    if resp.has_stored_body() {
+        if let Some(preview) = resp.body_preview.as_deref().filter(|p| !p.is_empty()) {
+            out.push('\n');
+            out.push_str(preview);
+            out.push_str("\n\n[Showing preview; full body stored on disk]");
+        } else {
+            out.push_str("\n[Full response body stored on disk]");
+        }
+    } else if resp.body_unavailable.unwrap_or(false) {
+        if let Some(preview) = resp.body_preview.as_deref().filter(|p| !p.is_empty()) {
+            out.push('\n');
+            out.push_str(preview);
+            out.push_str("\n\n[Truncated preview; full response body not retained]");
+        } else {
+            out.push_str("\n[Response body not retained; forwarded in full]");
+        }
     } else if !resp.body.is_empty() {
         out.push('\n');
         out.push_str(&resp.body);
@@ -650,20 +740,118 @@ impl InspectorPanel {
             .into_any_element()
     }
 
+    fn render_body_notice_banner(
+        &self,
+        side: MessageSide,
+        message: &HttpMessage,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let palette = ActiveStreamglassTheme::palette(cx);
+        let load_state = match side {
+            MessageSide::Request => &self.request_full_body,
+            MessageSide::Response => &self.response_full_body,
+        };
+        let full_loaded = load_state.loaded_text.is_some();
+        let notice = body_preview_notice(message, full_loaded)?;
+        let can_load = message.has_stored_body() && !full_loaded;
+        let loading = load_state.loading;
+        let load_err = load_state.error.clone();
+        let tone = if load_err.is_some() {
+            palette.danger
+        } else if message.has_stored_body() {
+            palette.accent
+        } else {
+            palette.q_warn
+        };
+        let glyph = if load_err.is_some() {
+            IconName::CircleAlert
+        } else if message.has_stored_body() {
+            IconName::HardDrive
+        } else {
+            IconName::TriangleAlert
+        };
+        let (banner_id, button_id, body_side) = match side {
+            MessageSide::Request => (
+                "req-body-preview-notice",
+                "req-load-full-body",
+                BodySide::Request,
+            ),
+            MessageSide::Response => (
+                "res-body-preview-notice",
+                "res-load-full-body",
+                BodySide::Response,
+            ),
+        };
+        let display_text = match load_err {
+            Some(err) => format!("{notice} Load error: {err}"),
+            None => notice,
+        };
+        let button_label = if loading {
+            "Loading full body…".to_string()
+        } else {
+            load_full_body_label(message)
+        };
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::SM))
+                .px(px(space::MD))
+                .py(px(space::SM))
+                .border_b_1()
+                .border_color(tone.mix(palette.line, 35.0).to_hsla())
+                .bg(tone.mix(palette.bg, 8.0).to_hsla())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_start()
+                        .gap(px(space::SM))
+                        .child(div().pt(px(1.0)).child(ui::icon(glyph, 12.0, tone)))
+                        .child(
+                            ui::selectable_text(banner_id, display_text)
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(tone.to_hsla()),
+                        ),
+                )
+                .when(can_load, |d| {
+                    d.child(
+                        Button::new(button_id)
+                            .xsmall()
+                            .disabled(loading)
+                            .label(button_label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.load_full_body_for_side(body_side, window, cx);
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     fn raw_body(&self, side: MessageSide, cx: &mut Context<Self>) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
-        let (hydrated, viewer, pending_id) = match side {
+        let (hydrated, viewer, pending_id, msg_opt) = match side {
             MessageSide::Request => (
                 self.hydrated_request,
                 &self.request_body,
                 "req-body-pending",
+                self.record.as_ref().and_then(|r| r.request.as_ref()),
             ),
             MessageSide::Response => (
                 self.hydrated_response,
                 &self.response_body,
                 "res-body-pending",
+                self.record.as_ref().and_then(|r| r.response.as_ref()),
             ),
         };
+        let notice = msg_opt.and_then(|m| self.render_body_notice_banner(side, m, cx));
         let body: AnyElement = if self.record.is_some() && hydrated {
             viewer.clone().into_any_element()
         } else {
@@ -680,6 +868,7 @@ impl InspectorPanel {
             .flex()
             .flex_col()
             .child(ui::h3("Body", &palette))
+            .children(notice)
             .child(body)
             .into_any_element()
     }
@@ -1037,7 +1226,12 @@ impl InspectorPanel {
                 .into_any_element();
         }
         let unavailable = request.body_unavailable.unwrap_or(false);
-        if request.body.is_empty() && !unavailable {
+        let has_preview = request
+            .body_preview
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
+        let has_stored = request.has_stored_body();
+        if request.body.is_empty() && !unavailable && !has_stored && !has_preview {
             if let Some(cf) = custom_fields {
                 return div()
                     .flex_1()
@@ -1050,6 +1244,7 @@ impl InspectorPanel {
             }
             return empty_pane(IconName::Braces, "Empty Body", None, &palette);
         }
+        let notice = self.render_body_notice_banner(MessageSide::Request, request, cx);
         if self.record.is_some() && self.hydrated_request {
             if let Some(cf) = custom_fields {
                 return div()
@@ -1057,6 +1252,7 @@ impl InspectorPanel {
                     .size_full()
                     .flex()
                     .flex_col()
+                    .children(notice)
                     .child(
                         div()
                             .flex_1()
@@ -1080,6 +1276,7 @@ impl InspectorPanel {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .children(notice)
                 .child(self.request_body.clone())
                 .into_any_element();
         }
@@ -1131,12 +1328,20 @@ impl InspectorPanel {
                     .text_color(palette.muted.to_hsla()),
             )
             .into_any_element();
+        let req_raw_body = self
+            .request_full_body
+            .loaded_text
+            .as_deref()
+            .or_else(|| (!request.body.is_empty()).then_some(request.body.as_str()))
+            .or_else(|| request.body_preview.as_deref().filter(|p| !p.is_empty()));
+        let req_raw_unavailable =
+            request.body_unavailable.unwrap_or(false) && req_raw_body.is_none();
         render_raw_http_view(
             "req-raw",
             start_line,
             &request.headers,
-            Some(request.body.as_str()),
-            request.body_unavailable.unwrap_or(false),
+            req_raw_body,
+            req_raw_unavailable,
             format_raw_request(record),
             cx,
         )
@@ -1532,7 +1737,12 @@ impl InspectorPanel {
                 .into_any_element();
         }
         let unavailable = response.body_unavailable.unwrap_or(false);
-        if response.body.is_empty() && !unavailable {
+        let has_preview = response
+            .body_preview
+            .as_deref()
+            .is_some_and(|p| !p.is_empty());
+        let has_stored = response.has_stored_body();
+        if response.body.is_empty() && !unavailable && !has_stored && !has_preview {
             if decoded_panel.is_none() && custom_fields.is_none() {
                 return empty_pane(IconName::Braces, "Empty Body", None, &palette);
             }
@@ -1546,6 +1756,7 @@ impl InspectorPanel {
                 .children(custom_fields.map(|cf| div().p(px(space::LG)).child(cf)))
                 .into_any_element();
         }
+        let notice = self.render_body_notice_banner(MessageSide::Response, response, cx);
         if self.record.is_some() && self.hydrated_response {
             if decoded_panel.is_none() && custom_fields.is_none() {
                 return div()
@@ -1554,6 +1765,7 @@ impl InspectorPanel {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .children(notice)
                     .child(self.response_body.clone())
                     .into_any_element();
             }
@@ -1563,6 +1775,7 @@ impl InspectorPanel {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .children(notice)
                 .child(
                     div()
                         .flex_1()
@@ -1636,12 +1849,20 @@ impl InspectorPanel {
                 )
             })
             .into_any_element();
+        let resp_raw_body = self
+            .response_full_body
+            .loaded_text
+            .as_deref()
+            .or_else(|| (!response.body.is_empty()).then_some(response.body.as_str()))
+            .or_else(|| response.body_preview.as_deref().filter(|p| !p.is_empty()));
+        let resp_raw_unavailable =
+            response.body_unavailable.unwrap_or(false) && resp_raw_body.is_none();
         render_raw_http_view(
             "res-raw",
             start_line,
             &response.headers,
-            Some(response.body.as_str()),
-            response.body_unavailable.unwrap_or(false),
+            resp_raw_body,
+            resp_raw_unavailable,
             format_raw_response(record),
             cx,
         )
@@ -1937,5 +2158,89 @@ impl InspectorPanel {
                 cx.notify();
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{MockBridge, UiBackendBridge};
+    use crate::inspector::overview;
+
+    #[test]
+    fn preview_notices_and_lazy_load_label_cover_spilled_and_unavailable() {
+        let spilled = HttpMessage {
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            status_code: Some(200),
+            size: Some(40 * 1024 * 1024),
+            encoded_size: Some(40 * 1024 * 1024),
+            body_stored: Some(true),
+            body_file: Some("flow-1.resp".into()),
+            body_bytes: Some(40 * 1024 * 1024),
+            body_preview: Some("{\"hello\":\"world\"".into()),
+            body_preview_bytes: Some(64 * 1024),
+            ..Default::default()
+        };
+        let before = body_preview_notice(&spilled, false).expect("notice before load");
+        assert!(before.contains("stored on disk"));
+        assert!(before.contains("Body editing via breakpoints/rules is unavailable"));
+        let after = body_preview_notice(&spilled, true).expect("notice after load");
+        assert!(after.contains("Loaded full body"));
+        assert!(load_full_body_label(&spilled).starts_with("Load full body ("));
+
+        let ov = overview::retention_notice("Response", &spilled).expect("overview notice");
+        assert!(ov.contains("stored on disk"));
+        assert!(ov.contains("Body tab"));
+
+        let unavail_with_preview = HttpMessage {
+            body_unavailable: Some(true),
+            body_bytes: Some(12 * 1024 * 1024),
+            body_preview: Some("partial preview".into()),
+            body_preview_bytes: Some(64 * 1024),
+            ..Default::default()
+        };
+        let unavail_notice =
+            body_preview_notice(&unavail_with_preview, false).expect("unavailable preview notice");
+        assert!(unavail_notice.contains("Truncated preview"));
+        assert!(unavail_notice.contains("64"));
+        let ov_unavail = overview::retention_notice("Response", &unavail_with_preview)
+            .expect("overview unavail");
+        assert!(ov_unavail.contains("truncated preview"));
+
+        let unavail_empty = HttpMessage {
+            body_unavailable: Some(true),
+            ..Default::default()
+        };
+        assert!(body_preview_notice(&unavail_empty, false).is_none());
+    }
+
+    #[test]
+    fn mock_bridge_lazy_loads_spilled_body_and_events() {
+        let bridge = MockBridge::new(std::env::temp_dir());
+        let rec = CaptureRecord {
+            id: "rec-lazy".into(),
+            kind: "request".into(),
+            method: "GET".into(),
+            url: "https://api.example.com/large".into(),
+            state: "complete".into(),
+            response: Some(HttpMessage {
+                body_stored: Some(true),
+                body_file: Some("rec-lazy.resp".into()),
+                body_preview: Some("{\"preview\":true".into()),
+                body_preview_bytes: Some(15),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        bridge.insert_detail(rec);
+        bridge.insert_full_body(
+            "rec-lazy",
+            BodySide::Response,
+            b"{\"preview\":true,\"full\":42}".to_vec(),
+        );
+        let loaded = bridge
+            .load_full_body("rec-lazy".into(), BodySide::Response)
+            .expect("lazy load full body");
+        assert_eq!(loaded, "{\"preview\":true,\"full\":42}");
     }
 }

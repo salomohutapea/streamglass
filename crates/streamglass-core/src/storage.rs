@@ -16,6 +16,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::body_store::{
+    self, BODIES_SUBDIR, copy_spill_for_session, hydrate_message_from_disk, load_spilled_events,
+    remove_session_spill_dir, remove_spill_files_for_id, sanitize_id_component,
+};
 use crate::models::{
     self, CaptureAnnotation, CaptureRecord, CaptureSessionArchiveHeader, CaptureSessionDetail,
     CaptureSessionMeta, CaptureSessionRecordRow, CodecProfile, CoreError, DEFAULT_PROXY_PORT,
@@ -531,12 +535,15 @@ pub struct Storage {
     shared: Arc<WriterShared>,
     writer: Mutex<Option<JoinHandle<()>>>,
     db_path: PathBuf,
+    bodies_dir: PathBuf,
+    ephemeral_bodies_dir: bool,
 }
 
 impl Debug for Storage {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         f.debug_struct("Storage")
             .field("db_path", &self.db_path)
+            .field("bodies_dir", &self.bodies_dir)
             .finish()
     }
 }
@@ -550,11 +557,19 @@ impl Drop for Storage {
         if let Some(handle) = self.writer.lock().take() {
             let _ = handle.join();
         }
+        if self.ephemeral_bodies_dir {
+            let _ = std::fs::remove_dir_all(&self.bodies_dir);
+        }
     }
 }
 
 impl Storage {
-    fn from_connection(conn: Connection, db_path: PathBuf) -> Self {
+    fn from_connection(
+        conn: Connection,
+        db_path: PathBuf,
+        bodies_dir: PathBuf,
+        ephemeral_bodies_dir: bool,
+    ) -> Self {
         let conn = Arc::new(Mutex::new(conn));
         let shared = Arc::new(WriterShared {
             conn: Arc::clone(&conn),
@@ -569,6 +584,8 @@ impl Storage {
             shared,
             writer: Mutex::new(None),
             db_path,
+            bodies_dir,
+            ephemeral_bodies_dir,
         }
     }
 
@@ -582,16 +599,32 @@ impl Storage {
         }
 
         let db_path = data_dir.join("captures.sqlite3");
+        let bodies_dir = data_dir.join(BODIES_SUBDIR);
         let conn = Connection::open(&db_path)?;
         Self::init_conn(&conn)?;
-        Ok(Self::from_connection(conn, db_path))
+        Ok(Self::from_connection(conn, db_path, bodies_dir, false))
     }
 
     /// Open an in-memory SQLite database (useful for isolated unit tests).
     pub fn open_in_memory() -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory()?;
         Self::init_conn(&conn)?;
-        Ok(Self::from_connection(conn, PathBuf::from(":memory:")))
+        let bodies_dir = std::env::temp_dir().join(format!(
+            "streamglass-mem-bodies-{}",
+            Uuid::new_v4().simple()
+        ));
+        Ok(Self::from_connection(
+            conn,
+            PathBuf::from(":memory:"),
+            bodies_dir,
+            true,
+        ))
+    }
+
+    /// Directory under the data dir where spilled bodies and SSE event logs live.
+    #[must_use]
+    pub fn bodies_dir(&self) -> &Path {
+        &self.bodies_dir
     }
 
     fn init_conn(conn: &Connection) -> Result<(), CoreError> {
@@ -651,7 +684,16 @@ impl Storage {
         }
         let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        Ok(Some(Self::from_connection(conn, db_path.to_owned())))
+        let bodies_dir = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(BODIES_SUBDIR);
+        Ok(Some(Self::from_connection(
+            conn,
+            db_path.to_owned(),
+            bodies_dir,
+            false,
+        )))
     }
 
     /// Flush queued capture writes, then lock the connection for testing/diagnostics.
@@ -697,6 +739,9 @@ impl Storage {
     pub fn enqueue_record_write(&self, write: RecordWrite, evict_ids: &[String]) {
         self.shared.enqueue(Some(write), evict_ids);
         self.ensure_writer();
+        for id in evict_ids {
+            remove_spill_files_for_id(&self.bodies_dir, id);
+        }
     }
 
     /// Queue deletion of live capture records and their event rows without SQLite I/O.
@@ -706,6 +751,9 @@ impl Storage {
         }
         self.shared.enqueue(None, ids);
         self.ensure_writer();
+        for id in ids {
+            remove_spill_files_for_id(&self.bodies_dir, id);
+        }
     }
 
     /// Start the writer thread on first use; without one, commit queued work inline.
@@ -1010,7 +1058,12 @@ impl Storage {
             return Ok(());
         }
         let mut conn = self.db();
-        Self::delete_records_conn(&mut conn, ids)
+        Self::delete_records_conn(&mut conn, ids)?;
+        drop(conn);
+        for id in ids {
+            remove_spill_files_for_id(&self.bodies_dir, id);
+        }
+        Ok(())
     }
 
     fn delete_records_conn(conn: &mut Connection, ids: &[String]) -> Result<(), CoreError> {
@@ -1036,7 +1089,62 @@ impl Storage {
         tx.execute("DELETE FROM events", [])?;
         tx.commit()?;
         conn.execute_batch("VACUUM;")?;
+        drop(conn);
+        self.clear_live_spill_files();
         Ok(())
+    }
+
+    /// Remove every top-level file under `<data_dir>/bodies/` while preserving `sessions/`.
+    fn clear_live_spill_files(&self) {
+        if let Ok(entries) = std::fs::read_dir(&self.bodies_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    /// Remove orphan spill files not referenced by any live record or saved session.
+    pub fn cleanup_orphan_spill_files(&self) -> usize {
+        let conn = self.db();
+        let mut live_files = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT payload FROM records")
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for payload in rows.flatten() {
+                if let Ok(val) = serde_json::from_str::<Value>(&payload) {
+                    for side in ["request", "response"] {
+                        if let Some(file) = val
+                            .get(side)
+                            .and_then(|m| m.get("bodyFile"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty() && !s.starts_with("sessions/"))
+                        {
+                            live_files.insert(file.to_string());
+                        }
+                    }
+                    if let Some(file) = val
+                        .get("eventsFile")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && !s.starts_with("sessions/"))
+                    {
+                        live_files.insert(file.to_string());
+                    }
+                }
+            }
+        }
+        let mut live_sessions = HashSet::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM capture_sessions")
+            && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            for id in rows.flatten() {
+                live_sessions.insert(sanitize_id_component(&id));
+            }
+        }
+        drop(conn);
+        body_store::cleanup_orphan_spill_files(&self.bodies_dir, &live_files, &live_sessions)
     }
 
     /// Clear unpinned live captures on startup while preserving pinned records and named archives.
@@ -1070,6 +1178,10 @@ impl Storage {
             Self::delete_records_conn(&mut conn, &to_delete)?;
             conn.execute_batch("VACUUM;")?;
         }
+        drop(conn);
+        for id in &to_delete {
+            remove_spill_files_for_id(&self.bodies_dir, id);
+        }
         Ok(deleted)
     }
 
@@ -1080,15 +1192,16 @@ impl Storage {
         keep_captures: bool,
         preserve_pinned: bool,
     ) -> Result<usize, CoreError> {
-        if keep_captures {
-            return Ok(0);
-        }
-        if preserve_pinned {
-            self.clear_unpinned_captures()
+        let removed = if keep_captures {
+            0
+        } else if preserve_pinned {
+            self.clear_unpinned_captures()?
         } else {
             self.discard_captures()?;
-            Ok(0)
-        }
+            0
+        };
+        let _ = self.cleanup_orphan_spill_files();
+        Ok(removed)
     }
 
     /// Shutdown live-capture cleanup (`__main__.py:63-67`).
@@ -1147,41 +1260,76 @@ impl Storage {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let mut payloads = Vec::with_capacity(sorted.len());
-        let mut total_size = 0usize;
-        for rec in &sorted {
-            let exported = rec.exported();
-            let json = serde_json::to_string(&exported)?;
-            total_size += json.len();
-            payloads.push((rec.id.as_str(), json));
-        }
-
         let session_id = Uuid::new_v4().to_string();
         let created = now_epoch_secs();
+        let mut copied_any_spill = false;
+
+        let mut payloads = Vec::with_capacity(sorted.len());
+        let mut total_size = 0usize;
+        let build_result: Result<(), CoreError> = (|| {
+            for rec in &sorted {
+                let mut exported = rec.exported();
+                if let Some(req) = exported.request.as_mut()
+                    && let Some(rel) = req.body_file.clone().filter(|s| !s.is_empty())
+                {
+                    let copied = copy_spill_for_session(&self.bodies_dir, &session_id, &rel)?;
+                    req.body_file = Some(copied);
+                    copied_any_spill = true;
+                }
+                if let Some(resp) = exported.response.as_mut()
+                    && let Some(rel) = resp.body_file.clone().filter(|s| !s.is_empty())
+                {
+                    let copied = copy_spill_for_session(&self.bodies_dir, &session_id, &rel)?;
+                    resp.body_file = Some(copied);
+                    copied_any_spill = true;
+                }
+                if let Some(rel) = exported.events_file.clone().filter(|s| !s.is_empty()) {
+                    let copied = copy_spill_for_session(&self.bodies_dir, &session_id, &rel)?;
+                    exported.events_file = Some(copied);
+                    copied_any_spill = true;
+                }
+                let json = serde_json::to_string(&exported)?;
+                total_size += json.len();
+                payloads.push((rec.id.as_str(), json));
+            }
+            Ok(())
+        })();
+        if let Err(err) = build_result {
+            if copied_any_spill {
+                remove_session_spill_dir(&self.bodies_dir, &session_id);
+            }
+            return Err(err);
+        }
+
         let count = payloads.len();
 
-        let mut conn = self.db();
-        let tx = conn.transaction()?;
-        Self::session_capacity_check_conn(&tx, total_size)?;
-        tx.execute(
-            "INSERT INTO capture_sessions VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                session_id,
-                clean_name,
-                created,
-                count as i64,
-                total_size as i64
-            ],
-        )?;
-        {
-            let mut stmt = tx.prepare("INSERT INTO session_records VALUES (?1, ?2, ?3, ?4)")?;
-            for (ordinal, (rec_id, payload)) in payloads.iter().enumerate() {
-                stmt.execute(params![session_id, rec_id, (ordinal + 1) as i64, payload])?;
+        let commit_res: Result<CaptureSessionMeta, CoreError> = (|| {
+            let mut conn = self.db();
+            let tx = conn.transaction()?;
+            Self::session_capacity_check_conn(&tx, total_size)?;
+            tx.execute(
+                "INSERT INTO capture_sessions VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    session_id,
+                    clean_name,
+                    created,
+                    count as i64,
+                    total_size as i64
+                ],
+            )?;
+            {
+                let mut stmt = tx.prepare("INSERT INTO session_records VALUES (?1, ?2, ?3, ?4)")?;
+                for (ordinal, (rec_id, payload)) in payloads.iter().enumerate() {
+                    stmt.execute(params![session_id, rec_id, (ordinal + 1) as i64, payload])?;
+                }
             }
+            tx.commit()?;
+            Self::session_meta_conn(&conn, &session_id)
+        })();
+        if commit_res.is_err() && copied_any_spill {
+            remove_session_spill_dir(&self.bodies_dir, &session_id);
         }
-        tx.commit()?;
-
-        Self::session_meta_conn(&conn, &session_id)
+        commit_res
     }
 
     /// Fetch metadata for a saved session archive by ID.
@@ -1334,6 +1482,8 @@ impl Storage {
             params![session_id],
         )?;
         tx.commit()?;
+        drop(conn);
+        remove_session_spill_dir(&self.bodies_dir, session_id);
         Ok(())
     }
 
@@ -1533,7 +1683,7 @@ impl Storage {
         records: &[&CaptureRecord],
         writer: &mut dyn Write,
     ) -> Result<(), CoreError> {
-        write_export_all_v1_json(records, writer)
+        write_export_all_v1_json_with_bodies(records, Some(&self.bodies_dir), writer)
     }
 }
 
@@ -1541,6 +1691,16 @@ impl Storage {
 /// records under the engine lock and serialize after releasing it.
 pub fn write_export_all_v1_json(
     records: &[&CaptureRecord],
+    writer: &mut dyn Write,
+) -> Result<(), CoreError> {
+    write_export_all_v1_json_with_bodies(records, None, writer)
+}
+
+/// Write version-1 export-all JSON, optionally hydrating disk-spilled bodies and SSE events from
+/// `bodies_dir` so exported sessions include full bodies and events.
+pub fn write_export_all_v1_json_with_bodies(
+    records: &[&CaptureRecord],
+    bodies_dir: Option<&Path>,
     writer: &mut dyn Write,
 ) -> Result<(), CoreError> {
     let mut sorted: Vec<&CaptureRecord> = records.to_vec();
@@ -1571,7 +1731,32 @@ pub fn write_export_all_v1_json(
         if idx > 0 {
             writer.write_all(b",\n")?;
         }
-        let exported = rec.exported();
+        let mut exported = rec.exported();
+        if let Some(dir) = bodies_dir {
+            if let Some(req) = exported.request.as_mut()
+                && req.has_stored_body()
+                && hydrate_message_from_disk(Some(dir), req, true).is_ok()
+            {
+                req.body_file = None;
+                req.body_stored = None;
+            }
+            if let Some(resp) = exported.response.as_mut()
+                && resp.has_stored_body()
+                && hydrate_message_from_disk(Some(dir), resp, true).is_ok()
+            {
+                resp.body_file = None;
+                resp.body_stored = None;
+            }
+            if let Some(rel) = exported.events_file.clone().filter(|s| !s.is_empty())
+                && let Ok(extra) = load_spilled_events(dir, &rel)
+            {
+                exported
+                    .events
+                    .extend(extra.iter().map(SseEvent::to_wire_event));
+                exported.events_file = None;
+                exported.spilled_event_count = None;
+            }
+        }
         let item_json = serde_json::to_string(&exported)?;
         writer.write_all(item_json.as_bytes())?;
     }
@@ -1759,6 +1944,30 @@ pub fn validate_archive_record(value: &mut Value) -> Result<&Map<String, Value>,
             }
         }
     }
+
+    // Never allow an imported archive record to reference arbitrary local spill files.
+    for source in ["request", "response"] {
+        if let Some(msg) = obj.get_mut(source).and_then(Value::as_object_mut) {
+            let had_stored = msg.remove("bodyStored").and_then(|v| v.as_bool()) == Some(true);
+            let had_file = msg.remove("bodyFile").is_some();
+            if (had_stored || had_file)
+                && msg
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                && msg
+                    .get("bodyBase64")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                msg.insert("bodyUnavailable".to_string(), Value::Bool(true));
+            }
+        }
+    }
+    obj.remove("eventsFile");
+    obj.remove("spilledEventCount");
 
     if let Some(events_val) = obj.get("events") {
         let Some(events) = events_val.as_array() else {

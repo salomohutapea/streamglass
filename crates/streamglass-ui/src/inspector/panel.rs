@@ -28,7 +28,7 @@ use gpui_kit::{
     Styled as _, Subscription, Task, Window, anchored, canvas, deferred, div, ease_out_quint,
     point,
 };
-use streamglass_core::{CaptureRecord, PendingGate, SettingsUpdate, StateRow};
+use streamglass_core::{BodySide, CaptureRecord, PendingGate, SettingsUpdate, StateRow};
 
 use super::code_view::{CodeViewer, CodeViewerEvent};
 use super::http_structure::{self, ImagePreview, RequestStructure};
@@ -383,6 +383,14 @@ fn image_cache_key(
     }
 }
 
+/// Lazy-load state for one side's disk-spilled full body.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FullBodyLoadState {
+    pub(super) loading: bool,
+    pub(super) loaded_text: Option<String>,
+    pub(super) error: Option<String>,
+}
+
 /// The read-only inspector.
 pub struct InspectorPanel {
     pub(super) store: Entity<AppStore>,
@@ -425,6 +433,11 @@ pub struct InspectorPanel {
     pub(super) hydrated_request: bool,
     pub(super) hydrated_response: bool,
     pub(super) hydrated_console: bool,
+    pub(super) request_full_body: FullBodyLoadState,
+    pub(super) response_full_body: FullBodyLoadState,
+    pub(super) spilled_events_loading: bool,
+    pub(super) spilled_events_loaded: bool,
+    pub(super) spilled_events_error: Option<String>,
     pub(super) sse_list: SseListState,
     pub(super) decode: DecodeState,
     export_open: bool,
@@ -446,6 +459,9 @@ pub struct InspectorPanel {
     _ticker: Option<Task<()>>,
     _reload: Option<Task<()>>,
     _fetch: Option<Task<()>>,
+    _body_load_req: Option<Task<()>>,
+    _body_load_resp: Option<Task<()>>,
+    _events_load: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -544,6 +560,11 @@ impl InspectorPanel {
             hydrated_request: false,
             hydrated_response: false,
             hydrated_console: false,
+            request_full_body: FullBodyLoadState::default(),
+            response_full_body: FullBodyLoadState::default(),
+            spilled_events_loading: false,
+            spilled_events_loaded: false,
+            spilled_events_error: None,
             sse_list: SseListState::default(),
             decode: DecodeState::default(),
             export_open: false,
@@ -564,6 +585,9 @@ impl InspectorPanel {
             _ticker: None,
             _reload: None,
             _fetch: None,
+            _body_load_req: None,
+            _body_load_resp: None,
+            _events_load: None,
             _subscriptions: subscriptions,
         };
         this.sync(window, cx);
@@ -929,6 +953,11 @@ impl InspectorPanel {
         self.hydrated_request = false;
         self.hydrated_response = false;
         self.hydrated_console = false;
+        self.request_full_body = FullBodyLoadState::default();
+        self.response_full_body = FullBodyLoadState::default();
+        self.spilled_events_loading = false;
+        self.spilled_events_loaded = false;
+        self.spilled_events_error = None;
         self.sse_list = SseListState::default();
         self.decode = DecodeState {
             generation: self.decode.generation + 1,
@@ -941,6 +970,9 @@ impl InspectorPanel {
         self.request_structure = None;
         self._reload = None;
         self._fetch = None;
+        self._body_load_req = None;
+        self._body_load_resp = None;
+        self._events_load = None;
         self._ticker = None;
         self.request_body
             .update(cx, |viewer, cx| viewer.clear(window, cx));
@@ -1099,6 +1131,141 @@ impl InspectorPanel {
         }
     }
 
+    /// Lazily load a disk-spilled request or response body on the background executor.
+    pub(super) fn load_full_body_for_side(
+        &mut self,
+        side: BodySide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(record) = self.record.clone() else {
+            return;
+        };
+        let state = match side {
+            BodySide::Request => &mut self.request_full_body,
+            BodySide::Response => &mut self.response_full_body,
+        };
+        if state.loading || state.loaded_text.is_some() {
+            return;
+        }
+        state.loading = true;
+        state.error = None;
+        let id = record.id.clone();
+        let content_type = match side {
+            BodySide::Request => record
+                .request
+                .as_ref()
+                .and_then(|r| http_structure::header_value(&r.headers, "content-type"))
+                .map(str::to_string),
+            BodySide::Response => record
+                .response
+                .as_ref()
+                .and_then(|r| http_structure::header_value(&r.headers, "content-type"))
+                .map(str::to_string),
+        };
+        let bridge = crate::bridge(cx);
+        let bg = cx.background_executor().clone();
+        cx.notify();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let id_bg = id.clone();
+            let result = bg
+                .spawn(async move { bridge.load_full_body(id_bg, side) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.record_id.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                match side {
+                    BodySide::Request => {
+                        this.request_full_body.loading = false;
+                        match result {
+                            Ok(text) => {
+                                this.request_body.update(cx, |v, cx| {
+                                    v.show_body_with_preview(
+                                        Some(&text),
+                                        None,
+                                        false,
+                                        content_type.as_deref(),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                this.request_full_body.loaded_text = Some(text);
+                            }
+                            Err(err) => {
+                                this.request_full_body.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                    BodySide::Response => {
+                        this.response_full_body.loading = false;
+                        match result {
+                            Ok(text) => {
+                                this.response_body.update(cx, |v, cx| {
+                                    v.show_body_with_preview(
+                                        Some(&text),
+                                        None,
+                                        false,
+                                        content_type.as_deref(),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                this.response_full_body.loaded_text = Some(text);
+                            }
+                            Err(err) => {
+                                this.response_full_body.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+        match side {
+            BodySide::Request => self._body_load_req = Some(task),
+            BodySide::Response => self._body_load_resp = Some(task),
+        }
+    }
+
+    /// Lazily load all SSE events (in-memory plus spilled NDJSON) on the background executor.
+    pub(super) fn load_spilled_events(&mut self, cx: &mut Context<Self>) {
+        let Some(record) = self.record.clone() else {
+            return;
+        };
+        if self.spilled_events_loading || self.spilled_events_loaded {
+            return;
+        }
+        self.spilled_events_loading = true;
+        self.spilled_events_error = None;
+        let id = record.id.clone();
+        let bridge = crate::bridge(cx);
+        let bg = cx.background_executor().clone();
+        cx.notify();
+        self._events_load = Some(cx.spawn(async move |this, cx| {
+            let id_bg = id.clone();
+            let result = bg.spawn(async move { bridge.load_all_events(id_bg) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.record_id.as_deref() != Some(id.as_str()) {
+                    return;
+                }
+                this.spilled_events_loading = false;
+                match result {
+                    Ok(all_events) => {
+                        if let Some(rec) = this.record.as_mut() {
+                            Arc::make_mut(rec).events = all_events;
+                        }
+                        this.spilled_events_loaded = true;
+                    }
+                    Err(err) => {
+                        this.spilled_events_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn hydrate_tab(
         &mut self,
         record: &Arc<CaptureRecord>,
@@ -1113,10 +1280,31 @@ impl InspectorPanel {
                         http_structure::header_value(&request.headers, "content-type")
                             .map(str::to_string);
                     let unavailable = request.body_unavailable.unwrap_or(false);
-                    let body = &request.body;
-                    self.request_body.update(cx, |v, cx| {
-                        v.show_body(Some(body), unavailable, content_type.as_deref(), window, cx)
-                    });
+                    if let Some(loaded) = self.request_full_body.loaded_text.as_deref() {
+                        self.request_body.update(cx, |v, cx| {
+                            v.show_body_with_preview(
+                                Some(loaded),
+                                None,
+                                false,
+                                content_type.as_deref(),
+                                window,
+                                cx,
+                            )
+                        });
+                    } else {
+                        let body = &request.body;
+                        let preview = request.body_preview.as_deref();
+                        self.request_body.update(cx, |v, cx| {
+                            v.show_body_with_preview(
+                                Some(body),
+                                preview,
+                                unavailable,
+                                content_type.as_deref(),
+                                window,
+                                cx,
+                            )
+                        });
+                    }
                     let structure = http_structure::request_structure(request, &record.url);
                     self.request_structure = Some((record.id.clone(), structure));
                 } else {
@@ -1132,10 +1320,31 @@ impl InspectorPanel {
                         http_structure::header_value(&response.headers, "content-type")
                             .map(str::to_string);
                     let unavailable = response.body_unavailable.unwrap_or(false);
-                    let body = &response.body;
-                    self.response_body.update(cx, |v, cx| {
-                        v.show_body(Some(body), unavailable, content_type.as_deref(), window, cx)
-                    });
+                    if let Some(loaded) = self.response_full_body.loaded_text.as_deref() {
+                        self.response_body.update(cx, |v, cx| {
+                            v.show_body_with_preview(
+                                Some(loaded),
+                                None,
+                                false,
+                                content_type.as_deref(),
+                                window,
+                                cx,
+                            )
+                        });
+                    } else {
+                        let body = &response.body;
+                        let preview = response.body_preview.as_deref();
+                        self.response_body.update(cx, |v, cx| {
+                            v.show_body_with_preview(
+                                Some(body),
+                                preview,
+                                unavailable,
+                                content_type.as_deref(),
+                                window,
+                                cx,
+                            )
+                        });
+                    }
                     let key = image_cache_key(
                         &record.id,
                         MessageSide::Response,

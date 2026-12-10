@@ -663,6 +663,13 @@ impl AppRuntime {
             &init.device_service,
             &bg_shutdown,
         ));
+        bg_tasks.push(spawn_setup_site_lan_follower(
+            &handle,
+            &proxy,
+            &state,
+            &init.setup_site,
+            &bg_shutdown,
+        ));
         bg_tasks.push(spawn_launch_monitor_restore(
             &handle,
             &init.device_service,
@@ -953,8 +960,7 @@ impl AppRuntime {
     #[must_use]
     pub fn snapshot(&self) -> EngineSnapshot {
         let lan_addrs = self.inner.lan_addresses.lock().clone();
-        let mut guard = self.inner.state.lock();
-        build_engine_snapshot(&mut guard, &lan_addrs)
+        snapshot_closing_expired(&self.inner.state, &self.inner.proxy, &lan_addrs)
     }
 
     /// Return the current settings and proxy listener status snapshot.
@@ -1280,11 +1286,8 @@ fn init_after_proxy(
                     prev
                 };
                 px.interrupt_newly_inspected_tunnels(&prev_tls);
-                let snapshot = {
-                    let mut guard = st.lock();
-                    let addrs = lan.lock().clone();
-                    build_engine_snapshot(&mut guard, &addrs)
-                };
+                let addrs = lan.lock().clone();
+                let snapshot = snapshot_closing_expired(&st, &px, &addrs);
                 broadcast_ui_event(&sinks, UiEvent::StateUpdated(Box::new(snapshot)));
                 Ok(())
             })
@@ -1615,14 +1618,12 @@ async fn wait_for_os_shutdown_signal() -> std::io::Result<()> {
 
 fn push_snapshot_to_sinks(
     st_proxy: &SharedProxyState,
+    proxy: &ProxyRuntime,
     lan_proxy: &Mutex<Vec<String>>,
     sinks_proxy: &UiSinks,
 ) {
     let addrs = lan_proxy.lock().clone();
-    let snap = {
-        let mut guard = st_proxy.lock();
-        build_engine_snapshot(&mut guard, &addrs)
-    };
+    let snap = snapshot_closing_expired(st_proxy, proxy, &addrs);
     broadcast_ui_event(sinks_proxy, UiEvent::StateUpdated(Box::new(snap)));
 }
 
@@ -1661,6 +1662,45 @@ fn proxy_enabled_transition(last: &mut Option<bool>, now: bool) -> Option<bool> 
 /// it starts again. Follows the `proxy_enabled` setting, not listener status, so port
 /// conflicts and wake restarts do not release anything. Quit restoration is handled by
 /// `shutdown_async_components`, which cancels this task first.
+/// True when the LAN-facing phone setup page may keep listening: only while LAN access is on.
+pub(crate) fn setup_site_allowed(settings: &streamglass_core::Settings) -> bool {
+    settings.lan_access_enabled()
+}
+
+/// Stop the LAN-facing phone setup page when LAN access is turned off, whichever path (desktop,
+/// API, MCP, workspace load) changed the setting. Every settings change publishes a proxy state
+/// event, so the check runs on those events. The page starts again only when the user opens
+/// Connect device with LAN access on.
+fn spawn_setup_site_lan_follower(
+    handle: &tokio::runtime::Handle,
+    proxy: &ProxyRuntime,
+    state: &SharedProxyState,
+    setup_site: &SetupSite,
+    shutdown: &CancellationToken,
+) -> JoinHandle<()> {
+    let mut rx = proxy.subscribe();
+    let st = Arc::clone(state);
+    let site = setup_site.clone();
+    let cancel = shutdown.clone();
+    handle.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = rx.recv() => match res {
+                    Ok(ProxyEvent::StateChanged { .. } | ProxyEvent::ProxyStatusChanged { .. })
+                    | Err(RecvError::Lagged(_)) => {}
+                    Ok(_) => continue,
+                    Err(RecvError::Closed) => break,
+                },
+            }
+            let allowed = setup_site_allowed(&st.lock().settings);
+            if !allowed && site.status().running {
+                site.close().await;
+            }
+        }
+    })
+}
+
 fn spawn_system_proxy_follower(
     handle: &tokio::runtime::Handle,
     state: &SharedProxyState,
@@ -1724,6 +1764,7 @@ fn spawn_event_forwarders(
     shutdown: &CancellationToken,
 ) -> Vec<JoinHandle<()>> {
     let mut rx_proxy = proxy.subscribe();
+    let proxy_conns = proxy.clone();
     let st_proxy = Arc::clone(state);
     let published_proxy = state.lock().published();
     let lan_proxy = Arc::clone(lan_addresses);
@@ -1817,7 +1858,7 @@ fn spawn_event_forwarders(
 
             if flush_now {
                 if !sinks_proxy.is_empty() {
-                    push_snapshot_to_sinks(&st_proxy, &lan_proxy, &sinks_proxy);
+                    push_snapshot_to_sinks(&st_proxy, &proxy_conns, &lan_proxy, &sinks_proxy);
                     last_state_push = Some(tokio::time::Instant::now());
                 }
                 state_dirty = false;
@@ -1935,16 +1976,38 @@ pub(crate) fn convert_pending_approval(item: PendingApproval) -> UiApprovalReque
     }
 }
 
+/// Build a snapshot, then close the connections of any LAN device whose 24h approval expired
+/// while building it, exactly as manual removal does.
+fn snapshot_closing_expired(
+    state: &SharedProxyState,
+    proxy: &ProxyRuntime,
+    lan_addresses: &[String],
+) -> EngineSnapshot {
+    let (snapshot, closed) = {
+        let mut guard = state.lock();
+        let snapshot = build_engine_snapshot(&mut guard, lan_addresses);
+        (snapshot, guard.take_closed_lan_connections())
+    };
+    if !closed.is_empty() {
+        proxy.close_connection_ids(&closed);
+    }
+    snapshot
+}
+
 /// Build an [`EngineSnapshot`] directly in memory without JSON serialization round-trips.
+/// Expired LAN devices are pruned through [`EngineState::prune_lan_devices`], which queues their
+/// connections for closing; use [`snapshot_closing_expired`] so the queue is drained.
 pub(crate) fn build_engine_snapshot(
     engine: &mut EngineState,
     lan_addresses: &[String],
 ) -> EngineSnapshot {
     let now = storage::now_epoch_secs();
-    let (lan_requests, prune) = engine.lan_guard.summary(&mut engine.settings, now);
+    let (lan_requests, prune, persisted) = engine.prune_lan_devices(now);
     if !prune.expired_ips.is_empty() {
         engine.mark_settings_changed();
-        let _ = engine.persist_config();
+        if let Err(err) = persisted {
+            tracing::warn!(%err, "failed to persist expired LAN device approvals");
+        }
     } else if prune.changed {
         engine.mark_settings_changed();
     }
@@ -2176,6 +2239,19 @@ mod tests {
     use streamglass_core::SseEvent;
 
     use super::*;
+
+    #[test]
+    fn setup_site_runs_only_with_lan_access_on() {
+        let mut settings = streamglass_core::Settings::default();
+        assert!(
+            !setup_site_allowed(&settings),
+            "LAN access is off by default"
+        );
+        settings.listen_host = "0.0.0.0".into();
+        assert!(setup_site_allowed(&settings));
+        settings.listen_host = "127.0.0.1".into();
+        assert!(!setup_site_allowed(&settings));
+    }
 
     #[test]
     fn effective_proxy_port_uses_default_below_1024() {

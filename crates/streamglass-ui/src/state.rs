@@ -294,6 +294,10 @@ pub struct SearchState {
     pub text: String,
     pub conditions: Vec<ExtraCondition>,
     pub matching_ids: Option<HashSet<String>>,
+    /// The query that produced the current `matching_ids`/`warning`/`error` (settled result).
+    pub settled_request: Option<crate::bridge::SearchRequest>,
+    /// Whether a slow user-initiated query change should display the quiet searching indicator.
+    /// Background re-evaluations caused by new traffic (same query) never set this.
     pub searching: bool,
     pub error: Option<String>,
     pub warning: Option<String>,
@@ -302,6 +306,73 @@ pub struct SearchState {
 impl SearchState {
     pub fn any_conditions(&self) -> bool {
         !self.text.trim().is_empty() || self.conditions.iter().any(|c| !c.text.trim().is_empty())
+    }
+
+    /// Returns `true` when the engine has already returned a result for the current query.
+    #[must_use]
+    pub fn is_settled_for_current(&self) -> bool {
+        self.any_conditions() && self.settled_request.as_ref() == Some(&self.request())
+    }
+
+    /// Returns `true` when search conditions are active and no result has ever settled yet
+    /// (for example immediately after typing the first query from an unfiltered view).
+    #[must_use]
+    pub fn is_initial_pending(&self) -> bool {
+        self.any_conditions() && self.matching_ids.is_none() && self.error.is_none()
+    }
+
+    /// Returns `true` when the UI should display a quiet searching indicator: only for a
+    /// user-initiated query change that has exceeded the indicator delay, never for background
+    /// re-evaluations of an already-settled query.
+    #[must_use]
+    pub fn show_searching_indicator(&self) -> bool {
+        self.searching && self.any_conditions() && !self.is_settled_for_current()
+    }
+
+    /// Reset engine search results and status while leaving input text/scope/mode intact.
+    pub fn clear_results(&mut self) {
+        self.matching_ids = None;
+        self.settled_request = None;
+        self.searching = false;
+        self.warning = None;
+        self.error = None;
+    }
+
+    /// Apply a completed engine search response for `sent`. Returns `true` if any observable
+    /// search state changed (so identical background refreshes avoid redundant redraws).
+    pub fn apply_result(
+        &mut self,
+        sent: crate::bridge::SearchRequest,
+        result: Result<crate::bridge::SearchResponse, String>,
+    ) -> bool {
+        if self.request() != sent {
+            return false;
+        }
+        let prev_ids = self.matching_ids.clone();
+        let prev_settled = self.settled_request.clone();
+        let prev_searching = self.searching;
+        let prev_warning = self.warning.clone();
+        let prev_error = self.error.clone();
+
+        self.searching = false;
+        self.settled_request = Some(sent);
+        match result {
+            Ok(response) => {
+                self.matching_ids = Some(response.ids.into_iter().collect::<HashSet<_>>());
+                self.warning = response.warning;
+                self.error = None;
+            }
+            Err(error) => {
+                self.matching_ids = Some(HashSet::new());
+                self.error = Some(error);
+            }
+        }
+
+        self.matching_ids != prev_ids
+            || self.settled_request != prev_settled
+            || self.searching != prev_searching
+            || self.warning != prev_warning
+            || self.error != prev_error
     }
 
     pub fn can_add_condition(&self) -> bool {
@@ -320,7 +391,13 @@ impl SearchState {
     pub fn dismiss(&mut self) {
         if !self.text.is_empty() {
             self.text.clear();
-            self.matching_ids = None;
+            if !self.any_conditions() {
+                self.clear_results();
+            } else {
+                self.matching_ids = None;
+                self.settled_request = None;
+                self.searching = false;
+            }
         } else {
             self.open = false;
         }
@@ -2914,7 +2991,12 @@ impl AppStore {
                 }
                 self.snapshot.pending = pending;
             }
-            UiEvent::ApprovalRequested(list) => self.approvals = list,
+            UiEvent::ApprovalRequested(list) => {
+                if self.approvals == list {
+                    return self.route_events(Vec::new());
+                }
+                self.approvals = list;
+            }
             UiEvent::DeviceStatusChanged(inventory) => self.device_inventory = Some(*inventory),
             UiEvent::McpStatusChanged(status) => self.mcp_status = Some(status),
             UiEvent::UpdateAvailable(update) => self.update = update,
@@ -3266,6 +3348,45 @@ impl AppStore {
     pub fn filtered_count(&self) -> usize {
         let mut cache = self.derived.borrow_mut();
         self.ensure_filtered(&mut cache).filtered_indices.len()
+    }
+
+    /// Filtered count for summary text: `None` while an initial search has not settled yet (so
+    /// status strips do not flash a bogus `0` before the first search returns).
+    #[must_use]
+    pub fn displayed_filtered_count(&self) -> Option<usize> {
+        if self.filters.search.is_initial_pending() {
+            None
+        } else {
+            Some(self.filtered_count())
+        }
+    }
+
+    /// Count of records matching every active non-search filter (used to keep the footer count
+    /// stable while an initial search has not yet returned its first result).
+    #[must_use]
+    pub fn stable_filtered_count(&self) -> usize {
+        if !self.filters.search.is_initial_pending() {
+            return self.filtered_count();
+        }
+        let hidden_hosts = self.hidden_hosts();
+        let hidden_rows = self.hidden_row_ids();
+        let f = &self.filters;
+        self.snapshot
+            .records
+            .iter()
+            .filter(|row| {
+                !hidden_rows.contains(row.id.as_str())
+                    && matches_domain(row, f.domain.as_ref())
+                    && (hidden_hosts.is_empty()
+                        || !hidden_hosts.contains(&record_host_segments(row).0))
+                    && f.application
+                        .as_ref()
+                        .is_none_or(|app| record_application_id(row).as_ref() == Some(app))
+                    && f.device.as_deref().is_none_or(|d| row_device_id(row) == d)
+                    && matches_library(row, f.library)
+                    && matches_quick_filters(row, &f.quick)
+            })
+            .count()
     }
 
     /// `App.tsx:365`: domain, hidden hosts, application, device, library, quick filters,
@@ -4281,6 +4402,49 @@ mod tests {
         assert_eq!(store.filter_summary_parts(), ["URL contains “login”"]);
         store.clear_all_filters();
         assert!(!store.has_active_filters());
+    }
+
+    #[test]
+    fn displayed_and_stable_filtered_counts_avoid_initial_zero_flicker() {
+        let mut store = store_with(sample());
+        store.filters.quick.toggle_protocol(Protocol::Https);
+        assert_eq!(store.displayed_filtered_count(), Some(3));
+        assert_eq!(store.stable_filtered_count(), 3);
+
+        // Initial search typed before engine responds: summary shows pending (None) and footer
+        // keeps the pre-search filtered count (3) rather than flashing 0.
+        store.filters.search.text = "sse".into();
+        assert_eq!(store.displayed_filtered_count(), None);
+        assert_eq!(store.stable_filtered_count(), 3);
+
+        // Once settled with 1 match, both report 1.
+        let req = store.filters.search.request();
+        assert!(store.filters.search.apply_result(
+            req,
+            Ok(crate::bridge::SearchResponse {
+                ids: vec!["sse".into()],
+                warning: None,
+            }),
+        ));
+        assert_eq!(store.displayed_filtered_count(), Some(1));
+        assert_eq!(store.stable_filtered_count(), 1);
+
+        // Editing query keeps the last settled result until the new result arrives.
+        store.filters.search.text = "sse-none".into();
+        assert_eq!(store.displayed_filtered_count(), Some(1));
+        assert_eq!(store.stable_filtered_count(), 1);
+
+        // Settling with 0 matches updates both to 0.
+        let req2 = store.filters.search.request();
+        assert!(store.filters.search.apply_result(
+            req2,
+            Ok(crate::bridge::SearchResponse {
+                ids: Vec::new(),
+                warning: None,
+            }),
+        ));
+        assert_eq!(store.displayed_filtered_count(), Some(0));
+        assert_eq!(store.stable_filtered_count(), 0);
     }
 
     #[test]

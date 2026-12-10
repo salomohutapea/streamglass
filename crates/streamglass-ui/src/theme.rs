@@ -1116,6 +1116,8 @@ pub mod motion {
     pub const ANIMATED_HEIGHT_MS: u64 = 200;
     pub const TOAST_LIFETIME_MS: u64 = 5000;
     pub const SEARCH_DEBOUNCE_MS: u64 = 250;
+    /// Delay after starting a user-initiated search before showing a quiet searching indicator.
+    pub const SEARCH_INDICATOR_DELAY_MS: u64 = 250;
     /// Hover / press feedback on small controls.
     pub const FAST_MS: u64 = 120;
     /// Popovers, menus and dropdowns appearing.

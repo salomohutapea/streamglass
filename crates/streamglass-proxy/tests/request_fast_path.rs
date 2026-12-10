@@ -942,8 +942,15 @@ async fn uploads_over_the_capture_cap_are_forwarded_whole_and_recorded_without_a
     .await;
     assert_eq!(*received.lock(), size, "the whole upload is forwarded");
     let request = rec.request.as_ref().unwrap();
-    assert_eq!(request.body_unavailable, Some(true));
+    assert_eq!(request.body_unavailable, None);
+    assert_eq!(request.body_stored, Some(true));
+    assert!(request.body_file.is_some());
     assert!(request.body_base64.is_empty());
+    let loaded = state
+        .lock()
+        .load_full_body(&rec.id, streamglass_core::BodySide::Request)
+        .expect("load spilled upload");
+    assert_eq!(loaded.len(), size);
 
     proxy.stop(None).await;
 }

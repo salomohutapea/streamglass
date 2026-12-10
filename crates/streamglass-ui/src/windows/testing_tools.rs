@@ -943,10 +943,20 @@ impl TestingToolsPanel {
     }
 
     fn detail(id: &str, cx: &App) -> Result<CaptureRecord, String> {
-        crate::bridge(cx)
+        let bridge = crate::bridge(cx);
+        let mut record = bridge
             .get_record_detail(id.to_string())
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "That capture is no longer available.".into())
+            .ok_or_else(|| "That capture is no longer available.".to_string())?;
+        if let Some(req) = record.request.as_mut()
+            && req.has_stored_body()
+            && let Ok(raw) =
+                bridge.load_full_body_raw(id.to_string(), streamglass_core::BodySide::Request)
+        {
+            req.body_base64 = ui::base64_encode(&raw);
+            req.body = streamglass_core::bytes_to_utf8_lossy(&raw);
+        }
+        Ok(record)
     }
 
     fn select_in_main(id: String, cx: &mut App) {

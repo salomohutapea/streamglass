@@ -4,9 +4,11 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::{self, Formatter};
+use std::fs::OpenOptions;
 use std::future::{self, Future};
-use std::io;
+use std::io::{self, BufWriter, Write as _};
 use std::mem;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -22,8 +24,9 @@ use streamglass_core::published::{SSE_FLAG_HAS_EVENT_RULES, SSE_FLAG_NETWORK_ENA
 use streamglass_core::{
     CaptureRecord, CoreError, EngineState, FlowRuleContext, HttpMessage, MAX_CAPTURE,
     ParsedSseEvent, PauseAccumulator, RuleRequest, RuleResponse, RunningGapStats, ScriptExecutor,
-    SseDiagnostics, SseEvent, SseParser, SseStatus, TimingBreakdown, TimingInput, rules, scenarios,
-    sse, storage, timings,
+    SseDiagnostics, SseEvent, SseParser, SseStatus, TimingBreakdown, TimingInput,
+    ensure_bodies_dir, resolve_spill_path, restrict_file_permissions, rules, scenarios,
+    spill_events_filename, sse, storage, timings,
 };
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task;
@@ -174,6 +177,7 @@ enum WriteCmd {
     AppendSseEvent {
         record_id: String,
         event: Option<SseEvent>,
+        spill: bool,
         event_count: u64,
         diagnostics: SseDiagnostics,
         capture_warning: Option<String>,
@@ -309,9 +313,49 @@ impl RecordWriteQueue {
         diagnostics: SseDiagnostics,
         capture_warning: Option<String>,
     ) {
+        self.append_sse_event_inner(
+            record_id,
+            event,
+            false,
+            event_count,
+            diagnostics,
+            capture_warning,
+        );
+    }
+
+    /// Enqueue an incremental SSE event that should be spilled to `<bodies_dir>/<id>.events.ndjson`
+    /// rather than held in SQLite / RAM (used once retained bytes exceed `MAX_CAPTURE / 2`).
+    pub fn append_sse_event_spilled(
+        &self,
+        record_id: String,
+        event: SseEvent,
+        event_count: u64,
+        diagnostics: SseDiagnostics,
+        capture_warning: Option<String>,
+    ) {
+        self.append_sse_event_inner(
+            record_id,
+            Some(event),
+            true,
+            event_count,
+            diagnostics,
+            capture_warning,
+        );
+    }
+
+    fn append_sse_event_inner(
+        &self,
+        record_id: String,
+        event: Option<SseEvent>,
+        spill: bool,
+        event_count: u64,
+        diagnostics: SseDiagnostics,
+        capture_warning: Option<String>,
+    ) {
         let _ = self.tx.send(WriteCmd::AppendSseEvent {
             record_id,
             event,
+            spill,
             event_count,
             diagnostics,
             capture_warning,
@@ -439,6 +483,7 @@ fn drain_ready_commands(
 struct CoalescedAppend {
     record_id: String,
     events: Vec<SseEvent>,
+    spilled_events: Vec<SseEvent>,
     event_count: u64,
     diagnostics: SseDiagnostics,
     capture_warning: Option<String>,
@@ -545,6 +590,7 @@ fn feed_raw_chunk_into_stream(
     };
 
     let mut new_events: Vec<SseEvent> = Vec::new();
+    let mut spilled_events: Vec<SseEvent> = Vec::new();
     let mut dispatched_any = false;
     for item in parsed_events {
         if !item.dispatch {
@@ -567,17 +613,18 @@ fn feed_raw_chunk_into_stream(
             Some(stream.diagnostics.event_bytes.unwrap_or(0) + item.raw_bytes.len() as u64);
         stream.retained_bytes += item.raw_bytes.len();
         if stream.capture_warning.is_none() {
+            let ev = item.to_sse_event(
+                stream.sequence,
+                Some(received_s),
+                gap_ms,
+                Some(true),
+                Some(received_s),
+                Some(timing_deferred),
+            );
             if stream.retained_bytes > MAX_CAPTURE / 2 {
-                stream.capture_warning = Some(SSE_STORAGE_LIMIT_WARNING.to_string());
+                spilled_events.push(ev);
             } else {
-                new_events.push(item.to_sse_event(
-                    stream.sequence,
-                    Some(received_s),
-                    gap_ms,
-                    Some(true),
-                    Some(received_s),
-                    Some(timing_deferred),
-                ));
+                new_events.push(ev);
             }
         }
     }
@@ -589,8 +636,13 @@ fn feed_raw_chunk_into_stream(
     if let Some(&idx) = active_append.get(record_id)
         && let BatchedOp::AppendSse(coalesced) = &mut ops[idx]
     {
-        if coalesced.capture_warning.is_none() && !new_events.is_empty() {
-            coalesced.events.extend(new_events);
+        if coalesced.capture_warning.is_none() {
+            if !new_events.is_empty() {
+                coalesced.events.extend(new_events);
+            }
+            if !spilled_events.is_empty() {
+                coalesced.spilled_events.extend(spilled_events);
+            }
         }
         coalesced.event_count = stream.sequence;
         coalesced.diagnostics = stream.diagnostics.clone();
@@ -604,6 +656,7 @@ fn feed_raw_chunk_into_stream(
     ops.push(BatchedOp::AppendSse(CoalescedAppend {
         record_id: record_id.to_string(),
         events: new_events,
+        spilled_events,
         event_count: stream.sequence,
         diagnostics: stream.diagnostics.clone(),
         capture_warning: stream.capture_warning.clone(),
@@ -628,6 +681,7 @@ fn coalesce_batch(
             WriteCmd::AppendSseEvent {
                 record_id,
                 event,
+                spill,
                 event_count,
                 diagnostics,
                 capture_warning,
@@ -639,7 +693,11 @@ fn coalesce_batch(
                         && capture_warning.is_none()
                         && let Some(ev) = event
                     {
-                        coalesced.events.push(ev);
+                        if spill || !coalesced.spilled_events.is_empty() {
+                            coalesced.spilled_events.push(ev);
+                        } else {
+                            coalesced.events.push(ev);
+                        }
                     }
                     coalesced.event_count = event_count;
                     coalesced.diagnostics = diagnostics;
@@ -651,14 +709,20 @@ fn coalesce_batch(
 
                 let idx = ops.len();
                 let mut events = Vec::new();
+                let mut spilled_events = Vec::new();
                 if capture_warning.is_none()
                     && let Some(ev) = event
                 {
-                    events.push(ev);
+                    if spill {
+                        spilled_events.push(ev);
+                    } else {
+                        events.push(ev);
+                    }
                 }
                 ops.push(BatchedOp::AppendSse(CoalescedAppend {
                     record_id: record_id.clone(),
                     events,
+                    spilled_events,
                     event_count,
                     diagnostics,
                     capture_warning,
@@ -794,6 +858,26 @@ fn restore_record_events(
     }
 }
 
+fn append_spilled_events_to_disk(
+    bodies_dir: &Path,
+    record_id: &str,
+    events: &[SseEvent],
+) -> Result<String, CoreError> {
+    ensure_bodies_dir(bodies_dir)?;
+    let rel = spill_events_filename(record_id);
+    let path = resolve_spill_path(bodies_dir, &rel)?;
+    let file = OpenOptions::new().create(true).append(true).open(&path)?;
+    restrict_file_permissions(&path);
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    for ev in events {
+        let line = serde_json::to_string(ev)?;
+        writer.write_all(line.as_bytes())?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(rel)
+}
+
 /// Clean single-pass batch executor that coalesces per record across the batch
 /// and emits at most one `RecordUpdated` and one `SseEvent` per record plus one `StateChanged`.
 fn apply_write_batch_owned(
@@ -804,6 +888,7 @@ fn apply_write_batch_owned(
 ) -> Vec<oneshot::Sender<()>> {
     let (ops, flush_senders) = coalesce_batch(batch, raw_streams);
     let mut notifications = BatchNotifications::default();
+    let bodies_dir = state.lock().bodies_dir().to_path_buf();
 
     for op in ops {
         match op {
@@ -867,10 +952,41 @@ fn apply_write_batch_owned(
             BatchedOp::AppendSse(CoalescedAppend {
                 record_id,
                 events: merged_events,
+                spilled_events: mut merged_spilled,
                 event_count: final_count,
                 diagnostics: final_diag,
                 capture_warning: final_warn,
             }) => {
+                // If this record already began spilling events to disk, spill all later events too
+                // so sequence order stays strictly monotonic across `[rec.events, events_file]`.
+                let already_spilling = {
+                    let guard = state.lock();
+                    guard
+                        .records
+                        .get(&record_id)
+                        .and_then(|r| r.events_file.as_deref())
+                        .is_some_and(|s| !s.is_empty())
+                };
+                let (inline_events, mut to_spill) = if already_spilling {
+                    let mut all = merged_events;
+                    all.append(&mut merged_spilled);
+                    (Vec::new(), all)
+                } else {
+                    (merged_events, merged_spilled)
+                };
+
+                // Write any already-spilled events to disk outside the engine lock.
+                let mut spill_result: Option<Result<(String, u64), String>> =
+                    if !to_spill.is_empty() && final_warn.is_none() {
+                        Some(
+                            append_spilled_events_to_disk(&bodies_dir, &record_id, &to_spill)
+                                .map(|rel| (rel, to_spill.len() as u64))
+                                .map_err(|e| e.to_string()),
+                        )
+                    } else {
+                        None
+                    };
+
                 let mut guard = state.lock();
                 if let Some((mut rec, prev_len)) =
                     take_record_without_cloning_events(&mut guard, &record_id, |_| true)
@@ -878,8 +994,22 @@ fn apply_write_batch_owned(
                     let prev_event_count = rec.event_count;
                     rec.event_count = final_count;
                     rec.sse_diagnostics = Some(final_diag);
-                    if rec.capture_warning.is_none() && !merged_events.is_empty() {
-                        rec.events.extend(merged_events);
+                    if rec.capture_warning.is_none() && !inline_events.is_empty() {
+                        rec.events.extend(inline_events);
+                    }
+                    if let Some(res) = spill_result.take() {
+                        match res {
+                            Ok((rel, added)) => {
+                                rec.events_file = Some(rel);
+                                rec.spilled_event_count =
+                                    Some(rec.spilled_event_count.unwrap_or(0) + added);
+                            }
+                            Err(err) => {
+                                rec.capture_warning = Some(format!(
+                                    "{SSE_STORAGE_LIMIT_WARNING} (Disk spill failed: {err})"
+                                ));
+                            }
+                        }
                     }
                     if let Some(warn) = final_warn {
                         rec.capture_warning = Some(warn);
@@ -888,8 +1018,24 @@ fn apply_write_batch_owned(
                     let saved = match guard.try_save_record(rec) {
                         Ok(()) => true,
                         Err((CoreError::Validation(_), mut rec)) if rec.events.len() > prev_len => {
-                            rec.events.truncate(prev_len);
-                            rec.capture_warning = Some(SSE_STORAGE_LIMIT_WARNING.to_string());
+                            // Overflowed SQLite's 32 MiB record limit: spill the newly added
+                            // events to disk instead of dropping them.
+                            let overflow: Vec<SseEvent> = rec.events.drain(prev_len..).collect();
+                            let spill_res =
+                                append_spilled_events_to_disk(&bodies_dir, &record_id, &overflow);
+                            match spill_res {
+                                Ok(rel) => {
+                                    rec.events_file = Some(rel);
+                                    rec.spilled_event_count = Some(
+                                        rec.spilled_event_count.unwrap_or(0)
+                                            + overflow.len() as u64,
+                                    );
+                                }
+                                Err(_) => {
+                                    rec.capture_warning =
+                                        Some(SSE_STORAGE_LIMIT_WARNING.to_string());
+                                }
+                            }
                             match guard.try_save_record(*rec) {
                                 Ok(()) => true,
                                 Err((_, rec)) => {
@@ -914,6 +1060,7 @@ fn apply_write_batch_owned(
                         notifications.record_updated(record_id, rec_state, rev);
                     }
                 }
+                to_spill.clear();
             }
             BatchedOp::ReplySseParserState {
                 record_id,
@@ -1798,23 +1945,24 @@ pub fn spawn_map_local_sse_stream(
 
                     if !bypassed {
                         retained_bytes += wire_bytes.len();
-                        let ev_to_store = if capture_warning.is_none() {
-                            if retained_bytes > MAX_CAPTURE / 2 {
-                                capture_warning = Some(SSE_STORAGE_LIMIT_WARNING.to_string());
-                                None
-                            } else {
-                                Some(retained_event)
-                            }
+                        if capture_warning.is_none() && retained_bytes > MAX_CAPTURE / 2 {
+                            write_queue.append_sse_event_spilled(
+                                ctx.flow_id.clone(),
+                                retained_event,
+                                sequence,
+                                diag.clone(),
+                                None,
+                            );
                         } else {
-                            None
-                        };
-                        write_queue.append_sse_event(
-                            ctx.flow_id.clone(),
-                            ev_to_store,
-                            sequence,
-                            diag.clone(),
-                            capture_warning.clone(),
-                        );
+                            let ev_to_store = capture_warning.is_none().then_some(retained_event);
+                            write_queue.append_sse_event(
+                                ctx.flow_id.clone(),
+                                ev_to_store,
+                                sequence,
+                                diag.clone(),
+                                capture_warning.clone(),
+                            );
+                        }
                     }
 
                     if forward {
@@ -2334,30 +2482,32 @@ async fn run_sse_stream_loop_with_state(
                         || download_kbps > 0;
                     if !bypassed {
                         retained_bytes += item.raw_bytes.len();
-                        let ev_to_store = if capture_warning.is_none() {
-                            if retained_bytes > MAX_CAPTURE / 2 {
-                                capture_warning = Some(SSE_STORAGE_LIMIT_WARNING.to_string());
-                                None
-                            } else {
-                                Some(item.to_sse_event(
-                                    sequence,
-                                    Some(received_s),
-                                    gap_ms,
-                                    Some(true),
-                                    Some(storage::now_epoch_secs()),
-                                    Some(deferred),
-                                ))
-                            }
-                        } else {
-                            None
-                        };
-                        write_queue.append_sse_event(
-                            ctx.flow_id.clone(),
-                            ev_to_store,
+                        let built_event = item.to_sse_event(
                             sequence,
-                            diag.clone(),
-                            capture_warning.clone(),
+                            Some(received_s),
+                            gap_ms,
+                            Some(true),
+                            Some(storage::now_epoch_secs()),
+                            Some(deferred),
                         );
+                        if capture_warning.is_none() && retained_bytes > MAX_CAPTURE / 2 {
+                            write_queue.append_sse_event_spilled(
+                                ctx.flow_id.clone(),
+                                built_event,
+                                sequence,
+                                diag.clone(),
+                                None,
+                            );
+                        } else {
+                            let ev_to_store = capture_warning.is_none().then_some(built_event);
+                            write_queue.append_sse_event(
+                                ctx.flow_id.clone(),
+                                ev_to_store,
+                                sequence,
+                                diag.clone(),
+                                capture_warning.clone(),
+                            );
+                        }
                     }
                     let tail = trim_already_forwarded(item.raw_bytes, &mut already_forwarded);
                     if !tail.is_empty()
@@ -2410,23 +2560,25 @@ async fn run_sse_stream_loop_with_state(
                     } => {
                         if !bypassed {
                             retained_bytes += wire_bytes.len();
-                            let ev_to_store = if capture_warning.is_none() {
-                                if retained_bytes > MAX_CAPTURE / 2 {
-                                    capture_warning = Some(SSE_STORAGE_LIMIT_WARNING.to_string());
-                                    None
-                                } else {
-                                    Some(retained_event)
-                                }
+                            if capture_warning.is_none() && retained_bytes > MAX_CAPTURE / 2 {
+                                write_queue.append_sse_event_spilled(
+                                    ctx.flow_id.clone(),
+                                    retained_event,
+                                    sequence,
+                                    diag.clone(),
+                                    None,
+                                );
                             } else {
-                                None
-                            };
-                            write_queue.append_sse_event(
-                                ctx.flow_id.clone(),
-                                ev_to_store,
-                                sequence,
-                                diag.clone(),
-                                capture_warning.clone(),
-                            );
+                                let ev_to_store =
+                                    capture_warning.is_none().then_some(retained_event);
+                                write_queue.append_sse_event(
+                                    ctx.flow_id.clone(),
+                                    ev_to_store,
+                                    sequence,
+                                    diag.clone(),
+                                    capture_warning.clone(),
+                                );
+                            }
                         }
 
                         if forward {

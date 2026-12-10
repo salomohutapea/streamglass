@@ -1317,10 +1317,7 @@ pub fn close_filter(store: &mut AppStore) {
     let search = &mut store.filters.search;
     search.text.clear();
     search.conditions.clear();
-    search.matching_ids = None;
-    search.searching = false;
-    search.warning = None;
-    search.error = None;
+    search.clear_results();
     search.open = false;
 }
 

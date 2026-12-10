@@ -25,17 +25,18 @@ use rustls_pki_types::CertificateDer;
 use streamglass_core::lan_guard::{is_lan_client_addr, parse_address};
 use streamglass_core::storage::now_epoch_secs;
 use streamglass_core::{
-    AppAttributionResolver, AppAttributionResult, AppliedRule, CaptureAnnotation, CaptureRecord,
-    ConfigSnapshot, CoreError, DecodedGateEdit, EngineState, FlowRuleContext, GateResolution,
-    HmacApprovalStamp, HttpMessage, LargeBodyDecision, MAX_BODY, MAX_PREVIEW, MAX_RECORDS,
-    PauseAccumulator, PublishedConfig, RequestStageInput, RequestStageOutcome, RuleRequest,
-    RuleResponse, SSL_INTERRUPTION_REASON, ScriptExecutor, SettingsUpdate, SettingsUpdateOutcome,
-    SseDiagnostics, StreamPreviewAccumulator, TimingBreakdown, TimingInput, UrlParts,
-    ValidatedReplayRequest, WAKE_RESET_REASON, build_message_value, compute_timings,
-    decide_response_buffering, execute_request_stage, execute_response_headers_stage,
-    execute_response_stage, format_url_parts, network_for, parse_url_parts,
-    pre_streaming_header_message, process_user_rules, restore_flow_on_pause, user_rules_match,
-    validate_streamed_header_edit,
+    AppAttributionResolver, AppAttributionResult, AppliedRule, BodySide, CaptureAnnotation,
+    CaptureRecord, ConfigSnapshot, CoreError, DecodedGateEdit, EngineState, FlowRuleContext,
+    GateResolution, HmacApprovalStamp, HttpMessage, LARGE_BODY_PREVIEW_LIMIT, LargeBodyDecision,
+    MAX_BODY, MAX_PREVIEW, MAX_RECORDS, PauseAccumulator, PublishedConfig, RequestStageInput,
+    RequestStageOutcome, RuleRequest, RuleResponse, SPILL_WRITE_FAILED_WARNING_PREFIX,
+    SSL_INTERRUPTION_REASON, ScriptExecutor, SettingsUpdate, SettingsUpdateOutcome, SseDiagnostics,
+    TimingBreakdown, TimingInput, UrlParts, ValidatedReplayRequest, WAKE_RESET_REASON,
+    build_message_value, compute_timings, decide_response_buffering, execute_request_stage,
+    execute_response_headers_stage, execute_response_stage, format_url_parts,
+    message_content_encoding, network_for, parse_url_parts, pre_streaming_header_message,
+    probe_spill_file, process_user_rules, resolve_spill_path, restore_flow_on_pause,
+    user_rules_match, validate_streamed_header_edit, write_body_file,
 };
 use streamglass_scripts::ScriptSandbox;
 use tokio::net::{TcpListener, TcpStream};
@@ -49,6 +50,7 @@ use crate::gates::{GateManager, SandboxScriptBridge};
 use crate::replay::{
     ReplayDispatcher, ReplayJob, ReplayManager, ReplayRequestInput, StartRepeatJobRequest,
 };
+use crate::spill::BodySpillWriter;
 use crate::sse_stream::{
     IncrementalSseDecoder, ProxyBoxBody, RecordWriteQueue, SseStreamContext, cancellable_delay,
     empty_box_body, full_box_body, receiver_to_box_body, send_throttled_bytes,
@@ -609,6 +611,8 @@ struct ListenerHandle {
 
 pub(crate) struct ProxyInner {
     state: SharedProxyState,
+    /// Directory under the application data dir holding spilled body and event files.
+    bodies_dir: PathBuf,
     /// Lock-free pause switch and rule/tool/scenario snapshots read on every request.
     published: Arc<PublishedConfig>,
     ca: Arc<CertAuthority>,
@@ -681,9 +685,11 @@ impl ProxyRuntime {
         let write_queue = RecordWriteQueue::spawn(Arc::clone(&state), events_tx.clone());
         let replay_manager = Arc::new(ReplayManager::new(Arc::clone(&state), events_tx.clone()));
 
+        let bodies_dir = state.lock().bodies_dir().to_path_buf();
         let published = Arc::clone(gates.published());
         let inner = Arc::new(ProxyInner {
             state,
+            bodies_dir,
             published,
             ca,
             tls,
@@ -1597,6 +1603,58 @@ fn new_random_id() -> String {
 /// forwarding path.
 const DEFER_PENDING_SAVE_MIN_BODY: usize = 16 * 1024;
 
+/// Build a retained [`HttpMessage`], spilling raw wire bytes to disk if a buffered compressed body
+/// expands past the 8 MiB in-memory decoding cap so zero bytes are lost.
+fn build_or_spill_message(
+    bodies_dir: &Path,
+    flow_id: &str,
+    side: BodySide,
+    headers: Vec<(String, String)>,
+    raw: &[u8],
+    is_streamed: bool,
+    bypassed: bool,
+    request_meta: Option<(&str, &str)>,
+    status_code: Option<u16>,
+) -> (HttpMessage, Option<String>) {
+    let mut msg = build_message_value(headers, Some(raw), is_streamed, request_meta, status_code);
+    if bypassed {
+        msg.body_unavailable = Some(true);
+        msg.body_unavailable_reason = Some(PAUSED_RESPONSE_REASON.to_string());
+        return (msg, None);
+    }
+    if !is_streamed && msg.body_unavailable == Some(true) && !raw.is_empty() {
+        match write_body_file(bodies_dir, flow_id, side, raw) {
+            Ok(file_name) => {
+                let enc = message_content_encoding(&msg.headers);
+                let probe = resolve_spill_path(bodies_dir, &file_name)
+                    .and_then(|p| probe_spill_file(&p, &enc, LARGE_BODY_PREVIEW_LIMIT));
+                msg.body_stored = Some(true);
+                msg.body_file = Some(file_name);
+                msg.body_unavailable = None;
+                msg.body_unavailable_reason = None;
+                msg.body_base64.clear();
+                msg.body_bytes = Some(raw.len() as u64);
+                msg.encoded_size = Some(raw.len() as u64);
+                if let Ok(probe) = probe {
+                    msg.size = probe.decoded_size;
+                    msg.body_preview = Some(probe.preview_text);
+                    msg.body_preview_bytes = Some(probe.preview_bytes);
+                    msg.body_preview_encoding = Some(probe.preview_encoding);
+                }
+                return (msg, None);
+            }
+            Err(err) => {
+                let warning = format!(
+                    "{SPILL_WRITE_FAILED_WARNING_PREFIX} ({err}); capture contains only a 64 KiB preview."
+                );
+                msg.body_unavailable_reason = Some(warning.clone());
+                return (msg, Some(warning));
+            }
+        }
+    }
+    (msg, None)
+}
+
 /// Buffered response completion handed off to a background worker (or folded into an in-flight
 /// pending save on fast origins).
 struct PendingCompletion {
@@ -1611,26 +1669,37 @@ struct PendingCompletion {
 }
 
 impl PendingCompletion {
-    fn build_response_message(&self) -> HttpMessage {
-        let mut msg = build_message_value(
+    fn build_response_message(
+        &self,
+        bodies_dir: &Path,
+        flow_id: &str,
+    ) -> (HttpMessage, Option<String>) {
+        build_or_spill_message(
+            bodies_dir,
+            flow_id,
+            BodySide::Response,
             self.headers.clone(),
-            Some(self.body.as_ref()),
+            self.body.as_ref(),
             self.is_streamed,
+            self.bypassed,
             None,
             Some(self.status_code),
-        );
-        if self.bypassed {
-            msg.body_unavailable = Some(true);
-            msg.body_unavailable_reason = Some(PAUSED_RESPONSE_REASON.to_string());
-        }
-        msg
+        )
     }
 
-    fn apply_into_record(self, rec: &mut CaptureRecord, response_msg: HttpMessage) {
+    fn apply_into_record(
+        self,
+        rec: &mut CaptureRecord,
+        response_msg: HttpMessage,
+        warning: Option<String>,
+    ) {
         rec.state = "complete".to_string();
         rec.status_code = Some(self.status_code);
         rec.response = Some(response_msg);
         rec.timings = self.timings;
+        if let Some(w) = warning {
+            rec.capture_warning = Some(w);
+        }
         if !self.applied_rules.is_empty() {
             rec.applied_rules = Some(self.applied_rules);
         }
@@ -1883,25 +1952,42 @@ impl DeferredSave {
             body_unavailable,
         } = payload;
 
-        let raw = if body_unavailable && body.is_empty() {
-            None
+        let (req_msg, req_warn) = if body_unavailable && body.is_empty() {
+            (
+                build_message_value(
+                    pending.headers,
+                    None,
+                    is_streamed,
+                    Some((&pending.url, &pending.method)),
+                    None,
+                ),
+                None,
+            )
         } else {
-            Some(body.as_ref())
+            build_or_spill_message(
+                &proxy.bodies_dir,
+                id,
+                BodySide::Request,
+                pending.headers,
+                body.as_ref(),
+                is_streamed,
+                false,
+                Some((&pending.url, &pending.method)),
+                None,
+            )
         };
-        pending.rec.request = Some(build_message_value(
-            pending.headers,
-            raw,
-            is_streamed,
-            Some((&pending.url, &pending.method)),
-            None,
-        ));
+        pending.rec.request = Some(req_msg);
+        if let Some(w) = req_warn {
+            pending.rec.capture_warning = Some(w);
+        }
 
         // If response completion already arrived (fast origin), fold it directly into the first
         // save so we avoid a second record clone, payload length recount, and snapshot update.
         let merged_completion = self.inner.lock().completion.take();
         if let Some(completion) = merged_completion {
-            let response_msg = completion.build_response_message();
-            completion.apply_into_record(&mut pending.rec, response_msg);
+            let (response_msg, resp_warn) =
+                completion.build_response_message(&proxy.bodies_dir, id);
+            completion.apply_into_record(&mut pending.rec, response_msg, resp_warn);
             proxy.save_attributed_record(pending.rec, pending.attribution, true);
         } else {
             proxy.save_attributed_record(pending.rec, pending.attribution, true);
@@ -1976,15 +2062,17 @@ impl DeferredSave {
 }
 
 fn apply_completion_update(proxy: &ProxyInner, id: &str, completion: PendingCompletion) {
-    let mut prebuilt = Some(completion.build_response_message());
+    let mut prebuilt = Some(completion.build_response_message(&proxy.bodies_dir, id));
     proxy.update_and_announce(id, |rec| {
+        let (msg, warn) = prebuilt
+            .take()
+            .unwrap_or_else(|| completion.build_response_message(&proxy.bodies_dir, id));
         rec.state = "complete".to_string();
         rec.status_code = Some(completion.status_code);
-        rec.response = Some(
-            prebuilt
-                .take()
-                .unwrap_or_else(|| completion.build_response_message()),
-        );
+        rec.response = Some(msg);
+        if let Some(w) = warn {
+            rec.capture_warning = Some(w);
+        }
         rec.timings = completion.timings.clone();
         if !completion.applied_rules.is_empty() {
             rec.applied_rules = Some(completion.applied_rules.clone());
@@ -3658,20 +3746,73 @@ async fn handle_synthetic_response(
         }
         let raw_bytes = resp.body.take().unwrap_or_default();
         let preview_slice = &raw_bytes[..raw_bytes.len().min(MAX_PREVIEW)];
-        let captured = HttpMessage {
-            headers: resp.headers.clone(),
-            status_code: Some(resp.status_code),
-            body_unavailable: Some(true),
-            body_bytes: Some(raw_bytes.len() as u64),
-            body_preview: Some(String::from_utf8_lossy(preview_slice).into_owned()),
-            body_preview_bytes: Some(preview_slice.len() as u64),
-            body_unavailable_reason: Some(LARGE_MAP_LOCAL_REASON.to_string()),
-            ..Default::default()
+        let (captured, spill_warning) = match write_body_file(
+            &inner.bodies_dir,
+            flow_id,
+            BodySide::Response,
+            &raw_bytes,
+        ) {
+            Ok(file_name) => {
+                let enc = message_content_encoding(&resp.headers);
+                let probe = resolve_spill_path(&inner.bodies_dir, &file_name)
+                    .and_then(|p| probe_spill_file(&p, &enc, LARGE_BODY_PREVIEW_LIMIT));
+                let (preview_text, preview_bytes, preview_encoding, decoded_size) = match probe {
+                    Ok(p) => (
+                        p.preview_text,
+                        p.preview_bytes,
+                        p.preview_encoding,
+                        p.decoded_size,
+                    ),
+                    Err(_) => (
+                        String::from_utf8_lossy(preview_slice).into_owned(),
+                        preview_slice.len() as u64,
+                        "raw-utf8".to_string(),
+                        None,
+                    ),
+                };
+                (
+                    HttpMessage {
+                        headers: resp.headers.clone(),
+                        status_code: Some(resp.status_code),
+                        size: decoded_size,
+                        encoded_size: Some(raw_bytes.len() as u64),
+                        body_stored: Some(true),
+                        body_file: Some(file_name),
+                        body_bytes: Some(raw_bytes.len() as u64),
+                        body_preview: Some(preview_text),
+                        body_preview_bytes: Some(preview_bytes),
+                        body_preview_encoding: Some(preview_encoding),
+                        ..Default::default()
+                    },
+                    None,
+                )
+            }
+            Err(err) => {
+                let warn = format!(
+                    "{SPILL_WRITE_FAILED_WARNING_PREFIX} ({err}); capture contains only a 64 KiB preview."
+                );
+                (
+                    HttpMessage {
+                        headers: resp.headers.clone(),
+                        status_code: Some(resp.status_code),
+                        body_unavailable: Some(true),
+                        body_bytes: Some(raw_bytes.len() as u64),
+                        body_preview: Some(String::from_utf8_lossy(preview_slice).into_owned()),
+                        body_preview_bytes: Some(preview_slice.len() as u64),
+                        body_unavailable_reason: Some(LARGE_MAP_LOCAL_REASON.to_string()),
+                        ..Default::default()
+                    },
+                    Some(warn),
+                )
+            }
         };
         inner.update_and_announce(flow_id, |rec| {
             rec.state = "complete".to_string();
             rec.status_code = Some(resp.status_code);
             rec.response = Some(captured.clone());
+            if let Some(w) = &spill_warning {
+                rec.capture_warning = Some(w.clone());
+            }
             if !ctx.logs.is_empty() {
                 rec.logs = Some(ctx.logs.clone());
             }
@@ -3814,6 +3955,7 @@ async fn forward_to_upstream(
     }
     let bypassed_upload = ctx.bypass_rules(paused_up);
 
+    let mut upload_spill_done: Option<watch::Receiver<bool>> = None;
     let (upload_bytes, shared_req_body, req_body, can_retry_buffered) = match upload_source {
         UploadSource::InRuleRequest => {
             // One copy of the buffered upload serves the first send and any retry (clones share it).
@@ -3840,6 +3982,26 @@ async fn forward_to_upstream(
             (b.clone(), Some(b), body, true)
         }
         UploadSource::OverflowStream(prefix, rest) => {
+            let spill = if !bypassed_upload {
+                let (done_tx, done_rx) = watch::channel(false);
+                upload_spill_done = Some(done_rx);
+                Some(UploadSpillTask {
+                    inner: Arc::clone(&inner),
+                    flow_id: flow_id.to_string(),
+                    url: req.url.clone(),
+                    method: req.method.clone(),
+                    headers: req.headers.clone(),
+                    writer: BodySpillWriter::start(
+                        inner.bodies_dir.clone(),
+                        flow_id,
+                        BodySide::Request,
+                        &req.headers,
+                    ),
+                    done_tx,
+                })
+            } else {
+                None
+            };
             let body = build_streamed_upload_body(
                 prefix,
                 rest,
@@ -3848,6 +4010,7 @@ async fn forward_to_upstream(
                 inner.gates.subscribe_pause(),
                 start_epoch,
                 flow_cancel.clone(),
+                spill,
             );
             (Bytes::new(), None, body, false)
         }
@@ -4133,6 +4296,7 @@ async fn forward_to_upstream(
                 Vec::new(),
                 upstream_body,
                 tee_deferred,
+                upload_spill_done,
                 shared_req_body,
                 timing_input,
                 pauses,
@@ -4155,6 +4319,7 @@ async fn forward_to_upstream(
                     buffered,
                     body_rest,
                     tee_deferred,
+                    upload_spill_done,
                     shared_req_body,
                     timing_input,
                     pauses,
@@ -4174,6 +4339,7 @@ async fn forward_to_upstream(
                     rule_resp,
                     buffered,
                     tee_deferred,
+                    upload_spill_done,
                     shared_req_body,
                     has_deferred_save,
                     req_body_len,
@@ -4209,6 +4375,7 @@ async fn forward_to_upstream(
                 rule_resp,
                 body_bytes,
                 tee_deferred,
+                upload_spill_done,
                 shared_req_body,
                 has_deferred_save,
                 req_body_len,
@@ -4223,6 +4390,25 @@ async fn forward_to_upstream(
     }
 }
 
+async fn wait_upload_spill_settled(
+    mut rx: Option<watch::Receiver<bool>>,
+    cancel: &CancellationToken,
+) {
+    let Some(ref mut rx) = rx else {
+        return;
+    };
+    while !*rx.borrow() {
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            _ = cancel.cancelled() => break,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_large_response(
     inner: Arc<ProxyInner>,
@@ -4233,6 +4419,7 @@ async fn stream_large_response(
     initial_bytes: Vec<u8>,
     mut upstream_body: Incoming,
     tee_deferred: Option<Arc<DeferredSave>>,
+    upload_spill_done: Option<watch::Receiver<bool>>,
     shared_req_body: Option<Bytes>,
     timing_input: &mut TimingInput,
     pauses: &Arc<Mutex<PauseAccumulator>>,
@@ -4365,8 +4552,18 @@ async fn stream_large_response(
 
     tokio::spawn(async move {
         let _flow_hold = flow_handle;
-        let mut acc = StreamPreviewAccumulator::new();
-        let mut warning_text: Option<String> = None;
+        let (p_start, e_start) = inner_stream.pause_and_epoch();
+        if p_start || e_start != start_epoch {
+            ctx_owned.passthrough = true;
+        }
+        let mut spill = (!ctx_owned.bypass_rules(p_start)).then(|| {
+            BodySpillWriter::start(
+                inner_stream.bodies_dir.clone(),
+                &flow_id_owned,
+                BodySide::Response,
+                &resp_owned.headers,
+            )
+        });
         let mut pause_rx = inner_stream.gates.subscribe_pause();
 
         let download_kbps = {
@@ -4387,17 +4584,22 @@ async fn stream_large_response(
         };
 
         if !initial_bytes.is_empty() {
-            if let Some(w) = acc.observe_chunk(&initial_bytes) {
-                warning_text = Some(w.to_string());
-            }
+            let initial = Bytes::from(initial_bytes);
             let (p_now, e_now) = inner_stream.pause_and_epoch();
             if p_now || e_now != start_epoch {
                 ctx_owned.passthrough = true;
             }
             let bypassed = ctx_owned.bypass_rules(p_now);
+            if bypassed {
+                if let Some(mut s) = spill.take() {
+                    s.abort();
+                }
+            } else if let Some(s) = spill.as_mut() {
+                s.push(initial.clone());
+            }
             if !send_throttled_bytes(
                 &out_tx,
-                Bytes::from(initial_bytes),
+                initial,
                 download_kbps,
                 bypassed.into(),
                 &mut pause_rx,
@@ -4406,6 +4608,9 @@ async fn stream_large_response(
             )
             .await
             {
+                if let Some(mut s) = spill.take() {
+                    s.abort();
+                }
                 return;
             }
         }
@@ -4413,10 +4618,16 @@ async fn stream_large_response(
         loop {
             let next = tokio::select! {
                 _ = flow_cancel.cancelled() => {
+                    if let Some(mut s) = spill.take() {
+                        s.abort();
+                    }
                     inner_stream.cancel_flow(&flow_id_owned, "Flow cancelled");
                     return;
                 }
                 _ = out_tx.closed() => {
+                    if let Some(mut s) = spill.take() {
+                        s.abort();
+                    }
                     inner_stream.cancel_flow(&flow_id_owned, "Client disconnected");
                     return;
                 }
@@ -4425,6 +4636,9 @@ async fn stream_large_response(
             match next {
                 None => break,
                 Some(Err(err)) => {
+                    if let Some(mut s) = spill.take() {
+                        s.abort();
+                    }
                     let msg = err.to_string();
                     let _ = out_tx.send(Err(std::io::Error::other(msg.clone()))).await;
                     inner_stream.cancel_flow(&flow_id_owned, &msg);
@@ -4434,14 +4648,18 @@ async fn stream_large_response(
                     if let Ok(data) = frame.into_data()
                         && !data.is_empty()
                     {
-                        if let Some(w) = acc.observe_chunk(&data) {
-                            warning_text = Some(w.to_string());
-                        }
                         let (p_now, e_now) = inner_stream.pause_and_epoch();
                         if p_now || e_now != start_epoch {
                             ctx_owned.passthrough = true;
                         }
                         let bypassed = ctx_owned.bypass_rules(p_now);
+                        if bypassed {
+                            if let Some(mut s) = spill.take() {
+                                s.abort();
+                            }
+                        } else if let Some(s) = spill.as_mut() {
+                            s.push(data.clone());
+                        }
                         if !send_throttled_bytes(
                             &out_tx,
                             data,
@@ -4453,6 +4671,9 @@ async fn stream_large_response(
                         )
                         .await
                         {
+                            if let Some(mut s) = spill.take() {
+                                s.abort();
+                            }
                             return;
                         }
                     }
@@ -4463,13 +4684,35 @@ async fn stream_large_response(
         if let Some(ref deferred) = tee_deferred {
             deferred.wait_upload_settled(&flow_cancel).await;
         }
+        wait_upload_spill_settled(upload_spill_done, &flow_cancel).await;
         let ended_at = now_epoch_secs();
         timing_owned.response_end_s = Some(ended_at);
         let p = *pauses_owned.lock();
         timing_owned.paused_request_ms = ctx_owned.pauses.request_ms + p.request_ms;
         timing_owned.paused_response_ms = ctx_owned.pauses.response_ms + p.response_ms;
 
-        let finalized_msg = acc.finalize(resp_owned.headers.clone(), resp_owned.status_code);
+        let (finalized_msg, warning_text) = match spill {
+            Some(s) => match s
+                .finish(
+                    resp_owned.headers.clone(),
+                    None,
+                    Some(resp_owned.status_code),
+                )
+                .await
+            {
+                Ok(msg) => (msg, None),
+                Err(boxed) => {
+                    let (warning, fallback_msg) = *boxed;
+                    (fallback_msg, Some(warning))
+                }
+            },
+            None => {
+                let mut msg = resp_owned.to_http_message();
+                msg.body_unavailable = Some(true);
+                msg.body_unavailable_reason = Some(PAUSED_RESPONSE_REASON.to_string());
+                (msg, None)
+            }
+        };
         let timings = compute_timings(&timing_owned);
         inner_stream.update_and_announce(&flow_id_owned, |rec| {
             rec.state = "complete".to_string();
@@ -4506,6 +4749,7 @@ async fn finish_buffered_response(
     mut rule_resp: RuleResponse,
     body_bytes: Vec<u8>,
     tee_deferred: Option<Arc<DeferredSave>>,
+    upload_spill_done: Option<watch::Receiver<bool>>,
     shared_req_body: Option<Bytes>,
     has_deferred_save: bool,
     req_body_len: usize,
@@ -4596,6 +4840,7 @@ async fn finish_buffered_response(
     }
     let bypassed = ctx.bypass_rules(paused_now);
 
+    wait_upload_spill_settled(upload_spill_done, &flow_cancel).await;
     let wire_bytes = Bytes::from(final_resp.body.take().unwrap_or_default());
     let defer_completion = has_deferred_save
         || req_body_len >= DEFER_PENDING_SAVE_MIN_BODY
@@ -4616,24 +4861,27 @@ async fn finish_buffered_response(
     } else {
         // Small flows complete synchronously so callers observe the stored record immediately.
         let build_message = || {
-            let mut msg = build_message_value(
+            build_or_spill_message(
+                &inner.bodies_dir,
+                flow_id,
+                BodySide::Response,
                 final_resp.headers.clone(),
-                Some(wire_bytes.as_ref()),
+                wire_bytes.as_ref(),
                 final_resp.is_streamed,
+                bypassed,
                 None,
                 Some(final_resp.status_code),
-            );
-            if bypassed {
-                msg.body_unavailable = Some(true);
-                msg.body_unavailable_reason = Some(PAUSED_RESPONSE_REASON.to_string());
-            }
-            msg
+            )
         };
         let mut prebuilt = Some(build_message());
         inner.update_and_announce(flow_id, |rec| {
+            let (msg, warn) = prebuilt.take().unwrap_or_else(build_message);
             rec.state = "complete".to_string();
             rec.status_code = Some(final_resp.status_code);
-            rec.response = Some(prebuilt.take().unwrap_or_else(build_message));
+            rec.response = Some(msg);
+            if let Some(w) = warn {
+                rec.capture_warning = Some(w);
+            }
             rec.timings = timings.clone();
             if !ctx.applied_rules.is_empty() {
                 rec.applied_rules = Some(ctx.applied_rules.clone());
@@ -5305,6 +5553,17 @@ fn build_upload_body(
     receiver_to_box_body(rx)
 }
 
+struct UploadSpillTask {
+    inner: Arc<ProxyInner>,
+    flow_id: String,
+    url: String,
+    method: String,
+    headers: Vec<(String, String)>,
+    writer: BodySpillWriter,
+    done_tx: watch::Sender<bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_streamed_upload_body(
     prefix: Vec<u8>,
     mut rest: Incoming,
@@ -5313,13 +5572,19 @@ fn build_streamed_upload_body(
     mut pause_rx: watch::Receiver<(bool, u64)>,
     start_epoch: u64,
     cancel: CancellationToken,
+    mut spill: Option<UploadSpillTask>,
 ) -> ProxyBoxBody {
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(32);
     tokio::spawn(async move {
-        if !prefix.is_empty()
-            && !send_throttled_bytes(
+        let mut completed = true;
+        if !prefix.is_empty() {
+            let prefix_bytes = Bytes::from(prefix);
+            if let Some(s) = spill.as_mut() {
+                s.writer.push(prefix_bytes.clone());
+            }
+            if !send_throttled_bytes(
                 &tx,
-                Bytes::from(prefix),
+                prefix_bytes,
                 upload_kbps,
                 bypassed.into(),
                 &mut pause_rx,
@@ -5327,41 +5592,77 @@ fn build_streamed_upload_body(
                 &cancel,
             )
             .await
-        {
-            return;
+            {
+                completed = false;
+            }
         }
-        while let Some(frame_res) =
-            std::future::poll_fn(|cx| Pin::new(&mut rest).poll_frame(cx)).await
-        {
-            match frame_res {
-                Ok(frame) => match frame.into_data() {
-                    Ok(data) => {
-                        if !data.is_empty()
-                            && !send_throttled_bytes(
-                                &tx,
-                                data,
-                                upload_kbps,
-                                bypassed.into(),
-                                &mut pause_rx,
-                                start_epoch,
-                                &cancel,
-                            )
-                            .await
-                        {
-                            break;
+        if completed {
+            while let Some(frame_res) =
+                std::future::poll_fn(|cx| Pin::new(&mut rest).poll_frame(cx)).await
+            {
+                match frame_res {
+                    Ok(frame) => match frame.into_data() {
+                        Ok(data) => {
+                            if !data.is_empty() {
+                                if let Some(s) = spill.as_mut() {
+                                    s.writer.push(data.clone());
+                                }
+                                if !send_throttled_bytes(
+                                    &tx,
+                                    data,
+                                    upload_kbps,
+                                    bypassed.into(),
+                                    &mut pause_rx,
+                                    start_epoch,
+                                    &cancel,
+                                )
+                                .await
+                                {
+                                    completed = false;
+                                    break;
+                                }
+                            }
                         }
-                    }
-                    Err(other_frame) => {
-                        if tx.send(Ok(other_frame)).await.is_err() {
-                            break;
+                        Err(other_frame) => {
+                            if tx.send(Ok(other_frame)).await.is_err() {
+                                completed = false;
+                                break;
+                            }
                         }
+                    },
+                    Err(err) => {
+                        completed = false;
+                        let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                        break;
                     }
-                },
-                Err(err) => {
-                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
-                    break;
                 }
             }
+        }
+
+        if let Some(mut task) = spill.take() {
+            if completed {
+                let (req_msg, req_warn) = match task
+                    .writer
+                    .finish(task.headers, Some((task.url, task.method)), None)
+                    .await
+                {
+                    Ok(msg) => (msg, None),
+                    Err(boxed) => {
+                        let (warn, fallback_msg) = *boxed;
+                        (fallback_msg, Some(warn))
+                    }
+                };
+                task.inner.update_and_announce(&task.flow_id, |rec| {
+                    rec.request = Some(req_msg.clone());
+                    if let Some(w) = &req_warn {
+                        rec.capture_warning = Some(w.clone());
+                    }
+                    true
+                });
+            } else {
+                task.writer.abort();
+            }
+            let _ = task.done_tx.send(true);
         }
     });
     receiver_to_box_body(rx)
