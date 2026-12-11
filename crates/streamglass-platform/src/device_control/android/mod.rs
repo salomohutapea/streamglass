@@ -960,7 +960,7 @@ mod tests {
             runner
                 .argvs()
                 .iter()
-                .any(|a| a[3..] == ["emu", "geo", "fix", "115.216700", "-8.650000"])
+                .any(|a| a.len() > 3 && a[3..] == ["emu", "geo", "fix", "115.216700", "-8.650000"])
         );
         let phone_location = hub
             .perform(
