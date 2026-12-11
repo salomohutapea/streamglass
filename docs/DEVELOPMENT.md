@@ -24,6 +24,7 @@ Without CLI flags, the binary uses `~/Library/Application Support/Streamglass` a
 | `STREAMGLASS_PACKAGED` | Set to `1` to enable packaged-mode update checks in debug builds |
 | `STREAMGLASS_ALLOW_DEV_ORIGIN` | Set to `1` to allow local dev origins on the management API |
 | `STREAMGLASS_MCP_APPROVAL_KEY` | Override the HMAC key used to sign MCP breakpoint approval proofs |
+| `STREAMGLASS_DEVICE_SHELL` | Set to `1` to force the device-first layout preview on, or `0` to force it off; unset uses the Settings toggle |
 
 Profiles hold captures, credentials, certificate material, and saved network settings. Keep development profiles out of source control. To discard a profile, first restore any proxy changes through the app and close it; deleting the files alone does not restore system settings.
 

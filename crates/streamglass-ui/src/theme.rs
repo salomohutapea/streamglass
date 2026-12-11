@@ -1015,6 +1015,8 @@ pub mod metrics {
     pub const SIDEBAR_RAIL_WIDTH: f32 = 48.0;
     pub const SIDEBAR_HOVER_WIDTH: f32 = 216.0;
     pub const SIDEBAR_SPLITTER: f32 = 5.0;
+    /// Device-first shell: the section rail left of the sidebar.
+    pub const SECTION_RAIL_WIDTH: f32 = 64.0;
     pub const SPLITTER_KEY_STEP: f32 = 10.0;
 
     // Inspector

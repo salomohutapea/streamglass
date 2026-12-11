@@ -14,6 +14,10 @@ Quick filters select HTTP, HTTPS, SSE, or status families 1xx–5xx. Multiple ch
 
 Footer pills show enabled tools and open their controls. **Suspended** indicates traffic-changing tools are paused or the proxy is stopped. Use **Certificate / Setup** in the native menu to open the appropriate Mac, iOS, or Android setup panel directly.
 
+## Device-first layout (preview)
+
+Turn on **Device-first layout** in **Settings ▸ Appearance** to try the new layout; it is off by default. The title bar gains a device switcher (⌃⌘D) and an app switcher (⌃⌘A), and a rail on the left lists the sections the chosen device offers (⌃1–⌃7): Overview, Activity, Network, Logs, Storage, Simulate and Inspect. **Network** is the workbench described above, with the device and app as its context rather than sidebar filters. **Overview** shows the device, request and app counts, and the apps seen; the other sections are placeholders for now. Streamglass remembers the device, app and section between launches. Developers can set `STREAMGLASS_DEVICE_SHELL=1` or `0` to force it on or off.
+
 ## Map Local
 
 Open **Tools → Map Local** (also available in the native Tools menu). Add a rule, choose its method and URL wildcard, select a response file, and set the status and optional header pairs. Move rules up/down to change priority, then **Save traffic settings**. The first enabled matching rule supplies the response after request rules have run, skipping the origin; response scripts and breakpoints still apply.

@@ -15,6 +15,7 @@
 //! comes from [`AppStore::domain_tree_items`] (`domain-tree.mjs` port).
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -169,25 +170,36 @@ pub fn device_label_from_editor(name: &str, color: &str, icon: DeviceIcon) -> Op
     label.is_valid().then_some(label)
 }
 
-/// `selectLibrary`: library + clear device and application.
+/// `selectLibrary`: library + clear device and application. The device-first shell keeps its
+/// device and app context.
 pub fn select_library(store: &mut AppStore, library: Library) {
     store.filters.library = library;
-    store.filters.device = None;
-    store.filters.application = None;
+    if !store.device_shell_enabled() {
+        store.filters.device = None;
+        store.filters.application = None;
+    }
 }
 
 /// `selectDevice`: device (or all) + clear application, library back to all.
 pub fn select_device(store: &mut AppStore, device: Option<String>) {
+    if store.device_shell_enabled() {
+        store.select_shell_device(device);
+        return;
+    }
     store.filters.device = device;
     store.filters.application = None;
     store.filters.library = Library::All;
 }
 
-/// `selectApplication`.
+/// `selectApplication`. The device-first shell keeps the device in view.
 pub fn select_application(store: &mut AppStore, application: String) {
+    store.filters.library = Library::All;
+    if store.device_shell_enabled() {
+        store.select_shell_app(Some(application));
+        return;
+    }
     store.filters.application = Some(application);
     store.filters.device = None;
-    store.filters.library = Library::All;
 }
 
 // ---------------------------------------------------------------------------
@@ -648,12 +660,13 @@ impl Sidebar {
         let s = self.store.read(cx);
         let (all, sse, pinned, saved) = s.library_counts();
         let f = &s.filters;
+        let unscoped = s.device_shell_enabled() || (f.application.is_none() && f.device.is_none());
         let rows = [
             (
                 Library::All,
                 IconName::Globe,
                 all,
-                f.library == Library::All && f.application.is_none() && f.device.is_none(),
+                f.library == Library::All && unscoped,
             ),
             (
                 Library::Sse,
@@ -1854,28 +1867,34 @@ impl Sidebar {
         glass_active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let pinned = self.store.read(cx).prefs.sidebar_pinned;
+        let (pinned, shell) = {
+            let s = self.store.read(cx);
+            (s.prefs.sidebar_pinned, s.device_shell_enabled())
+        };
         let mut body: Vec<AnyElement> = Vec::new();
         body.extend(self.render_library(palette, cx));
         body.extend(self.render_favorites(palette, cx));
-        body.push(
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .children(self.render_applications(palette, cx))
-                .child(walkthrough_target(targets::SIDEBAR_APPLICATIONS))
-                .into_any_element(),
-        );
-        body.push(
-            div()
-                .relative()
-                .flex()
-                .flex_col()
-                .children(self.render_devices(palette, cx))
-                .child(walkthrough_target(targets::SIDEBAR_DEVICES))
-                .into_any_element(),
-        );
+        // The device-first shell picks the device and app in the title bar instead.
+        if !shell {
+            body.push(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .children(self.render_applications(palette, cx))
+                    .child(walkthrough_target(targets::SIDEBAR_APPLICATIONS))
+                    .into_any_element(),
+            );
+            body.push(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .children(self.render_devices(palette, cx))
+                    .child(walkthrough_target(targets::SIDEBAR_DEVICES))
+                    .into_any_element(),
+            );
+        }
         body.push(
             div()
                 .relative()
@@ -1987,14 +2006,22 @@ impl Sidebar {
         ) = {
             let s = self.store.read(cx);
             let f = &s.filters;
-            let devices = s.devices_rc();
+            let shell = s.device_shell_enabled();
+            let devices = if shell { Rc::default() } else { s.devices_rc() };
             let names: Vec<String> = devices
                 .iter()
                 .map(|d| s.device_display_name(&d.id))
                 .collect();
             (
-                (f.library, f.application.is_none() && f.device.is_none()),
-                s.applications_rc(),
+                (
+                    f.library,
+                    shell || (f.application.is_none() && f.device.is_none()),
+                ),
+                if shell {
+                    Rc::default()
+                } else {
+                    s.applications_rc()
+                },
                 devices,
                 names,
                 s.prefs.device_labels.clone(),
@@ -2121,21 +2148,26 @@ impl Sidebar {
                 .into_any_element(),
             );
         }
-        items.push(rule());
-        items.push(
-            Self::rail_item("rail-all-devices", all_devices, "All devices", palette)
-                .on_click(|_, _, cx| common::update_store(cx, true, |s, _| select_device(s, None)))
-                .child(icon(
-                    IconName::Laptop,
-                    metrics::ICON,
-                    if all_devices {
-                        palette.selection_icon
-                    } else {
-                        palette.text_secondary
-                    },
-                ))
-                .into_any_element(),
-        );
+        // The device-first shell lists devices in the title-bar switcher instead.
+        if !self.store.read(cx).device_shell_enabled() {
+            items.push(rule());
+            items.push(
+                Self::rail_item("rail-all-devices", all_devices, "All devices", palette)
+                    .on_click(|_, _, cx| {
+                        common::update_store(cx, true, |s, _| select_device(s, None))
+                    })
+                    .child(icon(
+                        IconName::Laptop,
+                        metrics::ICON,
+                        if all_devices {
+                            palette.selection_icon
+                        } else {
+                            palette.text_secondary
+                        },
+                    ))
+                    .into_any_element(),
+            );
+        }
         for (device, name) in devices.iter().zip(device_names) {
             let label = labels.get(&device.id);
             let tint = label
@@ -2593,6 +2625,27 @@ mod tests {
         assert!(store.filters.application.is_none());
         select_library(&mut store, Library::Sse);
         assert!(store.filters.device.is_none());
+    }
+
+    #[test]
+    fn selection_helpers_keep_the_device_shell_context() {
+        let mut store = AppStore::default();
+        store.device_shell_override = Some(true);
+        select_device(&mut store, Some("ios-simulator:ABC".into()));
+        select_application(&mut store, "app".into());
+        select_library(&mut store, Library::Pinned);
+        assert_eq!(
+            (
+                store.filters.library,
+                store.filters.device.as_deref(),
+                store.filters.application.as_deref()
+            ),
+            (Library::Pinned, Some("ios-simulator:ABC"), Some("app"))
+        );
+        assert_eq!(
+            store.prefs.device_shell.device.as_deref(),
+            Some("ios-simulator:ABC")
+        );
     }
 
     #[test]

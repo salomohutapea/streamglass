@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Device-first layout preview, off by default: turn on **Settings ▸ Appearance ▸ Device-first layout** (or run with `STREAMGLASS_DEVICE_SHELL=1`) for a device and app switcher in the title bar (⌃⌘D / ⌃⌘A) and a section rail (⌃1–⌃7). Network holds today's workbench unchanged, Overview summarizes the device, and the other sections are placeholders for now.
+
 ## [2.0.2] - 2026-12-08
 
 ### Security

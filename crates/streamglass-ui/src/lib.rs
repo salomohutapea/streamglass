@@ -24,6 +24,7 @@ pub mod inspector;
 pub mod menu;
 pub mod overlays;
 pub mod prefs;
+pub mod shell;
 pub mod state;
 pub mod theme;
 pub mod window_manager;
