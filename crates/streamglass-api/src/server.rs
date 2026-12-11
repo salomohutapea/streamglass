@@ -334,6 +334,30 @@ pub fn build_router(state: ApiState) -> Router {
         // Devices
         .route("/api/devices", routing::get(routes_devices::list_devices))
         .route(
+            "/api/devices/activity",
+            routing::get(routes_devices::list_activity),
+        )
+        .route(
+            "/api/devices/{device}/logs",
+            routing::get(routes_devices::read_logs),
+        )
+        .route(
+            "/api/devices/{device}/views",
+            routing::get(routes_devices::view_tree),
+        )
+        .route(
+            "/api/devices/{device}/frame",
+            routing::get(routes_devices::mirror_frame),
+        )
+        .route(
+            "/api/devices/{device}/apps/{bundle}/files",
+            routing::get(routes_devices::list_files),
+        )
+        .route(
+            "/api/devices/{device}/apps/{bundle}/file",
+            routing::get(routes_devices::read_file),
+        )
+        .route(
             "/api/devices/{device}/apps",
             routing::get(routes_devices::list_apps),
         )

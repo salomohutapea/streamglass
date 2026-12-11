@@ -46,6 +46,9 @@ impl DeviceDriver for FakeDriver {
                     Capability::Permissions,
                     Capability::ClearData,
                     Capability::ListApps,
+                    Capability::Location,
+                    Capability::LocationRoute,
+                    Capability::Accessibility,
                 ],
                 recording: false,
             }])
@@ -171,6 +174,13 @@ fn device_tools_only_register_with_a_hub() {
         "set_appearance",
         "set_app_permission",
         "clear_app_data",
+        "read_device_logs",
+        "list_app_files",
+        "read_app_file",
+        "get_view_hierarchy",
+        "list_device_activity",
+        "set_device_location",
+        "set_device_conditions",
     ] {
         assert!(names.iter().any(|n| n == name), "{name}");
     }
@@ -253,4 +263,103 @@ async fn approved_push_runs_and_invalid_input_never_prompts() {
     }
     assert_eq!(h.broker.prompts.lock().len(), 1);
     assert_eq!(h.driver.performed.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn simulation_tools_run_without_approval_and_are_recorded() {
+    let h = harness(false);
+    for args in [
+        json!({"deviceId": id(), "mode": "set", "latitude": 52.37, "longitude": 4.89}),
+        json!({"deviceId": id(), "mode": "route", "waypoints": [
+            {"latitude": 52.37, "longitude": 4.89},
+            {"latitude": 52.38, "longitude": 4.90}
+        ], "speedKmh": 30}),
+        json!({"deviceId": id(), "mode": "clear"}),
+    ] {
+        let (ok, text) = call(&h, "set_device_location", args).await;
+        assert!(ok, "{text}");
+    }
+    let (ok, text) = call(
+        &h,
+        "set_device_conditions",
+        json!({"deviceId": id(), "contentSize": "accessibility-large", "highContrast": true}),
+    )
+    .await;
+    assert!(ok, "{text}");
+    assert!(h.broker.prompts.lock().is_empty());
+    assert_eq!(h.driver.performed.lock().len(), 5);
+
+    let (ok, text) = call(
+        &h,
+        "list_device_activity",
+        json!({"deviceId": id(), "limit": 2}),
+    )
+    .await;
+    assert!(ok, "{text}");
+    let entries: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(entries.as_array().map(Vec::len), Some(2));
+
+    for args in [
+        json!({"deviceId": id(), "mode": "set", "latitude": 95.0, "longitude": 4.89}),
+        json!({"deviceId": id(), "mode": "route", "waypoints": [{"latitude": 1, "longitude": 1}]}),
+        json!({"deviceId": id(), "mode": "teleport"}),
+    ] {
+        let (ok, _) = call(&h, "set_device_location", args).await;
+        assert!(!ok);
+    }
+    let (ok, _) = call(&h, "set_device_conditions", json!({"deviceId": id()})).await;
+    assert!(!ok);
+    let (ok, _) = call(
+        &h,
+        "set_device_conditions",
+        json!({"deviceId": id(), "airplaneMode": true}),
+    )
+    .await;
+    assert!(!ok, "airplane mode is not a simulator capability");
+    assert_eq!(h.driver.performed.lock().len(), 5);
+}
+
+#[tokio::test]
+async fn reading_app_files_asks_first_and_features_need_a_provider() {
+    let h = harness(false);
+    let (ok, _) = call(
+        &h,
+        "read_app_file",
+        json!({"deviceId": id(), "bundleId": "com.example.shop", "path": "Library/Preferences/shop.plist"}),
+    )
+    .await;
+    assert!(!ok);
+    let prompt = h.broker.prompts.lock()[0].clone();
+    assert!(prompt.title.contains("shop.plist"));
+    assert!(
+        prompt
+            .detail
+            .iter()
+            .any(|d| d == "File: Library/Preferences/shop.plist")
+    );
+
+    for (tool, args) in [
+        (
+            "read_app_file",
+            json!({"deviceId": id(), "bundleId": "com.example.shop", "path": "../etc"}),
+        ),
+        (
+            "read_app_file",
+            json!({"deviceId": id(), "bundleId": "com.example.shop", "path": "/"}),
+        ),
+        (
+            "list_app_files",
+            json!({"deviceId": id(), "bundleId": "com.example.shop"}),
+        ),
+        (
+            "read_device_logs",
+            json!({"deviceId": id(), "minLevel": "loud"}),
+        ),
+        ("read_device_logs", json!({"deviceId": id()})),
+        ("get_view_hierarchy", json!({"deviceId": id()})),
+    ] {
+        let (ok, text) = call(&h, tool, args).await;
+        assert!(!ok, "{tool} should fail: {text}");
+    }
+    assert_eq!(h.broker.prompts.lock().len(), 1);
 }

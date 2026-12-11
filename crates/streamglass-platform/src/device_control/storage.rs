@@ -453,8 +453,8 @@ fn read_sqlite(db: &Path) -> Result<Vec<SqliteTable>, PlatformError> {
             .map_err(sql_err)?;
         let columns: Vec<String> = stmt
             .column_names()
-            .iter()
-            .map(|c| (*c).to_string())
+            .into_iter()
+            .map(|c| c.to_string())
             .collect();
         let width = columns.len();
         let rows = stmt

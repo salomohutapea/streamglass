@@ -15,26 +15,27 @@ use crate::tools::{
 };
 use crate::traffic_tools::APPROVAL_SENTENCE;
 
-/// Number of tools [`register_device_tools`] adds.
-pub const DEVICE_TOOL_COUNT: usize = 8;
+/// Number of tools [`register_device_tools`] adds, including the feature tools.
+pub const DEVICE_TOOL_COUNT: usize = 8 + crate::device_feature_tools::DEVICE_FEATURE_TOOL_COUNT;
 
-const DEVICE_ID_SCHEMA: &str = "Device id from list_devices, e.g. ios-simulator:<UDID>.";
+pub(crate) const DEVICE_ID_SCHEMA: &str =
+    "Device id from list_devices, e.g. ios-simulator:<UDID> or android-emulator:<AVD>.";
 
-fn hub(ctx: &McpContext) -> Result<&Arc<DeviceHub>, ToolDispatchError> {
+pub(crate) fn hub(ctx: &McpContext) -> Result<&Arc<DeviceHub>, ToolDispatchError> {
     ctx.devices
         .as_ref()
         .ok_or_else(|| ToolDispatchError::tool_error("Device control is unavailable"))
 }
 
-fn device_id(obj: &Map<String, Value>) -> Result<String, ToolDispatchError> {
+pub(crate) fn device_id(obj: &Map<String, Value>) -> Result<String, ToolDispatchError> {
     parse_req_str(obj.get("deviceId"), "deviceId", 3, 256, true)
 }
 
-fn bundle_id(obj: &Map<String, Value>) -> Result<String, ToolDispatchError> {
+pub(crate) fn bundle_id(obj: &Map<String, Value>) -> Result<String, ToolDispatchError> {
     parse_req_str(obj.get("bundleId"), "bundleId", 1, 255, true)
 }
 
-fn schema(properties: Value, required: &[&str]) -> Value {
+pub(crate) fn schema(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
         "properties": properties,
@@ -44,7 +45,7 @@ fn schema(properties: Value, required: &[&str]) -> Value {
 }
 
 /// Validate, ask the user when the action changes the device, then run it.
-async fn run(
+pub(crate) async fn run(
     ctx: &McpContext,
     device_id: &str,
     action: DeviceAction,
@@ -74,7 +75,7 @@ async fn run(
     Ok(serde_json::to_value(outcome)?)
 }
 
-fn handler<F, Fut>(f: F) -> crate::tools::ToolHandlerFn
+pub(crate) fn handler<F, Fut>(f: F) -> crate::tools::ToolHandlerFn
 where
     F: Fn(McpContext, Value) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = Result<Value, ToolDispatchError>> + Send + 'static,
@@ -94,9 +95,9 @@ pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
         ToolDefinition {
             name: "list_devices".into(),
             description: concat!(
-                "List iOS simulators (and later Android devices) with their id, OS version, ",
-                "state (booted or shut down) and the actions each supports. Shut-down devices ",
-                "must be booted in Streamglass before other device tools work on them.",
+                "List iOS simulators, Android emulators and Android devices with their id, OS ",
+                "version, state (booted or shut down) and the capabilities each supports. ",
+                "Shut-down devices must be booted in Streamglass before other device tools work.",
             )
             .into(),
             input_schema: schema(json!({}), &[]),
@@ -183,9 +184,10 @@ pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
         ToolDefinition {
             name: "send_push_notification".into(),
             description: format!(
-                "Deliver a simulated push notification to an app on a booted simulator. The \
-                 payload is an APNs JSON object with an \"aps\" object, at most 4 KB. \
-                 {APPROVAL_SENTENCE}"
+                "Deliver a simulated push notification to an app on a booted device. The \
+                 payload is an APNs JSON object with an \"aps\" object, at most 4 KB. On \
+                 Android it is posted as a system notification from aps.alert, not delivered \
+                 to the app. {APPROVAL_SENTENCE}"
             ),
             input_schema: schema(
                 json!({
@@ -221,7 +223,7 @@ pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
     reg.register(
         ToolDefinition {
             name: "set_appearance".into(),
-            description: "Switch a booted simulator between light and dark appearance.".into(),
+            description: "Switch a booted device between light and dark appearance.".into(),
             input_schema: schema(
                 json!({
                     "deviceId": { "type": "string", "description": DEVICE_ID_SCHEMA },
@@ -261,7 +263,7 @@ pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
             name: "set_app_permission".into(),
             description: format!(
                 "Grant, revoke or reset a privacy permission (photos, location, microphone and \
-                 others) for an app on a booted simulator. Revoking may quit the app. \
+                 others) for an app on a booted device. Revoking may quit the app. \
                  {APPROVAL_SENTENCE}"
             ),
             input_schema: schema(
@@ -314,8 +316,8 @@ pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
         ToolDefinition {
             name: "clear_app_data".into(),
             description: format!(
-                "Quit an app on a booted simulator and delete everything in its Documents, \
-                 Library and tmp folders, as if freshly installed. This cannot be undone. \
+                "Quit an app on a booted device and delete all of its data, as if freshly \
+                 installed. This cannot be undone. \
                  {APPROVAL_SENTENCE}"
             ),
             input_schema: schema(
@@ -342,4 +344,6 @@ pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
             .await
         }),
     );
+
+    crate::device_feature_tools::register_device_feature_tools(reg);
 }

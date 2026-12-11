@@ -209,3 +209,46 @@ async fn device_routes_answer_503_without_a_hub() {
     assert_eq!(status, 503);
     assert_eq!(body["error"]["code"], json!("devices_unavailable"));
 }
+
+#[tokio::test]
+async fn feature_routes_record_activity_and_need_a_provider() {
+    let driver = Arc::new(FakeDriver::default());
+    let server = Server::start(Some(hub(driver.clone()))).await;
+    let id = format!("ios-simulator:{UDID}");
+
+    let (status, _) = server
+        .call(
+            "POST",
+            &format!("/api/devices/{id}/actions"),
+            Some(json!({"type": "screenshot"})),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (status, activity) = server
+        .call("GET", &format!("/api/devices/activity?device={id}"), None)
+        .await;
+    assert_eq!(status, 200, "{activity}");
+    assert_eq!(activity[0]["deviceId"], json!(id));
+    assert_eq!(activity[0]["ok"], json!(true));
+
+    let (status, _) = server
+        .call(
+            "GET",
+            &format!("/api/devices/{id}/apps/com.example.shop/files?path=../etc"),
+            None,
+        )
+        .await;
+    assert_eq!(status, 400);
+
+    for path in [
+        format!("/api/devices/{id}/logs?minLevel=warning"),
+        format!("/api/devices/{id}/apps/com.example.shop/files?path=Library"),
+        format!("/api/devices/{id}/apps/com.example.shop/file?path=Library/a.plist"),
+        format!("/api/devices/{id}/views"),
+        format!("/api/devices/{id}/frame"),
+    ] {
+        let (status, body) = server.call("GET", &path, None).await;
+        assert_eq!(status, 409, "{path}: {body}");
+        assert_eq!(body["error"]["code"], json!("unsupported"));
+    }
+}
