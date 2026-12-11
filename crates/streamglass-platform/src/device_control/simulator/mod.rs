@@ -1,4 +1,9 @@
-//! iOS simulators through `xcrun simctl`.
+//! iOS simulators through `xcrun simctl`. Logs, storage and view inspection live in
+//! submodules, each implementing one feature trait.
+
+mod inspect;
+mod logs;
+mod storage;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -28,7 +33,7 @@ static UDID_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid udid regex")
 });
 
-const CAPABILITIES: [Capability; 10] = [
+const CAPABILITIES: [Capability; 13] = [
     Capability::Power,
     Capability::Screenshot,
     Capability::Recording,
@@ -39,6 +44,9 @@ const CAPABILITIES: [Capability; 10] = [
     Capability::ClearData,
     Capability::AppLifecycle,
     Capability::ListApps,
+    Capability::Location,
+    Capability::LocationRoute,
+    Capability::Accessibility,
 ];
 
 struct Recording {
@@ -88,6 +96,19 @@ impl SimulatorDriver {
             }
         }
         Ok(devices)
+    }
+
+    /// The booted simulator behind a device id.
+    async fn booted(&self, device_id: &str) -> Result<DeviceSummary, PlatformError> {
+        let device = self.device(udid_of(device_id)?).await?;
+        if device.state.is_booted() {
+            Ok(device)
+        } else {
+            Err(PlatformError::InvalidInput(format!(
+                "Boot {} first",
+                device.name
+            )))
+        }
     }
 
     async fn device(&self, udid: &str) -> Result<DeviceSummary, PlatformError> {
@@ -317,6 +338,62 @@ impl SimulatorDriver {
                     .await?;
                 Ok(ActionOutcome::message(format!("Launched {bundle_id}")))
             }
+            DeviceAction::SetLocation {
+                latitude,
+                longitude,
+            } => {
+                let point = super::Coordinate {
+                    latitude: *latitude,
+                    longitude: *longitude,
+                }
+                .pair();
+                self.simctl(&["location", udid, "set", &point], QUICK)
+                    .await?;
+                Ok(ActionOutcome::message(format!("{name} is now at {point}")))
+            }
+            DeviceAction::ClearLocation => {
+                self.simctl(&["location", udid, "clear"], QUICK).await?;
+                Ok(ActionOutcome::message(format!(
+                    "{name} uses its default location again"
+                )))
+            }
+            DeviceAction::StartRoute {
+                waypoints,
+                speed_kmh,
+            } => {
+                let speed = format!("--speed={:.2}", speed_kmh / 3.6);
+                let points: Vec<String> = waypoints.iter().map(|p| p.pair()).collect();
+                let mut args = vec!["location", udid, "start", speed.as_str()];
+                args.extend(points.iter().map(String::as_str));
+                self.simctl(&args, QUICK).await?;
+                Ok(ActionOutcome::message(format!(
+                    "{name} is following a {}-point route at {speed_kmh:.0} km/h",
+                    points.len()
+                )))
+            }
+            DeviceAction::SetContentSize { size } => {
+                self.simctl(&["ui", udid, "content_size", size.as_str()], QUICK)
+                    .await?;
+                Ok(ActionOutcome::message(format!(
+                    "Text size on {name} is now {}",
+                    size.label()
+                )))
+            }
+            DeviceAction::SetHighContrast { enabled } => {
+                let value = if *enabled { "enabled" } else { "disabled" };
+                self.simctl(&["ui", udid, "increase_contrast", value], QUICK)
+                    .await?;
+                Ok(ActionOutcome::message(format!(
+                    "Increased contrast is {} on {name}",
+                    if *enabled { "on" } else { "off" }
+                )))
+            }
+            DeviceAction::SetAirplaneMode { .. } | DeviceAction::SetEmulatorNetwork { .. } => {
+                Err(PlatformError::Unsupported(format!(
+                    "{} is not available for {name}",
+                    action.label()
+                )))
+            }
             DeviceAction::TerminateApp { bundle_id } => {
                 match self
                     .simctl(&["terminate", udid, bundle_id.as_str()], QUICK)
@@ -341,8 +418,8 @@ impl SimulatorDriver {
 }
 
 impl DeviceDriver for SimulatorDriver {
-    fn kind(&self) -> DeviceKind {
-        DeviceKind::IosSimulator
+    fn kinds(&self) -> &'static [DeviceKind] {
+        &[DeviceKind::IosSimulator]
     }
 
     fn list(&self) -> BoxFuture<'_, Result<Vec<DeviceSummary>, PlatformError>> {
@@ -351,22 +428,31 @@ impl DeviceDriver for SimulatorDriver {
 
     fn apps<'a>(
         &'a self,
-        native_id: &'a str,
+        device_id: &'a str,
     ) -> BoxFuture<'a, Result<Vec<DeviceApp>, PlatformError>> {
-        Box::pin(self.apps_of(native_id))
+        Box::pin(async move { self.apps_of(udid_of(device_id)?).await })
     }
 
     fn perform<'a>(
         &'a self,
-        native_id: &'a str,
+        device_id: &'a str,
         action: &'a DeviceAction,
         media: &'a MediaStore,
     ) -> BoxFuture<'a, Result<ActionOutcome, PlatformError>> {
-        Box::pin(self.run_action(native_id, action, media))
+        Box::pin(async move { self.run_action(udid_of(device_id)?, action, media).await })
     }
 
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.stop_all())
+    }
+}
+
+fn udid_of(device_id: &str) -> Result<&str, PlatformError> {
+    match DeviceKind::split_id(device_id) {
+        Some((DeviceKind::IosSimulator, udid)) => Ok(udid),
+        _ => Err(PlatformError::InvalidInput(format!(
+            "Not an iOS simulator: {device_id}"
+        ))),
     }
 }
 
@@ -486,6 +572,7 @@ pub(super) fn parse_apps(text: &str) -> Result<Vec<DeviceApp>, PlatformError> {
                 .unwrap_or_else(|| bundle_id.clone()),
             version: text_of(app, "CFBundleShortVersionString"),
             user_installed: text_of(app, "ApplicationType").as_deref() == Some("User"),
+            process_name: text_of(app, "CFBundleExecutable"),
         })
         .collect();
     apps.sort_by(|a, b| {
@@ -580,8 +667,9 @@ mod tests {
 
     fn hub(runner: MockCommandRunner, spawner: Arc<MockSpawner>) -> (DeviceHub, PathBuf) {
         let root = std::env::temp_dir().join(format!("sg-sim-{}", uuid::Uuid::new_v4()));
-        let hub = DeviceHub::new(root.clone())
-            .with_driver(Arc::new(SimulatorDriver::new(Arc::new(runner), spawner)));
+        let hub = DeviceHub::new(root.clone()).with_family(super::super::DeviceFamily::complete(
+            Arc::new(SimulatorDriver::new(Arc::new(runner), spawner)),
+        ));
         (hub, root)
     }
 

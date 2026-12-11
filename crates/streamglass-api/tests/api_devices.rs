@@ -28,8 +28,8 @@ struct FakeDriver {
 }
 
 impl DeviceDriver for FakeDriver {
-    fn kind(&self) -> DeviceKind {
-        DeviceKind::IosSimulator
+    fn kinds(&self) -> &'static [DeviceKind] {
+        &[DeviceKind::IosSimulator]
     }
 
     fn list(&self) -> BoxFuture<'_, Result<Vec<DeviceSummary>, PlatformError>> {
@@ -55,6 +55,7 @@ impl DeviceDriver for FakeDriver {
                 name: "Shop".into(),
                 version: None,
                 user_installed: true,
+                process_name: Some("Shop".into()),
             }])
         })
     }

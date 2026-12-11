@@ -7407,6 +7407,8 @@ dependencies = [
  "qrcode",
  "rand 0.10.4",
  "regex",
+ "roxmltree 0.21.2",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "serde",

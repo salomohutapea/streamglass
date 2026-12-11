@@ -25,8 +25,8 @@ struct FakeDriver {
 }
 
 impl DeviceDriver for FakeDriver {
-    fn kind(&self) -> DeviceKind {
-        DeviceKind::IosSimulator
+    fn kinds(&self) -> &'static [DeviceKind] {
+        &[DeviceKind::IosSimulator]
     }
 
     fn list(&self) -> BoxFuture<'_, Result<Vec<DeviceSummary>, PlatformError>> {

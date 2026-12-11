@@ -1,27 +1,48 @@
-//! Typed control of attached devices behind one driver interface: iOS simulators today,
-//! Android emulators and devices plug in as further [`DeviceDriver`]s.
+//! Typed control of attached devices. Each device family implements small traits (control,
+//! logs, storage, view inspection, mirroring); [`DeviceHub`] routes ids to the family that
+//! owns them and reports anything a family lacks as unsupported.
 
 mod actions;
+mod activity;
+mod android;
+mod family;
+mod hub;
+mod inspect;
+mod logs;
 mod media;
 mod plist;
 mod process;
 mod simulator;
+mod storage;
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::runner::{BoxFuture, CommandRunner, PlatformError};
+use crate::runner::PlatformError;
 
 pub use actions::{
-    ActionOutcome, Appearance, DeviceAction, MAX_PUSH_PAYLOAD_BYTES, MAX_URL_LEN, PermissionChange,
-    PermissionService,
+    ActionOutcome, Appearance, ContentSize, Coordinate, DeviceAction, EmulatorNetwork,
+    MAX_PUSH_PAYLOAD_BYTES, MAX_ROUTE_POINTS, MAX_URL_LEN, PermissionChange, PermissionService,
+};
+pub use activity::{ActivityEntry, ActivityLog};
+pub use android::{AndroidDriver, AndroidTools};
+pub use family::{DeviceDriver, DeviceFamily};
+pub use hub::DeviceHub;
+pub use inspect::{
+    AccessibilityIssue, IssueKind, Rect, ScreenMirror, ViewInspector, ViewNode, ViewTree,
+};
+pub use logs::{
+    AppProcesses, LogBatch, LogCommand, LogFormat, LogHub, LogLevel, LogLine, LogProvider, LogQuery,
 };
 pub use media::{DeviceMedia, MediaKind, MediaStore};
-pub use process::{ProcessSpawner, RunningProcess, TokioProcessSpawner};
+pub use process::{LineSink, ProcessSpawner, RunningProcess, TokioProcessSpawner};
 pub use simulator::SimulatorDriver;
+pub use storage::{
+    FileBytes, FileContents, FileEntry, FilePreview, MAX_READ_BYTES, PlistFormatter,
+    PlutilFormatter, PrefEntry, SqliteTable, StoragePath, StorageProvider,
+};
 
 static DEVICE_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z][a-z-]{0,39}:[A-Za-z0-9._:\[\]-]{1,200}$").expect("valid device id regex")
@@ -118,6 +139,42 @@ pub enum Capability {
     ClearData,
     AppLifecycle,
     ListApps,
+    Location,
+    LocationRoute,
+    Accessibility,
+    AirplaneMode,
+    EmulatorNetwork,
+    Logs,
+    Storage,
+    ViewTree,
+    Mirror,
+}
+
+impl Capability {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Power => "Boot and shut down",
+            Self::Screenshot => "Screenshots",
+            Self::Recording => "Screen recording",
+            Self::OpenUrl => "Open links",
+            Self::Push => "Push notifications",
+            Self::Appearance => "Light and dark mode",
+            Self::Permissions => "App permissions",
+            Self::ClearData => "Clear app data",
+            Self::AppLifecycle => "Launch and stop apps",
+            Self::ListApps => "Installed apps",
+            Self::Location => "Simulated location",
+            Self::LocationRoute => "Simulated routes",
+            Self::Accessibility => "Text size and contrast",
+            Self::AirplaneMode => "Airplane mode",
+            Self::EmulatorNetwork => "Cellular network speed",
+            Self::Logs => "Device logs",
+            Self::Storage => "App storage",
+            Self::ViewTree => "View hierarchy",
+            Self::Mirror => "Screen mirroring",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +206,9 @@ pub struct DeviceApp {
     pub name: String,
     pub version: Option<String>,
     pub user_installed: bool,
+    /// Executable name, used to pick the app's lines out of the device log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
 }
 
 /// Whether one driver's devices could be listed.
@@ -171,159 +231,6 @@ impl DeviceCatalog {
     #[must_use]
     pub fn device(&self, id: &str) -> Option<&DeviceSummary> {
         self.devices.iter().find(|d| d.id == id)
-    }
-}
-
-/// One family of devices. Every operation takes validated, typed input; drivers never run
-/// caller-supplied commands.
-pub trait DeviceDriver: Send + Sync {
-    fn kind(&self) -> DeviceKind;
-
-    fn list(&self) -> BoxFuture<'_, Result<Vec<DeviceSummary>, PlatformError>>;
-
-    fn apps<'a>(
-        &'a self,
-        native_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<DeviceApp>, PlatformError>>;
-
-    fn perform<'a>(
-        &'a self,
-        native_id: &'a str,
-        action: &'a DeviceAction,
-        media: &'a MediaStore,
-    ) -> BoxFuture<'a, Result<ActionOutcome, PlatformError>>;
-
-    /// Stop long-running work such as recordings before the app quits.
-    fn shutdown(&self) -> BoxFuture<'_, ()>;
-}
-
-/// Routes device operations to the driver that owns each id.
-pub struct DeviceHub {
-    drivers: Vec<Arc<dyn DeviceDriver>>,
-    media: MediaStore,
-}
-
-impl std::fmt::Debug for DeviceHub {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeviceHub")
-            .field(
-                "drivers",
-                &self.drivers.iter().map(|d| d.kind()).collect::<Vec<_>>(),
-            )
-            .field("media", &self.media)
-            .finish()
-    }
-}
-
-impl DeviceHub {
-    #[must_use]
-    pub fn new(media_dir: PathBuf) -> Self {
-        Self {
-            drivers: Vec::new(),
-            media: MediaStore::new(media_dir),
-        }
-    }
-
-    /// Hub with the drivers this host supports; media lives under `<data_dir>/device-media`.
-    #[must_use]
-    pub fn for_host(data_dir: &Path, runner: Arc<dyn CommandRunner>) -> Self {
-        let hub = Self::new(data_dir.join("device-media"));
-        if cfg!(target_os = "macos") {
-            hub.with_driver(Arc::new(SimulatorDriver::new(
-                runner,
-                Arc::new(TokioProcessSpawner),
-            )))
-        } else {
-            hub
-        }
-    }
-
-    #[must_use]
-    pub fn with_driver(mut self, driver: Arc<dyn DeviceDriver>) -> Self {
-        self.drivers.retain(|d| d.kind() != driver.kind());
-        self.drivers.push(driver);
-        self
-    }
-
-    #[must_use]
-    pub fn media_store(&self) -> &MediaStore {
-        &self.media
-    }
-
-    pub async fn catalog(&self) -> DeviceCatalog {
-        let results = run_in_order(
-            self.drivers
-                .iter()
-                .map(|d| async move { (d.kind(), d.list().await) }),
-        )
-        .await;
-        let mut catalog = DeviceCatalog::default();
-        for (kind, result) in results {
-            match result {
-                Ok(devices) => {
-                    catalog.devices.extend(devices);
-                    catalog.sources.push(DeviceSource {
-                        kind,
-                        available: true,
-                        error: None,
-                    });
-                }
-                Err(error) => catalog.sources.push(DeviceSource {
-                    kind,
-                    available: false,
-                    error: Some(error.to_string()),
-                }),
-            }
-        }
-        catalog
-    }
-
-    pub async fn apps(&self, device_id: &str) -> Result<Vec<DeviceApp>, PlatformError> {
-        let (driver, native) = self.route(device_id)?;
-        driver.apps(native).await
-    }
-
-    pub async fn perform(
-        &self,
-        device_id: &str,
-        action: &DeviceAction,
-    ) -> Result<ActionOutcome, PlatformError> {
-        action.validate()?;
-        let (driver, native) = self.route(device_id)?;
-        driver.perform(native, action, &self.media).await
-    }
-
-    /// Screenshots and recordings, newest first, optionally for one device.
-    pub fn media(
-        &self,
-        device_id: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<DeviceMedia>, PlatformError> {
-        if let Some(id) = device_id {
-            validate_device_id(id)?;
-        }
-        self.media.list(device_id, limit)
-    }
-
-    pub async fn shutdown(&self) {
-        run_in_order(self.drivers.iter().map(|d| d.shutdown())).await;
-    }
-
-    fn route<'a>(
-        &self,
-        device_id: &'a str,
-    ) -> Result<(&Arc<dyn DeviceDriver>, &'a str), PlatformError> {
-        validate_device_id(device_id)?;
-        let (kind, native) = DeviceKind::split_id(device_id)
-            .ok_or_else(|| PlatformError::InvalidInput(format!("Unknown device: {device_id}")))?;
-        let driver = self
-            .drivers
-            .iter()
-            .find(|d| d.kind() == kind)
-            .ok_or_else(|| {
-                PlatformError::Unsupported(format!("{} are not available here", kind.label()))
-            })?;
-        Ok((driver, native))
     }
 }
 
@@ -360,7 +267,7 @@ pub fn error_message(err: &PlatformError) -> String {
     }
 }
 
-async fn run_in_order<I, F, T>(futures: I) -> Vec<T>
+pub(crate) async fn run_in_order<I, F, T>(futures: I) -> Vec<T>
 where
     I: IntoIterator<Item = F>,
     F: std::future::Future<Output = T>,
@@ -423,16 +330,5 @@ mod tests {
         ] {
             assert!(validate_device_id(bad).is_err(), "{bad}");
         }
-    }
-
-    #[tokio::test]
-    async fn hub_reports_missing_driver_as_unsupported() {
-        let hub = DeviceHub::new(std::env::temp_dir().join("sg-hub-none"));
-        let err = hub
-            .perform("ios-simulator:ABC", &DeviceAction::Screenshot)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, PlatformError::Unsupported(_)));
-        assert!(hub.catalog().await.devices.is_empty());
     }
 }

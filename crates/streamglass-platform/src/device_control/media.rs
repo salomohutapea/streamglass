@@ -83,6 +83,12 @@ impl MediaStore {
         Ok(path)
     }
 
+    /// Folder for short-lived files such as previews and mirror frames.
+    #[must_use]
+    pub fn scratch_dir(&self, name: &str) -> PathBuf {
+        self.root.join(".scratch").join(name)
+    }
+
     /// Scratch file for inputs a command reads from disk; the caller removes it.
     pub fn scratch_file(&self, extension: &str) -> Result<PathBuf, PlatformError> {
         let dir = self.root.join(".scratch");
