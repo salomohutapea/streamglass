@@ -1016,7 +1016,8 @@ pub mod typography {
     pub const CODE_LINE_HEIGHT: f32 = 20.0;
     pub const PAGE_TITLE: f32 = 21.0;
     pub const PAGE_SUBTITLE: f32 = 13.0;
-    pub const CARD_TITLE: f32 = 14.0;
+    pub const CARD_TITLE: f32 = 15.0;
+    pub const GROUP_TITLE: f32 = 12.5;
     pub const BODY: f32 = 13.0;
     pub const LABEL: f32 = 12.0;
     pub const CAPTION: f32 = 11.5;
@@ -1026,17 +1027,17 @@ pub mod typography {
 
 /// Page layout for the device sections: one rhythm for headers, cards and gaps.
 pub mod layout {
-    pub const PAGE_PAD_X: f32 = 28.0;
-    pub const PAGE_PAD_TOP: f32 = 22.0;
-    pub const PAGE_PAD_BOTTOM: f32 = 28.0;
-    pub const PAGE_GAP: f32 = 16.0;
-    pub const PAGE_MAX_WIDTH: f32 = 1120.0;
-    pub const CARD_PAD: f32 = 16.0;
-    pub const CARD_MIN_WIDTH: f32 = 300.0;
+    pub const PAGE_PAD_X: f32 = 32.0;
+    pub const PAGE_PAD_TOP: f32 = 28.0;
+    pub const PAGE_PAD_BOTTOM: f32 = 36.0;
+    pub const PAGE_GAP: f32 = 20.0;
+    pub const PAGE_MAX_WIDTH: f32 = 1680.0;
+    pub const CARD_PAD: f32 = 20.0;
+    pub const CARD_MIN_WIDTH: f32 = 340.0;
     pub const STAT_MIN_WIDTH: f32 = 160.0;
-    pub const CONTROL_HEIGHT: f32 = 28.0;
-    pub const CHIP_HEIGHT: f32 = 24.0;
-    pub const ICON_CHIP: f32 = 28.0;
+    pub const CONTROL_HEIGHT: f32 = 32.0;
+    pub const CHIP_HEIGHT: f32 = 26.0;
+    pub const ICON_CHIP: f32 = 34.0;
     pub const RAIL_ITEM_HEIGHT: f32 = 32.0;
     pub const TABLE_ROW_HEIGHT: f32 = 34.0;
     pub const TABLE_HEAD_HEIGHT: f32 = 30.0;
@@ -1072,7 +1073,7 @@ pub mod metrics {
     pub const STATUS_CAPSULE_HEIGHT: f32 = 34.0;
     pub const STATUS_CAPSULE_MAX_WIDTH: f32 = 720.0;
     pub const STATUS_DOT: f32 = 9.0;
-    pub const FILTER_CONTROL_HEIGHT: f32 = 28.0;
+    pub const FILTER_CONTROL_HEIGHT: f32 = 32.0;
     pub const ICON_BUTTON: f32 = 27.0;
     pub const ICON: f32 = 16.0;
     pub const CAPTURE_ICON: f32 = 17.0;

@@ -295,10 +295,8 @@ impl SimulatePanel {
                 accent,
                 palette,
             ))
-            .child(signal::group_label("JUMP TO", palette))
-            .child(places)
-            .child(signal::group_label("EXACT SPOT", palette))
-            .child(custom);
+            .child(signal::group("Jump to", accent, palette, places))
+            .child(signal::group("Exact spot", accent, palette, custom));
 
         if device.supports(Capability::LocationRoute) {
             let weak = cx.entity().downgrade();
@@ -373,9 +371,12 @@ impl SimulatePanel {
                 );
             }
             card = card
-                .child(signal::group_label("MOVE ALONG A ROUTE", palette))
-                .child(speeds)
-                .child(routes);
+                .child(signal::group(
+                    "Move along a route",
+                    accent,
+                    palette,
+                    div().w_full().flex().flex_col().gap(px(space::LG)).child(speeds).child(routes),
+                ));
         }
         card.into_any_element()
     }
@@ -502,8 +503,12 @@ impl SimulatePanel {
                 })
                 .collect();
             card = card
-                .child(signal::group_label("EMULATOR SPEED", palette))
-                .child(signal::segmented(segments, accent, palette));
+                .child(signal::group(
+                    "Emulator speed",
+                    accent,
+                    palette,
+                    signal::segmented(segments, accent, palette),
+                ));
         }
         Some(card.into_any_element())
     }

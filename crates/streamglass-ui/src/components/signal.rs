@@ -100,7 +100,7 @@ pub fn card(palette: &StreamglassPalette) -> Div {
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(space::LG))
+        .gap(px(space::XXL))
         .p(px(layout::CARD_PAD))
         .rounded(px(radii::CARD))
         .border_1()
@@ -112,6 +112,30 @@ pub fn card(palette: &StreamglassPalette) -> Div {
 #[must_use]
 pub fn card_grid() -> Div {
     div().w_full().flex().flex_wrap().gap(px(layout::PAGE_GAP))
+}
+
+/// Columns of stacked cards that sit side by side when there is room and stack when there is
+/// not. Cards keep their own height instead of stretching to the tallest neighbour.
+#[must_use]
+pub fn card_columns() -> Div {
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_start()
+        .gap(px(layout::PAGE_GAP))
+}
+
+/// One column of [`card_columns`]: shares the width evenly and stacks its cards.
+#[must_use]
+pub fn card_column() -> Div {
+    div()
+        .min_w(px(layout::CARD_MIN_WIDTH))
+        .flex_grow(1.)
+        .flex_basis(px(layout::CARD_MIN_WIDTH))
+        .flex()
+        .flex_col()
+        .gap(px(layout::PAGE_GAP))
 }
 
 /// A card that grows inside [`card_grid`] but never gets narrower than it can show.
@@ -170,22 +194,55 @@ pub fn card_header(
                 )
                 .children(detail.map(|line| {
                     div()
+                        .id(SharedString::from(format!("card-detail-{line}")))
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
                         .text_size(px(typography::LABEL))
                         .text_color(palette.text_secondary.to_hsla())
+                        .tooltip_text(line.clone())
                         .child(line)
                 })),
         )
         .children(trailing.map(|t| div().flex_none().child(t)))
 }
 
-/// Small uppercase group label inside a card.
+/// A titled group of controls inside a card: an accent bar and a clear heading above its
+/// content, so related controls read as one block.
 #[must_use]
-pub fn group_label(text: impl Into<SharedString>, palette: &StreamglassPalette) -> Div {
+pub fn group(
+    text: impl Into<SharedString>,
+    accent: &PlatformAccent,
+    palette: &StreamglassPalette,
+    content: impl IntoElement,
+) -> Div {
     div()
-        .text_size(px(typography::RAIL_GROUP))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(palette.muted.to_hsla())
-        .child(text.into())
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(space::LG))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(space::MD))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(3.))
+                        .h(px(14.))
+                        .rounded_full()
+                        .bg(accent.accent.to_hsla()),
+                )
+                .child(
+                    div()
+                        .text_size(px(typography::GROUP_TITLE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text.to_hsla())
+                        .child(text.into()),
+                ),
+        )
+        .child(content)
 }
 
 /// A big number with its label and a short note.
@@ -274,6 +331,37 @@ pub fn status_label(
                 .bg(tone.to_hsla()),
         )
         .child(div().truncate().child(text.into()))
+}
+
+/// Status pill: a toned dot and a plain word on a soft tint, shown once per page.
+#[must_use]
+pub fn status_chip(
+    text: impl Into<SharedString>,
+    tone: Color,
+    palette: &StreamglassPalette,
+) -> Div {
+    div()
+        .flex_none()
+        .h(px(layout::CONTROL_HEIGHT))
+        .px(px(space::LG))
+        .flex()
+        .items_center()
+        .gap(px(space::MD))
+        .rounded(px(radii::CHIP))
+        .border_1()
+        .border_color(tone.opacity(0.45).to_hsla())
+        .bg(tone.opacity(0.12).to_hsla())
+        .text_size(px(typography::LABEL))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.text.to_hsla())
+        .child(
+            div()
+                .flex_none()
+                .size(px(8.))
+                .rounded_full()
+                .bg(tone.to_hsla()),
+        )
+        .child(text.into())
 }
 
 /// Key and value on one line; long values wrap instead of overlapping.
@@ -446,8 +534,10 @@ impl RenderOnce for SignalButton {
         };
         let hover = match self.style {
             ButtonStyle::Primary => accent.accent.mix(palette.text, 88.0),
+            ButtonStyle::Danger => palette.danger.opacity(0.12),
             _ if self.selected => accent.soft.mix(accent.accent, 85.0),
-            _ => palette.hover,
+            ButtonStyle::Default | ButtonStyle::Chip => accent.soft,
+            ButtonStyle::Tool => palette.hover,
         };
         let height = if self.style == ButtonStyle::Chip {
             layout::CHIP_HEIGHT
@@ -468,9 +558,9 @@ impl RenderOnce for SignalButton {
                 |el| el.w(px(height)).justify_center(),
                 |el| {
                     el.px(px(if self.style == ButtonStyle::Chip {
-                        9.
-                    } else {
                         11.
+                    } else {
+                        14.
                     }))
                 },
             )
@@ -503,7 +593,7 @@ impl RenderOnce for SignalButton {
                     })
             })
             .when_some(tooltip, |el, text| el.tooltip_text(text))
-            .children(self.glyph.map(|g| icon(g, 14., ink)))
+            .children(self.glyph.map(|g| icon(g, 15., ink)))
             .children(self.label.map(|l| div().truncate().child(l)))
     }
 }

@@ -51,6 +51,7 @@ use streamglass_ui::bridge::{
 use streamglass_ui::editors::{PausedWindow, RuleEditorMode, RuleEditorWindow};
 use streamglass_ui::inspector::{DetachedInspectorWindow, InspectorPanel};
 use streamglass_ui::overlays::OverlayHost;
+use streamglass_ui::shell::ShellSection;
 use streamglass_ui::prefs::{ColumnId, DeviceIcon, DeviceLabel, InspectorPosition, UiPreferences};
 use streamglass_ui::state::{
     ActiveOverlay, AppStore, ExtraCondition, InspectorTab, Joiner, MatchMode, SearchScope,
@@ -2300,6 +2301,57 @@ fn run_scenes(h: &mut Harness) {
     );
 }
 
+fn shell_scenes(h: &mut Harness) {
+    use fixtures::{ANDROID_ID, IOS_ID};
+    let main_size = (1440.0, 860.0);
+    let contexts: [(&str, Option<&'static str>, ThemeMode); 3] = [
+        ("ios-dark", Some(IOS_ID), ThemeMode::Dark),
+        ("ios-light", Some(IOS_ID), ThemeMode::Light),
+        ("android-dark", Some(ANDROID_ID), ThemeMode::Dark),
+    ];
+    for (tag, device, mode) in contexts {
+        for section in ShellSection::ALL {
+            let name = format!("shell-{tag}-{}", section.as_str());
+            h.main_scene(
+                &name,
+                main_size,
+                mode,
+                fixtures::populated_snapshot(),
+                move |s| {
+                    s.device_shell_override = Some(true);
+                    s.filters.device = device.map(str::to_string);
+                    s.prefs.device_shell.section = section;
+                },
+                |h, main| h.settle(main.handle),
+            );
+        }
+    }
+    for (name, device, size) in [
+        ("shell-all-devices-overview", None, main_size),
+        ("shell-this-mac-overview", Some("127.0.0.1"), main_size),
+        ("shell-ios-narrow-overview", Some(IOS_ID), (900.0, 700.0)),
+        ("shell-ios-narrow-simulate", Some(IOS_ID), (900.0, 700.0)),
+    ] {
+        let section = if name.ends_with("simulate") {
+            ShellSection::Simulate
+        } else {
+            ShellSection::Overview
+        };
+        h.main_scene(
+            name,
+            size,
+            ThemeMode::Dark,
+            fixtures::populated_snapshot(),
+            move |s| {
+                s.device_shell_override = Some(true);
+                s.filters.device = device.map(str::to_string);
+                s.prefs.device_shell.section = section;
+            },
+            |h, main| h.settle(main.handle),
+        );
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(out_dir) = args.next().map(PathBuf::from) else {
@@ -2326,6 +2378,7 @@ fn main() {
         out_dir.display()
     );
     run_scenes(&mut harness);
+    shell_scenes(&mut harness);
 
     println!(
         "\n{} screenshots, {} failures",
