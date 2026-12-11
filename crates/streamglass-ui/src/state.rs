@@ -22,6 +22,7 @@ use gpui_kit::{AnyWindowHandle, Entity, EventEmitter, Global};
 use streamglass_core::{
     CaptureRecord, LanPendingRequest, PendingGate, RuleImportSummary, StateRow,
 };
+use streamglass_platform::device_control::{DeviceApp, DeviceCatalog, DeviceMedia, DeviceSummary};
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::updater::UpdateInfo;
 
@@ -2563,6 +2564,25 @@ struct DerivedCache {
     device_apps: Option<DeviceAppsDerived>,
 }
 
+/// Attribution id prefix of apps running on an iOS simulator.
+pub const IOS_SIMULATOR_APP_PREFIX: &str = "app:ios-simulator:";
+
+/// One entry of the shell's device or app switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellChoice {
+    pub id: String,
+    pub name: String,
+    pub detail: Option<String>,
+}
+
+/// "iOS 18.2 · Booted" for a driver-reported device.
+fn catalog_detail(device: &DeviceSummary) -> String {
+    match device.os_version.as_deref() {
+        Some(os) => format!("{os} · {}", device.state.label()),
+        None => device.state.label().to_string(),
+    }
+}
+
 /// Per-device application request counts for the shell's app picker; built only on demand.
 #[derive(Debug)]
 struct DeviceAppsDerived {
@@ -2612,6 +2632,14 @@ pub struct AppStore {
     pub device_inventory: Option<DeviceInventory>,
     /// [`crate::shell::DEVICE_SHELL_ENV`] read at startup; wins over the saved toggle.
     pub device_shell_override: Option<bool>,
+    /// Simulators and devices the device drivers report; `None` until first listed.
+    pub device_catalog: Option<DeviceCatalog>,
+    /// Installed apps per catalog device id, read while a booted device is in view.
+    pub device_installed_apps: HashMap<String, Vec<DeviceApp>>,
+    /// Saved screenshots and recordings per device id, newest first.
+    pub device_media: HashMap<String, Vec<DeviceMedia>>,
+    /// Label of the device action running per device id; one action at a time per device.
+    pub device_action_running: HashMap<String, &'static str>,
     pub mac_capture_enabled: bool,
     pub update: Option<UpdateInfo>,
     /// Display names from reverse DNS (`deviceNames`).
@@ -2685,6 +2713,10 @@ impl AppStore {
             approvals: Vec::new(),
             device_inventory: None,
             device_shell_override: None,
+            device_catalog: None,
+            device_installed_apps: HashMap::new(),
+            device_media: HashMap::new(),
+            device_action_running: HashMap::new(),
             mac_capture_enabled: false,
             update: None,
             device_names: HashMap::new(),
@@ -4345,6 +4377,116 @@ impl AppStore {
             .collect()
     }
 
+    /// The device in view as its driver reports it, when a driver knows it.
+    #[must_use]
+    pub fn shell_catalog_device(&self) -> Option<&DeviceSummary> {
+        let id = self.filters.device.as_deref()?;
+        self.device_catalog.as_ref()?.device(id)
+    }
+
+    /// [`Self::device_display_name`], falling back to the driver's name for a device that has
+    /// sent no traffic yet.
+    #[must_use]
+    pub fn shell_device_name(&self, id: &str) -> String {
+        let name = self.device_display_name(id);
+        if name != id {
+            return name;
+        }
+        self.device_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.device(id))
+            .map_or(name, |device| device.name.clone())
+    }
+
+    /// Devices for the switcher: those seen in traffic in sidebar order, then driver-reported
+    /// devices that have sent nothing yet.
+    #[must_use]
+    pub fn shell_device_choices(&self) -> Vec<ShellChoice> {
+        let catalog = self.device_catalog.as_ref();
+        let detail = |id: &str| {
+            catalog.and_then(|c| c.device(id)).map_or_else(
+                || DeviceKind::of(Some(id)).label().to_string(),
+                catalog_detail,
+            )
+        };
+        let mut seen = HashSet::new();
+        let mut choices: Vec<ShellChoice> = self
+            .devices_rc()
+            .iter()
+            .map(|device| {
+                seen.insert(device.id.clone());
+                ShellChoice {
+                    id: device.id.clone(),
+                    name: self.shell_device_name(&device.id),
+                    detail: Some(detail(&device.id)),
+                }
+            })
+            .collect();
+        for device in catalog.map_or(&[][..], |c| c.devices.as_slice()) {
+            if seen.insert(device.id.clone()) {
+                choices.push(ShellChoice {
+                    id: device.id.clone(),
+                    name: self.shell_device_name(&device.id),
+                    detail: Some(catalog_detail(device)),
+                });
+            }
+        }
+        choices
+    }
+
+    /// Apps for the switcher: those seen in traffic with their request counts, then apps the
+    /// user installed on the device that have sent nothing yet.
+    #[must_use]
+    pub fn shell_app_choices(&self) -> Vec<ShellChoice> {
+        let device = self.filters.device.as_deref();
+        let mut seen = HashSet::new();
+        let mut choices: Vec<ShellChoice> = self
+            .shell_applications(device)
+            .into_iter()
+            .map(|app| {
+                seen.insert(app.id.clone());
+                ShellChoice {
+                    id: app.id,
+                    name: app.name,
+                    detail: Some(app.count.to_string()),
+                }
+            })
+            .collect();
+        let installed = device.and_then(|id| self.device_installed_apps.get(id));
+        for app in installed.into_iter().flatten() {
+            if app.user_installed && seen.insert(app.id.clone()) {
+                choices.push(ShellChoice {
+                    id: app.id.clone(),
+                    name: app.name.clone(),
+                    detail: Some("Installed".to_string()),
+                });
+            }
+        }
+        choices
+    }
+
+    /// Name of `app` from traffic, then from the device's installed apps, then the id.
+    #[must_use]
+    pub fn shell_app_name(&self, app: &str) -> String {
+        if let Some(entry) = self.applications_rc().iter().find(|a| a.id == app) {
+            return entry.name.clone();
+        }
+        self.device_installed_apps
+            .values()
+            .flatten()
+            .find(|a| a.id == app)
+            .map_or_else(|| app.to_string(), |a| a.name.clone())
+    }
+
+    /// Bundle id of the app in view when it runs on an iOS simulator.
+    #[must_use]
+    pub fn shell_app_bundle_id(&self) -> Option<&str> {
+        self.filters
+            .application
+            .as_deref()?
+            .strip_prefix(IOS_SIMULATOR_APP_PREFIX)
+    }
+
     fn device_app_counts(&self) -> Rc<HashMap<String, HashMap<String, usize>>> {
         let key = self.snapshot_key();
         let mut cache = self.derived.borrow_mut();
@@ -5855,6 +5997,92 @@ mod tests {
         let mut mac_trip = row("mac-trip", "GET", "https://api.example.test/trips", 1.0);
         mac_trip.application = Some(app("com.example.trip"));
         vec![sim_trip, sim_maps, mac_trip]
+    }
+
+    #[test]
+    fn shell_choices_merge_traffic_with_driver_devices_and_installed_apps() {
+        let mut store = store_with(shell_rows());
+        let sim = |id: &str, name: &str, state: &str| {
+            serde_json::json!({
+                "id": id,
+                "kind": "iosSimulator",
+                "name": name,
+                "osVersion": "iOS 18.2",
+                "model": null,
+                "state": state,
+                "capabilities": ["screenshot", "listApps"],
+                "recording": false
+            })
+        };
+        store.device_catalog = Some(
+            serde_json::from_value(serde_json::json!({
+                "devices": [
+                    sim("ios-simulator:ABC", "iPhone 16", "booted"),
+                    sim("ios-simulator:DEF", "iPad Air", "shutdown")
+                ],
+                "sources": []
+            }))
+            .unwrap(),
+        );
+        let choices = store.shell_device_choices();
+        let ipad = choices
+            .iter()
+            .find(|c| c.id == "ios-simulator:DEF")
+            .unwrap();
+        assert_eq!(ipad.name, "iPad Air");
+        assert_eq!(ipad.detail.as_deref(), Some("iOS 18.2 · Shut down"));
+        let iphone = choices
+            .iter()
+            .find(|c| c.id == "ios-simulator:ABC")
+            .unwrap();
+        assert_eq!(iphone.detail.as_deref(), Some("iOS 18.2 · Booted"));
+        assert_eq!(
+            choices.last().map(|c| c.id.as_str()),
+            Some("ios-simulator:DEF"),
+            "devices without traffic come last"
+        );
+
+        store.select_shell_device(Some("ios-simulator:ABC".into()));
+        assert_eq!(
+            store.shell_catalog_device().map(|d| d.name.as_str()),
+            Some("iPhone 16")
+        );
+        store.device_installed_apps.insert(
+            "ios-simulator:ABC".into(),
+            serde_json::from_value(serde_json::json!([
+                {
+                    "id": "app:ios-simulator:com.example.new",
+                    "bundleId": "com.example.new",
+                    "name": "New App",
+                    "version": null,
+                    "userInstalled": true
+                },
+                {
+                    "id": "app:ios-simulator:com.apple.Maps",
+                    "bundleId": "com.apple.Maps",
+                    "name": "Maps",
+                    "version": null,
+                    "userInstalled": false
+                }
+            ]))
+            .unwrap(),
+        );
+        let apps: Vec<_> = store
+            .shell_app_choices()
+            .into_iter()
+            .map(|c| (c.id, c.detail))
+            .collect();
+        assert!(apps.contains(&(
+            "app:ios-simulator:com.example.new".to_string(),
+            Some("Installed".to_string())
+        )));
+        assert!(!apps.iter().any(|(id, _)| id.ends_with("com.apple.Maps")));
+        store.select_shell_app(Some("app:ios-simulator:com.example.new".into()));
+        assert_eq!(store.shell_app_bundle_id(), Some("com.example.new"));
+        assert_eq!(
+            store.shell_app_name("app:ios-simulator:com.example.new"),
+            "New App"
+        );
     }
 
     #[test]

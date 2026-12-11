@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 
 use super::common::{self, TooltipText as _, icon};
+use super::device_control;
 use super::sections::device_kind_icon;
 use crate::actions::OpenConnectDevice;
 use crate::components::{GlassSpec, fade_in, glass_capsule, prevent_window_drag};
@@ -90,6 +91,15 @@ impl DeviceSwitcher {
         }
         self.open = Some(menu);
         self.menu_focus.focus(window, cx);
+        // Simulators boot and apps install outside Streamglass, so read them again on open.
+        match menu {
+            SwitcherMenu::Device => device_control::refresh_catalog(cx),
+            SwitcherMenu::App => {
+                if let Some(device) = self.store.read(cx).filters.device.clone() {
+                    device_control::refresh_device(device, cx);
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -209,15 +219,7 @@ impl DeviceSwitcher {
     fn device_rows(&self, palette: &StreamglassPalette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (current, devices) = {
             let s = self.store.read(cx);
-            let devices: Vec<(String, String)> = s
-                .devices()
-                .into_iter()
-                .map(|d| {
-                    let name = s.device_display_name(&d.id);
-                    (d.id, name)
-                })
-                .collect();
-            (s.filters.device.clone(), devices)
+            (s.filters.device.clone(), s.shell_device_choices())
         };
         let mut rows = vec![Self::menu_row(
             "shell-device-all".into(),
@@ -228,7 +230,8 @@ impl DeviceSwitcher {
             palette,
             pick(cx.entity().downgrade(), |s| s.select_shell_device(None)),
         )];
-        for (id, name) in devices {
+        for choice in devices {
+            let id = choice.id;
             let checked = current.as_deref() == Some(id.as_str());
             let glyph = device_kind_icon(DeviceKind::of(Some(id.as_str())));
             let row_id = SharedString::from(format!("shell-device-{id}"));
@@ -236,8 +239,8 @@ impl DeviceSwitcher {
             rows.push(Self::menu_row(
                 row_id,
                 Some(glyph),
-                name,
-                Some(DeviceKind::of(Some(id.as_str())).label().to_string()),
+                choice.name,
+                choice.detail,
                 checked,
                 palette,
                 pick(cx.entity().downgrade(), move |s| {
@@ -267,10 +270,7 @@ impl DeviceSwitcher {
     fn app_rows(&self, palette: &StreamglassPalette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (current, apps) = {
             let s = self.store.read(cx);
-            (
-                s.filters.application.clone(),
-                s.shell_applications(s.filters.device.as_deref()),
-            )
+            (s.filters.application.clone(), s.shell_app_choices())
         };
         let mut rows = vec![Self::menu_row(
             "shell-app-all".into(),
@@ -287,7 +287,7 @@ impl DeviceSwitcher {
                     .px(px(space::MD))
                     .py(px(space::SM))
                     .text_color(palette.muted.opacity(alpha::DISABLED).to_hsla())
-                    .child(SharedString::from("No app traffic from this device yet"))
+                    .child(SharedString::from("No apps from this device yet"))
                     .into_any_element(),
             );
         }
@@ -299,7 +299,7 @@ impl DeviceSwitcher {
                 row_id,
                 None,
                 app.name,
-                Some(app.count.to_string()),
+                app.detail,
                 checked,
                 palette,
                 pick(cx.entity().downgrade(), move |s| {
@@ -396,18 +396,12 @@ impl Render for DeviceSwitcher {
                 .filters
                 .device
                 .as_deref()
-                .map_or_else(|| kind.label().to_string(), |id| s.device_display_name(id));
+                .map_or_else(|| kind.label().to_string(), |id| s.shell_device_name(id));
             let app_label = s
                 .filters
                 .application
                 .as_deref()
-                .map(|id| {
-                    s.applications_rc()
-                        .iter()
-                        .find(|app| app.id == id)
-                        .map_or_else(|| id.to_string(), |app| app.name.clone())
-                })
-                .unwrap_or_else(|| "All apps".to_string());
+                .map_or_else(|| "All apps".to_string(), |id| s.shell_app_name(id));
             (s.device_shell_enabled(), kind, device_label, app_label)
         };
         if !enabled {

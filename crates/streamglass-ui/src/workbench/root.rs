@@ -17,6 +17,7 @@ use super::common::{self, TooltipText as _};
 use super::device_switcher::SwitcherMenu;
 use super::filter_bar::FilterBar;
 use super::footer;
+use super::overview::OverviewPanel;
 use super::sections;
 use super::sidebar::{self, Sidebar};
 use super::toolbar::Toolbar;
@@ -174,6 +175,8 @@ pub struct WorkbenchRoot {
     sidebar: Entity<Sidebar>,
     filter_bar: Entity<FilterBar>,
     table: Entity<TrafficTable>,
+    /// Device-first shell's Overview; built the first time it is shown.
+    overview: Option<Entity<OverviewPanel>>,
     /// Phase 3.3 mounts `InspectorPanel` (and `OverlayHost` above everything) here.
     inspector: Option<AnyView>,
     overlay_host: Option<AnyView>,
@@ -223,6 +226,7 @@ impl WorkbenchRoot {
             sidebar,
             filter_bar,
             table,
+            overview: None,
             inspector: None,
             overlay_host: None,
             split_focus: [
@@ -713,13 +717,21 @@ impl Render for WorkbenchRoot {
         // section beside the section rail.
         let body = match shell_section {
             Some(section) if section != ShellSection::Network => {
+                let overview = if section == ShellSection::Overview {
+                    self.overview
+                        .get_or_insert_with(|| cx.new(|cx| OverviewPanel::new(window, cx)))
+                        .clone()
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
                 let s = self.store.read(cx);
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .child(sections::render_section_rail(s, &palette))
-                    .child(sections::render_section(s, &palette))
+                    .child(sections::render_section(s, &palette, overview))
                     // Hidden workbench views must not leave their glass layers on screen.
                     .children(
                         ["sb", "fb", "tbl", "insp"]

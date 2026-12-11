@@ -7290,6 +7290,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "streamglass-core",
+ "streamglass-platform",
  "streamglass-proxy",
  "tempfile",
  "thiserror 2.0.21",

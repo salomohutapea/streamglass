@@ -5,6 +5,8 @@
 ### Added
 
 - Device-first layout preview, off by default: turn on **Settings ▸ Appearance ▸ Device-first layout** (or run with `STREAMGLASS_DEVICE_SHELL=1`) for a device and app switcher in the title bar (⌃⌘D / ⌃⌘A) and a section rail (⌃1–⌃7). Network holds today's workbench unchanged, Overview summarizes the device, and the other sections are placeholders for now.
+- iOS simulator control in the device-first layout: the device switcher lists every available simulator with its iOS version and state, and Overview adds Boot/Shut down plus quick actions for a booted simulator: screenshot, screen recording, open a deep link, send a push notification, light/dark appearance, grant/revoke/reset permissions, launch/quit and clear app data. Screenshots and recordings are saved under the data directory's `device-media` folder.
+- `GET /api/devices`, `GET /api/devices/{id}/apps`, `GET /api/devices/{id}/media` and `POST /api/devices/{id}/actions` expose the same typed device actions on the loopback API, and MCP gains `list_devices`, `list_device_apps`, `take_screenshot`, `set_appearance`, `open_deep_link`, `send_push_notification`, `set_app_permission` and `clear_app_data`; the last four ask for approval in the app every time.
 
 ## [2.0.2] - 2026-12-08
 

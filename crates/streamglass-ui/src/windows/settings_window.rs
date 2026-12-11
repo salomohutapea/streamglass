@@ -1398,6 +1398,9 @@ impl SettingsWindow {
                                 cx.emit(crate::state::StoreEvent::MenuStateChanged);
                                 cx.notify();
                             });
+                            if on {
+                                crate::workbench::device_control::refresh_catalog(cx);
+                            }
                         },
                         &p,
                     )

@@ -36,6 +36,9 @@ use streamglass_core::{
     ProductivityConfig, Rule, RuleFolder, RuleImportSummary, ScenarioConfig, SettingsUpdate,
     SseEvent, SseStatus, StateRow, TimingBreakdown, TlsFailureInfo, TrafficRulesConfig,
 };
+use streamglass_platform::device_control::{
+    ActionOutcome, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+};
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::WorkspaceList;
@@ -88,10 +91,13 @@ struct HarnessBridge {
 impl HarnessBridge {
     fn new(data_dir: PathBuf) -> Self {
         let populated = fixtures::populated_snapshot();
-        let inner = MockBridge::new(data_dir.clone()).with_snapshot(populated.clone());
+        let inner = MockBridge::new(data_dir.clone())
+            .with_snapshot(populated.clone())
+            .with_device_catalog(fixtures::device_catalog());
         for record in fixtures::details() {
             inner.insert_detail(record);
         }
+        inner.insert_device_apps(fixtures::IOS_ID, fixtures::device_apps());
         Self {
             inner,
             data_dir,
@@ -210,6 +216,10 @@ impl UiBackendBridge for HarnessBridge {
         fn devices_cancel_adb_pairing(&self, input: Value) -> BridgeResult<Value>;
         fn devices_setup_site(&self, input: Value) -> BridgeResult<Value>;
         fn devices_reboot_simulator(&self, input: Value) -> BridgeResult<Value>;
+        fn device_catalog(&self) -> BridgeResult<DeviceCatalog>;
+        fn device_apps(&self, device_id: String) -> BridgeResult<Vec<DeviceApp>>;
+        fn device_perform(&self, device_id: String, action: DeviceAction) -> BridgeResult<ActionOutcome>;
+        fn device_media(&self, device_id: Option<String>, limit: usize) -> BridgeResult<Vec<DeviceMedia>>;
         fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
         fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
         fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
@@ -1027,6 +1037,68 @@ mod fixtures {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or_default()
+    }
+
+    /// A booted and a shut-down iOS simulator with every quick action available.
+    pub fn device_catalog() -> DeviceCatalog {
+        let caps = json!([
+            "power",
+            "screenshot",
+            "recording",
+            "openUrl",
+            "push",
+            "appearance",
+            "permissions",
+            "clearData",
+            "appLifecycle",
+            "listApps"
+        ]);
+        serde_json::from_value(json!({
+            "devices": [
+                {
+                    "id": IOS_ID,
+                    "kind": "iosSimulator",
+                    "name": "iPhone 16 Pro",
+                    "osVersion": "iOS 18.2",
+                    "model": "iPhone17,1",
+                    "state": "booted",
+                    "capabilities": caps,
+                    "recording": false
+                },
+                {
+                    "id": "ios-simulator:0A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9",
+                    "kind": "iosSimulator",
+                    "name": "iPad Air 11-inch (M2)",
+                    "osVersion": "iOS 18.2",
+                    "model": "iPad14,8",
+                    "state": "shutdown",
+                    "capabilities": caps,
+                    "recording": false
+                }
+            ],
+            "sources": [{ "kind": "iosSimulator", "available": true, "error": null }]
+        }))
+        .expect("device catalog fixture")
+    }
+
+    pub fn device_apps() -> Vec<DeviceApp> {
+        serde_json::from_value(json!([
+            {
+                "id": "app:ios-simulator:com.example.travel",
+                "bundleId": "com.example.travel",
+                "name": "Travel Demo",
+                "version": "4.12.0",
+                "userInstalled": true
+            },
+            {
+                "id": "app:ios-simulator:com.apple.mobilesafari",
+                "bundleId": "com.apple.mobilesafari",
+                "name": "Safari",
+                "version": "18.2",
+                "userInstalled": false
+            }
+        ]))
+        .expect("device apps fixture")
     }
 
     /// Device inventory with a connected iOS simulator, a running Android emulator and LAN enabled.

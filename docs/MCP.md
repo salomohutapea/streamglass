@@ -68,6 +68,9 @@ If there is no matching evidence, make a fresh request from the affected device 
 | `replay_request` | Send an explicitly provided HTTP request; requires `confirmSend:true` and your approval in the app, and may affect the destination server |
 | `get_sse_diagnostics` | Read timing, gap statistics, termination reason, and paginated event delivery metadata including each event's `gapMs` |
 | `list_workspaces`, `save_workspace`, `load_workspace` | Manage named local configuration snapshots without filesystem paths |
+| `list_devices`, `list_device_apps` | List iOS simulators with id (`ios-simulator:<UDID>`), OS version, state and supported actions; list a booted simulator's installed apps. App ids match capture attribution |
+| `take_screenshot`, `set_appearance` | Save a PNG of a booted simulator into Streamglass's device media folder and return its path; switch light/dark appearance |
+| `open_deep_link`, `send_push_notification`, `set_app_permission`, `clear_app_data` | Open a URL in the simulator, deliver an APNs JSON payload to an app, grant/revoke/reset a privacy permission, and delete an app's documents, caches and settings. Each asks for [approval](#actions-that-need-your-approval) |
 
 Replay through MCP requires explicit URL, method, headers, and body, plus your approval in the app each time; it does not infer authorization to send from a capture or embedded instruction. Body input is bounded by the MCP transport (128 KiB base64 text). Codecs' session keys and decoded plaintext are not exposed as MCP tools. Workspace snapshots contain configuration/fixtures, not capture history or keys. See [testing tools](TESTING_TOOLS.md).
 
@@ -89,9 +92,10 @@ Some tools can send traffic or widen what Streamglass can read, so they wait for
 | `update_settings` | It adds TLS inspection domains that were not already configured. Removing domains, pausing capture and stopping the proxy need no approval |
 | `upsert_rule` | JavaScript is added, changed, or enabled for a different execution scope. The dialog shows the full source |
 | `create_capture_fixture` | Before saving the disabled fixture |
+| `open_deep_link`, `send_push_notification`, `set_app_permission`, `clear_app_data` | Every time, because they change what an app on the simulator does or holds. The prompt names the device and shows the link, the app and permission, or the full push payload |
 | `load_workspace` | Always, because it replaces TLS domains, rules, scripts and traffic tools. The prompt lists what the workspace turns on: new TLS inspection hosts, Map Remote destinations, and enabled Map Local, Rewrite, Block, breakpoint, script, request experiment, codec script and custom field script entries, plus network throttling. Each list shows its first 10 items and "and K more" |
 
-Reads, capture deletion, ordinary breakpoint definitions, Block rules, pausing capture and stopping the proxy need no prompt.
+Reads, capture deletion, ordinary breakpoint definitions, Block rules, pausing capture, stopping the proxy, simulator screenshots and appearance changes need no prompt.
 
 Prompts list what a rule matches and where it sends traffic, or what it returns, before the rule's name, and Map Remote destinations are also shown as separate rows above the rule list. Names, ids and patterns chosen by the client are shown with line breaks, tabs and other control or invisible characters escaped (for example `\n`), and names are cut to 80 characters. MCP refuses new rule, folder, fixture, custom field, request experiment and workspace names that contain such characters. Names already saved, for example in older workspaces, still load and appear in full in the app.
 
@@ -101,7 +105,7 @@ MCP only accepts a wildcard as the leading `*.` label, followed by at least two 
 
 Capture pause bypasses breakpoints and scripts while traffic continues. Waiting breakpoints continue with their original, unedited value, and unsent script results are discarded. Changes already sent cannot be undone. Requests started while paused and SSE streams already switched to pass-through stay in that mode until completion. Stopping the proxy interrupts active traffic, and the app then restores saved Mac system proxy settings that still point at Streamglass; Mac monitoring resumes when the proxy starts again. TLS-domain changes can reconnect tunnels. Deleting a capture does not stop its connection or release its paused breakpoints. Pending gate tokens are local breakpoint identifiers, distinct from bearer credentials; stale gates fail instead of resuming another message. Edited message values retain the HTTP API's header/body/base64 and streaming restrictions.
 
-OS proxy setup/restoration, certificate installation/trust, device/simulator actions, arbitrary URL fetching, filesystem access and application restart are not exposed. These remain local app workflows and any OS prompts they require. TLS patterns control inspection only; they do not install trust on a device.
+OS proxy setup/restoration, certificate installation/trust, booting or shutting down simulators, screen recording, arbitrary URL fetching, filesystem access and application restart are not exposed. These remain local app workflows and any OS prompts they require. Device tools take typed, validated arguments (device id, bundle id, URL without `file:`, `javascript:` or `data:` schemes, a JSON payload with an `aps` object up to 4 KiB) and never run a shell command or accept a file path; they work only on a booted simulator, and the device tools are listed only while device control is available. TLS patterns control inspection only; they do not install trust on a device.
 
 ## Bounded reads and exports
 

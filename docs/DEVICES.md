@@ -38,6 +38,17 @@ On **Android → Emulator**, select **Connect** for an online emulator, or **Con
 
 On **iOS → Simulator**, select **Connect** for a booted simulator, or **Connect all**. Streamglass installs the public root certificate with `simctl` and enables this Mac's proxy, which also affects Mac apps using that network. Full Xcode and a booted simulator are required. Once the certificate is installed, use **Reboot Simulator** beside **HTTPS certificate** if you need to reload the simulator’s trust store. This restarts the selected simulator. Add intended domains to the TLS allowlist, reopen the app, and make an HTTPS request to verify capture. Revert restores the Mac proxy when Streamglass owns it and no other connected simulator needs it; the simulator certificate remains installed.
 
+### iOS Simulator quick actions
+
+With the device-first layout on, pick an iOS simulator in the device switcher and open **Overview**. The switcher lists every available simulator from `simctl`, with its iOS version and whether it is booted, even before it sends traffic. **Boot** starts the simulator and opens Simulator.app on it; **Shut down** stops it. On a booted simulator, **Quick actions** offers:
+
+- **Screenshot** and **Record screen** / **Stop recording**: files go to `device-media/<device>/` under the Streamglass data directory and are listed under **Screenshots and recordings** (click to open, or the folder icon to show it in Finder).
+- **Light** and **Dark** appearance.
+- **Open a link**: any URL or custom scheme the app handles; `file:`, `javascript:`, `data:` and `vbscript:` links are refused.
+- For the app chosen in **App** (the app in view, otherwise the first app you installed): **Launch**, **Quit**, **Send push** with an APNs JSON payload (an `aps` object, up to 4 KiB), **Grant**/**Revoke**/**Reset** a privacy permission such as Photos or Location, and **Clear app data**, which asks again and then deletes the app's documents, caches and settings inside the simulator, keeping the app installed.
+
+Every action runs through the same validation as `/api/devices` and the MCP device tools: Streamglass passes fixed `xcrun simctl` arguments, never a shell. The app picker in the title bar also lists apps you installed on the simulator that have sent no traffic yet. Android emulators and devices are not controlled yet.
+
 ### React Native and Metro
 
 Under **Options**, set React Native / Metro to **Auto**, **Always**, or **Off**. Auto (default) uses `http://127.0.0.1:8081/status` to detect `packager-status:running`. The manual Wi-Fi Metro step appears only while Metro is running. Always can show Metro on automated setup cards while it is stopped. Off hides all Metro steps. A status response does not prove the bundle rendered.

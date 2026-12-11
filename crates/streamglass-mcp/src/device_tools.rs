@@ -1,0 +1,345 @@
+//! Device catalog and typed simulator actions for agents.
+
+use std::sync::Arc;
+
+use serde_json::{Map, Value, json};
+use streamglass_platform::device_control::{
+    Appearance, DeviceAction, DeviceHub, PermissionChange, PermissionService,
+};
+
+use crate::approval_text;
+use crate::approvals::{ApprovalInput, ApprovalKind};
+use crate::tools::{
+    AnnotationFlags, McpContext, ToolAnnotations, ToolDefinition, ToolDispatchError, ToolRegistry,
+    parse_req_str, reject_unknown_fields, req_object,
+};
+use crate::traffic_tools::APPROVAL_SENTENCE;
+
+/// Number of tools [`register_device_tools`] adds.
+pub const DEVICE_TOOL_COUNT: usize = 8;
+
+const DEVICE_ID_SCHEMA: &str = "Device id from list_devices, e.g. ios-simulator:<UDID>.";
+
+fn hub(ctx: &McpContext) -> Result<&Arc<DeviceHub>, ToolDispatchError> {
+    ctx.devices
+        .as_ref()
+        .ok_or_else(|| ToolDispatchError::tool_error("Device control is unavailable"))
+}
+
+fn device_id(obj: &Map<String, Value>) -> Result<String, ToolDispatchError> {
+    parse_req_str(obj.get("deviceId"), "deviceId", 3, 256, true)
+}
+
+fn bundle_id(obj: &Map<String, Value>) -> Result<String, ToolDispatchError> {
+    parse_req_str(obj.get("bundleId"), "bundleId", 1, 255, true)
+}
+
+fn schema(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false
+    })
+}
+
+/// Validate, ask the user when the action changes the device, then run it.
+async fn run(
+    ctx: &McpContext,
+    device_id: &str,
+    action: DeviceAction,
+    ask: bool,
+    source: Option<String>,
+) -> Result<Value, ToolDispatchError> {
+    action
+        .validate()
+        .map_err(|e| ToolDispatchError::InvalidParams(e.to_string()))?;
+    let hub = hub(ctx)?;
+    let catalog = hub.catalog().await;
+    let device = catalog
+        .device(device_id)
+        .ok_or_else(|| ToolDispatchError::tool_error(format!("No device with id {device_id}")))?;
+    action.check_against(device)?;
+    if ask {
+        let name = approval_text::prompt_name(&device.name);
+        ctx.approve(ApprovalInput {
+            kind: ApprovalKind::Device,
+            title: format!("{} on {name}", action.label()),
+            detail: action.describe(&name),
+            source,
+        })
+        .await?;
+    }
+    let outcome = hub.perform(device_id, &action).await?;
+    Ok(serde_json::to_value(outcome)?)
+}
+
+fn handler<F, Fut>(f: F) -> crate::tools::ToolHandlerFn
+where
+    F: Fn(McpContext, Value) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Value, ToolDispatchError>> + Send + 'static,
+{
+    Arc::new(move |ctx, args, _extra| Box::pin(f(ctx, args)))
+}
+
+pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
+    let changing = ToolAnnotations::write();
+    let opens_links = ToolAnnotations::from_flags(AnnotationFlags {
+        read_only: false,
+        destructive: false,
+        open_world: true,
+    });
+
+    reg.register(
+        ToolDefinition {
+            name: "list_devices".into(),
+            description: concat!(
+                "List iOS simulators (and later Android devices) with their id, OS version, ",
+                "state (booted or shut down) and the actions each supports. Shut-down devices ",
+                "must be booted in Streamglass before other device tools work on them.",
+            )
+            .into(),
+            input_schema: schema(json!({}), &[]),
+            annotations: ToolAnnotations::read_only(),
+        },
+        handler(|ctx, _args| async move { Ok(serde_json::to_value(hub(&ctx)?.catalog().await)?) }),
+    );
+
+    reg.register(
+        ToolDefinition {
+            name: "list_device_apps".into(),
+            description: concat!(
+                "List apps installed on a booted device with bundle id, name, version and ",
+                "whether the user installed it. The app id matches traffic attribution.",
+            )
+            .into(),
+            input_schema: schema(
+                json!({ "deviceId": { "type": "string", "description": DEVICE_ID_SCHEMA } }),
+                &["deviceId"],
+            ),
+            annotations: ToolAnnotations::read_only(),
+        },
+        handler(|ctx, args| async move {
+            let obj = req_object(&args)?;
+            reject_unknown_fields(obj, &["deviceId"])?;
+            let id = device_id(obj)?;
+            Ok(serde_json::to_value(hub(&ctx)?.apps(&id).await?)?)
+        }),
+    );
+
+    reg.register(
+        ToolDefinition {
+            name: "take_screenshot".into(),
+            description: concat!(
+                "Save a PNG screenshot of a booted device into Streamglass's device media ",
+                "folder and return its file path.",
+            )
+            .into(),
+            input_schema: schema(
+                json!({ "deviceId": { "type": "string", "description": DEVICE_ID_SCHEMA } }),
+                &["deviceId"],
+            ),
+            annotations: changing.clone(),
+        },
+        handler(|ctx, args| async move {
+            let obj = req_object(&args)?;
+            reject_unknown_fields(obj, &["deviceId"])?;
+            let id = device_id(obj)?;
+            run(&ctx, &id, DeviceAction::Screenshot, false, None).await
+        }),
+    );
+
+    reg.register(
+        ToolDefinition {
+            name: "open_deep_link".into(),
+            description: format!(
+                "Open a deep link (myapp://...) or web link on a booted device. File, data and \
+                 script links are refused. {APPROVAL_SENTENCE}"
+            ),
+            input_schema: schema(
+                json!({
+                    "deviceId": { "type": "string", "description": DEVICE_ID_SCHEMA },
+                    "url": { "type": "string", "minLength": 1, "maxLength": 2048 }
+                }),
+                &["deviceId", "url"],
+            ),
+            annotations: opens_links,
+        },
+        handler(|ctx, args| async move {
+            let obj = req_object(&args)?;
+            reject_unknown_fields(obj, &["deviceId", "url"])?;
+            let id = device_id(obj)?;
+            let url = parse_req_str(obj.get("url"), "url", 1, 2048, true)?;
+            if approval_text::has_hidden_chars(&url) {
+                return Err(ToolDispatchError::invalid_params(
+                    "url must not contain invisible characters",
+                ));
+            }
+            run(&ctx, &id, DeviceAction::OpenUrl { url }, true, None).await
+        }),
+    );
+
+    reg.register(
+        ToolDefinition {
+            name: "send_push_notification".into(),
+            description: format!(
+                "Deliver a simulated push notification to an app on a booted simulator. The \
+                 payload is an APNs JSON object with an \"aps\" object, at most 4 KB. \
+                 {APPROVAL_SENTENCE}"
+            ),
+            input_schema: schema(
+                json!({
+                    "deviceId": { "type": "string", "description": DEVICE_ID_SCHEMA },
+                    "bundleId": { "type": "string", "minLength": 1, "maxLength": 255 },
+                    "payload": { "type": "object" }
+                }),
+                &["deviceId", "bundleId", "payload"],
+            ),
+            annotations: changing.clone(),
+        },
+        handler(|ctx, args| async move {
+            let obj = req_object(&args)?;
+            reject_unknown_fields(obj, &["deviceId", "bundleId", "payload"])?;
+            let id = device_id(obj)?;
+            let bundle_id = bundle_id(obj)?;
+            let payload = obj
+                .get("payload")
+                .cloned()
+                .ok_or_else(|| ToolDispatchError::invalid_params("Missing payload"))?;
+            let source = serde_json::to_string_pretty(&payload)?;
+            run(
+                &ctx,
+                &id,
+                DeviceAction::SendPush { bundle_id, payload },
+                true,
+                Some(source),
+            )
+            .await
+        }),
+    );
+
+    reg.register(
+        ToolDefinition {
+            name: "set_appearance".into(),
+            description: "Switch a booted simulator between light and dark appearance.".into(),
+            input_schema: schema(
+                json!({
+                    "deviceId": { "type": "string", "description": DEVICE_ID_SCHEMA },
+                    "appearance": { "type": "string", "enum": ["light", "dark"] }
+                }),
+                &["deviceId", "appearance"],
+            ),
+            annotations: changing.clone(),
+        },
+        handler(|ctx, args| async move {
+            let obj = req_object(&args)?;
+            reject_unknown_fields(obj, &["deviceId", "appearance"])?;
+            let id = device_id(obj)?;
+            let appearance = match obj.get("appearance").and_then(Value::as_str) {
+                Some("light") => Appearance::Light,
+                Some("dark") => Appearance::Dark,
+                _ => {
+                    return Err(ToolDispatchError::invalid_params(
+                        "appearance must be light or dark",
+                    ));
+                }
+            };
+            run(
+                &ctx,
+                &id,
+                DeviceAction::SetAppearance { appearance },
+                false,
+                None,
+            )
+            .await
+        }),
+    );
+
+    let services: Vec<&str> = PermissionService::ALL.iter().map(|s| s.as_str()).collect();
+    reg.register(
+        ToolDefinition {
+            name: "set_app_permission".into(),
+            description: format!(
+                "Grant, revoke or reset a privacy permission (photos, location, microphone and \
+                 others) for an app on a booted simulator. Revoking may quit the app. \
+                 {APPROVAL_SENTENCE}"
+            ),
+            input_schema: schema(
+                json!({
+                    "deviceId": { "type": "string", "description": DEVICE_ID_SCHEMA },
+                    "bundleId": { "type": "string", "minLength": 1, "maxLength": 255 },
+                    "service": { "type": "string", "enum": services },
+                    "change": { "type": "string", "enum": ["grant", "revoke", "reset"] }
+                }),
+                &["deviceId", "bundleId", "service", "change"],
+            ),
+            annotations: changing,
+        },
+        handler(|ctx, args| async move {
+            let obj = req_object(&args)?;
+            reject_unknown_fields(obj, &["deviceId", "bundleId", "service", "change"])?;
+            let id = device_id(obj)?;
+            let bundle_id = bundle_id(obj)?;
+            let service = obj
+                .get("service")
+                .and_then(Value::as_str)
+                .and_then(PermissionService::parse)
+                .ok_or_else(|| ToolDispatchError::invalid_params("Unknown service"))?;
+            let change = match obj.get("change").and_then(Value::as_str) {
+                Some("grant") => PermissionChange::Grant,
+                Some("revoke") => PermissionChange::Revoke,
+                Some("reset") => PermissionChange::Reset,
+                _ => {
+                    return Err(ToolDispatchError::invalid_params(
+                        "change must be grant, revoke or reset",
+                    ));
+                }
+            };
+            run(
+                &ctx,
+                &id,
+                DeviceAction::SetPermission {
+                    bundle_id,
+                    service,
+                    change,
+                },
+                true,
+                None,
+            )
+            .await
+        }),
+    );
+
+    reg.register(
+        ToolDefinition {
+            name: "clear_app_data".into(),
+            description: format!(
+                "Quit an app on a booted simulator and delete everything in its Documents, \
+                 Library and tmp folders, as if freshly installed. This cannot be undone. \
+                 {APPROVAL_SENTENCE}"
+            ),
+            input_schema: schema(
+                json!({
+                    "deviceId": { "type": "string", "description": DEVICE_ID_SCHEMA },
+                    "bundleId": { "type": "string", "minLength": 1, "maxLength": 255 }
+                }),
+                &["deviceId", "bundleId"],
+            ),
+            annotations: ToolAnnotations::destructive(),
+        },
+        handler(|ctx, args| async move {
+            let obj = req_object(&args)?;
+            reject_unknown_fields(obj, &["deviceId", "bundleId"])?;
+            let id = device_id(obj)?;
+            let bundle_id = bundle_id(obj)?;
+            run(
+                &ctx,
+                &id,
+                DeviceAction::ClearAppData { bundle_id },
+                true,
+                None,
+            )
+            .await
+        }),
+    );
+}

@@ -27,6 +27,7 @@ use streamglass_mcp::{
 use streamglass_platform::applications::{
     ApplicationResolver, ApplicationResolverConfig, ClientLookupInput,
 };
+use streamglass_platform::device_control::DeviceHub;
 use streamglass_platform::device_inventory::DefaultMetroProber;
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::devices;
@@ -280,6 +281,7 @@ struct RuntimeInner {
     api_task: Mutex<Option<JoinHandle<()>>>,
     workspaces: Arc<WorkspaceService>,
     device_service: DeviceService,
+    device_hub: Arc<DeviceHub>,
     setup_site: SetupSite,
     updater: UpdateChecker,
     update_check_enabled: bool,
@@ -339,6 +341,8 @@ impl RuntimeInner {
             _ => {}
         }
         self.device_service.dispose().await;
+        // Finish recordings so their movies are playable.
+        self.device_hub.shutdown().await;
 
         // Stop the listener after restoration and flush pending capture writes.
         self.proxy.stop(Some("Streamglass shutting down")).await;
@@ -596,7 +600,8 @@ impl AppRuntime {
 
         let mut api_cfg = ApiConfig::with_env(api_port, api_token.clone());
         api_cfg.mcp_approval_key = Some(mcp_approval_key.clone());
-        let api_state = ApiState::new(proxy.clone(), api_cfg);
+        let device_hub = Arc::new(DeviceHub::for_host(&data_dir, Arc::clone(&runner)));
+        let api_state = ApiState::new(proxy.clone(), api_cfg).with_devices(Arc::clone(&device_hub));
         let api_router = streamglass_api::build_router(api_state);
         let api_shutdown = CancellationToken::new();
         let api_shutdown_srv = api_shutdown.clone();
@@ -624,6 +629,7 @@ impl AppRuntime {
             &data_dir,
             &state,
             &runner,
+            &device_hub,
             &lan_addresses,
             &ui_sinks,
             initial_effective_proxy_port,
@@ -688,6 +694,7 @@ impl AppRuntime {
             api_task,
             workspaces: init.workspaces,
             device_service: init.device_service,
+            device_hub,
             setup_site: init.setup_site,
             updater: init.updater,
             update_check_enabled: init.update_check_enabled,
@@ -818,6 +825,12 @@ impl AppRuntime {
     #[must_use]
     pub fn device_service(&self) -> &DeviceService {
         &self.inner.device_service
+    }
+
+    /// Borrow the device catalog and typed device actions.
+    #[must_use]
+    pub fn device_hub(&self) -> &Arc<DeviceHub> {
+        &self.inner.device_hub
     }
 
     /// Borrow the phone certificate/PAC setup HTTP server.
@@ -1095,7 +1108,8 @@ impl AppRuntime {
                 Some(Arc::clone(&self.inner.workspaces)),
                 bound_broker,
             )
-            .with_redactions(vec![self.inner.api_token.clone()]);
+            .with_redactions(vec![self.inner.api_token.clone()])
+            .with_devices(Arc::clone(&self.inner.device_hub));
             let opts =
                 McpServerOptions::new(&cfg.token, ctx).with_port(self.inner.mcp_requested_port);
             match McpServer::start(opts).await {
@@ -1244,6 +1258,7 @@ fn init_after_proxy(
     data_dir: &Path,
     state: &SharedProxyState,
     runner: &Arc<dyn CommandRunner>,
+    device_hub: &Arc<DeviceHub>,
     lan_addresses: &Arc<Mutex<Vec<String>>>,
     ui_sinks: &Arc<UiSinks>,
     initial_effective_proxy_port: u16,
@@ -1418,7 +1433,8 @@ fn init_after_proxy(
             Some(Arc::clone(&workspaces)),
             bound_broker,
         )
-        .with_redactions(vec![api_token.to_string()]);
+        .with_redactions(vec![api_token.to_string()])
+        .with_devices(Arc::clone(device_hub));
         let server_opts = McpServerOptions::new(&mcp_cfg.token, ctx).with_port(requested_mcp_port);
         match handle.block_on(McpServer::start(server_opts)) {
             Ok(srv) => (Some(srv), None),
@@ -1956,6 +1972,7 @@ pub(crate) fn convert_pending_approval(item: PendingApproval) -> UiApprovalReque
         streamglass_mcp::ApprovalKind::Unlock => UiApprovalKind::Unlock,
         streamglass_mcp::ApprovalKind::Script => UiApprovalKind::Script,
         streamglass_mcp::ApprovalKind::Workspace => UiApprovalKind::Workspace,
+        streamglass_mcp::ApprovalKind::Device => UiApprovalKind::Device,
         streamglass_mcp::ApprovalKind::Other(_) => UiApprovalKind::Other,
     };
     let details = item

@@ -50,6 +50,13 @@ These controls came from the 2026-10-29 hardening. Keep them when changing proxy
 - A missing proxy permission (`PlatformError::ProxyPermission`, mapped to `BridgeError::Denied`) is not an error in Connect a device. `ConnectDeviceWindow::run` (via `ui::spawn_bridge_typed`) turns `Denied`, a `partial` simulator-prepare reply, or a simulator proxy step of `manual` into the manual proxy panel (steps, an Open Wi-Fi/Network settings button and copy buttons) instead of a red banner. Simulator Connect without permission keeps the certificate, records the proxy step as `manual`, returns `ok: true` and saves its setup so auto-connect does not retry. Background monitor failures of this kind set `DeviceListResponse::monitor_needs_manual_proxy`, which hides `monitor_error` on the Mac page in favour of the same panel. Standard accounts are still never shown the administrator prompt.
 - Metro defaults to auto, probing `127.0.0.1:8081/status`; always and off override display and setup. Android emulator and USB connections add a Metro reverse when enabled; Wi-Fi uses the LAN route. Reapply defaults on for emulator and USB reconnects, revert on quit defaults on for adb setups, and auto-connect for new emulators and simulators defaults off. Manual Wi-Fi proxies cannot be reverted by Streamglass.
 
+## Device control
+
+- `crates/streamglass-platform/src/device_control/` owns device control. `DeviceHub` keeps one catalog from every `DeviceDriver` and routes each `DeviceAction` to the driver that owns the device id prefix. Today only `SimulatorDriver` (`ios-simulator:<UDID>`, through `xcrun simctl`) is registered; an adb driver plugs in by implementing the same trait.
+- Actions are typed and validated before any process runs: bundle ids, URLs, push payloads (JSON object, at most 4 KB) and permission services are checked in `actions.rs`, and every command runs with fixed arguments and a timeout. No action takes a free-form command or path.
+- Screenshots and recordings are written only to the app's media folder (`MediaStore`) under the data directory, named by device and time. Starting a recording while one runs on the same device is refused.
+- The same operations reach the loopback API (`/api/devices`, `/api/devices/{id}/apps`, `/api/devices/{id}/actions`, `/api/devices/{id}/media`), `UiBackendBridge` and MCP. MCP does not expose boot, shutdown or recording; opening a link, sending a push, changing a permission and clearing app data wait for in-app Allow.
+
 ## Device attribution for loopback clients
 
 The iOS Simulator, the Android Emulator (`10.0.2.2`) and `adb reverse` all reach a `127.0.0.1` listener over loopback, so the client address cannot tell them from the Mac.

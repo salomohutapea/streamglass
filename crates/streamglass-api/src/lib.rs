@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod error;
+pub mod routes_devices;
 pub mod routes_records;
 pub mod routes_rules;
 pub mod routes_sessions;

@@ -13,6 +13,7 @@
 pub mod approval_text;
 pub mod approvals;
 pub mod config;
+pub mod device_tools;
 pub mod diagnostics;
 pub mod server;
 pub mod tools;
