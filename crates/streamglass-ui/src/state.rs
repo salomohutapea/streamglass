@@ -4352,7 +4352,7 @@ impl AppStore {
             return Rc::clone(&derived.by_device);
         }
         let mut counts: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
-        for row in &self.snapshot.records {
+        for row in self.snapshot.records.iter() {
             if let Some(app) = application_id_ref(row) {
                 *counts
                     .entry(row_device_id(row))
