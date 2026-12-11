@@ -17,13 +17,14 @@ use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Anchor, Animation, AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels,
-    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, anchored, deferred, div, point, pulsating_between,
+    Action, Anchor, Animation, AnyElement, App, AppContext as _, Bounds, Context, Entity,
+    FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent,
+    ParentElement as _, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, anchored, deferred, div, point, pulsating_between,
 };
 
 use super::common::{self, TooltipText as _, icon};
+use super::device_switcher::DeviceSwitcher;
 use crate::actions::{
     FocusSearch, OpenBreakpoints, OpenCommandPalette, OpenScripts, OpenSettings, OpenTools,
     ShowWelcomeTour, ToggleTheme,
@@ -128,6 +129,7 @@ pub struct Toolbar {
     restore_focus: Option<FocusHandle>,
     address_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     overflow_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    device_switcher: Entity<DeviceSwitcher>,
     _subscription: Subscription,
 }
 
@@ -150,8 +152,14 @@ impl Toolbar {
             restore_focus: None,
             address_bounds: Rc::new(Cell::new(None)),
             overflow_bounds: Rc::new(Cell::new(None)),
+            device_switcher: cx.new(DeviceSwitcher::new),
             _subscription: subscription,
         }
+    }
+
+    /// Device-first shell switcher shown at the start of the toolbar while the shell is on.
+    pub fn device_switcher(&self) -> &Entity<DeviceSwitcher> {
+        &self.device_switcher
     }
 
     fn save_restore_focus(&mut self, window: &Window, cx: &App) {
@@ -740,6 +748,7 @@ impl Render for Toolbar {
             busy,
             has_records,
             theme,
+            shell,
         ) = {
             let s = self.store.read(cx);
             (
@@ -752,6 +761,7 @@ impl Render for Toolbar {
                 s.busy,
                 !s.snapshot.records.is_empty(),
                 s.prefs.theme,
+                s.device_shell_enabled(),
             )
         };
         let disconnected = status == CaptureStatus::Disconnected;
@@ -838,6 +848,11 @@ impl Render for Toolbar {
             .flex()
             .items_center()
             .gap(px(if layout.compact { space::SM } else { space::MD }))
+            .when(shell, |el| {
+                self.device_switcher
+                    .update(cx, |d, cx| d.set_compact(layout.compact, cx));
+                el.child(self.device_switcher.clone())
+            })
             .child(capture)
             .when(layout.show_first_capsule, |el| {
                 el.child(Self::capsule(

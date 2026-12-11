@@ -508,6 +508,10 @@ pub fn init_streamglass(bridge: SharedBridge, cx: &mut App) -> Entity<AppStore> 
     if ssl_added || id_added {
         initial.save_prefs();
     }
+    initial.device_shell_override = crate::shell::env_override_from_process();
+    if initial.device_shell_enabled() {
+        initial.restore_shell_context();
+    }
     match bridge.snapshot() {
         Ok(snapshot) => initial.apply_snapshot(snapshot),
         Err(error) => initial.connection_error = Some(error.to_string()),

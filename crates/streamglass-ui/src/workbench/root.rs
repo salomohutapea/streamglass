@@ -14,8 +14,10 @@ use gpui_kit::{
 };
 
 use super::common::{self, TooltipText as _};
+use super::device_switcher::SwitcherMenu;
 use super::filter_bar::FilterBar;
 use super::footer;
+use super::sections;
 use super::sidebar::{self, Sidebar};
 use super::toolbar::Toolbar;
 use super::traffic_table::TrafficTable;
@@ -24,14 +26,17 @@ use crate::actions::{
     ExportCurl, ExportRequest, ExportResponse, ExportSseEvents, FocusSearch, FocusSidebarFilter,
     InspectConsole, InspectEvents, InspectNextTab, InspectOverview, InspectPrevTab, InspectRequest,
     InspectResponse, InspectorPositionBelow, InspectorPositionRight, NewBreakpointFromSelection,
-    NewScriptFromSelection, OpenCommandPalette, OpenCreateMock, OpenShare, OpenShortcutSheet,
-    PinSelected, ShowWalkthrough, ShowWelcomeTour, SplitterDecrease, SplitterIncrease,
+    NewScriptFromSelection, OpenAppPicker, OpenCommandPalette, OpenCreateMock, OpenDeviceSwitcher,
+    OpenShare, OpenShortcutSheet, PinSelected, ShowActivitySection, ShowInspectSection,
+    ShowLogsSection, ShowNetworkSection, ShowOverviewSection, ShowSimulateSection,
+    ShowStorageSection, ShowWalkthrough, ShowWelcomeTour, SplitterDecrease, SplitterIncrease,
     ToggleCapture, ToggleInspector, ToggleProxy, ToggleSidebar, UndoDelete, ViewAllRequests,
     ViewPinnedRequests, ViewSseRequests, contexts,
 };
 use crate::bridge::{ExportKind, ToolId, UtilityWindowRoute};
 use crate::components;
 use crate::prefs::{self, InspectorPosition};
+use crate::shell::ShellSection;
 use crate::state::{ActiveOverlay, AppStore, InspectorLayout, InspectorTab, Library, StoreEvent};
 use crate::theme::{
     ActiveStreamglassTheme, Color, StreamglassPalette, metrics, motion, typography,
@@ -417,6 +422,32 @@ impl WorkbenchRoot {
         });
     }
 
+    /// Width taken by the device-first shell's section rail left of the sidebar.
+    fn shell_rail_offset(&self, cx: &App) -> f32 {
+        if self.store.read(cx).device_shell_enabled() {
+            metrics::SECTION_RAIL_WIDTH
+        } else {
+            0.
+        }
+    }
+
+    /// Whether the sidebar is on screen: always without the shell, only in Network with it.
+    fn sidebar_shown(&self, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        !s.device_shell_enabled() || s.shell_section() == ShellSection::Network
+    }
+
+    fn show_section(&mut self, section: ShellSection, cx: &mut Context<Self>) {
+        if self.store.read(cx).device_shell_enabled() {
+            sections::go_to_section(section, cx);
+        }
+    }
+
+    fn open_switcher(&mut self, menu: SwitcherMenu, window: &mut Window, cx: &mut Context<Self>) {
+        let switcher = self.toolbar.read(cx).device_switcher().clone();
+        switcher.update(cx, |d, cx| d.toggle(menu, window, cx));
+    }
+
     fn on_split_move(
         &mut self,
         event: &DragMoveEvent<SplitDrag>,
@@ -427,7 +458,7 @@ impl WorkbenchRoot {
         let size = window.viewport_size();
         let pos = event.event.position;
         let value = match split {
-            Split::Sidebar => sidebar_drag_width(zoom::logical(pos.x)),
+            Split::Sidebar => sidebar_drag_width(zoom::logical(pos.x) - self.shell_rail_offset(cx)),
             Split::InspectorWidth => {
                 inspector_drag_width(zoom::logical(pos.x), zoom::logical(size.width))
             }
@@ -449,7 +480,7 @@ impl WorkbenchRoot {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.store.read(cx).prefs.sidebar_pinned {
+        if self.store.read(cx).prefs.sidebar_pinned || !self.sidebar_shown(cx) {
             self.rail_hover_intent.cancel();
             self.rail_hover_task = None;
             return;
@@ -460,8 +491,9 @@ impl WorkbenchRoot {
         } else {
             metrics::SIDEBAR_RAIL_WIDTH
         };
-        let inside = zoom::logical(event.position.x) < edge
-            && f32::from(event.position.y) > metrics::TOOLBAR_HEIGHT;
+        let x = zoom::logical(event.position.x) - self.shell_rail_offset(cx);
+        let inside =
+            (0. ..edge).contains(&x) && f32::from(event.position.y) > metrics::TOOLBAR_HEIGHT;
         match self.rail_hover_intent.on_move(hovered, inside) {
             RailHoverAction::None => {
                 if !inside && !hovered {
@@ -615,9 +647,13 @@ impl Render for WorkbenchRoot {
         }
         let palette = ActiveStreamglassTheme::palette(cx);
         let (layout, inspector_will_hide) = self.layout(window, cx);
-        let (pinned, shown) = {
+        let (pinned, shown, shell_section) = {
             let s = self.store.read(cx);
-            (s.prefs.sidebar_pinned, s.stable_filtered_count())
+            (
+                s.prefs.sidebar_pinned,
+                s.stable_filtered_count(),
+                s.device_shell_enabled().then(|| s.shell_section()),
+            )
         };
 
         let traffic = div()
@@ -677,15 +713,37 @@ impl Render for WorkbenchRoot {
             }
         };
 
-        let body = div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .child(self.sidebar.clone())
-            .when(pinned, |el| {
-                el.child(self.splitter(Split::Sidebar, &palette, window, cx))
-            })
-            .child(content);
+        // Without the shell this is today's workbench; with it, the workbench is the Network
+        // section beside the section rail.
+        let body = match shell_section {
+            Some(section) if section != ShellSection::Network => {
+                let s = self.store.read(cx);
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(sections::render_section_rail(s, &palette))
+                    .child(sections::render_section(s, &palette))
+                    // Hidden workbench views must not leave their glass layers on screen.
+                    .children(
+                        ["sb", "fb", "tbl", "insp"]
+                            .into_iter()
+                            .map(components::glass_park_scope),
+                    )
+            }
+            _ => div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .when(shell_section.is_some(), |el| {
+                    el.child(sections::render_section_rail(self.store.read(cx), &palette))
+                })
+                .child(self.sidebar.clone())
+                .when(pinned, |el| {
+                    el.child(self.splitter(Split::Sidebar, &palette, window, cx))
+                })
+                .child(content),
+        };
 
         let footer = footer::render_footer(self.store.read(cx), &palette, shown, cx);
 
@@ -851,6 +909,34 @@ impl Render for WorkbenchRoot {
             }))
             .on_action(cx.listener(|this, _: &ShowWalkthrough, _, cx| {
                 this.set_overlay(ActiveOverlay::Walkthrough, cx);
+            }))
+            // Device-first shell
+            .on_action(cx.listener(|this, _: &ShowOverviewSection, _, cx| {
+                this.show_section(ShellSection::Overview, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowActivitySection, _, cx| {
+                this.show_section(ShellSection::Activity, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowNetworkSection, _, cx| {
+                this.show_section(ShellSection::Network, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowLogsSection, _, cx| {
+                this.show_section(ShellSection::Logs, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowStorageSection, _, cx| {
+                this.show_section(ShellSection::Storage, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowSimulateSection, _, cx| {
+                this.show_section(ShellSection::Simulate, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowInspectSection, _, cx| {
+                this.show_section(ShellSection::Inspect, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenDeviceSwitcher, window, cx| {
+                this.open_switcher(SwitcherMenu::Device, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenAppPicker, window, cx| {
+                this.open_switcher(SwitcherMenu::App, window, cx);
             }))
             // Splitters (±10)
             .on_action(cx.listener(|this, _: &SplitterDecrease, window, cx| {
