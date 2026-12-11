@@ -14,9 +14,9 @@ Quick filters select HTTP, HTTPS, SSE, or status families 1xx–5xx. Multiple ch
 
 Footer pills show enabled tools and open their controls. **Suspended** indicates traffic-changing tools are paused or the proxy is stopped. Use **Certificate / Setup** in the native menu to open the appropriate Mac, iOS, or Android setup panel directly.
 
-## Device-first layout (preview)
+## iPhone and Android tools
 
-Turn on **Device-first layout** in **Settings ▸ Appearance** to try the new layout; it is off by default. The title bar gains a device switcher (⌃⌘D) and an app switcher (⌃⌘A), and a rail on the left lists the sections the chosen device offers (⌃1–⌃7): Overview, Activity, Network, Logs, Storage, Simulate and Inspect. **Network** is the workbench described above, with the device and app as its context rather than sidebar filters. **Overview** shows the device, request and app counts and the apps seen, and for an iOS simulator it adds quick actions (boot, screenshot, screen recording, deep links, push notifications, appearance, permissions and clearing app data; see [iOS Simulator quick actions](DEVICES.md#ios-simulator-quick-actions)). The device switcher lists available simulators even before they send traffic. The other sections are placeholders for now. Streamglass remembers the device, app and section between launches. Developers can set `STREAMGLASS_DEVICE_SHELL=1` or `0` to force it on or off.
+Streamglass has two modes, switched in **Settings ▸ Appearance ▸ iPhone and Android tools**. Off (the default) shows only network traffic, as described above. On adds a device switcher (⌃⌘D) and an app switcher (⌃⌘A) to the title bar and a rail on the left with the sections the chosen device offers (⌃1–⌃7): Overview, Activity, Network, Logs, Storage, Simulate and Inspect. **Network** is the workbench described above, with the device and app as its context, and the title bar shows capture, records, filters and rules only there; each other section shows its own tools. See [Device tools](DEVICES.md#device-tools) for what each section does on iOS simulators and Android devices. Streamglass remembers the device, app and section between launches. Developers can set `STREAMGLASS_DEVICE_SHELL=1` or `0` to force a mode.
 
 ## Map Local
 

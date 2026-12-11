@@ -24,8 +24,7 @@ use crate::components::{icon, mono_font};
 use crate::shell::ShellSection;
 use crate::state::StoreEvent;
 use crate::theme::{
-    ActiveStreamglassTheme, Color, PlatformAccent, StreamglassPalette, layout, radii, space,
-    typography,
+    ActiveStreamglassTheme, Color, PlatformAccent, StreamglassPalette, layout, space, typography,
 };
 use crate::zoom::px;
 

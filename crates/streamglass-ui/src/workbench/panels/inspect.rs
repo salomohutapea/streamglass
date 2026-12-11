@@ -9,8 +9,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    img,
+    Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, img,
 };
 use image::Frame;
 use streamglass_platform::device_control::{

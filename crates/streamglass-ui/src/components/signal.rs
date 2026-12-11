@@ -118,7 +118,7 @@ pub fn card_grid() -> Div {
 #[must_use]
 pub fn grid_card(palette: &StreamglassPalette) -> Div {
     card(palette)
-        .flex_grow()
+        .flex_grow(1.)
         .flex_basis(px(layout::CARD_MIN_WIDTH))
         .min_w(px(layout::CARD_MIN_WIDTH))
 }
@@ -198,7 +198,7 @@ pub fn stat_tile(
     palette: &StreamglassPalette,
 ) -> Div {
     card(palette)
-        .flex_grow()
+        .flex_grow(1.)
         .flex_basis(px(layout::STAT_MIN_WIDTH))
         .min_w(px(layout::STAT_MIN_WIDTH))
         .gap(px(space::XS))

@@ -4,9 +4,14 @@
 
 ### Added
 
-- Device-first layout preview, off by default: turn on **Settings ▸ Appearance ▸ Device-first layout** (or run with `STREAMGLASS_DEVICE_SHELL=1`) for a device and app switcher in the title bar (⌃⌘D / ⌃⌘A) and a section rail (⌃1–⌃7). Network holds today's workbench unchanged, Overview summarizes the device, and the other sections are placeholders for now.
-- iOS simulator control in the device-first layout: the device switcher lists every available simulator with its iOS version and state, and Overview adds Boot/Shut down plus quick actions for a booted simulator: screenshot, screen recording, open a deep link, send a push notification, light/dark appearance, grant/revoke/reset permissions, launch/quit and clear app data. Screenshots and recordings are saved under the data directory's `device-media` folder.
-- `GET /api/devices`, `GET /api/devices/{id}/apps`, `GET /api/devices/{id}/media` and `POST /api/devices/{id}/actions` expose the same typed device actions on the loopback API, and MCP gains `list_devices`, `list_device_apps`, `take_screenshot`, `set_appearance`, `open_deep_link`, `send_push_notification`, `set_app_permission` and `clear_app_data`; the last four ask for approval in the app every time.
+- **iPhone and Android tools** mode, off by default: turn it on in **Settings ▸ Appearance** (or run with `STREAMGLASS_DEVICE_SHELL=1`) for a device and app switcher in the title bar (⌃⌘D / ⌃⌘A) and a section rail (⌃1–⌃7): Overview, Activity, Network, Logs, Storage, Simulate and Inspect. Off keeps Streamglass network only. Network holds today's workbench; the title bar shows each section's own tools, so capture, records, filters and rules appear only on Network.
+- iOS simulators and Android emulators and devices in one switcher, with the same quick actions where the device allows them: start and turn off, screenshot, screen recording, open a link, test notification, light/dark appearance, open and close an app, allow/deny/reset a permission and reset app data.
+- Logs (live `log stream` or `logcat` with level, search and app filters), Storage (browse an app's data and preview text, JSON, property lists, preferences, SQLite and images), Simulate (location and routes, network speed, airplane mode, cellular speed, text size, contrast), Inspect (live screen with an accessibility check and the element tree) and Activity (every device action and whether it worked).
+- Loopback API routes for device logs, files, views, screen frames and activity, and MCP tools `read_device_logs`, `list_app_files`, `read_app_file`, `get_view_hierarchy`, `set_device_location`, `set_device_conditions` and `list_device_activity`, beside the existing `list_devices`, `list_device_apps`, `take_screenshot`, `set_appearance`, `open_deep_link`, `send_push_notification`, `set_app_permission` and `clear_app_data`, which now also work on Android.
+
+### Changed
+
+- New "Signal" colors, type and spacing in both modes, and device pages built from titled cards with icons: blue accents for iOS and green for Android with text labels alongside, visible keyboard focus, and colors checked for WCAG AA contrast in light and dark.
 
 ## [2.0.2] - 2026-12-08
 

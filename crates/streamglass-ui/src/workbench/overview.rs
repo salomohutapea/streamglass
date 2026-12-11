@@ -232,7 +232,7 @@ impl OverviewPanel {
         };
         let status = status_tone(d.state, palette);
         let mut body = signal::grid_card(palette).child(signal::card_header(
-            device_kind_icon(d.kind),
+            device_kind_icon(d.kind.into()),
             "Device",
             Some(
                 device

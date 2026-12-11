@@ -115,6 +115,17 @@ pub enum DeviceKind {
     NetworkClient,
 }
 
+impl From<streamglass_platform::device_control::DeviceKind> for DeviceKind {
+    fn from(kind: streamglass_platform::device_control::DeviceKind) -> Self {
+        use streamglass_platform::device_control::DeviceKind as Platform;
+        match kind {
+            Platform::IosSimulator => Self::IosSimulator,
+            Platform::AndroidEmulator => Self::AndroidEmulator,
+            Platform::AndroidDevice => Self::AndroidDevice,
+        }
+    }
+}
+
 impl DeviceKind {
     #[must_use]
     pub fn of(device: Option<&str>) -> Self {

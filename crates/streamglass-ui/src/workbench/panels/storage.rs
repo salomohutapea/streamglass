@@ -5,8 +5,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
-    img,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, Window, div, img,
 };
 use streamglass_platform::device_control::{
     Capability, DeviceSummary, FileContents, FileEntry, FilePreview, SqliteTable, StoragePath,
@@ -318,7 +318,7 @@ impl StoragePanel {
             }
         };
         signal::card(palette)
-            .flex_grow()
+            .flex_grow(1.)
             .flex_basis(px(layout::CARD_MIN_WIDTH))
             .min_w(px(layout::CARD_MIN_WIDTH))
             .max_w(px(420.))
@@ -342,7 +342,7 @@ impl StoragePanel {
         cx: &App,
     ) -> AnyElement {
         let card = signal::card(palette)
-            .flex_grow()
+            .flex_grow(1.)
             .flex_basis(px(420.))
             .min_w(px(layout::CARD_MIN_WIDTH));
         let Some(file) = &self.file else {
