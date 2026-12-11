@@ -38,8 +38,9 @@ pub use app::{
     set_theme, store, window_options,
 };
 pub use bridge::{
-    BridgeError, BridgeResult, EngineSnapshot, MockBridge, SharedBridge, UiBackendBridge, UiEvent,
-    UiEventReceiver, UiEventSink, UtilityWindowRoute, shared_rows, ui_event_channel,
+    BridgeError, BridgeResult, EngineSnapshot, MockBridge, MockDeviceFeatures, SharedBridge,
+    UiBackendBridge, UiEvent, UiEventReceiver, UiEventSink, UtilityWindowRoute, shared_rows,
+    ui_event_channel,
 };
 pub use menu::{MenuState, MenuWindowRole, build_native_menus, install_native_menus};
 pub use prefs::{UiPreferences, load_preferences, save_preferences};

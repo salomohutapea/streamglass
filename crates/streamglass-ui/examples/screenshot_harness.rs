@@ -37,7 +37,8 @@ use streamglass_core::{
     SseEvent, SseStatus, StateRow, TimingBreakdown, TlsFailureInfo, TrafficRulesConfig,
 };
 use streamglass_platform::device_control::{
-    ActionOutcome, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    FileContents, FileEntry, LogBatch, LogQuery, StoragePath, ViewTree,
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::updater::UpdateInfo;
@@ -220,6 +221,12 @@ impl UiBackendBridge for HarnessBridge {
         fn device_apps(&self, device_id: String) -> BridgeResult<Vec<DeviceApp>>;
         fn device_perform(&self, device_id: String, action: DeviceAction) -> BridgeResult<ActionOutcome>;
         fn device_media(&self, device_id: Option<String>, limit: usize) -> BridgeResult<Vec<DeviceMedia>>;
+        fn device_activity(&self, device_id: Option<String>, limit: usize) -> BridgeResult<Vec<ActivityEntry>>;
+        fn device_logs(&self, device_id: String, query: LogQuery) -> BridgeResult<LogBatch>;
+        fn device_files(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<Vec<FileEntry>>;
+        fn device_read_file(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<FileContents>;
+        fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
+        fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf>;
         fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
         fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
         fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;

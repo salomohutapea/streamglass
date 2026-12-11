@@ -18,7 +18,8 @@ use streamglass_core::{
     TrafficRulesConfig,
 };
 use streamglass_platform::device_control::{
-    ActionOutcome, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia, error_message,
+    ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    FileContents, FileEntry, LogBatch, LogQuery, StoragePath, ViewTree, error_message,
 };
 use streamglass_platform::device_setup::{
     DeviceConnectRequest, DeviceInventory, DeviceSetupOptionsPatch,
@@ -1005,6 +1006,65 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_device_err)
     }
 
+    fn device_activity(
+        &self,
+        device_id: Option<String>,
+        limit: usize,
+    ) -> BridgeResult<Vec<ActivityEntry>> {
+        self.runtime
+            .device_hub()
+            .activity(device_id.as_deref(), limit)
+            .map_err(map_device_err)
+    }
+
+    fn device_logs(&self, device_id: String, query: LogQuery) -> BridgeResult<LogBatch> {
+        self.runtime
+            .block_on(self.runtime.device_hub().logs(&device_id, &query))
+            .map_err(map_device_err)
+    }
+
+    fn device_files(
+        &self,
+        device_id: String,
+        bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<Vec<FileEntry>> {
+        self.runtime
+            .block_on(
+                self.runtime
+                    .device_hub()
+                    .list_files(&device_id, &bundle_id, &path),
+            )
+            .map_err(map_device_err)
+    }
+
+    fn device_read_file(
+        &self,
+        device_id: String,
+        bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<FileContents> {
+        self.runtime
+            .block_on(
+                self.runtime
+                    .device_hub()
+                    .read_file(&device_id, &bundle_id, &path),
+            )
+            .map_err(map_device_err)
+    }
+
+    fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree> {
+        self.runtime
+            .block_on(self.runtime.device_hub().view_tree(&device_id))
+            .map_err(map_device_err)
+    }
+
+    fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf> {
+        self.runtime
+            .block_on(self.runtime.device_hub().mirror_frame(&device_id))
+            .map_err(map_device_err)
+    }
+
     fn mcp_status(&self) -> BridgeResult<McpStatus> {
         Ok(self.runtime.mcp_status())
     }
@@ -1135,6 +1195,7 @@ fn map_device_err(err: PlatformError) -> BridgeError {
         PlatformError::InvalidInput(_) => BridgeError::Validation(message),
         PlatformError::Unsupported(_) => BridgeError::Conflict(message),
         PlatformError::Io(_) => BridgeError::Io(message),
+        PlatformError::StorageLimit(_) => BridgeError::Validation(message),
         _ => BridgeError::Internal(message),
     }
 }

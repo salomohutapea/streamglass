@@ -38,7 +38,8 @@ use streamglass_core::{
     SearchCondition, SettingsUpdate, SseEvent, StateRow, TrafficRulesConfig, TrafficToolsSummary,
 };
 use streamglass_platform::device_control::{
-    ActionOutcome, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    FileContents, FileEntry, LogBatch, LogLine, LogQuery, StoragePath, ViewTree,
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::devices::QuitPrepareResult;
@@ -1011,6 +1012,32 @@ pub trait UiBackendBridge: Send + Sync {
         device_id: Option<String>,
         limit: usize,
     ) -> BridgeResult<Vec<DeviceMedia>>;
+    /// Device actions taken in Streamglass, newest first; `None` lists every device's.
+    fn device_activity(
+        &self,
+        device_id: Option<String>,
+        limit: usize,
+    ) -> BridgeResult<Vec<ActivityEntry>>;
+    /// Device log lines matching `query`; pass the returned cursor as `after` to follow.
+    fn device_logs(&self, device_id: String, query: LogQuery) -> BridgeResult<LogBatch>;
+    /// One folder of an app's data.
+    fn device_files(
+        &self,
+        device_id: String,
+        bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<Vec<FileEntry>>;
+    /// A typed preview of one file in an app's data.
+    fn device_read_file(
+        &self,
+        device_id: String,
+        bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<FileContents>;
+    /// The views on screen with an accessibility audit.
+    fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
+    /// Capture the screen now; returns a PNG path that the next frames replace.
+    fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf>;
 
     // --- agent (MCP) -------------------------------------------------------------
     fn mcp_status(&self) -> BridgeResult<McpStatus>;
@@ -1108,6 +1135,12 @@ pub const BRIDGE_OPERATIONS: &[&str] = &[
     "device_apps",
     "device_perform",
     "device_media",
+    "device_activity",
+    "device_logs",
+    "device_files",
+    "device_read_file",
+    "device_view_tree",
+    "device_frame",
     "mcp_status",
     "mcp_set_enabled",
     "mcp_rotate_token",
@@ -1174,6 +1207,24 @@ struct MockInner {
     device_catalog: DeviceCatalog,
     device_apps: HashMap<String, Vec<DeviceApp>>,
     device_actions: Vec<(String, DeviceAction)>,
+    device_features: MockDeviceFeatures,
+}
+
+/// Seeded results for the mock's device feature calls; a missing seed answers like a
+/// device without that feature.
+#[derive(Clone, Default)]
+pub struct MockDeviceFeatures {
+    pub activity: Vec<ActivityEntry>,
+    pub logs: Option<Vec<LogLine>>,
+    /// Folder listings keyed by path, `""` for the top.
+    pub files: HashMap<String, Vec<FileEntry>>,
+    pub previews: HashMap<String, FileContents>,
+    pub view_tree: Option<ViewTree>,
+    pub frame: Option<PathBuf>,
+}
+
+fn not_supported(what: &str) -> BridgeError {
+    BridgeError::Conflict(format!("This device doesn't support {what}"))
 }
 
 /// In-memory bridge for headless UI tests and previews. Mutating calls update the snapshot
@@ -1212,6 +1263,13 @@ impl MockBridge {
     /// Seed the installed apps returned by [`UiBackendBridge::device_apps`].
     pub fn insert_device_apps(&self, device_id: impl Into<String>, apps: Vec<DeviceApp>) {
         self.inner.lock().device_apps.insert(device_id.into(), apps);
+    }
+
+    /// Seed what device logs, storage, inspection and activity calls return.
+    #[must_use]
+    pub fn with_device_features(self, features: MockDeviceFeatures) -> Self {
+        self.inner.lock().device_features = features;
+        self
     }
 
     /// Device actions performed so far, in order.
@@ -1988,6 +2046,106 @@ impl UiBackendBridge for MockBridge {
         self.call("device_media")?;
         Ok(Vec::new())
     }
+    fn device_activity(
+        &self,
+        device_id: Option<String>,
+        limit: usize,
+    ) -> BridgeResult<Vec<ActivityEntry>> {
+        self.call("device_activity")?;
+        Ok(self
+            .inner
+            .lock()
+            .device_features
+            .activity
+            .iter()
+            .filter(|e| device_id.as_ref().is_none_or(|id| &e.device_id == id))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+    fn device_logs(&self, _device_id: String, query: LogQuery) -> BridgeResult<LogBatch> {
+        self.call("device_logs")?;
+        let inner = self.inner.lock();
+        let lines = inner
+            .device_features
+            .logs
+            .as_ref()
+            .ok_or_else(|| not_supported("device logs"))?;
+        let matched: Vec<LogLine> = lines
+            .iter()
+            .filter(|l| query.after.is_none_or(|after| l.seq > after))
+            .filter(|l| l.level >= query.min_level)
+            .filter(|l| {
+                query
+                    .text
+                    .as_ref()
+                    .is_none_or(|t| l.message.to_lowercase().contains(&t.to_lowercase()))
+            })
+            .take(query.limit)
+            .cloned()
+            .collect();
+        let cursor = matched
+            .last()
+            .map(|l| l.seq)
+            .or(query.after)
+            .unwrap_or_default();
+        Ok(LogBatch {
+            lines: matched,
+            cursor,
+            streaming: true,
+        })
+    }
+    fn device_files(
+        &self,
+        _device_id: String,
+        _bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<Vec<FileEntry>> {
+        self.call("device_files")?;
+        let inner = self.inner.lock();
+        if inner.device_features.files.is_empty() {
+            return Err(not_supported("app storage"));
+        }
+        Ok(inner
+            .device_features
+            .files
+            .get(path.as_str())
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn device_read_file(
+        &self,
+        _device_id: String,
+        _bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<FileContents> {
+        self.call("device_read_file")?;
+        self.inner
+            .lock()
+            .device_features
+            .previews
+            .get(path.as_str())
+            .cloned()
+            .ok_or_else(|| BridgeError::NotFound(format!("No file at {}", path.as_str())))
+    }
+    fn device_view_tree(&self, _device_id: String) -> BridgeResult<ViewTree> {
+        self.call("device_view_tree")?;
+        self.inner
+            .lock()
+            .device_features
+            .view_tree
+            .clone()
+            .ok_or_else(|| not_supported("view inspection"))
+    }
+    fn device_frame(&self, _device_id: String) -> BridgeResult<PathBuf> {
+        self.call("device_frame")?;
+        self.inner
+            .lock()
+            .device_features
+            .frame
+            .clone()
+            .ok_or_else(|| not_supported("screen mirroring"))
+    }
     fn mcp_status(&self) -> BridgeResult<McpStatus> {
         self.call("mcp_status")?;
         Ok(self.inner.lock().mcp.clone())
@@ -2172,7 +2330,7 @@ mod tests {
         for op in BRIDGE_OPERATIONS {
             assert!(seen.insert(*op), "duplicate {op}");
         }
-        assert_eq!(BRIDGE_OPERATIONS.len(), 80);
+        assert_eq!(BRIDGE_OPERATIONS.len(), 86);
     }
 
     #[test]

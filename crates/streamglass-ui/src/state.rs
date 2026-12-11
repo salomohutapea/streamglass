@@ -2566,6 +2566,10 @@ struct DerivedCache {
 
 /// Attribution id prefix of apps running on an iOS simulator.
 pub const IOS_SIMULATOR_APP_PREFIX: &str = "app:ios-simulator:";
+/// Attribution id prefix of apps running on an Android emulator or device.
+pub const ANDROID_APP_PREFIX: &str = "app:android:";
+/// Prefixes of app ids that a device driver can act on, before the bundle id or package.
+pub const CONTROLLED_APP_PREFIXES: [&str; 2] = [IOS_SIMULATOR_APP_PREFIX, ANDROID_APP_PREFIX];
 
 /// One entry of the shell's device or app switcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4478,13 +4482,13 @@ impl AppStore {
             .map_or_else(|| app.to_string(), |a| a.name.clone())
     }
 
-    /// Bundle id of the app in view when it runs on an iOS simulator.
+    /// Bundle id or package of the app in view when it runs on a device a driver controls.
     #[must_use]
     pub fn shell_app_bundle_id(&self) -> Option<&str> {
-        self.filters
-            .application
-            .as_deref()?
-            .strip_prefix(IOS_SIMULATOR_APP_PREFIX)
+        let app = self.filters.application.as_deref()?;
+        CONTROLLED_APP_PREFIXES
+            .iter()
+            .find_map(|prefix| app.strip_prefix(prefix))
     }
 
     fn device_app_counts(&self) -> Rc<HashMap<String, HashMap<String, usize>>> {

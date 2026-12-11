@@ -1,5 +1,5 @@
 //! Device-first shell: the Overview section. Shows the device and app in view, the apps seen in
-//! traffic, and quick actions for devices a driver controls (iOS simulators today).
+//! traffic, and quick actions for devices a driver controls (iOS simulators and Android).
 
 use std::path::PathBuf;
 
@@ -438,6 +438,12 @@ impl OverviewPanel {
             palette,
         );
 
+        let services = PermissionService::for_kind(device.summary.kind);
+        if !services.contains(&self.permission)
+            && let Some(first) = services.first()
+        {
+            self.permission = *first;
+        }
         let permission = self.permission;
         let entity = cx.entity().downgrade();
         let service_picker = Button::new("overview-permission-service")
@@ -445,7 +451,7 @@ impl OverviewPanel {
             .small()
             .cursor_pointer()
             .dropdown_menu(move |mut menu, _, _| {
-                for service in PermissionService::ALL {
+                for &service in &services {
                     let entity = entity.clone();
                     menu = menu.item(
                         PopupMenuItem::new(service.label())
@@ -485,7 +491,7 @@ impl OverviewPanel {
         let clear_row = if confirming {
             row()
                 .child(div().flex_1().child(muted(
-                    "Delete this app's documents, caches and settings on the simulator?",
+                    "Delete this app's documents, caches and settings on the device?",
                     palette,
                 )))
                 .child(
@@ -779,15 +785,15 @@ fn kind_prefix(kind: DeviceKind) -> &'static str {
 /// Why no quick actions show for the device in view.
 fn quick_actions_hint(kind: DeviceKind, picked: bool, source_error: Option<String>) -> String {
     match kind {
-        DeviceKind::IosSimulator => source_error.unwrap_or_else(|| {
-            "Looking for this simulator… If it was deleted, pick another device.".to_string()
-        }),
-        DeviceKind::AndroidEmulator | DeviceKind::AndroidDevice => {
-            "Quick actions for Android arrive in a later phase.".to_string()
+        DeviceKind::IosSimulator | DeviceKind::AndroidEmulator | DeviceKind::AndroidDevice => {
+            source_error.unwrap_or_else(|| {
+                "Looking for this device… If it was removed, pick another device.".to_string()
+            })
         }
         _ if !picked => {
-            "Pick an iOS simulator in the device switcher to use quick actions.".to_string()
+            "Pick a simulator, emulator or Android device in the device switcher to use quick actions."
+                .to_string()
         }
-        _ => "Quick actions work with iOS simulators for now.".to_string(),
+        _ => "Quick actions work with simulators, emulators and Android devices.".to_string(),
     }
 }
