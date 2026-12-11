@@ -89,7 +89,8 @@ impl ConnUpstreamPool {
         let now = Instant::now();
         entries.retain(|entry| {
             !entry.sender.is_closed()
-                && (now.duration_since(entry.last_used) < IDLE_TIMEOUT || !entry.sender.is_ready())
+                && (now.duration_since(entry.last_used) < IDLE_TIMEOUT
+                    || (!entry.sender.is_h2() && !entry.sender.is_ready()))
         });
         let found = entries.iter().position(|entry| entry.sender.is_ready());
         let result = match found {
@@ -124,7 +125,9 @@ impl ConnUpstreamPool {
         let entries = targets.entry(key).or_default();
         entries.retain(|entry| !entry.sender.is_closed());
         if sender.is_h2() {
-            // One multiplexed connection per target is enough; keep the existing one.
+            // Drop draining/unready H2 entries so a healthy replacement can take their place.
+            entries.retain(|entry| !entry.sender.is_h2() || entry.sender.is_ready());
+            // One multiplexed connection per target is enough; keep the existing ready one.
             if entries.iter().any(|entry| entry.sender.is_h2()) {
                 return;
             }
@@ -136,6 +139,19 @@ impl ConnUpstreamPool {
             peer_ip,
             last_used: Instant::now(),
         });
+    }
+
+    /// Evict any closed or draining HTTP/2 senders for `key` after a reused send fails.
+    pub fn evict_unready_h2(&self, key: &UpstreamKey) {
+        let mut targets = self.targets.lock();
+        if let Some(entries) = targets.get_mut(key) {
+            entries.retain(|entry| {
+                !entry.sender.is_closed() && (!entry.sender.is_h2() || entry.sender.is_ready())
+            });
+            if entries.is_empty() {
+                targets.remove(key);
+            }
+        }
     }
 }
 

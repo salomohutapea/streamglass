@@ -2129,6 +2129,8 @@ pub struct LanDestinationPolicy {
     pub management_port: u16,
     pub proxy_port: u16,
     pub allowed_destinations: Vec<String>,
+    /// Active phone setup-site port currently bound by Streamglass, if running.
+    pub setup_port: Option<u16>,
 }
 
 // ---------------------------------------------------------------------------

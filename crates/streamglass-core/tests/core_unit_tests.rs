@@ -590,6 +590,7 @@ fn lan_guard_24h_ttl_connection_closure_and_destination_policy() {
             "10.20.0.0/16".to_string(),
         ])
         .expect("valid destinations"),
+        setup_port: None,
     };
     let mac_ip: IpAddr = "127.0.0.1".parse().expect("valid IP");
     assert!(

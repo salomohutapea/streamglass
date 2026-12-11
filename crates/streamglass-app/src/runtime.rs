@@ -826,6 +826,11 @@ impl AppRuntime {
         &self.inner.setup_site
     }
 
+    /// Synchronize the phone setup HTTP server with current LAN and proxy-port settings.
+    pub async fn sync_setup_site(&self) {
+        sync_setup_site_from_state(&self.inner.state, &self.inner.setup_site).await;
+    }
+
     /// Borrow the interactive MCP approval broker.
     #[must_use]
     pub fn approval_broker(&self) -> &InteractiveApprovalBroker {
@@ -1328,6 +1333,9 @@ fn init_after_proxy(
         SetupSite::new(handler, "0.0.0.0")
     };
     resources.setup_site = Some(setup_site.clone());
+    let setup_for_proxy = setup_site.clone();
+    proxy.set_setup_port_provider(Arc::new(move || setup_for_proxy.status().port));
+    handle.block_on(sync_setup_site_from_state(state, &setup_site));
 
     let device_service = {
         let mut dev_cfg = DeviceServiceConfig::with_defaults(
@@ -1667,10 +1675,23 @@ pub(crate) fn setup_site_allowed(settings: &streamglass_core::Settings) -> bool 
     settings.lan_access_enabled()
 }
 
-/// Stop the LAN-facing phone setup page when LAN access is turned off, whichever path (desktop,
-/// API, MCP, workspace load) changed the setting. Every settings change publishes a proxy state
-/// event, so the check runs on those events. The page starts again only when the user opens
-/// Connect device with LAN access on.
+fn desired_setup_site_target(state: &SharedProxyState) -> (bool, u16) {
+    let guard = state.lock();
+    (
+        setup_site_allowed(&guard.settings),
+        setup_site::default_setup_port(effective_proxy_port(guard.settings.proxy_port)),
+    )
+}
+
+async fn sync_setup_site_from_state(state: &SharedProxyState, setup_site: &SetupSite) {
+    let (enabled, port) = desired_setup_site_target(state);
+    setup_site.sync(enabled, port).await;
+}
+
+/// Keep the LAN-facing phone setup page in sync with LAN access and proxy-port settings,
+/// whichever path (desktop, API, MCP, workspace load) changed them. Every settings change
+/// publishes a proxy state event, so turning LAN access off stops the page immediately and
+/// turning it on (or changing `proxyPort`) binds the matching setup port.
 fn spawn_setup_site_lan_follower(
     handle: &tokio::runtime::Handle,
     proxy: &ProxyRuntime,
@@ -1693,10 +1714,7 @@ fn spawn_setup_site_lan_follower(
                     Err(RecvError::Closed) => break,
                 },
             }
-            let allowed = setup_site_allowed(&st.lock().settings);
-            if !allowed && site.status().running {
-                site.close().await;
-            }
+            sync_setup_site_from_state(&st, &site).await;
         }
     })
 }

@@ -4142,6 +4142,7 @@ mod lan_guard {
             management_port: 47821,
             proxy_port: settings.proxy_port,
             allowed_destinations: vec![],
+            setup_port: None,
         };
         let mac: IpAddr = "127.0.0.1".parse().unwrap();
         // Metro (8081) is allowed without a destination approval; other dev ports need one; others never.
@@ -4201,6 +4202,48 @@ mod lan_guard {
                 .blocked_reason_with_probe(&approved, "x.example.test", &[nat64], 22, |ip| ip
                     == mac)
                 .is_some()
+        );
+        // Active phone setup site port is allowed only for this Mac's non-loopback IP literal.
+        let lan_mac: IpAddr = "192.168.1.20".parse().unwrap();
+        let with_setup = LanDestinationPolicy {
+            setup_port: Some(9091),
+            ..policy.clone()
+        };
+        assert!(
+            guard
+                .blocked_reason_with_probe(&with_setup, "192.168.1.20", &[lan_mac], 9091, |ip| {
+                    ip == lan_mac || ip == mac
+                })
+                .is_none(),
+            "approved phone should reach the running setup page through the proxy"
+        );
+        assert!(
+            guard
+                .blocked_reason_with_probe(&policy, "192.168.1.20", &[lan_mac], 9091, |ip| {
+                    ip == lan_mac || ip == mac
+                })
+                .is_some(),
+            "setup port must stay blocked when the setup site is not running"
+        );
+        assert!(
+            guard
+                .blocked_reason_with_probe(&with_setup, "127.0.0.1", &[mac], 9091, |ip| {
+                    ip == lan_mac || ip == mac
+                })
+                .is_some(),
+            "loopback must never be reachable via the setup-site exception"
+        );
+        assert!(
+            guard
+                .blocked_reason_with_probe(
+                    &with_setup,
+                    "evil.example.test",
+                    &[lan_mac],
+                    9091,
+                    |ip| { ip == lan_mac || ip == mac }
+                )
+                .is_some(),
+            "DNS-rebound hostnames must never reach the setup site through the proxy"
         );
     }
 

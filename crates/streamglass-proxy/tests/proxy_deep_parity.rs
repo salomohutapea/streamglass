@@ -823,6 +823,49 @@ async fn tls_failure_end_to_end_tunnel_attach_pinning_protocol_paused_and_close_
         .await
     );
 
+    // 3b) When a sibling connection on the same (device, host) sends a decrypted HTTPS request,
+    // recent/subsequent zero-request closes are treated as H2 coalescing/preconnections, not TLS errors.
+    let s_ok2 = open_connect_tunnel(proxy_addr, &authority).await.unwrap();
+    let tls_ok2 = trusted
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), s_ok2)
+        .await
+        .unwrap();
+    let (mut sender2, conn2) = hyper::client::conn::http1::Builder::new()
+        .handshake(TokioIo::new(tls_ok2))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn2.await;
+    });
+    let resp2 = sender2
+        .send_request(
+            Request::builder()
+                .uri("/coalesced")
+                .header("Host", &authority)
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), 200);
+    drop(sender2);
+
+    let s_extra = open_connect_tunnel(proxy_addr, &authority).await.unwrap();
+    let tls_extra = trusted
+        .connect(ServerName::try_from("127.0.0.1").unwrap(), s_extra)
+        .await
+        .unwrap();
+    drop(tls_extra);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        state.lock().records.values().all(|r| {
+            !r.tls_failure
+                .as_ref()
+                .is_some_and(|tf| tf.likely_cause == "closed-after-handshake")
+        }),
+        "zero-request sibling connections on a working decrypted host must not raise closed-after-handshake"
+    );
+
     // 4) Server-side protocol failure (upstream does not speak TLS)
     state.lock().discard_captures().unwrap();
     let non_tls_auth = format!("127.0.0.1:{non_tls_port}");
