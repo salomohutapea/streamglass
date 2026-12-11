@@ -1,18 +1,19 @@
-//! Device-first shell: the Overview section. Shows the device and app in view, the apps seen in
-//! traffic, and quick actions for devices a driver controls (iOS simulators and Android).
+//! Overview section: the device and app in view, the apps seen in traffic, and everyday
+//! controls for devices Streamglass can drive (iOS simulators and Android).
 
 use std::path::PathBuf;
 
 use crate::zoom::px;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div,
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div,
 };
 use serde_json::Value;
 use streamglass_platform::device_control::{
@@ -22,12 +23,15 @@ use streamglass_platform::device_control::{
 
 use super::common::{self, TooltipText as _, icon};
 use super::device_control;
+use super::panels::SectionPanel;
 use super::sections::device_kind_icon;
 use crate::actions::OpenConnectDevice;
-use crate::components::{self, badge, card, h3, muted, primary_button};
+use crate::components::signal::{self, SignalButton};
 use crate::shell::{DeviceKind, ShellSection};
 use crate::state::{AppStore, StoreEvent};
-use crate::theme::{ActiveStreamglassTheme, StreamglassPalette, radii, space, typography};
+use crate::theme::{
+    ActiveStreamglassTheme, Color, PlatformAccent, StreamglassPalette, radii, space, typography,
+};
 
 /// Apps listed on the Overview before the rest is left to the Network section.
 const OVERVIEW_APPS_MAX: usize = 8;
@@ -61,7 +65,7 @@ impl OverviewPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = crate::store(cx);
         let link =
-            cx.new(|cx| InputState::new(window, cx).placeholder("myapp://path or https://…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("A web address or an app link"));
         let push = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(3)
@@ -174,27 +178,30 @@ impl OverviewPanel {
         }
     }
 
-    fn action_button(
+    fn action(
         &self,
         id: &'static str,
-        label: impl Into<SharedString>,
+        label: &'static str,
+        glyph: IconName,
         enabled: bool,
         action: DeviceAction,
         cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(id)
-            .label(label.into())
-            .small()
-            .disabled(!enabled)
-            .when(enabled, |b| {
-                b.cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.run(action.clone(), cx)))
+    ) -> SignalButton {
+        let entity = cx.entity().downgrade();
+        SignalButton::new(id)
+            .label(label)
+            .icon(glyph)
+            .enabled(enabled)
+            .on_click(move |_, _, cx| {
+                let action = action.clone();
+                let _ = entity.update(cx, |this, cx| this.run(action, cx));
             })
     }
 
-    fn render_quick_actions(
+    fn render_device_card(
         &mut self,
         device: &ControlledDevice,
+        accent: &PlatformAccent,
         palette: &StreamglassPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -202,144 +209,265 @@ impl OverviewPanel {
         let busy = device.running.is_some();
         let booted = d.state.is_booted();
         let can = |capability: Capability| !busy && booted && d.supports(capability);
-
-        let state_tone = if booted {
-            palette.signal_online
-        } else {
-            palette.muted
-        };
         let power = if booted {
-            self.action_button(
+            self.action(
                 "overview-shutdown",
-                "Shut down",
+                "Turn off",
+                IconName::Power,
                 !busy && d.supports(Capability::Power),
                 DeviceAction::Shutdown,
                 cx,
             )
         } else {
-            self.action_button(
+            self.action(
                 "overview-boot",
-                "Boot",
+                "Start device",
+                IconName::Play,
                 !busy && d.supports(Capability::Power),
                 DeviceAction::Boot,
                 cx,
             )
             .primary()
+            .accent(*accent)
         };
-        let status = div()
-            .flex()
-            .items_center()
-            .gap(px(space::MD))
-            .child(badge(d.state.label(), state_tone, palette))
-            .when_some(d.os_version.clone(), |el, os| el.child(muted(os, palette)))
-            .when_some(device.running, |el, label| {
-                el.child(muted(format!("{label}…"), palette))
-            })
-            .child(div().flex_1())
-            .child(power);
-
+        let status = status_tone(d.state, palette);
+        let mut body = signal::grid_card(palette).child(signal::card_header(
+            device_kind_icon(d.kind),
+            "Device",
+            Some(
+                device
+                    .running
+                    .map_or_else(|| d.state.label().to_string(), |l| format!("{l}…"))
+                    .into(),
+            ),
+            Some(power.into_any_element()),
+            accent,
+            palette,
+        ));
+        body = body.child(signal::status_label(d.state.label(), status, palette));
         if !booted {
-            return card(palette)
-                .child(status)
-                .child(muted(
-                    format!("Boot {} to take screenshots, open links and more.", d.name),
+            return body
+                .child(muted_line(
+                    format!("Start {} to take screenshots, open links and more.", d.name),
                     palette,
                 ))
                 .into_any_element();
         }
-
         let recording = if d.recording {
-            self.action_button(
+            self.action(
                 "overview-record-stop",
                 "Stop recording",
+                IconName::CircleStop,
                 !busy,
                 DeviceAction::StopRecording,
                 cx,
             )
+            .danger()
         } else {
-            self.action_button(
+            self.action(
                 "overview-record-start",
                 "Record screen",
+                IconName::Video,
                 can(Capability::Recording),
                 DeviceAction::StartRecording,
                 cx,
             )
         };
-        let capture_row = row()
-            .child(self.action_button(
-                "overview-screenshot",
-                "Screenshot",
-                can(Capability::Screenshot),
-                DeviceAction::Screenshot,
-                cx,
-            ))
-            .child(recording)
-            .child(div().flex_1())
-            .child(self.action_button(
-                "overview-light",
-                "Light",
-                can(Capability::Appearance),
-                DeviceAction::SetAppearance {
-                    appearance: Appearance::Light,
-                },
-                cx,
-            ))
-            .child(self.action_button(
-                "overview-dark",
-                "Dark",
-                can(Capability::Appearance),
-                DeviceAction::SetAppearance {
-                    appearance: Appearance::Dark,
-                },
-                cx,
-            ));
-
-        let link_enabled = can(Capability::OpenUrl);
-        let link_row = labeled(
-            "Open a link",
-            row()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.link).small()),
-                )
-                .child(
-                    Button::new("overview-open-link")
-                        .label("Open")
-                        .small()
-                        .disabled(!link_enabled)
-                        .when(link_enabled, |b| {
-                            b.cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.open_link(cx)))
-                        }),
-                ),
-            palette,
-        );
-
-        let target = self.target_bundle(device, cx);
-        let app_section = self.render_app_actions(device, target, &can, palette, cx);
-
-        card(palette)
-            .gap(px(space::LG))
-            .child(status)
-            .child(capture_row)
-            .child(link_row)
-            .child(app_section)
+        body.child(signal::group_label("CAPTURE", palette))
+            .child(
+                signal::wrap_row()
+                    .child(self.action(
+                        "overview-screenshot",
+                        "Take screenshot",
+                        IconName::Camera,
+                        can(Capability::Screenshot),
+                        DeviceAction::Screenshot,
+                        cx,
+                    ))
+                    .child(recording),
+            )
+            .child(signal::group_label("APPEARANCE", palette))
+            .child(
+                signal::wrap_row()
+                    .child(self.action(
+                        "overview-light",
+                        "Light",
+                        IconName::Sun,
+                        can(Capability::Appearance),
+                        DeviceAction::SetAppearance {
+                            appearance: Appearance::Light,
+                        },
+                        cx,
+                    ))
+                    .child(self.action(
+                        "overview-dark",
+                        "Dark",
+                        IconName::Moon,
+                        can(Capability::Appearance),
+                        DeviceAction::SetAppearance {
+                            appearance: Appearance::Dark,
+                        },
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 
-    fn render_app_actions(
+    fn render_link_card(
         &mut self,
-        device: &ControlledDevice,
-        target: Option<String>,
-        can: &dyn Fn(Capability) -> bool,
+        enabled: bool,
+        accent: &PlatformAccent,
         palette: &StreamglassPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if device.apps.is_empty() {
-            return muted("Reading installed apps…", palette).into_any_element();
+        let entity = cx.entity().downgrade();
+        signal::grid_card(palette)
+            .child(signal::card_header(
+                IconName::Link,
+                "Open a link",
+                Some("Opens a web page or a deep link in the app.".into()),
+                None,
+                accent,
+                palette,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.link).small()),
+                    )
+                    .child(
+                        SignalButton::new("overview-open-link")
+                            .label("Open")
+                            .icon(IconName::ExternalLink)
+                            .primary()
+                            .accent(*accent)
+                            .enabled(enabled)
+                            .on_click(move |_, _, cx| {
+                                let _ = entity.update(cx, |this, cx| this.open_link(cx));
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_app_card(
+        &mut self,
+        device: &ControlledDevice,
+        accent: &PlatformAccent,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let d = &device.summary;
+        let busy = device.running.is_some();
+        let can = |capability: Capability| !busy && d.state.is_booted() && d.supports(capability);
+        let header = |trailing: Option<AnyElement>, detail: Option<SharedString>| {
+            signal::card_header(
+                IconName::AppWindow,
+                "App",
+                detail,
+                trailing,
+                accent,
+                palette,
+            )
+        };
+        if !d.state.is_booted() {
+            return signal::grid_card(palette)
+                .child(header(None, None))
+                .child(muted_line("Start the device to control its apps.", palette))
+                .into_any_element();
         }
+        if device.apps.is_empty() {
+            return signal::grid_card(palette)
+                .child(header(None, None))
+                .child(muted_line("Reading the apps on this device…", palette))
+                .into_any_element();
+        }
+        let target = self.target_bundle(device, cx);
+        let picker = self.app_picker(device, target.clone(), cx);
+        let Some(bundle) = target else {
+            return signal::grid_card(palette)
+                .child(header(
+                    Some(picker),
+                    Some("Pick the app to work with.".into()),
+                ))
+                .into_any_element();
+        };
+        let lifecycle = can(Capability::AppLifecycle);
+        let mut card = signal::grid_card(palette)
+            .child(header(
+                Some(picker),
+                Some(SharedString::from(bundle.clone())),
+            ))
+            .child(
+                signal::wrap_row()
+                    .child(self.action(
+                        "overview-launch",
+                        "Open app",
+                        IconName::Play,
+                        lifecycle,
+                        DeviceAction::LaunchApp {
+                            bundle_id: bundle.clone(),
+                        },
+                        cx,
+                    ))
+                    .child(self.action(
+                        "overview-terminate",
+                        "Close app",
+                        IconName::Square,
+                        lifecycle,
+                        DeviceAction::TerminateApp {
+                            bundle_id: bundle.clone(),
+                        },
+                        cx,
+                    )),
+            );
+
+        if d.supports(Capability::Permissions) {
+            card = card
+                .child(signal::group_label("PERMISSIONS", palette))
+                .child(self.render_permissions(device, &bundle, can(Capability::Permissions), cx));
+        }
+        if d.supports(Capability::Push) {
+            let push_enabled = can(Capability::Push);
+            let push_bundle = bundle.clone();
+            let entity = cx.entity().downgrade();
+            card = card
+                .child(signal::group_label("TEST NOTIFICATION", palette))
+                .child(Textarea::new(&self.push).h(px(72.)))
+                .child(
+                    signal::wrap_row().child(
+                        SignalButton::new("overview-send-push")
+                            .label("Send notification")
+                            .icon(IconName::Bell)
+                            .enabled(push_enabled)
+                            .on_click(move |_, _, cx| {
+                                let bundle = push_bundle.clone();
+                                let _ = entity.update(cx, |this, cx| this.send_push(bundle, cx));
+                            }),
+                    ),
+                );
+        }
+        if d.supports(Capability::ClearData) {
+            card = card
+                .child(signal::group_label("RESET", palette))
+                .child(self.render_clear(&bundle, can(Capability::ClearData), palette, cx));
+        }
+        card.into_any_element()
+    }
+
+    fn app_picker(
+        &self,
+        device: &ControlledDevice,
+        target: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let target_name = target.as_deref().map_or_else(
             || "Pick an app".to_string(),
             |bundle| {
@@ -356,21 +484,20 @@ impl OverviewPanel {
             .iter()
             .map(|a| (a.bundle_id.clone(), a.name.clone(), a.user_installed))
             .collect();
-        let current = target.clone();
-        let picker = Button::new("overview-target-app")
+        Button::new("overview-target-app")
             .label(target_name)
             .small()
             .cursor_pointer()
             .dropdown_menu(move |mut menu, _, _| {
                 let mut added_system = !menu_apps.iter().any(|(_, _, user)| *user);
-                for (bundle, name, user) in menu_apps.iter() {
+                for (bundle, name, user) in &menu_apps {
                     if !*user && !added_system {
                         menu = menu.separator();
                         added_system = true;
                     }
                     let entity = entity.clone();
                     let bundle = bundle.clone();
-                    let checked = current.as_deref() == Some(bundle.as_str());
+                    let checked = target.as_deref() == Some(bundle.as_str());
                     menu = menu.item(PopupMenuItem::new(name.clone()).checked(checked).on_click(
                         move |_, _, cx| {
                             let bundle = bundle.clone();
@@ -383,61 +510,17 @@ impl OverviewPanel {
                     ));
                 }
                 menu
-            });
+            })
+            .into_any_element()
+    }
 
-        let Some(bundle) = target else {
-            return labeled("App", row().child(picker), palette).into_any_element();
-        };
-
-        let lifecycle = can(Capability::AppLifecycle);
-        let app_row = row()
-            .child(picker)
-            .child(div().flex_1())
-            .child(self.action_button(
-                "overview-launch",
-                "Launch",
-                lifecycle,
-                DeviceAction::LaunchApp {
-                    bundle_id: bundle.clone(),
-                },
-                cx,
-            ))
-            .child(self.action_button(
-                "overview-terminate",
-                "Quit",
-                lifecycle,
-                DeviceAction::TerminateApp {
-                    bundle_id: bundle.clone(),
-                },
-                cx,
-            ));
-
-        let push_enabled = can(Capability::Push);
-        let push_bundle = bundle.clone();
-        let push_row = labeled(
-            "Push notification",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(space::SM))
-                .child(Textarea::new(&self.push).h(px(64.)))
-                .child(
-                    row().child(div().flex_1()).child(
-                        Button::new("overview-send-push")
-                            .label("Send push")
-                            .small()
-                            .disabled(!push_enabled)
-                            .when(push_enabled, |b| {
-                                b.cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.send_push(push_bundle.clone(), cx)
-                                    }))
-                            }),
-                    ),
-                ),
-            palette,
-        );
-
+    fn render_permissions(
+        &mut self,
+        device: &ControlledDevice,
+        bundle: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let services = PermissionService::for_kind(device.summary.kind);
         if !services.contains(&self.permission)
             && let Some(first) = services.first()
@@ -466,174 +549,264 @@ impl OverviewPanel {
                 }
                 menu
             });
-        let permissions_enabled = can(Capability::Permissions);
-        let mut permission_row = row().child(service_picker).child(div().flex_1());
-        for (id, change) in [
-            ("overview-permission-grant", PermissionChange::Grant),
-            ("overview-permission-revoke", PermissionChange::Revoke),
-            ("overview-permission-reset", PermissionChange::Reset),
+        let mut row = signal::wrap_row().child(service_picker);
+        for (id, label, glyph, change) in [
+            (
+                "overview-permission-grant",
+                "Allow",
+                IconName::CircleCheck,
+                PermissionChange::Grant,
+            ),
+            (
+                "overview-permission-revoke",
+                "Deny",
+                IconName::CircleX,
+                PermissionChange::Revoke,
+            ),
+            (
+                "overview-permission-reset",
+                "Ask again",
+                IconName::RefreshCw,
+                PermissionChange::Reset,
+            ),
         ] {
-            permission_row = permission_row.child(self.action_button(
+            row = row.child(self.action(
                 id,
-                change.label(),
-                permissions_enabled,
+                label,
+                glyph,
+                enabled,
                 DeviceAction::SetPermission {
-                    bundle_id: bundle.clone(),
+                    bundle_id: bundle.to_string(),
                     service: permission,
                     change,
                 },
                 cx,
             ));
         }
+        row.into_any_element()
+    }
 
-        let clear_enabled = can(Capability::ClearData);
-        let confirming = self.confirm_clear.as_deref() == Some(bundle.as_str());
-        let clear_row = if confirming {
-            row()
-                .child(div().flex_1().child(muted(
-                    "Delete this app's documents, caches and settings on the device?",
+    fn render_clear(
+        &mut self,
+        bundle: &str,
+        enabled: bool,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let entity = cx.entity().downgrade();
+        if self.confirm_clear.as_deref() == Some(bundle) {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(space::MD))
+                .child(muted_line(
+                    "This deletes the app's saved files and settings on the device. It can't be undone.",
                     palette,
-                )))
+                ))
                 .child(
-                    Button::new("overview-clear-cancel")
-                        .label("Cancel")
-                        .small()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm_clear = None;
+                    signal::wrap_row()
+                        .child(
+                            SignalButton::new("overview-clear-cancel")
+                                .label("Keep data")
+                                .on_click(move |_, _, cx| {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.confirm_clear = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            self.action(
+                                "overview-clear-confirm",
+                                "Reset app data",
+                                IconName::Trash,
+                                enabled,
+                                DeviceAction::ClearAppData {
+                                    bundle_id: bundle.to_string(),
+                                },
+                                cx,
+                            )
+                            .danger(),
+                        ),
+                )
+                .into_any_element();
+        }
+        let pending = bundle.to_string();
+        signal::wrap_row()
+            .child(
+                SignalButton::new("overview-clear")
+                    .label("Reset app data…")
+                    .icon(IconName::Trash)
+                    .danger()
+                    .enabled(enabled)
+                    .on_click(move |_, _, cx| {
+                        let pending = pending.clone();
+                        let _ = entity.update(cx, |this, cx| {
+                            this.confirm_clear = Some(pending);
                             cx.notify();
-                        })),
-                )
-                .child(
-                    self.action_button(
-                        "overview-clear-confirm",
-                        "Clear app data",
-                        clear_enabled,
-                        DeviceAction::ClearAppData {
-                            bundle_id: bundle.clone(),
-                        },
-                        cx,
-                    )
-                    .danger(),
-                )
-        } else {
-            let pending = bundle.clone();
-            row().child(div().flex_1()).child(
-                Button::new("overview-clear")
-                    .label("Clear app data…")
-                    .small()
-                    .disabled(!clear_enabled)
-                    .when(clear_enabled, |b| {
-                        b.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_clear = Some(pending.clone());
-                                cx.notify();
-                            }))
+                        });
                     }),
             )
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(space::LG))
-            .child(labeled("App", app_row, palette))
-            .child(push_row)
-            .child(labeled("Permissions", permission_row, palette))
-            .child(clear_row)
             .into_any_element()
     }
 }
 
-fn row() -> gpui_kit::Div {
-    div().flex().items_center().gap(px(space::SM))
-}
-
-fn labeled(
-    label: &'static str,
-    body: impl IntoElement,
-    palette: &StreamglassPalette,
-) -> gpui_kit::Div {
+fn muted_line(text: impl Into<SharedString>, palette: &StreamglassPalette) -> gpui_kit::Div {
     div()
-        .flex()
-        .flex_col()
-        .gap(px(space::XS))
-        .child(
-            div()
-                .text_size(px(typography::FOOTER_CHIP))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.muted.to_hsla())
-                .child(SharedString::from(label)),
-        )
-        .child(body)
+        .text_size(px(typography::LABEL))
+        .text_color(palette.text_secondary.to_hsla())
+        .child(text.into())
 }
 
-fn render_media(media: &[DeviceMedia], palette: &StreamglassPalette) -> AnyElement {
+fn status_tone(state: DeviceState, palette: &StreamglassPalette) -> Color {
+    match state {
+        DeviceState::Booted => palette.q_ok,
+        DeviceState::Booting | DeviceState::ShuttingDown => palette.q_warn,
+        DeviceState::Shutdown | DeviceState::Unknown => palette.muted,
+    }
+}
+
+fn render_media(
+    media: &[DeviceMedia],
+    accent: &PlatformAccent,
+    palette: &StreamglassPalette,
+) -> AnyElement {
+    let card = signal::grid_card(palette).child(signal::card_header(
+        IconName::Image,
+        "Screenshots and recordings",
+        Some("Saved on this Mac. Click one to open it.".into()),
+        None,
+        accent,
+        palette,
+    ));
     if media.is_empty() {
-        return muted(
-            "Screenshots and recordings you take here are listed here.",
-            palette,
-        )
-        .into_any_element();
+        return card
+            .child(muted_line(
+                "Nothing yet. Screenshots and recordings you take here show up in this list.",
+                palette,
+            ))
+            .into_any_element();
     }
     let rows = media.iter().enumerate().map(|(ix, item)| {
         let open_path: PathBuf = item.path.clone();
         let reveal_path = item.path.clone();
-        let kind = match item.kind {
-            MediaKind::Screenshot => "Screenshot",
-            MediaKind::Recording => "Recording",
+        let (kind, glyph) = match item.kind {
+            MediaKind::Screenshot => ("Screenshot", IconName::Camera),
+            MediaKind::Recording => ("Recording", IconName::Video),
         };
         div()
             .id(SharedString::from(format!("overview-media-{ix}")))
+            .w_full()
+            .min_h(px(32.))
             .flex()
             .items_center()
             .gap(px(space::MD))
             .px(px(space::MD))
-            .py(px(space::SM))
-            .rounded(px(radii::SELECTED_ROW))
+            .rounded(px(radii::CONTROL))
             .cursor_pointer()
             .hover(|s| s.bg(palette.hover.to_hsla()))
-            .tooltip_text("Open")
+            .tooltip_text(format!("Open {kind}"))
             .on_click(move |_, _, cx| cx.open_with_system(&open_path))
+            .child(icon(glyph, 14., palette.text_secondary))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .text_size(px(typography::LABEL))
                     .child(item.file_name.clone()),
             )
-            .child(muted(kind, palette))
             .child(
-                div()
-                    .id(SharedString::from(format!("overview-media-reveal-{ix}")))
-                    .cursor_pointer()
-                    .tooltip_text("Show in Finder")
+                SignalButton::new(SharedString::from(format!("overview-media-reveal-{ix}")))
+                    .icon(IconName::FolderOpen)
+                    .tool()
+                    .tooltip("Show in Finder")
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         cx.reveal_path(&reveal_path);
-                    })
-                    .child(icon(
-                        gpui_kit::assets::IconName::FolderOpen,
-                        14.,
-                        palette.text_secondary,
-                    )),
+                    }),
             )
             .into_any_element()
     });
-    card(palette)
-        .gap(px(space::XXS))
-        .p(px(space::XS))
-        .children(rows)
-        .into_any_element()
+    card.gap(px(space::XS)).children(rows).into_any_element()
+}
+
+impl SectionPanel for OverviewPanel {
+    fn header_tools(
+        &mut self,
+        _: &StreamglassPalette,
+        accent: &PlatformAccent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(device) = self.controlled_device(cx) else {
+            return Vec::new();
+        };
+        let d = &device.summary;
+        let ready = device.running.is_none() && d.state.is_booted();
+        let mut tools = vec![
+            self.action(
+                "overview-tool-screenshot",
+                "Screenshot",
+                IconName::Camera,
+                ready && d.supports(Capability::Screenshot),
+                DeviceAction::Screenshot,
+                cx,
+            )
+            .tool()
+            .tooltip("Take a screenshot of the device")
+            .into_any_element(),
+        ];
+        let record = if d.recording {
+            self.action(
+                "overview-tool-record",
+                "Stop",
+                IconName::CircleStop,
+                device.running.is_none(),
+                DeviceAction::StopRecording,
+                cx,
+            )
+            .tool()
+            .selected(true)
+            .accent(*accent)
+            .tooltip("Stop recording the screen")
+        } else {
+            self.action(
+                "overview-tool-record",
+                "Record",
+                IconName::Video,
+                ready && d.supports(Capability::Recording),
+                DeviceAction::StartRecording,
+                cx,
+            )
+            .tool()
+            .tooltip("Record the device screen")
+        };
+        tools.push(record.into_any_element());
+        let id = d.id.clone();
+        tools.push(
+            SignalButton::new("overview-tool-refresh")
+                .icon(IconName::RefreshCw)
+                .tool()
+                .tooltip("Refresh device details")
+                .on_click(move |_, _, cx| {
+                    device_control::refresh_catalog(cx);
+                    device_control::refresh_device(id.clone(), cx);
+                })
+                .into_any_element(),
+        );
+        tools
+    }
 }
 
 impl Render for OverviewPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
+        let accent = signal::current_accent(cx);
         let controlled = self.controlled_device(cx);
         self.sync_loaded(controlled.as_ref().map(|d| &d.summary), cx);
 
-        let (device, kind, title, apps, requests, source_error) = {
+        let (device, kind, title, apps, requests, source_error, platform) = {
             let s = self.store.read(cx);
             let device = s.filters.device.clone();
             let kind = s.shell_device_kind();
@@ -653,60 +826,117 @@ impl Render for OverviewPanel {
                 s.shell_applications(device.as_deref()),
                 s.stable_filtered_count(),
                 source_error,
+                s.shell_platform(),
             )
         };
 
-        let stat = |label: &'static str, value: String| {
-            card(&palette)
-                .flex_1()
-                .min_w_0()
-                .child(muted(label, &palette))
-                .child(
-                    div()
-                        .text_size(px(typography::H1))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(SharedString::from(value)),
+        let subtitle = controlled.as_ref().map_or_else(
+            || kind.label().to_string(),
+            |d| {
+                [
+                    Some(kind.label().to_string()),
+                    d.summary.os_version.clone(),
+                    d.summary.model.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
+            },
+        );
+        let mut header_actions: Vec<AnyElement> = Vec::new();
+        if let Some(tag) = signal::platform_tag(platform, &palette) {
+            header_actions.push(tag.into_any_element());
+        }
+        header_actions.push(
+            SignalButton::new("shell-connect-device")
+                .label("Connect a device…")
+                .icon(IconName::Smartphone)
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenConnectDevice), cx))
+                .into_any_element(),
+        );
+
+        let state_value = controlled.as_ref().map_or_else(
+            || ("Not connected".to_string(), palette.muted),
+            |d| {
+                (
+                    d.summary.state.label().to_string(),
+                    status_tone(d.summary.state, &palette),
                 )
-        };
+            },
+        );
+        let stats = signal::card_grid()
+            .child(signal::stat_tile(
+                "Status",
+                state_value.0,
+                controlled
+                    .as_ref()
+                    .and_then(|d| d.running)
+                    .map(|l| SharedString::from(format!("{l}…"))),
+                state_value.1,
+                &palette,
+            ))
+            .child(signal::stat_tile(
+                "Requests",
+                requests.to_string(),
+                Some("Shown in Network".into()),
+                palette.text,
+                &palette,
+            ))
+            .child(signal::stat_tile(
+                "Apps seen",
+                apps.len().to_string(),
+                Some("Using the network".into()),
+                palette.text,
+                &palette,
+            ))
+            .when_some(controlled.as_ref(), |el, d| {
+                el.child(signal::stat_tile(
+                    "Captures",
+                    d.media.len().to_string(),
+                    Some("Screenshots and recordings".into()),
+                    palette.text,
+                    &palette,
+                ))
+            });
 
-        let subtitle = controlled
-            .as_ref()
-            .and_then(|d| d.summary.model.clone())
-            .map_or_else(
-                || kind.label().to_string(),
-                |model| format!("{} · {model}", kind.label()),
-            );
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(space::LG))
-            .child(icon(device_kind_icon(kind), 28., palette.text_secondary))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(components::h2(title).truncate())
-                    .child(muted(subtitle, &palette)),
-            )
-            .child(primary_button(
-                "shell-connect-device",
-                "Connect a device…",
-                false,
-                |_, window, cx| window.dispatch_action(Box::new(OpenConnectDevice), cx),
-            ));
+        let mut cards = signal::card_grid();
+        match &controlled {
+            Some(d) => {
+                let link_enabled = d.running.is_none()
+                    && d.summary.state.is_booted()
+                    && d.summary.supports(Capability::OpenUrl);
+                cards = cards
+                    .child(self.render_device_card(d, &accent, &palette, cx))
+                    .child(self.render_app_card(d, &accent, &palette, cx));
+                if d.summary.supports(Capability::OpenUrl) {
+                    cards = cards.child(self.render_link_card(link_enabled, &accent, &palette, cx));
+                }
+                cards = cards.child(render_media(&d.media, &accent, &palette));
+            }
+            None => {
+                cards = cards.child(signal::notice(
+                    device_kind_icon(kind),
+                    "Device controls",
+                    quick_actions_hint(kind, device.is_some(), source_error),
+                    None,
+                    &accent,
+                    &palette,
+                ));
+            }
+        }
 
         let app_rows = apps.iter().take(OVERVIEW_APPS_MAX).map(|app| {
             let id = app.id.clone();
             div()
                 .id(SharedString::from(format!("shell-overview-app-{}", app.id)))
+                .w_full()
+                .min_h(px(32.))
                 .flex()
                 .items_center()
                 .gap(px(space::MD))
                 .px(px(space::MD))
-                .py(px(space::SM))
-                .rounded(px(radii::SELECTED_ROW))
+                .rounded(px(radii::CONTROL))
                 .cursor_pointer()
                 .hover(|s| s.bg(palette.hover.to_hsla()))
                 .tooltip_text(format!("Show {} in Network", app.name))
@@ -717,59 +947,62 @@ impl Render for OverviewPanel {
                         s.select_shell_section(ShellSection::Network);
                     });
                 })
-                .child(div().flex_1().min_w_0().truncate().child(app.name.clone()))
-                .child(muted(app.count.to_string(), &palette))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(typography::LABEL))
+                        .child(app.name.clone()),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(typography::CAPTION))
+                        .text_color(palette.text_secondary.to_hsla())
+                        .child(SharedString::from(format!("{} requests", app.count))),
+                )
+                .child(icon(IconName::ChevronRight, 14., palette.muted))
                 .into_any_element()
         });
-
-        let quick_actions = match &controlled {
-            Some(d) => self.render_quick_actions(d, &palette, cx),
-            None => muted(
-                quick_actions_hint(kind, device.is_some(), source_error),
+        let apps_card = signal::card(&palette)
+            .w_full()
+            .child(signal::card_header(
+                IconName::Network,
+                "Apps using the network",
+                Some("Click an app to see its requests.".into()),
+                None,
+                &accent,
                 &palette,
-            )
-            .into_any_element(),
-        };
-        let media = controlled
-            .as_ref()
-            .map(|d| render_media(&d.media, &palette));
+            ))
+            .map(|el| {
+                if apps.is_empty() {
+                    el.child(muted_line(
+                        "No requests from this device yet. Turn on recording and use an app.",
+                        &palette,
+                    ))
+                } else {
+                    el.gap(px(space::XS)).children(app_rows)
+                }
+            });
 
         div()
-            .w_full()
-            .max_w(px(760.))
-            .mx_auto()
-            .p(px(space::XXXL))
-            .flex()
-            .flex_col()
-            .gap(px(space::LG))
-            .child(header)
+            .id("overview-page")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(palette.bg.to_hsla())
             .child(
-                div()
-                    .flex()
-                    .gap(px(space::LG))
-                    .child(stat("Requests in view", requests.to_string()))
-                    .child(stat("Apps seen", apps.len().to_string())),
+                signal::page()
+                    .child(signal::page_header(
+                        title,
+                        Some(subtitle.into()),
+                        header_actions,
+                        &palette,
+                    ))
+                    .child(stats)
+                    .child(cards)
+                    .child(apps_card),
             )
-            .child(h3("Quick actions", &palette))
-            .child(quick_actions)
-            .when_some(media, |el, media| {
-                el.child(h3("Screenshots and recordings", &palette))
-                    .child(media)
-            })
-            .child(h3("Apps", &palette))
-            .child(if apps.is_empty() {
-                muted(
-                    "No app traffic from this device yet. Start capture and use an app.",
-                    &palette,
-                )
-                .into_any_element()
-            } else {
-                card(&palette)
-                    .gap(px(space::XXS))
-                    .p(px(space::XS))
-                    .children(app_rows)
-                    .into_any_element()
-            })
     }
 }
 
@@ -787,13 +1020,14 @@ fn quick_actions_hint(kind: DeviceKind, picked: bool, source_error: Option<Strin
     match kind {
         DeviceKind::IosSimulator | DeviceKind::AndroidEmulator | DeviceKind::AndroidDevice => {
             source_error.unwrap_or_else(|| {
-                "Looking for this device… If it was removed, pick another device.".to_string()
+                "Looking for this device. If it was removed, pick another one at the top left."
+                    .to_string()
             })
         }
         _ if !picked => {
-            "Pick a simulator, emulator or Android device in the device switcher to use quick actions."
+            "Choose an iPhone simulator or an Android device at the top left to use these controls."
                 .to_string()
         }
-        _ => "Quick actions work with simulators, emulators and Android devices.".to_string(),
+        _ => "These controls work with iPhone simulators and Android devices.".to_string(),
     }
 }

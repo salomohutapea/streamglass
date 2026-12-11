@@ -4297,6 +4297,16 @@ impl AppStore {
         DeviceKind::of(self.filters.device.as_deref())
     }
 
+    /// Platform accent for the chrome: the device in view while the device app is on.
+    #[must_use]
+    pub fn shell_platform(&self) -> crate::theme::Platform {
+        if self.device_shell_enabled() {
+            self.shell_device_kind().platform()
+        } else {
+            crate::theme::Platform::Neutral
+        }
+    }
+
     /// The saved section when the current device offers it, otherwise Network.
     #[must_use]
     pub fn shell_section(&self) -> ShellSection {

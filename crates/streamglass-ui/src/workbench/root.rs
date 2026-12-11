@@ -17,7 +17,7 @@ use super::common::{self, TooltipText as _};
 use super::device_switcher::SwitcherMenu;
 use super::filter_bar::FilterBar;
 use super::footer;
-use super::overview::OverviewPanel;
+use super::panels::SectionPanels;
 use super::sections;
 use super::sidebar::{self, Sidebar};
 use super::toolbar::Toolbar;
@@ -176,7 +176,7 @@ pub struct WorkbenchRoot {
     filter_bar: Entity<FilterBar>,
     table: Entity<TrafficTable>,
     /// Device-first shell's Overview; built the first time it is shown.
-    overview: Option<Entity<OverviewPanel>>,
+    panels: SectionPanels,
     /// Phase 3.3 mounts `InspectorPanel` (and `OverlayHost` above everything) here.
     inspector: Option<AnyView>,
     overlay_host: Option<AnyView>,
@@ -226,7 +226,7 @@ impl WorkbenchRoot {
             sidebar,
             filter_bar,
             table,
-            overview: None,
+            panels: SectionPanels::default(),
             inspector: None,
             overlay_host: None,
             split_focus: [
@@ -715,23 +715,24 @@ impl Render for WorkbenchRoot {
 
         // Without the shell this is today's workbench; with it, the workbench is the Network
         // section beside the section rail.
-        let body = match shell_section {
+        let panel = match shell_section {
             Some(section) if section != ShellSection::Network => {
-                let overview = if section == ShellSection::Overview {
-                    self.overview
-                        .get_or_insert_with(|| cx.new(|cx| OverviewPanel::new(window, cx)))
-                        .clone()
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                };
+                self.panels.get(section, window, cx)
+            }
+            _ => None,
+        };
+        let header = panel.as_ref().map(|(_, header)| header.clone());
+        self.toolbar
+            .update(cx, |toolbar, cx| toolbar.set_section_header(header, cx));
+        let body = match panel {
+            Some((view, _)) => {
                 let s = self.store.read(cx);
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .child(sections::render_section_rail(s, &palette))
-                    .child(sections::render_section(s, &palette, overview))
+                    .child(sections::render_section(&palette, view))
                     // Hidden workbench views must not leave their glass layers on screen.
                     .children(
                         ["sb", "fb", "tbl", "insp"]

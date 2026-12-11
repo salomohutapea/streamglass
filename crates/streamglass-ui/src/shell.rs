@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::state::is_loopback_device_id;
+use crate::theme::Platform;
 
 /// Environment override: `1` forces the shell on, `0` forces it off, anything else defers to
 /// the saved preference.
@@ -91,12 +92,12 @@ impl ShellSection {
     pub fn summary(self) -> &'static str {
         match self {
             Self::Overview => "The device, the app and quick actions at a glance.",
-            Self::Activity => "One timeline of requests, log lines and device actions.",
-            Self::Network => "Captured traffic, breakpoints, scripts and tools.",
-            Self::Logs => "A live log stream with level, tag and text filters.",
-            Self::Storage => "UserDefaults, SharedPreferences, SQLite and files for the app.",
-            Self::Simulate => "Location, routes, offline mode and network conditions.",
-            Self::Inspect => "View hierarchy, accessibility audit and design overlays.",
+            Self::Activity => "Everything that happened on this device, newest first.",
+            Self::Network => "Requests the app made, with tools to pause and change them.",
+            Self::Logs => "Messages the app writes while it runs.",
+            Self::Storage => "Files and saved settings inside the app.",
+            Self::Simulate => "Change location, network speed, text size and contrast.",
+            Self::Inspect => "What is on screen, with an accessibility check.",
         }
     }
 }
@@ -142,6 +143,16 @@ impl DeviceKind {
             Self::AndroidEmulator => "Android emulator",
             Self::AndroidDevice => "Android device",
             Self::NetworkClient => "Network client",
+        }
+    }
+
+    /// Which platform accent colors the chrome for this kind.
+    #[must_use]
+    pub fn platform(self) -> Platform {
+        match self {
+            Self::IosSimulator => Platform::Apple,
+            Self::AndroidEmulator | Self::AndroidDevice => Platform::Android,
+            _ => Platform::Neutral,
         }
     }
 

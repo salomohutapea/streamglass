@@ -17,6 +17,7 @@ pub mod device_switcher;
 pub mod filter_bar;
 pub mod footer;
 pub mod overview;
+pub mod panels;
 pub mod root;
 pub mod sections;
 pub mod sidebar;

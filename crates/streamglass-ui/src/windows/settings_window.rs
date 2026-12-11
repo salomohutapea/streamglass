@@ -1293,7 +1293,7 @@ impl SettingsWindow {
         let glass_chrome = store.prefs.glass_chrome;
         let device_shell = store.device_shell_enabled();
         let mut device_shell_detail = String::from(
-            "Preview: a device and app switcher in the title bar and a section rail, with today's workbench as the Network section.",
+            "Off: Streamglass shows only network traffic. On: adds Overview, Activity, Logs, Storage, Simulate and Inspect for iOS simulators and Android devices.",
         );
         if store.device_shell_override.is_some() {
             device_shell_detail.push_str(&format!(
@@ -1387,7 +1387,7 @@ impl SettingsWindow {
                     .into_any_element(),
                     ui::toggle_row(
                         "device-shell",
-                        "Device-first layout",
+                        "iPhone and Android tools",
                         Some(device_shell_detail.into()),
                         device_shell,
                         |on: &bool, _window: &mut Window, cx: &mut App| {

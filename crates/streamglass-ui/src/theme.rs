@@ -418,23 +418,23 @@ impl StreamglassPalette {
     /// Return the dark theme palette.
     #[must_use]
     pub fn dark() -> Self {
-        let accent = Color::hex(0x6b8bff);
+        let accent = Color::hex(0x6f9bff);
         Self {
             mode: ThemeMode::Dark,
             bg: Color::hex(0x0f1012),
-            sidebar: Color::hex(0x131417),
-            panel: Color::hex(0x131417),
-            raised: Color::hex(0x1a1b1f),
-            hover: Color::hex(0x1f2126),
-            input: Color::hex(0x14151a),
-            line_subtle: Color::hex(0x1d1f24),
-            line: Color::hex(0x292c33),
-            line_strong: Color::hex(0x363a43),
-            text: Color::hex(0xd7d9dd),
-            text_secondary: Color::hex(0xa8acb4),
-            muted: Color::hex(0x868b94),
+            sidebar: Color::hex(0x15161a),
+            panel: Color::hex(0x15161a),
+            raised: Color::hex(0x1b1c20),
+            hover: Color::hex(0x1c1d22),
+            input: Color::hex(0x15161a),
+            line_subtle: Color::hex(0x1f2125),
+            line: Color::hex(0x25272c),
+            line_strong: Color::hex(0x33363c),
+            text: Color::hex(0xe4e5e8),
+            text_secondary: Color::hex(0xa9adb4),
+            muted: Color::hex(0x8b9099),
             accent,
-            danger: Color::hex(0xf26d6a),
+            danger: Color::hex(0xff7a72),
             selection: Color::hex(0x2b3765),
             selection_hover: Color::hex(0x334277),
             selection_border: Color::hex(0x4f66bd),
@@ -452,13 +452,13 @@ impl StreamglassPalette {
             row_a: Color::hex(0x0f1012),
             row_b: Color::hex(0x151619),
             row_hover: Color::hex(0x1d1f24),
-            q_get: Color::hex(0x3ecf8e),
-            q_ok: Color::hex(0x3ecf8e),
-            q_post: Color::hex(0xe8a23d),
-            q_warn: Color::hex(0xe8a23d),
-            q_put: Color::hex(0x6b8bff),
-            q_delete: Color::hex(0xf26d6a),
-            q_on_accent: Color::WHITE,
+            q_get: Color::hex(0x53cf8c),
+            q_ok: Color::hex(0x53cf8c),
+            q_post: Color::hex(0xeeb14f),
+            q_warn: Color::hex(0xeeb14f),
+            q_put: accent,
+            q_delete: Color::hex(0xff7a72),
+            q_on_accent: Color::hex(0x0f1012),
             signal_online: Color::hex(0x76bd8b),
             tls_warning_fallback: Color::hex(0xb7791f),
             event_gap_long: Color::hex(0xd9a441),
@@ -507,23 +507,23 @@ impl StreamglassPalette {
     /// Return the light theme palette.
     #[must_use]
     pub fn light() -> Self {
-        let accent = Color::hex(0x3f5fe0);
+        let accent = Color::hex(0x2f63e6);
         Self {
             mode: ThemeMode::Light,
-            bg: Color::hex(0xffffff),
-            sidebar: Color::hex(0xf8f8fa),
-            panel: Color::hex(0xf8f8fa),
-            raised: Color::hex(0xf1f1f4),
-            hover: Color::hex(0xeaeaef),
+            bg: Color::hex(0xf6f6f4),
+            sidebar: Color::hex(0xf6f6f4),
+            panel: Color::hex(0xffffff),
+            raised: Color::hex(0xf1f1ee),
+            hover: Color::hex(0xf0f0ed),
             input: Color::hex(0xffffff),
-            line_subtle: Color::hex(0xececf1),
-            line: Color::hex(0xdedee5),
-            line_strong: Color::hex(0xc6c8d1),
-            text: Color::hex(0x1f2024),
-            text_secondary: Color::hex(0x4c5058),
-            muted: Color::hex(0x60646d),
+            line_subtle: Color::hex(0xecece8),
+            line: Color::hex(0xe4e4df),
+            line_strong: Color::hex(0xd3d3cd),
+            text: Color::hex(0x18191b),
+            text_secondary: Color::hex(0x4a4d52),
+            muted: Color::hex(0x62666d),
             accent,
-            danger: Color::hex(0xc93a37),
+            danger: Color::hex(0xc93131),
             selection: Color::hex(0xd5ddfa),
             selection_hover: Color::hex(0xc8d2f8),
             selection_border: Color::hex(0x8fa2ea),
@@ -541,12 +541,12 @@ impl StreamglassPalette {
             row_a: Color::hex(0xffffff),
             row_b: Color::hex(0xf6f6f8),
             row_hover: Color::hex(0xececf0),
-            q_get: Color::hex(0x188a5a),
-            q_ok: Color::hex(0x188a5a),
-            q_post: Color::hex(0xa8680f),
-            q_warn: Color::hex(0xa8680f),
-            q_put: Color::hex(0x3f5fe0),
-            q_delete: Color::hex(0xc93a37),
+            q_get: Color::hex(0x13804b),
+            q_ok: Color::hex(0x13804b),
+            q_post: Color::hex(0x9a5f00),
+            q_warn: Color::hex(0x9a5f00),
+            q_put: accent,
+            q_delete: Color::hex(0xc93131),
             // `--q-on-accent` is not redefined for light, so it stays #fff.
             q_on_accent: Color::WHITE,
             signal_online: Color::hex(0x76bd8b),
@@ -595,6 +595,30 @@ impl StreamglassPalette {
             rule_menu_shadow: Color::hexa(0x00000055),
             walkthrough_shadow: Color::hexa(0x00000077),
             walkthrough_dim: Color::BLACK.opacity(0.30),
+        }
+    }
+
+    /// The accent of the platform in view: blue for Apple, green for Android. Text on
+    /// [`PlatformAccent::accent`] uses [`PlatformAccent::on_accent`], which meets WCAG AA.
+    #[must_use]
+    pub fn platform(&self, platform: Platform) -> PlatformAccent {
+        let dark = self.mode.is_dark();
+        let accent = match (platform, dark) {
+            (Platform::Neutral, _) => self.accent,
+            (Platform::Apple, false) => Color::hex(0x2f63e6),
+            (Platform::Apple, true) => Color::hex(0x6f9bff),
+            (Platform::Android, false) => Color::hex(0x0f7a47),
+            (Platform::Android, true) => Color::hex(0x45d38a),
+        };
+        let on_accent = if accent.contrast_ratio(Color::WHITE) >= 4.5 {
+            Color::WHITE
+        } else {
+            self.bg
+        };
+        PlatformAccent {
+            accent,
+            soft: accent.opacity(if dark { 0.14 } else { 0.09 }),
+            on_accent,
         }
     }
 
@@ -921,6 +945,36 @@ impl FromStr for RowHighlight {
     }
 }
 
+/// Which platform's accent colors the chrome; always shown with an icon and a label too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Platform {
+    #[default]
+    Neutral,
+    Apple,
+    Android,
+}
+
+impl Platform {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Neutral => "",
+            Self::Apple => "iOS",
+            Self::Android => "Android",
+        }
+    }
+}
+
+/// Accent colors for one platform in one theme mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformAccent {
+    pub accent: Color,
+    /// Quiet fill behind accent icons and selected chips.
+    pub soft: Color,
+    /// Text and icons drawn on [`Self::accent`].
+    pub on_accent: Color,
+}
+
 // ---------------------------------------------------------------------------
 // Typography
 // ---------------------------------------------------------------------------
@@ -960,6 +1014,33 @@ pub mod typography {
     pub const ABOUT_TITLE: f32 = 20.0;
     pub const CODE: f32 = 12.0;
     pub const CODE_LINE_HEIGHT: f32 = 20.0;
+    pub const PAGE_TITLE: f32 = 21.0;
+    pub const PAGE_SUBTITLE: f32 = 13.0;
+    pub const CARD_TITLE: f32 = 14.0;
+    pub const BODY: f32 = 13.0;
+    pub const LABEL: f32 = 12.0;
+    pub const CAPTION: f32 = 11.5;
+    pub const STAT: f32 = 26.0;
+    pub const RAIL_GROUP: f32 = 11.0;
+}
+
+/// Page layout for the device sections: one rhythm for headers, cards and gaps.
+pub mod layout {
+    pub const PAGE_PAD_X: f32 = 28.0;
+    pub const PAGE_PAD_TOP: f32 = 22.0;
+    pub const PAGE_PAD_BOTTOM: f32 = 28.0;
+    pub const PAGE_GAP: f32 = 16.0;
+    pub const PAGE_MAX_WIDTH: f32 = 1120.0;
+    pub const CARD_PAD: f32 = 16.0;
+    pub const CARD_MIN_WIDTH: f32 = 300.0;
+    pub const STAT_MIN_WIDTH: f32 = 160.0;
+    pub const CONTROL_HEIGHT: f32 = 28.0;
+    pub const CHIP_HEIGHT: f32 = 24.0;
+    pub const ICON_CHIP: f32 = 28.0;
+    pub const RAIL_ITEM_HEIGHT: f32 = 32.0;
+    pub const TABLE_ROW_HEIGHT: f32 = 34.0;
+    pub const TABLE_HEAD_HEIGHT: f32 = 30.0;
+    pub const FOCUS_RING: f32 = 2.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,7 +1097,7 @@ pub mod metrics {
     pub const SIDEBAR_HOVER_WIDTH: f32 = 216.0;
     pub const SIDEBAR_SPLITTER: f32 = 5.0;
     /// Device-first shell: the section rail left of the sidebar.
-    pub const SECTION_RAIL_WIDTH: f32 = 64.0;
+    pub const SECTION_RAIL_WIDTH: f32 = 184.0;
     pub const SPLITTER_KEY_STEP: f32 = 10.0;
 
     // Inspector
@@ -1083,7 +1164,10 @@ pub mod metrics {
 
 /// Border radii (§2.2 "Radii").
 pub mod radii {
-    pub const BUTTON: f32 = 6.0;
+    pub const BUTTON: f32 = 7.0;
+    /// Buttons, inputs, tools and rail items in the device sections.
+    pub const CONTROL: f32 = 7.0;
+    pub const CHIP: f32 = 6.0;
     pub const INPUT: f32 = 5.0;
     pub const HEADER_SEARCH: f32 = 7.0;
     pub const FILTER_CONDITION: f32 = 7.0;
@@ -1095,7 +1179,7 @@ pub mod radii {
     pub const SELECTED_ROW: f32 = 7.0;
     pub const COLUMN_MENU_ITEM: f32 = 5.0;
     pub const BADGE: f32 = 4.0;
-    pub const CARD: f32 = 6.0;
+    pub const CARD: f32 = 10.0;
     pub const CALLOUT: f32 = 8.0;
     pub const DOMAIN_NODE: f32 = 6.0;
     pub const SPOTLIGHT: f32 = 8.0;
@@ -1559,15 +1643,57 @@ mod tests {
     }
 
     #[test]
+    fn text_and_accents_meet_wcag_aa_in_both_modes() {
+        for p in [StreamglassPalette::dark(), StreamglassPalette::light()] {
+            for surface in [p.bg, p.panel] {
+                for (name, fg) in [
+                    ("text", p.text),
+                    ("secondary", p.text_secondary),
+                    ("ok", p.q_ok),
+                    ("warn", p.q_warn),
+                    ("danger", p.danger),
+                ] {
+                    let ratio = fg.contrast_ratio(surface);
+                    assert!(ratio >= 4.5, "{:?} {name} on {surface:?}: {ratio}", p.mode);
+                }
+                for platform in [Platform::Neutral, Platform::Apple, Platform::Android] {
+                    let a = p.platform(platform);
+                    assert!(
+                        a.accent.contrast_ratio(surface) >= 4.5,
+                        "{:?} {platform:?}",
+                        p.mode
+                    );
+                    assert!(
+                        a.on_accent.contrast_ratio(a.accent) >= 4.5,
+                        "{:?} {platform:?}",
+                        p.mode
+                    );
+                }
+            }
+            assert!(
+                p.q_on_accent.contrast_ratio(p.accent) >= 4.5,
+                "{:?}",
+                p.mode
+            );
+            assert_ne!(
+                p.platform(Platform::Apple).accent,
+                p.platform(Platform::Android).accent
+            );
+        }
+        assert_eq!(Platform::Apple.label(), "iOS");
+        assert_eq!(Platform::Android.label(), "Android");
+    }
+
+    #[test]
     fn final_dark_tokens_match_css() {
         let p = StreamglassPalette::dark();
         assert_eq!(p.bg.to_hex_string(), "#0f1012");
         assert_eq!(p.sidebar, p.panel);
-        assert_eq!(p.raised.to_hex_string(), "#1a1b1f");
-        assert_eq!(p.line.to_hex_string(), "#292c33");
-        assert_eq!(p.text.to_hex_string(), "#d7d9dd");
-        assert_eq!(p.muted.to_hex_string(), "#868b94");
-        assert_eq!(p.accent.to_hex_string(), "#6b8bff");
+        assert_eq!(p.raised.to_hex_string(), "#1b1c20");
+        assert_eq!(p.line.to_hex_string(), "#25272c");
+        assert_eq!(p.text.to_hex_string(), "#e4e5e8");
+        assert_eq!(p.muted.to_hex_string(), "#8b9099");
+        assert_eq!(p.accent.to_hex_string(), "#6f9bff");
         // active-states.css overrides style.css (#1b2133).
         assert_eq!(p.selection.to_hex_string(), "#2b3765");
         // §M.10: traffic rows use a distinct token.
@@ -1580,7 +1706,8 @@ mod tests {
     #[test]
     fn final_light_tokens_match_css() {
         let p = StreamglassPalette::light();
-        assert_eq!(p.bg.to_hex_string(), "#ffffff");
+        assert_eq!(p.bg.to_hex_string(), "#f6f6f4");
+        assert_eq!(p.panel.to_hex_string(), "#ffffff");
         assert_eq!(p.selection.to_hex_string(), "#d5ddfa");
         assert_eq!(p.traffic_selection.to_hex_string(), "#d0dafa");
         assert_eq!(p.q_on_accent, Color::WHITE);

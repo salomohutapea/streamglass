@@ -11,7 +11,7 @@ use crate::{SharedBridge, store};
 /// Saved screenshots and recordings listed on the Overview.
 pub const MEDIA_LIMIT: usize = 6;
 
-fn spawn<T: Send + 'static>(
+pub(crate) fn spawn<T: Send + 'static>(
     cx: &mut App,
     op: impl FnOnce(SharedBridge) -> BridgeResult<T> + Send + 'static,
     done: impl FnOnce(BridgeResult<T>, &mut App) + 'static,
