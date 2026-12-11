@@ -1,7 +1,7 @@
 //! Device-first shell: reads the device catalog and runs typed device actions through the bridge.
 //! The engine validates every action; this module only tracks what is running and reports back.
 
-use gpui_kit::App;
+use gpui_kit::{App, AppContext as _};
 use streamglass_platform::device_control::{Capability, DeviceAction};
 
 use super::common;
