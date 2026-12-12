@@ -10,6 +10,7 @@ use parking_lot::Mutex;
 use super::activity::{ActivityEntry, ActivityLog};
 use super::android::AndroidDriver;
 use super::family::{DeviceDriver, DeviceFamily};
+use super::input::{DeviceKey, InputCommand, InputSupport, ScreenPoint};
 use super::inspect::ViewTree;
 use super::logs::{LogBatch, LogHub, LogQuery};
 use super::process::{ProcessSpawner, TokioProcessSpawner};
@@ -281,6 +282,51 @@ impl DeviceHub {
             let _ = std::fs::remove_file(dir.join(format!("{key}-{}.png", n - FRAMES_KEPT)));
         }
         Ok(target)
+    }
+
+    /// Whether the screen can be touched, or only watched, with the reason when it can't.
+    pub async fn input_support(&self, device_id: &str) -> Result<InputSupport, PlatformError> {
+        let input = self.feature(device_id, |f| f.input.clone(), Capability::Input)?;
+        Ok(input.support(device_id).await)
+    }
+
+    pub async fn send_input(
+        &self,
+        device_id: &str,
+        command: InputCommand,
+    ) -> Result<(), PlatformError> {
+        match command {
+            InputCommand::Tap { at } => self.tap(device_id, at).await,
+            InputCommand::Drag { from, to, millis } => self.drag(device_id, from, to, millis).await,
+            InputCommand::Type { text } => self.type_text(device_id, &text).await,
+            InputCommand::Press { key } => self.press_key(device_id, key).await,
+        }
+    }
+
+    pub async fn tap(&self, device_id: &str, at: ScreenPoint) -> Result<(), PlatformError> {
+        let input = self.feature(device_id, |f| f.input.clone(), Capability::Input)?;
+        input.tap(device_id, at).await
+    }
+
+    pub async fn drag(
+        &self,
+        device_id: &str,
+        from: ScreenPoint,
+        to: ScreenPoint,
+        millis: u32,
+    ) -> Result<(), PlatformError> {
+        let input = self.feature(device_id, |f| f.input.clone(), Capability::Input)?;
+        input.drag(device_id, from, to, millis).await
+    }
+
+    pub async fn type_text(&self, device_id: &str, text: &str) -> Result<(), PlatformError> {
+        let input = self.feature(device_id, |f| f.input.clone(), Capability::Input)?;
+        input.type_text(device_id, text).await
+    }
+
+    pub async fn press_key(&self, device_id: &str, key: DeviceKey) -> Result<(), PlatformError> {
+        let input = self.feature(device_id, |f| f.input.clone(), Capability::Input)?;
+        input.press(device_id, key).await
     }
 
     pub async fn shutdown(&self) {

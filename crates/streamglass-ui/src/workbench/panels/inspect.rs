@@ -2,23 +2,20 @@
 //! the details of whatever is picked. The view tree is read when asked; the live picture
 //! refreshes about once a second while the section is on screen.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    div, img,
 };
-use image::Frame;
 use streamglass_platform::device_control::{
     Capability, DeviceSummary, IssueKind, ViewNode, ViewTree,
 };
 
 use super::{Gate, SectionPanel, Throttle, Ticker, fetch, gate, gated_page, scroll_page};
-use crate::bridge::BridgeError;
 use crate::components::signal::{self, SignalButton};
 use crate::components::{TooltipText as _, icon};
 use crate::shell::ShellSection;
@@ -26,18 +23,12 @@ use crate::theme::{
     ActiveStreamglassTheme, Color, PlatformAccent, StreamglassPalette, layout, radii, space,
     typography,
 };
+use crate::workbench::picture::{self, Picture};
 use crate::zoom::px;
 
 const LIVE_EVERY: Duration = Duration::from_secs(1);
 const SCREEN_WIDTH: f32 = 300.;
 const MAX_ROWS: usize = 600;
-
-/// A decoded screen picture ready for the GPU, with its size in pixels.
-struct Picture {
-    image: Arc<RenderImage>,
-    width: u32,
-    height: u32,
-}
 
 pub struct InspectPanel {
     device: Option<String>,
@@ -131,7 +122,7 @@ impl InspectPanel {
             cx,
             move |bridge| {
                 let path = bridge.device_frame(device)?;
-                decode(&std::fs::read(&path).map_err(|e| BridgeError::Io(e.to_string()))?)
+                picture::load(&path)
             },
             move |this, result, cx| {
                 this.reading_picture = false;
@@ -139,13 +130,8 @@ impl InspectPanel {
                     return;
                 }
                 if let Ok((width, height, pixels)) = result {
-                    let Some(buffer) = image::RgbaImage::from_raw(width, height, pixels) else {
+                    let Some(next) = Picture::from_pixels(width, height, pixels) else {
                         return;
-                    };
-                    let next = Picture {
-                        image: Arc::new(RenderImage::new([Frame::new(buffer)])),
-                        width,
-                        height,
                     };
                     if let Some(old) = this.picture.replace(next) {
                         cx.drop_image(old.image, None);
@@ -488,17 +474,6 @@ impl InspectPanel {
     }
 }
 
-/// Decode a PNG into BGRA pixels for [`RenderImage`], off the UI thread.
-fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), BridgeError> {
-    let mut rgba = image::load_from_memory(bytes)
-        .map_err(|e| BridgeError::Io(format!("The screen picture could not be read: {e}")))?
-        .into_rgba8();
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    Ok((rgba.width(), rgba.height(), rgba.into_raw()))
-}
-
 fn flatten<'a>(
     node: &'a ViewNode,
     path: &mut Vec<usize>,
@@ -753,16 +728,5 @@ mod tests {
     fn friendly_names_quote_labels() {
         assert_eq!(friendly(&node(Some("Pay"), vec![])), "“Pay”");
         assert_eq!(friendly(&node(None, vec![])), "Button");
-    }
-
-    #[test]
-    fn decode_turns_png_into_bgra() {
-        let mut png = Vec::new();
-        image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]))
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        let (w, h, pixels) = decode(&png).unwrap();
-        assert_eq!((w, h), (1, 1));
-        assert_eq!(pixels, vec![30, 20, 10, 255]);
     }
 }

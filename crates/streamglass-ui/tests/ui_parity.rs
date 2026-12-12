@@ -2322,10 +2322,10 @@ fn shortcuts_and_key_bindings_are_complete_and_parse() {
 // ===========================================================================
 
 #[test]
-fn bridge_exposes_exactly_86_operations_including_keyed_codec_hooks() {
-    assert_eq!(BRIDGE_OPERATIONS.len(), 86);
+fn bridge_exposes_exactly_88_operations_including_keyed_codec_hooks() {
+    assert_eq!(BRIDGE_OPERATIONS.len(), 88);
     let unique: HashSet<_> = BRIDGE_OPERATIONS.iter().collect();
-    assert_eq!(unique.len(), 86);
+    assert_eq!(unique.len(), 88);
     for op in [
         "set_codec_key",
         "decode_record",

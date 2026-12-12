@@ -26,6 +26,7 @@ pub fn section_icon(section: ShellSection) -> IconName {
         ShellSection::Storage => IconName::HardDrive,
         ShellSection::Simulate => IconName::Crosshair,
         ShellSection::Inspect => IconName::Layers,
+        ShellSection::Screen => IconName::Smartphone,
     }
 }
 

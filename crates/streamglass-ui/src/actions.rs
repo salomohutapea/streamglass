@@ -107,6 +107,7 @@ gpui_kit::actions!(
         ShowStorageSection,
         ShowSimulateSection,
         ShowInspectSection,
+        ShowScreenSection,
         OpenDeviceSwitcher,
         OpenAppPicker,
         // --- Help / Window ---
@@ -268,6 +269,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-5", ShowStorageSection, Some(WORKBENCH)),
         KeyBinding::new("ctrl-6", ShowSimulateSection, Some(WORKBENCH)),
         KeyBinding::new("ctrl-7", ShowInspectSection, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-8", ShowScreenSection, Some(WORKBENCH)),
         KeyBinding::new("ctrl-cmd-d", OpenDeviceSwitcher, Some(WORKBENCH)),
         KeyBinding::new("ctrl-cmd-a", OpenAppPicker, Some(WORKBENCH)),
         // Traffic table (App.tsx:458-466)

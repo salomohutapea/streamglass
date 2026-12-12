@@ -1,6 +1,7 @@
 //! Android emulators and USB or Wi-Fi devices through `adb`. Logs, storage and view
 //! inspection live in submodules, each implementing one feature trait.
 
+mod input;
 mod inspect;
 mod logs;
 mod storage;
@@ -878,6 +879,56 @@ mod tests {
             .filter(|a| !a[4].starts_with("getprop"))
             .map(|a| a[4].clone())
             .collect()
+    }
+
+    fn input_runner() -> MockCommandRunner {
+        MockCommandRunner::from_sync(|_, args, _| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            Ok(CommandOutput::ok(match args.as_slice() {
+                ["devices"] => "List of devices attached\nemulator-5554\tdevice\n",
+                [_, _, "emu", "avd", "name"] => "Pixel_8_API_35\nOK",
+                [_, _, "shell", "wm size"] => "Physical size: 1000x2000",
+                [_, _, "shell", "settings get system user_rotation"] => "3",
+                [_, _, "shell", line] if line.starts_with("getprop") => "15\nsdk_gphone64",
+                _ => "",
+            }))
+        })
+    }
+
+    #[tokio::test]
+    async fn touches_become_pixel_positions_on_the_device() {
+        let runner = input_runner();
+        let (hub, root) = hub(runner.clone(), Arc::new(MockSpawner::default()));
+        hub.tap(EMU, super::super::ScreenPoint::new(0.5, 0.25))
+            .await
+            .unwrap();
+        hub.drag(
+            EMU,
+            super::super::ScreenPoint::new(0.5, 0.8),
+            super::super::ScreenPoint::new(0.5, 0.2),
+            10,
+        )
+        .await
+        .unwrap();
+        hub.type_text(EMU, "hi there").await.unwrap();
+        hub.press_key(EMU, super::super::DeviceKey::Back)
+            .await
+            .unwrap();
+        hub.press_key(EMU, super::super::DeviceKey::RotateRight)
+            .await
+            .unwrap();
+        let lines = shells(&runner);
+        assert!(lines.contains(&"input tap 500 500".to_string()));
+        assert!(lines.contains(&"input swipe 500 1600 500 400 80".to_string()));
+        assert!(lines.contains(&"input text 'hi%sthere'".to_string()));
+        assert!(lines.contains(&"input keyevent 4".to_string()));
+        assert!(lines.contains(&"settings put system user_rotation 0".to_string()));
+        assert!(hub.type_text(EMU, "line\nbreak").await.is_err());
+        assert_eq!(
+            hub.input_support(EMU).await.unwrap(),
+            super::super::InputSupport::Ready
+        );
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]

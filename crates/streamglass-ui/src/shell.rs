@@ -28,11 +28,12 @@ pub enum ShellSection {
     Storage,
     Simulate,
     Inspect,
+    Screen,
 }
 
 impl ShellSection {
     /// Rail order; `⌃1`..`⌃7` follow it.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Overview,
         Self::Activity,
         Self::Network,
@@ -40,6 +41,7 @@ impl ShellSection {
         Self::Storage,
         Self::Simulate,
         Self::Inspect,
+        Self::Screen,
     ];
 
     #[must_use]
@@ -52,6 +54,7 @@ impl ShellSection {
             Self::Storage => "Storage",
             Self::Simulate => "Simulate",
             Self::Inspect => "Inspect",
+            Self::Screen => "Screen",
         }
     }
 
@@ -65,6 +68,7 @@ impl ShellSection {
             Self::Storage => "storage",
             Self::Simulate => "simulate",
             Self::Inspect => "inspect",
+            Self::Screen => "screen",
         }
     }
 
@@ -84,6 +88,7 @@ impl ShellSection {
             Self::Storage => "⌃5",
             Self::Simulate => "⌃6",
             Self::Inspect => "⌃7",
+            Self::Screen => "⌃8",
         }
     }
 
@@ -98,6 +103,7 @@ impl ShellSection {
             Self::Storage => "Files and saved settings inside the app.",
             Self::Simulate => "Change location, network speed, text size and contrast.",
             Self::Inspect => "What is on screen, with an accessibility check.",
+            Self::Screen => "Watch the device live and tap, swipe and type on it.",
         }
     }
 }
@@ -293,7 +299,7 @@ mod tests {
         }
         assert_eq!(ShellSection::parse("network-ish"), None);
         let shortcuts: Vec<_> = ShellSection::ALL.iter().map(|s| s.shortcut()).collect();
-        assert_eq!(shortcuts, ["⌃1", "⌃2", "⌃3", "⌃4", "⌃5", "⌃6", "⌃7"]);
+        assert_eq!(shortcuts, ["⌃1", "⌃2", "⌃3", "⌃4", "⌃5", "⌃6", "⌃7", "⌃8"]);
         assert_eq!(ShellSection::default(), ShellSection::Network);
     }
 

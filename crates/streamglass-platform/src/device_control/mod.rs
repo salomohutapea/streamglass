@@ -7,6 +7,7 @@ mod activity;
 mod android;
 mod family;
 mod hub;
+mod input;
 mod inspect;
 mod logs;
 mod media;
@@ -30,6 +31,7 @@ pub use activity::{ActivityEntry, ActivityLog};
 pub use android::{AndroidDriver, AndroidTools};
 pub use family::{DeviceDriver, DeviceFamily};
 pub use hub::DeviceHub;
+pub use input::{DeviceInput, DeviceKey, InputCommand, InputSupport, MAX_TYPED_CHARS, ScreenPoint};
 pub use inspect::{
     AccessibilityIssue, IssueKind, Rect, ScreenMirror, ViewInspector, ViewNode, ViewTree,
 };
@@ -148,6 +150,7 @@ pub enum Capability {
     Storage,
     ViewTree,
     Mirror,
+    Input,
 }
 
 impl Capability {
@@ -173,6 +176,7 @@ impl Capability {
             Self::Storage => "App storage",
             Self::ViewTree => "View hierarchy",
             Self::Mirror => "Screen mirroring",
+            Self::Input => "Touch and typing",
         }
     }
 }

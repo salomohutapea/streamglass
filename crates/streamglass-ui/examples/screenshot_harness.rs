@@ -38,7 +38,8 @@ use streamglass_core::{
 };
 use streamglass_platform::device_control::{
     ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
-    FileContents, FileEntry, LogBatch, LogLevel, LogLine, LogQuery, StoragePath, ViewTree,
+    FileContents, FileEntry, InputCommand, InputSupport, LogBatch, LogLevel, LogLine, LogQuery,
+    StoragePath, ViewTree,
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::updater::UpdateInfo;
@@ -229,6 +230,8 @@ impl UiBackendBridge for HarnessBridge {
         fn device_read_file(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<FileContents>;
         fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
         fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf>;
+        fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport>;
+        fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()>;
         fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
         fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
         fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
@@ -1065,7 +1068,9 @@ mod fixtures {
             "accessibility",
             "logs",
             "storage",
-            "viewTree"
+            "viewTree",
+            "mirror",
+            "input"
         ]);
         let android_caps = json!([
             "power",
@@ -1085,7 +1090,9 @@ mod fixtures {
             "emulatorNetwork",
             "logs",
             "storage",
-            "viewTree"
+            "viewTree",
+            "mirror",
+            "input"
         ]);
         serde_json::from_value(json!({
             "devices": [
@@ -1123,6 +1130,26 @@ mod fixtures {
             "sources": [{ "kind": "iosSimulator", "available": true, "error": null }]
         }))
         .expect("device catalog fixture")
+    }
+
+    /// A synthetic phone screen drawn with flat colour blocks; nothing here is a real capture.
+    fn phone_frame() -> PathBuf {
+        let path = std::env::temp_dir().join("streamglass-harness-phone-frame.png");
+        let mut image = image::RgbaImage::from_pixel(402, 874, image::Rgba([244, 246, 250, 255]));
+        let mut block = |x: u32, y: u32, w: u32, h: u32, color: [u8; 4]| {
+            for py in y..(y + h).min(874) {
+                for px in x..(x + w).min(402) {
+                    image.put_pixel(px, py, image::Rgba(color));
+                }
+            }
+        };
+        block(0, 0, 402, 96, [52, 120, 246, 255]);
+        block(24, 120, 260, 34, [225, 230, 240, 255]);
+        block(24, 180, 354, 180, [208, 216, 232, 255]);
+        block(24, 380, 354, 96, [225, 230, 240, 255]);
+        block(24, 640, 354, 52, [52, 120, 246, 255]);
+        image.save(&path).expect("write synthetic frame");
+        path
     }
 
     pub fn device_features() -> MockDeviceFeatures {
@@ -1237,6 +1264,14 @@ mod fixtures {
             logs: Some(logs),
             files,
             view_tree: Some(view_tree),
+            frame: Some(phone_frame()),
+            input: Some(InputSupport::Ready),
+            input_by_device: std::collections::HashMap::from([(
+                IOS_ID.to_string(),
+                InputSupport::ViewOnly {
+                    reason: "Touching the iPhone screen needs the free \"idb\" tool, which is not installed. You can still watch the screen.".into(),
+                },
+            )]),
             ..MockDeviceFeatures::default()
         }
     }

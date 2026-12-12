@@ -1,6 +1,9 @@
 //! iOS simulators through `xcrun simctl`. Logs, storage and view inspection live in
 //! submodules, each implementing one feature trait.
 
+mod input;
+
+use input::IdbSource;
 mod inspect;
 mod logs;
 mod storage;
@@ -58,6 +61,7 @@ pub struct SimulatorDriver {
     runner: Arc<dyn CommandRunner>,
     spawner: Arc<dyn ProcessSpawner>,
     recordings: Mutex<HashMap<String, Recording>>,
+    idb: IdbSource,
 }
 
 impl std::fmt::Debug for SimulatorDriver {
@@ -75,7 +79,15 @@ impl SimulatorDriver {
             runner,
             spawner,
             recordings: Mutex::new(HashMap::new()),
+            idb: IdbSource::default(),
         }
+    }
+
+    /// Driver that uses the given `idb` (or none) instead of searching for it.
+    #[must_use]
+    pub fn with_idb(mut self, idb: Option<String>) -> Self {
+        self.idb = IdbSource::Fixed(idb);
+        self
     }
 
     async fn simctl(&self, args: &[&str], timeout: Duration) -> Result<String, PlatformError> {
@@ -635,7 +647,9 @@ mod tests {
     use serde_json::json;
 
     use super::super::process::testing::MockSpawner;
-    use super::super::{DeviceHub, PermissionChange, PermissionService};
+    use super::super::{
+        DeviceHub, DeviceKey, InputSupport, PermissionChange, PermissionService, ScreenPoint,
+    };
     use super::*;
     use crate::runner::CommandOutput;
     use crate::runner::testing::MockCommandRunner;
@@ -687,6 +701,72 @@ mod tests {
                 _ => Ok(CommandOutput::ok("")),
             }
         })
+    }
+
+    fn hub_with_idb(runner: MockCommandRunner, idb: Option<&str>) -> (DeviceHub, PathBuf) {
+        let root = std::env::temp_dir().join(format!("sg-sim-{}", uuid::Uuid::new_v4()));
+        let driver = SimulatorDriver::new(Arc::new(runner), Arc::new(MockSpawner::default()))
+            .with_idb(idb.map(str::to_string));
+        let hub = DeviceHub::new(root.clone())
+            .with_family(super::super::DeviceFamily::complete(Arc::new(driver)));
+        (hub, root)
+    }
+
+    fn idb_runner() -> MockCommandRunner {
+        let list = list_json();
+        MockCommandRunner::from_sync(move |program, args, _| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            match (program, args.as_slice()) {
+                (_, ["simctl", "list", ..]) => Ok(CommandOutput::ok(list.clone())),
+                ("/fake/idb", ["describe", ..]) => Ok(CommandOutput::ok(
+                    r#"{"screen_dimensions":{"width":804,"height":1748,"density":2.0}}"#,
+                )),
+                _ => Ok(CommandOutput::ok("")),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn touches_go_through_idb_in_points() {
+        let runner = idb_runner();
+        let (hub, root) = hub_with_idb(runner.clone(), Some("/fake/idb"));
+        let id = format!("ios-simulator:{BOOTED}");
+        assert_eq!(hub.input_support(&id).await.unwrap(), InputSupport::Ready);
+        hub.tap(&id, ScreenPoint::new(0.5, 0.5)).await.unwrap();
+        hub.press_key(&id, DeviceKey::Home).await.unwrap();
+        hub.type_text(&id, "hello").await.unwrap();
+        let idb: Vec<Vec<String>> = runner
+            .argvs()
+            .into_iter()
+            .filter(|a| a[0] == "/fake/idb" && a[1] != "describe")
+            .collect();
+        assert_eq!(
+            idb[0],
+            ["/fake/idb", "ui", "tap", "--udid", BOOTED, "201", "437"]
+        );
+        assert_eq!(
+            idb[1],
+            ["/fake/idb", "ui", "button", "--udid", BOOTED, "HOME"]
+        );
+        assert_eq!(
+            idb[2],
+            ["/fake/idb", "ui", "text", "--udid", BOOTED, "hello"]
+        );
+        assert!(hub.press_key(&id, DeviceKey::Back).await.is_err());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn without_idb_the_screen_is_view_only_with_a_plain_reason() {
+        let (hub, root) = hub_with_idb(idb_runner(), None);
+        let id = format!("ios-simulator:{BOOTED}");
+        match hub.input_support(&id).await.unwrap() {
+            InputSupport::ViewOnly { reason } => assert!(reason.contains("idb")),
+            InputSupport::Ready => panic!("expected view only"),
+        }
+        let error = hub.tap(&id, ScreenPoint::new(0.5, 0.5)).await.unwrap_err();
+        assert!(error.to_string().contains("idb"));
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

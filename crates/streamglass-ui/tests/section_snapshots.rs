@@ -37,7 +37,7 @@ fn every_section_matches_its_committed_layout() {
         + &String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "layout changed:\n{log}");
     assert!(
-        log.contains("64 screenshots, 0 failures"),
+        log.contains("72 screenshots, 0 failures"),
         "unexpected run:\n{log}"
     );
 }

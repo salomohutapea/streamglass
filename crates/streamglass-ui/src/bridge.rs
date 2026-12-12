@@ -39,7 +39,8 @@ use streamglass_core::{
 };
 use streamglass_platform::device_control::{
     ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
-    FileContents, FileEntry, LogBatch, LogLine, LogQuery, StoragePath, ViewTree,
+    FileContents, FileEntry, InputCommand, InputSupport, LogBatch, LogLine, LogQuery, StoragePath,
+    ViewTree,
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::devices::QuitPrepareResult;
@@ -1038,6 +1039,10 @@ pub trait UiBackendBridge: Send + Sync {
     fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
     /// Capture the screen now; returns a PNG path that the next frames replace.
     fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf>;
+    /// Whether the screen can be touched, or only watched.
+    fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport>;
+    /// Touch, drag, type or press a key on the device screen.
+    fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()>;
 
     // --- agent (MCP) -------------------------------------------------------------
     fn mcp_status(&self) -> BridgeResult<McpStatus>;
@@ -1141,6 +1146,8 @@ pub const BRIDGE_OPERATIONS: &[&str] = &[
     "device_read_file",
     "device_view_tree",
     "device_frame",
+    "device_input_support",
+    "device_input",
     "mcp_status",
     "mcp_set_enabled",
     "mcp_rotate_token",
@@ -1208,6 +1215,7 @@ struct MockInner {
     device_apps: HashMap<String, Vec<DeviceApp>>,
     device_actions: Vec<(String, DeviceAction)>,
     device_features: MockDeviceFeatures,
+    device_inputs: Vec<(String, InputCommand)>,
 }
 
 /// Seeded results for the mock's device feature calls; a missing seed answers like a
@@ -1221,6 +1229,10 @@ pub struct MockDeviceFeatures {
     pub previews: HashMap<String, FileContents>,
     pub view_tree: Option<ViewTree>,
     pub frame: Option<PathBuf>,
+    /// What the screen allows; `None` answers like a device with no input tools.
+    pub input: Option<InputSupport>,
+    /// Per-device answers that win over `input`.
+    pub input_by_device: HashMap<String, InputSupport>,
 }
 
 fn not_supported(what: &str) -> BridgeError {
@@ -1276,6 +1288,12 @@ impl MockBridge {
     #[must_use]
     pub fn device_actions(&self) -> Vec<(String, DeviceAction)> {
         self.inner.lock().device_actions.clone()
+    }
+
+    /// Touches, drags, typing and keys sent to devices, oldest first.
+    #[must_use]
+    pub fn device_inputs(&self) -> Vec<(String, InputCommand)> {
+        self.inner.lock().device_inputs.clone()
     }
 
     /// Insert a full [`CaptureRecord`] detail returned by `get_record_detail` and `export_record`.
@@ -2146,6 +2164,35 @@ impl UiBackendBridge for MockBridge {
             .clone()
             .ok_or_else(|| not_supported("screen mirroring"))
     }
+    fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport> {
+        self.call("device_input_support")?;
+        let inner = self.inner.lock();
+        inner
+            .device_features
+            .input_by_device
+            .get(&device_id)
+            .or(inner.device_features.input.as_ref())
+            .cloned()
+            .ok_or_else(|| not_supported("touch and typing"))
+    }
+    fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()> {
+        self.call("device_input")?;
+        let mut inner = self.inner.lock();
+        let support = inner
+            .device_features
+            .input_by_device
+            .get(&device_id)
+            .or(inner.device_features.input.as_ref())
+            .cloned();
+        match support {
+            Some(InputSupport::Ready) => {
+                inner.device_inputs.push((device_id, command));
+                Ok(())
+            }
+            Some(InputSupport::ViewOnly { reason }) => Err(BridgeError::Conflict(reason)),
+            None => Err(not_supported("touch and typing")),
+        }
+    }
     fn mcp_status(&self) -> BridgeResult<McpStatus> {
         self.call("mcp_status")?;
         Ok(self.inner.lock().mcp.clone())
@@ -2330,7 +2377,7 @@ mod tests {
         for op in BRIDGE_OPERATIONS {
             assert!(seen.insert(*op), "duplicate {op}");
         }
-        assert_eq!(BRIDGE_OPERATIONS.len(), 86);
+        assert_eq!(BRIDGE_OPERATIONS.len(), 88);
     }
 
     #[test]

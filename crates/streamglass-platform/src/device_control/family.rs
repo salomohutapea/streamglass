@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::input::DeviceInput;
 use super::inspect::{ScreenMirror, ViewInspector};
 use super::logs::LogProvider;
 use super::storage::StorageProvider;
@@ -42,6 +43,7 @@ pub struct DeviceFamily {
     pub(super) storage: Option<Arc<dyn StorageProvider>>,
     pub(super) inspector: Option<Arc<dyn ViewInspector>>,
     pub(super) mirror: Option<Arc<dyn ScreenMirror>>,
+    pub(super) input: Option<Arc<dyn DeviceInput>>,
 }
 
 impl std::fmt::Debug for DeviceFamily {
@@ -62,6 +64,7 @@ impl DeviceFamily {
             storage: None,
             inspector: None,
             mirror: None,
+            input: None,
         }
     }
 
@@ -69,13 +72,20 @@ impl DeviceFamily {
     #[must_use]
     pub fn complete<T>(driver: Arc<T>) -> Self
     where
-        T: DeviceDriver + LogProvider + StorageProvider + ViewInspector + ScreenMirror + 'static,
+        T: DeviceDriver
+            + LogProvider
+            + StorageProvider
+            + ViewInspector
+            + ScreenMirror
+            + DeviceInput
+            + 'static,
     {
         Self::new(driver.clone())
             .with_logs(driver.clone())
             .with_storage(driver.clone())
             .with_inspector(driver.clone())
-            .with_mirror(driver)
+            .with_mirror(driver.clone())
+            .with_input(driver)
     }
 
     #[must_use]
@@ -103,6 +113,12 @@ impl DeviceFamily {
     }
 
     #[must_use]
+    pub fn with_input(mut self, input: Arc<dyn DeviceInput>) -> Self {
+        self.input = Some(input);
+        self
+    }
+
+    #[must_use]
     pub fn kinds(&self) -> &'static [DeviceKind] {
         self.control.kinds()
     }
@@ -115,6 +131,7 @@ impl DeviceFamily {
             (self.storage.is_some(), Capability::Storage),
             (self.inspector.is_some(), Capability::ViewTree),
             (self.mirror.is_some(), Capability::Mirror),
+            (self.input.is_some(), Capability::Input),
         ]
         .into_iter()
         .filter_map(|(present, cap)| present.then_some(cap))
