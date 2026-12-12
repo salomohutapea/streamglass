@@ -12,9 +12,15 @@
 //! the foreground toast ticker so undo-delete windows commit on time.
 
 pub mod common;
+pub mod device_control;
+pub mod device_switcher;
 pub mod filter_bar;
 pub mod footer;
+pub mod overview;
+pub mod panels;
+pub mod plan;
 pub mod root;
+pub mod sections;
 pub mod sidebar;
 pub mod toolbar;
 pub mod traffic_table;

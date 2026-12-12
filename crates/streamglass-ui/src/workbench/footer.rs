@@ -84,10 +84,15 @@ pub fn render_footer(
     store: &AppStore,
     palette: &StreamglassPalette,
     shown: usize,
+    network_tools: bool,
     _cx: &App,
 ) -> impl IntoElement {
     let status = store.capture_status();
-    let chips = store.active_tool_chips();
+    let chips = if network_tools {
+        store.active_tool_chips()
+    } else {
+        Vec::new()
+    };
     let total = store.snapshot.records.len();
     let can_toggle = !store.busy && status != CaptureStatus::Disconnected;
     let status_text_color = match status {
@@ -143,14 +148,17 @@ pub fn render_footer(
                 )
                 .child(SharedString::from(status.footer_label())),
         )
-        .child(
-            div()
-                .flex_none()
-                .w(px(1.))
-                .h(px(12.))
-                .bg(palette.line.to_hsla()),
-        )
-        .child(
+        .when(network_tools, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(12.))
+                    .bg(palette.line.to_hsla()),
+            )
+        })
+        .when(network_tools, |el| {
+            el.child(
             div()
                 .id("footer-count")
                 .flex_none()
@@ -161,7 +169,8 @@ pub fn render_footer(
                         .tooltip_text(format!("Filters are hiding {hidden} {noun}"))
                 })
                 .child(SharedString::from(request_count_label(shown, total))),
-        )
+            )
+        })
         // The outer box right-aligns the chip row while everything fits. The inner row shrinks to
         // the available width and scrolls from its START, so the first chip is never cut mid-glyph
         // (`justify_end` + `overflow_x_scroll` used to clip the head of the row at 700-860px).

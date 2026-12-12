@@ -17,13 +17,15 @@ use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Action, Anchor, Animation, AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels,
-    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, anchored, deferred, div, point, pulsating_between,
+    Action, Anchor, Animation, AnyElement, App, AppContext as _, Bounds, Context, Entity,
+    FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent,
+    ParentElement as _, Pixels, Render, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, anchored, deferred, div, point, pulsating_between,
 };
 
 use super::common::{self, TooltipText as _, icon};
+use super::device_switcher::DeviceSwitcher;
+use super::panels::SectionHeader;
 use crate::actions::{
     FocusSearch, OpenBreakpoints, OpenCommandPalette, OpenScripts, OpenSettings, OpenTools,
     ShowWelcomeTour, ToggleTheme,
@@ -35,8 +37,8 @@ use crate::components::{
 use crate::overlays::walkthrough::{targets, walkthrough_target};
 use crate::state::{AppStore, CaptureStatus, StoreEvent};
 use crate::theme::{
-    ActiveStreamglassTheme, Color, StreamglassPalette, ThemeMode, alpha, metrics, motion, radii,
-    space, typography,
+    ActiveStreamglassTheme, Color, StreamglassPalette, ThemeMode, alpha, metrics, motion,
+    radii, space, typography,
 };
 
 /// Which toolbar pieces are visible at a window width (`toolbar.css` breakpoints).
@@ -128,6 +130,10 @@ pub struct Toolbar {
     restore_focus: Option<FocusHandle>,
     address_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     overflow_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    device_switcher: Entity<DeviceSwitcher>,
+    /// Tools of the device section in view; `None` on Network and without the device app.
+    section_header: Option<SectionHeader>,
+    _section_subscription: Option<Subscription>,
     _subscription: Subscription,
 }
 
@@ -150,8 +156,28 @@ impl Toolbar {
             restore_focus: None,
             address_bounds: Rc::new(Cell::new(None)),
             overflow_bounds: Rc::new(Cell::new(None)),
+            device_switcher: cx.new(DeviceSwitcher::new),
+            section_header: None,
+            _section_subscription: None,
             _subscription: subscription,
         }
+    }
+
+    /// Show `header`'s tools in place of the proxy tools; `None` brings the proxy tools back.
+    pub fn set_section_header(&mut self, header: Option<SectionHeader>, cx: &mut Context<Self>) {
+        if self.section_header.as_ref().map(SectionHeader::id)
+            == header.as_ref().map(SectionHeader::id)
+        {
+            return;
+        }
+        self._section_subscription = header.as_ref().map(|h| h.observe(cx));
+        self.section_header = header;
+        cx.notify();
+    }
+
+    /// Device-first shell switcher shown at the start of the toolbar while the shell is on.
+    pub fn device_switcher(&self) -> &Entity<DeviceSwitcher> {
+        &self.device_switcher
     }
 
     fn save_restore_focus(&mut self, window: &Window, cx: &App) {
@@ -740,6 +766,8 @@ impl Render for Toolbar {
             busy,
             has_records,
             theme,
+            shell,
+            platform,
         ) = {
             let s = self.store.read(cx);
             (
@@ -752,8 +780,13 @@ impl Render for Toolbar {
                 s.busy,
                 !s.snapshot.records.is_empty(),
                 s.prefs.theme,
+                s.device_shell_enabled(),
+                s.shell_platform(),
             )
         };
+        let section_header = self.section_header.clone().filter(|_| shell);
+        let device_page = section_header.is_some();
+        let accent = palette.platform(platform);
         let disconnected = status == CaptureStatus::Disconnected;
         let playing = status == CaptureStatus::Recording;
 
@@ -838,8 +871,13 @@ impl Render for Toolbar {
             .flex()
             .items_center()
             .gap(px(if layout.compact { space::SM } else { space::MD }))
-            .child(capture)
-            .when(layout.show_first_capsule, |el| {
+            .when(shell, |el| {
+                self.device_switcher
+                    .update(cx, |d, cx| d.set_compact(layout.compact, cx));
+                el.child(self.device_switcher.clone())
+            })
+            .when(!device_page, |el| el.child(capture))
+            .when(layout.show_first_capsule && !device_page, |el| {
                 el.child(Self::capsule(
                     "tb-cap-records",
                     &palette,
@@ -889,7 +927,11 @@ impl Render for Toolbar {
                 .child(SharedString::from("|"))
         };
         let address_shown = !address.is_empty() && layout.show_address && !layout.status_state_only;
-        let hidden_items = layout.hidden_items(!address.is_empty());
+        let hidden_items: Vec<OverflowItem> = layout
+            .hidden_items(!address.is_empty())
+            .into_iter()
+            .filter(|item| !device_page || matches!(item, OverflowItem::Tour | OverflowItem::Theme))
+            .collect();
         let has_overflow = !hidden_items.is_empty();
         if !address_shown {
             self.address_menu_open = false;
@@ -1087,18 +1129,20 @@ impl Render for Toolbar {
                 "tb-cap-search",
                 &palette,
                 div()
-                    .child(self.tool_button(
-                        "filter",
-                        "Filter requests (⌘F)",
-                        "Filter",
-                        IconName::Search,
-                        filter_open || filter_active,
-                        false,
-                        filter_active.then_some(palette.accent),
-                        &palette,
-                        toggle_filter,
-                        cx,
-                    ))
+                    .when(!device_page, |el| {
+                        el.child(self.tool_button(
+                            "filter",
+                            "Filter requests (⌘F)",
+                            "Filter",
+                            IconName::Search,
+                            filter_open || filter_active,
+                            false,
+                            filter_active.then_some(palette.accent),
+                            &palette,
+                            toggle_filter,
+                            cx,
+                        ))
+                    })
                     .child(self.tool_button(
                         "commands",
                         "Command palette (⌘K)",
@@ -1112,53 +1156,55 @@ impl Render for Toolbar {
                         cx,
                     )),
             ))
-            .child(Self::capsule(
-                "tb-cap-rules",
-                &palette,
-                div()
-                    .relative()
-                    .child(self.tool_button(
-                        "breakpoints",
-                        if paused > 0 {
-                            format!("Breakpoint rules ({paused} paused)")
-                        } else {
-                            "Breakpoint rules".to_string()
-                        },
-                        "Breakpoints",
-                        IconName::ListFilter,
-                        false,
-                        false,
-                        (paused > 0).then_some(palette.q_warn),
-                        &palette,
-                        dispatch(OpenBreakpoints),
-                        cx,
-                    ))
-                    .child(self.tool_button(
-                        "scripts",
-                        "JavaScript hooks",
-                        "Scripts",
-                        IconName::CodeXml,
-                        false,
-                        false,
-                        None,
-                        &palette,
-                        dispatch(OpenScripts),
-                        cx,
-                    ))
-                    .child(self.tool_button(
-                        "tools",
-                        "Tools",
-                        "Tools",
-                        IconName::Toolbox,
-                        false,
-                        false,
-                        None,
-                        &palette,
-                        dispatch(OpenTools),
-                        cx,
-                    ))
-                    .child(walkthrough_target(targets::RULES)),
-            ))
+            .when(!device_page, |el| {
+                el.child(Self::capsule(
+                    "tb-cap-rules",
+                    &palette,
+                    div()
+                        .relative()
+                        .child(self.tool_button(
+                            "breakpoints",
+                            if paused > 0 {
+                                format!("Breakpoint rules ({paused} paused)")
+                            } else {
+                                "Breakpoint rules".to_string()
+                            },
+                            "Breakpoints",
+                            IconName::ListFilter,
+                            false,
+                            false,
+                            (paused > 0).then_some(palette.q_warn),
+                            &palette,
+                            dispatch(OpenBreakpoints),
+                            cx,
+                        ))
+                        .child(self.tool_button(
+                            "scripts",
+                            "JavaScript hooks",
+                            "Scripts",
+                            IconName::CodeXml,
+                            false,
+                            false,
+                            None,
+                            &palette,
+                            dispatch(OpenScripts),
+                            cx,
+                        ))
+                        .child(self.tool_button(
+                            "tools",
+                            "Tools",
+                            "Tools",
+                            IconName::Toolbox,
+                            false,
+                            false,
+                            None,
+                            &palette,
+                            dispatch(OpenTools),
+                            cx,
+                        ))
+                        .child(walkthrough_target(targets::RULES)),
+                ))
+            })
             .child(Self::capsule(
                 "tb-cap-app",
                 &palette,
@@ -1241,6 +1287,19 @@ impl Render for Toolbar {
                     .child(walkthrough_target(targets::MORE)),
             ));
 
+        let center: AnyElement = match &section_header {
+            Some(header) => prevent_window_drag(div().id("tb-section-tools"))
+                .flex_shrink(1.)
+                .min_w_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .children(header.tools(&palette, &accent, window, cx))
+                .into_any_element(),
+            None => status_capsule.into_any_element(),
+        };
+
         let address_popover = self.render_address_menu(&address, &mono, &palette, cx);
         let overflow_popover = self.render_overflow_menu(
             &hidden_items,
@@ -1267,7 +1326,7 @@ impl Render for Toolbar {
             .pr(px(layout.trailing_inset()))
             .child(glass_scope_begin("tb"))
             .child(left)
-            .child(status_capsule)
+            .child(center)
             .child(right)
             .child(glass_scope_sweep("tb"))
             .children(address_popover)

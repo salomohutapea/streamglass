@@ -58,6 +58,7 @@ pub enum ApprovalKind {
     Unlock,
     Script,
     Workspace,
+    Device,
     Other(String),
 }
 
@@ -72,6 +73,7 @@ impl ApprovalKind {
             Self::Unlock => "unlock",
             Self::Script => "script",
             Self::Workspace => "workspace",
+            Self::Device => "device",
             Self::Other(s) => s.as_str(),
         }
     }
@@ -86,6 +88,7 @@ impl ApprovalKind {
             "unlock" => Self::Unlock,
             "script" => Self::Script,
             "workspace" => Self::Workspace,
+            "device" => Self::Device,
             other => Self::Other(other.chars().take(32).collect()),
         }
     }

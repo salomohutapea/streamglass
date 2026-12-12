@@ -99,6 +99,16 @@ gpui_kit::actions!(
         ZoomOut,
         ZoomReset,
         ToggleFullScreen,
+        // --- Device-first shell (preview) ---
+        ShowOverviewSection,
+        ShowActivitySection,
+        ShowNetworkSection,
+        ShowLogsSection,
+        ShowStorageSection,
+        ShowSimulateSection,
+        ShowInspectSection,
+        OpenDeviceSwitcher,
+        OpenAppPicker,
         // --- Help / Window ---
         OpenShortcutSheet,
         ShowWelcomeTour,
@@ -250,6 +260,16 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-z", UndoDelete, Some(WORKBENCH)),
         KeyBinding::new("alt-cmd-s", ToggleSidebar, Some(WORKBENCH)),
         KeyBinding::new("alt-cmd-i", ToggleInspector, Some(WORKBENCH)),
+        // Device-first shell; ignored while the shell is off
+        KeyBinding::new("ctrl-1", ShowOverviewSection, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-2", ShowActivitySection, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-3", ShowNetworkSection, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-4", ShowLogsSection, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-5", ShowStorageSection, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-6", ShowSimulateSection, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-7", ShowInspectSection, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-cmd-d", OpenDeviceSwitcher, Some(WORKBENCH)),
+        KeyBinding::new("ctrl-cmd-a", OpenAppPicker, Some(WORKBENCH)),
         // Traffic table (App.tsx:458-466)
         KeyBinding::new("down", SelectNextRow, Some(TRAFFIC_TABLE)),
         KeyBinding::new("up", SelectPrevRow, Some(TRAFFIC_TABLE)),

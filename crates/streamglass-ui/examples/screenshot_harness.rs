@@ -36,6 +36,10 @@ use streamglass_core::{
     ProductivityConfig, Rule, RuleFolder, RuleImportSummary, ScenarioConfig, SettingsUpdate,
     SseEvent, SseStatus, StateRow, TimingBreakdown, TlsFailureInfo, TrafficRulesConfig,
 };
+use streamglass_platform::device_control::{
+    ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    FileContents, FileEntry, LogBatch, LogLevel, LogLine, LogQuery, StoragePath, ViewTree,
+};
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::WorkspaceList;
@@ -48,6 +52,7 @@ use streamglass_ui::editors::{PausedWindow, RuleEditorMode, RuleEditorWindow};
 use streamglass_ui::inspector::{DetachedInspectorWindow, InspectorPanel};
 use streamglass_ui::overlays::OverlayHost;
 use streamglass_ui::prefs::{ColumnId, DeviceIcon, DeviceLabel, InspectorPosition, UiPreferences};
+use streamglass_ui::shell::ShellSection;
 use streamglass_ui::state::{
     ActiveOverlay, AppStore, ExtraCondition, InspectorTab, Joiner, MatchMode, SearchScope,
 };
@@ -55,7 +60,7 @@ use streamglass_ui::theme::{ThemeMode, WindowKind, apply_streamglass_theme};
 use streamglass_ui::windows::{AboutWindow, ConnectDeviceWindow, SettingsWindow, ToolsWindow};
 use streamglass_ui::workbench::sidebar::domain_node_id;
 use streamglass_ui::workbench::{WorkbenchRoot, traffic_table};
-use streamglass_ui::{MockBridge, SharedBridge};
+use streamglass_ui::{MockBridge, MockDeviceFeatures, SharedBridge};
 
 /// Fixed epoch (2026-01-01T00:00:00Z) so every run renders identical data.
 const T0: f64 = 1_767_225_600.0;
@@ -88,10 +93,14 @@ struct HarnessBridge {
 impl HarnessBridge {
     fn new(data_dir: PathBuf) -> Self {
         let populated = fixtures::populated_snapshot();
-        let inner = MockBridge::new(data_dir.clone()).with_snapshot(populated.clone());
+        let inner = MockBridge::new(data_dir.clone())
+            .with_snapshot(populated.clone())
+            .with_device_catalog(fixtures::device_catalog())
+            .with_device_features(fixtures::device_features());
         for record in fixtures::details() {
             inner.insert_detail(record);
         }
+        inner.insert_device_apps(fixtures::IOS_ID, fixtures::device_apps());
         Self {
             inner,
             data_dir,
@@ -210,6 +219,16 @@ impl UiBackendBridge for HarnessBridge {
         fn devices_cancel_adb_pairing(&self, input: Value) -> BridgeResult<Value>;
         fn devices_setup_site(&self, input: Value) -> BridgeResult<Value>;
         fn devices_reboot_simulator(&self, input: Value) -> BridgeResult<Value>;
+        fn device_catalog(&self) -> BridgeResult<DeviceCatalog>;
+        fn device_apps(&self, device_id: String) -> BridgeResult<Vec<DeviceApp>>;
+        fn device_perform(&self, device_id: String, action: DeviceAction) -> BridgeResult<ActionOutcome>;
+        fn device_media(&self, device_id: Option<String>, limit: usize) -> BridgeResult<Vec<DeviceMedia>>;
+        fn device_activity(&self, device_id: Option<String>, limit: usize) -> BridgeResult<Vec<ActivityEntry>>;
+        fn device_logs(&self, device_id: String, query: LogQuery) -> BridgeResult<LogBatch>;
+        fn device_files(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<Vec<FileEntry>>;
+        fn device_read_file(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<FileContents>;
+        fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
+        fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf>;
         fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
         fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
         fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
@@ -1029,6 +1048,219 @@ mod fixtures {
             .unwrap_or_default()
     }
 
+    /// A booted and a shut-down iOS simulator with every quick action available.
+    pub fn device_catalog() -> DeviceCatalog {
+        let caps = json!([
+            "power",
+            "screenshot",
+            "recording",
+            "openUrl",
+            "push",
+            "appearance",
+            "permissions",
+            "clearData",
+            "appLifecycle",
+            "listApps",
+            "location",
+            "accessibility",
+            "logs",
+            "storage",
+            "viewTree"
+        ]);
+        let android_caps = json!([
+            "power",
+            "screenshot",
+            "recording",
+            "openUrl",
+            "push",
+            "appearance",
+            "permissions",
+            "clearData",
+            "appLifecycle",
+            "listApps",
+            "location",
+            "locationRoute",
+            "accessibility",
+            "airplaneMode",
+            "emulatorNetwork",
+            "logs",
+            "storage",
+            "viewTree"
+        ]);
+        serde_json::from_value(json!({
+            "devices": [
+                {
+                    "id": IOS_ID,
+                    "kind": "iosSimulator",
+                    "name": "iPhone 16 Pro",
+                    "osVersion": "iOS 18.2",
+                    "model": "iPhone17,1",
+                    "state": "booted",
+                    "capabilities": caps,
+                    "recording": false
+                },
+                {
+                    "id": "ios-simulator:0A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9",
+                    "kind": "iosSimulator",
+                    "name": "iPad Air 11-inch (M2)",
+                    "osVersion": "iOS 18.2",
+                    "model": "iPad14,8",
+                    "state": "shutdown",
+                    "capabilities": caps,
+                    "recording": false
+                },
+                {
+                    "id": ANDROID_ID,
+                    "kind": "androidEmulator",
+                    "name": "Pixel 9 emulator",
+                    "osVersion": "Android 15",
+                    "model": "sdk_gphone64_arm64",
+                    "state": "booted",
+                    "capabilities": android_caps,
+                    "recording": false
+                }
+            ],
+            "sources": [{ "kind": "iosSimulator", "available": true, "error": null }]
+        }))
+        .expect("device catalog fixture")
+    }
+
+    pub fn device_features() -> MockDeviceFeatures {
+        let line = |seq: u64, level: LogLevel, tag: &str, message: &str| LogLine {
+            seq,
+            time: format!("09:41:{:02}.{:03}", seq * 3 % 60, seq * 37 % 1000),
+            level,
+            process: "TravelDemo".into(),
+            pid: Some(4127),
+            tag: tag.into(),
+            message: message.into(),
+        };
+        let logs = vec![
+            line(
+                1,
+                LogLevel::Info,
+                "com.example.travel:app",
+                "Launched with 3 saved trips",
+            ),
+            line(
+                2,
+                LogLevel::Debug,
+                "com.example.travel:net",
+                "GET /v2/me finished in 182 ms",
+            ),
+            line(
+                3,
+                LogLevel::Info,
+                "com.example.travel:search",
+                "Searching Jakarta to Bali, 2 adults",
+            ),
+            line(
+                4,
+                LogLevel::Warning,
+                "com.example.travel:net",
+                "Slow response from api.travelmate.test (2.4 s)",
+            ),
+            line(
+                5,
+                LogLevel::Debug,
+                "com.example.travel:cache",
+                "Loaded 24 fares from the cache",
+            ),
+            line(
+                6,
+                LogLevel::Error,
+                "com.example.travel:pay",
+                "Payment sheet could not open: no saved card",
+            ),
+            line(
+                7,
+                LogLevel::Info,
+                "com.example.travel:app",
+                "Moved to the background",
+            ),
+        ];
+        let entry = |name: &str, path: &str, is_dir: bool, size: Option<u64>| FileEntry {
+            name: name.into(),
+            path: StoragePath::parse(path).expect("fixture path"),
+            is_dir,
+            size,
+            modified: Some("2026-01-01 09:41".into()),
+        };
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            String::new(),
+            vec![
+                entry("Documents", "Documents", true, None),
+                entry("Library", "Library", true, None),
+                entry("tmp", "tmp", true, None),
+            ],
+        );
+        files.insert(
+            "Documents".into(),
+            vec![
+                entry("trips.json", "Documents/trips.json", false, Some(4_812)),
+                entry("profile.plist", "Documents/profile.plist", false, Some(932)),
+                entry(
+                    "receipt-0412.pdf",
+                    "Documents/receipt-0412.pdf",
+                    false,
+                    Some(128_400),
+                ),
+            ],
+        );
+        let view_tree = serde_json::from_value(json!({
+            "root": {
+                "role": "Window", "label": null, "value": null, "identifier": null,
+                "frame": {"x": 0.0, "y": 0.0, "width": 402.0, "height": 874.0},
+                "interactive": false,
+                "children": [
+                    {"role": "Button", "label": "Search flights", "value": null, "identifier": "search",
+                     "frame": {"x": 24.0, "y": 640.0, "width": 354.0, "height": 52.0},
+                     "interactive": true, "children": []},
+                    {"role": "Button", "label": null, "value": null, "identifier": "close",
+                     "frame": {"x": 350.0, "y": 70.0, "width": 28.0, "height": 28.0},
+                     "interactive": true, "children": []},
+                    {"role": "StaticText", "label": "Where to next?", "value": null, "identifier": null,
+                     "frame": {"x": 24.0, "y": 120.0, "width": 260.0, "height": 34.0},
+                     "interactive": false, "children": []}
+                ]
+            },
+            "pointsPerUnit": 1.0, "minTarget": 44.0, "truncated": false,
+            "issues": [
+                {"kind": "missingLabel", "path": [1], "role": "Button", "detail": "This button has no label for screen readers."},
+                {"kind": "smallTarget", "path": [1], "role": "Button", "detail": "28 by 28 points; aim for at least 44."}
+            ],
+            "note": null
+        }))
+        .expect("view tree fixture");
+        MockDeviceFeatures {
+            logs: Some(logs),
+            files,
+            view_tree: Some(view_tree),
+            ..MockDeviceFeatures::default()
+        }
+    }
+
+    pub fn device_apps() -> Vec<DeviceApp> {
+        serde_json::from_value(json!([
+            {
+                "id": "app:ios-simulator:com.example.travel",
+                "bundleId": "com.example.travel",
+                "name": "Travel Demo",
+                "version": "4.12.0",
+                "userInstalled": true
+            },
+            {
+                "id": "app:ios-simulator:com.apple.mobilesafari",
+                "bundleId": "com.apple.mobilesafari",
+                "name": "Safari",
+                "version": "18.2",
+                "userInstalled": false
+            }
+        ]))
+        .expect("device apps fixture")
+    }
+
     /// Device inventory with a connected iOS simulator, a running Android emulator and LAN enabled.
     pub fn inventory() -> DeviceInventory {
         serde_json::from_value(json!({
@@ -1376,6 +1608,7 @@ impl Harness {
         let data_dir = self.data_dir.clone();
         let inventory = self.bridge.inventory.lock().clone();
         let mcp = self.bridge.mcp.clone();
+        let catalog = self.bridge.device_catalog().ok();
         self.cx.update(|cx| {
             apply_streamglass_theme(mode, None, cx);
             let store = streamglass_ui::store(cx);
@@ -1390,6 +1623,7 @@ impl Harness {
                 // Never let a queued route reach the window manager (it would open on-screen windows).
                 fresh.pending_routes.clear();
                 fresh.device_inventory = Some(inventory);
+                fresh.device_catalog = catalog;
                 fresh.mcp_status = Some(mcp);
                 tweak(&mut fresh);
                 *s = fresh;
@@ -2221,6 +2455,60 @@ fn run_scenes(h: &mut Harness) {
     );
 }
 
+fn shell_scenes(h: &mut Harness) {
+    use fixtures::{ANDROID_ID, IOS_ID};
+    let main_size = (1440.0, 860.0);
+    let contexts: [(&str, Option<&'static str>, ThemeMode); 3] = [
+        ("ios-dark", Some(IOS_ID), ThemeMode::Dark),
+        ("ios-light", Some(IOS_ID), ThemeMode::Light),
+        ("android-dark", Some(ANDROID_ID), ThemeMode::Dark),
+    ];
+    for (tag, device, mode) in contexts {
+        for section in ShellSection::ALL {
+            let name = format!("shell-{tag}-{}", section.as_str());
+            h.main_scene(
+                &name,
+                main_size,
+                mode,
+                fixtures::populated_snapshot(),
+                move |s| {
+                    s.device_shell_override = Some(true);
+                    s.filters.device = device.map(str::to_string);
+                    s.prefs.device_shell.section = section;
+                    if section == ShellSection::Storage && device == Some(IOS_ID) {
+                        s.filters.application = Some("app:ios-simulator:com.example.travel".into());
+                    }
+                },
+                |h, main| h.settle(main.handle),
+            );
+        }
+    }
+    for (name, device, size) in [
+        ("shell-all-devices-overview", None, main_size),
+        ("shell-this-mac-overview", Some("127.0.0.1"), main_size),
+        ("shell-ios-narrow-overview", Some(IOS_ID), (900.0, 700.0)),
+        ("shell-ios-narrow-simulate", Some(IOS_ID), (900.0, 700.0)),
+    ] {
+        let section = if name.ends_with("simulate") {
+            ShellSection::Simulate
+        } else {
+            ShellSection::Overview
+        };
+        h.main_scene(
+            name,
+            size,
+            ThemeMode::Dark,
+            fixtures::populated_snapshot(),
+            move |s| {
+                s.device_shell_override = Some(true);
+                s.filters.device = device.map(str::to_string);
+                s.prefs.device_shell.section = section;
+            },
+            |h, main| h.settle(main.handle),
+        );
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(out_dir) = args.next().map(PathBuf::from) else {
@@ -2247,6 +2535,7 @@ fn main() {
         out_dir.display()
     );
     run_scenes(&mut harness);
+    shell_scenes(&mut harness);
 
     println!(
         "\n{} screenshots, {} failures",

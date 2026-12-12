@@ -24,6 +24,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::shell::DeviceShellPrefs;
 use crate::theme::{ThemeMode, WindowKind, metrics};
 
 /// Preferences JSON file name inside `<data_dir>`.
@@ -76,6 +77,8 @@ pub const KEY_ID_COLUMN: &str = "streamglass.idColumn.v1";
 pub const KEY_GLASS_CHROME: &str = "streamglass.appearance.glassChrome.v1";
 /// Per-window-kind saved screen geometry key (Rust app only).
 pub const KEY_WINDOW_BOUNDS: &str = "streamglass.windowBounds.v1";
+/// Device-first shell toggle and last context key (Rust app only).
+pub const KEY_DEVICE_SHELL: &str = "streamglass.deviceShell.v1";
 
 /// The 18 renderer `localStorage` keys, in spec §L order.
 pub const LOCAL_STORAGE_KEYS: [&str; 18] = [
@@ -675,6 +678,13 @@ pub struct UiPreferences {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub window_bounds: BTreeMap<String, SavedWindowBounds>,
+    /// Device-first shell (off by default). Omitted while default, like `window_bounds`.
+    #[serde(
+        rename = "streamglass.deviceShell.v1",
+        default,
+        skip_serializing_if = "DeviceShellPrefs::is_default"
+    )]
+    pub device_shell: DeviceShellPrefs,
 }
 
 fn default_true() -> bool {
@@ -706,6 +716,7 @@ impl Default for UiPreferences {
             ui_zoom: 0.0,
             glass_chrome: true,
             window_bounds: BTreeMap::new(),
+            device_shell: DeviceShellPrefs::default(),
         }
     }
 }
@@ -813,6 +824,9 @@ impl UiPreferences {
                     Some((kind.clone(), bounds.sanitized()?))
                 })
                 .collect();
+        }
+        if let Some(raw) = object.get(KEY_DEVICE_SHELL) {
+            prefs.device_shell = DeviceShellPrefs::from_json_value(raw);
         }
         prefs.sanitize();
         prefs
@@ -949,6 +963,7 @@ impl UiPreferences {
             .filter_map(|(key, bounds)| Some((key, bounds.sanitized()?)))
             .take(MAX_WINDOW_BOUNDS)
             .collect();
+        self.device_shell.sanitize();
     }
 
     /// Serialize to a [`serde_json::Value`] (falling back to `Value::Null` on error).
@@ -1833,6 +1848,32 @@ mod tests {
             KEY_GLASS_CHROME: "invalid"
         }));
         assert!(hostile.glass_chrome);
+    }
+
+    #[test]
+    fn device_shell_is_off_by_default_omitted_until_used_and_round_trips() {
+        let prefs = UiPreferences::default();
+        assert!(!prefs.device_shell.enabled);
+        assert!(
+            !prefs
+                .to_json_value()
+                .as_object()
+                .unwrap()
+                .contains_key(KEY_DEVICE_SHELL)
+        );
+
+        let mut on = UiPreferences::default();
+        on.device_shell.enabled = true;
+        on.device_shell.section = crate::shell::ShellSection::Overview;
+        on.device_shell.device = Some("ios-simulator:ABC".into());
+        let value = on.to_json_value();
+        assert!(value.as_object().unwrap().contains_key(KEY_DEVICE_SHELL));
+        assert_eq!(UiPreferences::from_json_value(&value), on);
+
+        let hostile = UiPreferences::from_json_value(&serde_json::json!({
+            KEY_DEVICE_SHELL: ["on"]
+        }));
+        assert!(!hostile.device_shell.enabled);
     }
 
     #[test]

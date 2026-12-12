@@ -1291,6 +1291,16 @@ impl SettingsWindow {
         let store = crate::store(cx).read(cx);
         let theme = store.prefs.theme;
         let glass_chrome = store.prefs.glass_chrome;
+        let device_shell = store.device_shell_enabled();
+        let mut device_shell_detail = String::from(
+            "Off: Streamglass shows only network traffic. On: adds Overview, Activity, Logs, Storage, Simulate and Inspect for iOS simulators and Android devices.",
+        );
+        if store.device_shell_override.is_some() {
+            device_shell_detail.push_str(&format!(
+                " {} is set, so it decides for now.",
+                crate::shell::DEVICE_SHELL_ENV
+            ));
+        }
         let zoom = store.prefs.ui_zoom_factor();
         let zoom_step =
             |id: &'static str, label: &'static str, change: crate::prefs::ZoomChange| {
@@ -1371,6 +1381,26 @@ impl SettingsWindow {
                                 crate::components::glass::park_all_windows(cx);
                             }
                             cx.refresh_windows();
+                        },
+                        &p,
+                    )
+                    .into_any_element(),
+                    ui::toggle_row(
+                        "device-shell",
+                        "iPhone and Android tools",
+                        Some(device_shell_detail.into()),
+                        device_shell,
+                        |on: &bool, _window: &mut Window, cx: &mut App| {
+                            let on = *on;
+                            crate::store(cx).update(cx, |s, cx| {
+                                s.set_device_shell_enabled(on);
+                                cx.emit(crate::state::StoreEvent::Changed);
+                                cx.emit(crate::state::StoreEvent::MenuStateChanged);
+                                cx.notify();
+                            });
+                            if on {
+                                crate::workbench::device_control::refresh_catalog(cx);
+                            }
                         },
                         &p,
                     )

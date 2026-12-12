@@ -508,6 +508,10 @@ pub fn init_streamglass(bridge: SharedBridge, cx: &mut App) -> Entity<AppStore> 
     if ssl_added || id_added {
         initial.save_prefs();
     }
+    initial.device_shell_override = crate::shell::env_override_from_process();
+    if initial.device_shell_enabled() {
+        initial.restore_shell_context();
+    }
     match bridge.snapshot() {
         Ok(snapshot) => initial.apply_snapshot(snapshot),
         Err(error) => initial.connection_error = Some(error.to_string()),
@@ -520,6 +524,9 @@ pub fn init_streamglass(bridge: SharedBridge, cx: &mut App) -> Entity<AppStore> 
     let (sink, rx) = crate::bridge::ui_event_channel();
     bridge.subscribe(sink);
     spawn_event_pump(rx, store.clone(), cx);
+    if store.read(cx).device_shell_enabled() {
+        crate::workbench::device_control::refresh_catalog(cx);
+    }
 
     cx.subscribe(&store, |_, event: &StoreEvent, cx| {
         if matches!(event, StoreEvent::MenuStateChanged) {

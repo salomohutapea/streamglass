@@ -4,6 +4,7 @@
 pub mod adb_pairing;
 pub mod applications;
 pub mod cert;
+pub mod device_control;
 pub mod device_inventory;
 pub mod device_setup;
 pub mod devices;

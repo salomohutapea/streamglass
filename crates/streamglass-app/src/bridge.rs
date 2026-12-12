@@ -1,6 +1,6 @@
 //! In-process [`UiBackendBridge`] implementation backed directly by [`AppRuntime`].
 //!
-//! All 74 operations execute directly against `SharedProxyState`, `ProxyRuntime`,
+//! All 80 operations execute directly against `SharedProxyState`, `ProxyRuntime`,
 //! `WorkspaceService`, `DeviceService`, `SetupSite`, `UpdateChecker`, and `McpServer`
 //! without any loopback HTTP or JSON round-trips on the UI path.
 
@@ -16,6 +16,10 @@ use streamglass_core::{
     FolderMutation, GateResolution, HttpMessage, ProductivityConfig, Rule, RuleFolder,
     RuleImportSummary, ScenarioConfig, SearchMode, SearchScope, SettingsUpdate, SseEvent,
     TrafficRulesConfig,
+};
+use streamglass_platform::device_control::{
+    ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    FileContents, FileEntry, LogBatch, LogQuery, StoragePath, ViewTree, error_message,
 };
 use streamglass_platform::device_setup::{
     DeviceConnectRequest, DeviceInventory, DeviceSetupOptionsPatch,
@@ -972,6 +976,96 @@ impl UiBackendBridge for RealEngineBridge {
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
 
+    fn device_catalog(&self) -> BridgeResult<DeviceCatalog> {
+        Ok(self.runtime.block_on(self.runtime.device_hub().catalog()))
+    }
+
+    fn device_apps(&self, device_id: String) -> BridgeResult<Vec<DeviceApp>> {
+        self.runtime
+            .block_on(self.runtime.device_hub().apps(&device_id))
+            .map_err(map_device_err)
+    }
+
+    fn device_perform(
+        &self,
+        device_id: String,
+        action: DeviceAction,
+    ) -> BridgeResult<ActionOutcome> {
+        self.runtime
+            .block_on(self.runtime.device_hub().perform(&device_id, &action))
+            .map_err(map_device_err)
+    }
+
+    fn device_media(
+        &self,
+        device_id: Option<String>,
+        limit: usize,
+    ) -> BridgeResult<Vec<DeviceMedia>> {
+        self.runtime
+            .device_hub()
+            .media(device_id.as_deref(), limit)
+            .map_err(map_device_err)
+    }
+
+    fn device_activity(
+        &self,
+        device_id: Option<String>,
+        limit: usize,
+    ) -> BridgeResult<Vec<ActivityEntry>> {
+        self.runtime
+            .device_hub()
+            .activity(device_id.as_deref(), limit)
+            .map_err(map_device_err)
+    }
+
+    fn device_logs(&self, device_id: String, query: LogQuery) -> BridgeResult<LogBatch> {
+        self.runtime
+            .block_on(self.runtime.device_hub().logs(&device_id, &query))
+            .map_err(map_device_err)
+    }
+
+    fn device_files(
+        &self,
+        device_id: String,
+        bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<Vec<FileEntry>> {
+        self.runtime
+            .block_on(
+                self.runtime
+                    .device_hub()
+                    .list_files(&device_id, &bundle_id, &path),
+            )
+            .map_err(map_device_err)
+    }
+
+    fn device_read_file(
+        &self,
+        device_id: String,
+        bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<FileContents> {
+        self.runtime
+            .block_on(
+                self.runtime
+                    .device_hub()
+                    .read_file(&device_id, &bundle_id, &path),
+            )
+            .map_err(map_device_err)
+    }
+
+    fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree> {
+        self.runtime
+            .block_on(self.runtime.device_hub().view_tree(&device_id))
+            .map_err(map_device_err)
+    }
+
+    fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf> {
+        self.runtime
+            .block_on(self.runtime.device_hub().mirror_frame(&device_id))
+            .map_err(map_device_err)
+    }
+
     fn mcp_status(&self) -> BridgeResult<McpStatus> {
         Ok(self.runtime.mcp_status())
     }
@@ -1093,6 +1187,17 @@ fn map_core_err(err: CoreError) -> BridgeError {
         CoreError::Storage(e) => BridgeError::Io(e.to_string()),
         CoreError::Io(e) => BridgeError::Io(e.to_string()),
         CoreError::Internal(m) => BridgeError::Internal(m),
+    }
+}
+
+fn map_device_err(err: PlatformError) -> BridgeError {
+    let message = error_message(&err);
+    match err {
+        PlatformError::InvalidInput(_) => BridgeError::Validation(message),
+        PlatformError::Unsupported(_) => BridgeError::Conflict(message),
+        PlatformError::Io(_) => BridgeError::Io(message),
+        PlatformError::StorageLimit(_) => BridgeError::Validation(message),
+        _ => BridgeError::Internal(message),
     }
 }
 

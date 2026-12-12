@@ -22,6 +22,7 @@ use gpui_kit::{AnyWindowHandle, Entity, EventEmitter, Global};
 use streamglass_core::{
     CaptureRecord, LanPendingRequest, PendingGate, RuleImportSummary, StateRow,
 };
+use streamglass_platform::device_control::{DeviceApp, DeviceCatalog, DeviceMedia, DeviceSummary};
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::updater::UpdateInfo;
 
@@ -33,6 +34,7 @@ use crate::prefs::{
     ColumnId, FavoriteKind, InspectorPosition, UiPreferences, clamp_column_width,
     clamp_inspector_height, clamp_inspector_width, clamp_sidebar_width, save_preferences,
 };
+use crate::shell::{DeviceKind, ShellSection};
 use crate::theme::{MAX_OPEN_WINDOWS, ThemeMode, WindowKind, metrics, motion};
 
 /// Unknown-application id for local clients without attribution (`applications.mjs`).
@@ -2559,6 +2561,37 @@ struct DerivedCache {
     snapshot: Option<SnapshotDerived>,
     domain_tree: Option<DomainTreeDerived>,
     filtered: Option<FilteredDerived>,
+    device_apps: Option<DeviceAppsDerived>,
+}
+
+/// Attribution id prefix of apps running on an iOS simulator.
+pub const IOS_SIMULATOR_APP_PREFIX: &str = "app:ios-simulator:";
+/// Attribution id prefix of apps running on an Android emulator or device.
+pub const ANDROID_APP_PREFIX: &str = "app:android:";
+/// Prefixes of app ids that a device driver can act on, before the bundle id or package.
+pub const CONTROLLED_APP_PREFIXES: [&str; 2] = [IOS_SIMULATOR_APP_PREFIX, ANDROID_APP_PREFIX];
+
+/// One entry of the shell's device or app switcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellChoice {
+    pub id: String,
+    pub name: String,
+    pub detail: Option<String>,
+}
+
+/// "iOS 18.2 · Booted" for a driver-reported device.
+fn catalog_detail(device: &DeviceSummary) -> String {
+    match device.os_version.as_deref() {
+        Some(os) => format!("{os} · {}", device.state.label()),
+        None => device.state.label().to_string(),
+    }
+}
+
+/// Per-device application request counts for the shell's app picker; built only on demand.
+#[derive(Debug)]
+struct DeviceAppsDerived {
+    key: SnapshotKey,
+    by_device: Rc<HashMap<String, HashMap<String, usize>>>,
 }
 
 /// Authoritative UI state for every window.
@@ -2601,6 +2634,16 @@ pub struct AppStore {
     pub mcp_status: Option<McpStatus>,
     pub approvals: Vec<ApprovalRequest>,
     pub device_inventory: Option<DeviceInventory>,
+    /// [`crate::shell::DEVICE_SHELL_ENV`] read at startup; wins over the saved toggle.
+    pub device_shell_override: Option<bool>,
+    /// Simulators and devices the device drivers report; `None` until first listed.
+    pub device_catalog: Option<DeviceCatalog>,
+    /// Installed apps per catalog device id, read while a booted device is in view.
+    pub device_installed_apps: HashMap<String, Vec<DeviceApp>>,
+    /// Saved screenshots and recordings per device id, newest first.
+    pub device_media: HashMap<String, Vec<DeviceMedia>>,
+    /// Label of the device action running per device id; one action at a time per device.
+    pub device_action_running: HashMap<String, &'static str>,
     pub mac_capture_enabled: bool,
     pub update: Option<UpdateInfo>,
     /// Display names from reverse DNS (`deviceNames`).
@@ -2673,6 +2716,11 @@ impl AppStore {
             mcp_status: None,
             approvals: Vec::new(),
             device_inventory: None,
+            device_shell_override: None,
+            device_catalog: None,
+            device_installed_apps: HashMap::new(),
+            device_media: HashMap::new(),
+            device_action_running: HashMap::new(),
             mac_capture_enabled: false,
             update: None,
             device_names: HashMap::new(),
@@ -3462,6 +3510,8 @@ impl AppStore {
     /// `hasActiveFilters` (`App.tsx:366`).
     pub fn has_active_filters(&self) -> bool {
         let f = &self.filters;
+        // In the device-first shell, device and app are the window's context, not filters.
+        let shell = self.device_shell_enabled();
         !self.snapshot.records.is_empty()
             && (!f.search.text.is_empty()
                 || f.search
@@ -3469,8 +3519,7 @@ impl AppStore {
                     .iter()
                     .any(|c| !c.text.trim().is_empty())
                 || f.library != Library::All
-                || f.device.is_some()
-                || f.application.is_some()
+                || (!shell && (f.device.is_some() || f.application.is_some()))
                 || f.domain.is_some()
                 || !f.quick.is_empty())
     }
@@ -3570,8 +3619,15 @@ impl AppStore {
     /// "Clear all": every table filter (the sidebar query is separate and kept).
     pub fn clear_all_filters(&mut self) {
         let sidebar_query = std::mem::take(&mut self.filters.sidebar_query);
+        let (device, application) = if self.device_shell_enabled() {
+            (self.filters.device.take(), self.filters.application.take())
+        } else {
+            (None, None)
+        };
         self.filters = TrafficFilters {
             sidebar_query,
+            device,
+            application,
             ..TrafficFilters::default()
         };
     }
@@ -4221,6 +4277,262 @@ impl AppStore {
         self.update
             .as_ref()
             .filter(|u| self.prefs.update_dismissed.as_deref() != Some(u.version.as_str()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device-first shell
+// ---------------------------------------------------------------------------
+
+impl AppStore {
+    /// Whether the device-first shell is on; the environment override wins over the preference.
+    #[must_use]
+    pub fn device_shell_enabled(&self) -> bool {
+        self.device_shell_override
+            .unwrap_or(self.prefs.device_shell.enabled)
+    }
+
+    #[must_use]
+    pub fn shell_device_kind(&self) -> DeviceKind {
+        DeviceKind::of(self.filters.device.as_deref())
+    }
+
+    /// Platform accent for the chrome: the device in view while the device app is on.
+    #[must_use]
+    pub fn shell_platform(&self) -> crate::theme::Platform {
+        if self.device_shell_enabled() {
+            self.shell_device_kind().platform()
+        } else {
+            crate::theme::Platform::Neutral
+        }
+    }
+
+    /// The saved section when the current device offers it, otherwise Network.
+    #[must_use]
+    pub fn shell_section(&self) -> ShellSection {
+        self.shell_device_kind()
+            .resolve(self.prefs.device_shell.section)
+    }
+
+    /// Persist the toggle. Turning the shell on keeps the device and app currently in view.
+    pub fn set_device_shell_enabled(&mut self, enabled: bool) {
+        self.prefs.device_shell.enabled = enabled;
+        if enabled {
+            self.prefs.device_shell.device = self.filters.device.clone();
+            self.prefs.device_shell.app = self.filters.application.clone();
+        }
+        self.save_prefs();
+    }
+
+    /// Point the traffic filters at the saved device and app (used at startup).
+    pub fn restore_shell_context(&mut self) {
+        self.filters.device = self.prefs.device_shell.device.clone();
+        self.filters.application = self.prefs.device_shell.app.clone();
+        self.filters.library = Library::All;
+    }
+
+    /// Show `section` if the current device offers it. Returns whether it is now shown.
+    pub fn select_shell_section(&mut self, section: ShellSection) -> bool {
+        if !self.shell_device_kind().supports(section) {
+            return false;
+        }
+        if self.prefs.device_shell.section != section {
+            self.prefs.device_shell.section = section;
+            self.save_prefs();
+        }
+        true
+    }
+
+    /// Switch the window to `device` (`None`: all devices). The app picked for another device
+    /// does not carry over.
+    pub fn select_shell_device(&mut self, device: Option<String>) {
+        if self.filters.device != device {
+            self.filters.application = None;
+        }
+        self.filters.device = device;
+        self.filters.library = Library::All;
+        self.remember_shell_context();
+    }
+
+    /// Focus the window on `app` (`None`: every app on the device).
+    pub fn select_shell_app(&mut self, app: Option<String>) {
+        self.filters.application = app;
+        self.remember_shell_context();
+    }
+
+    fn remember_shell_context(&mut self) {
+        let shell = &mut self.prefs.device_shell;
+        if shell.device != self.filters.device || shell.app != self.filters.application {
+            shell.device = self.filters.device.clone();
+            shell.app = self.filters.application.clone();
+            self.save_prefs();
+        }
+    }
+
+    /// Applications seen in traffic from `device` (`None`: every device), in sidebar order with
+    /// that device's request counts.
+    #[must_use]
+    pub fn shell_applications(&self, device: Option<&str>) -> Vec<ApplicationEntry> {
+        let all = self.applications_rc();
+        let Some(device) = device else {
+            return (*all).clone();
+        };
+        let by_device = self.device_app_counts();
+        let Some(counts) = by_device.get(device) else {
+            return Vec::new();
+        };
+        all.iter()
+            .filter_map(|app| {
+                counts.get(&app.id).map(|&count| ApplicationEntry {
+                    count,
+                    ..app.clone()
+                })
+            })
+            .collect()
+    }
+
+    /// The device in view as its driver reports it, when a driver knows it.
+    #[must_use]
+    pub fn shell_catalog_device(&self) -> Option<&DeviceSummary> {
+        let id = self.filters.device.as_deref()?;
+        self.device_catalog.as_ref()?.device(id)
+    }
+
+    /// [`Self::device_display_name`], falling back to the driver's name for a device that has
+    /// sent no traffic yet.
+    #[must_use]
+    pub fn shell_device_name(&self, id: &str) -> String {
+        let name = self.device_display_name(id);
+        if name != id {
+            return name;
+        }
+        self.device_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.device(id))
+            .map_or(name, |device| device.name.clone())
+    }
+
+    /// Devices for the switcher: those seen in traffic in sidebar order, then driver-reported
+    /// devices that have sent nothing yet.
+    #[must_use]
+    pub fn shell_device_choices(&self) -> Vec<ShellChoice> {
+        let catalog = self.device_catalog.as_ref();
+        let detail = |id: &str| {
+            catalog.and_then(|c| c.device(id)).map_or_else(
+                || DeviceKind::of(Some(id)).label().to_string(),
+                catalog_detail,
+            )
+        };
+        let mut seen = HashSet::new();
+        let mut choices: Vec<ShellChoice> = self
+            .devices_rc()
+            .iter()
+            .map(|device| {
+                seen.insert(device.id.clone());
+                ShellChoice {
+                    id: device.id.clone(),
+                    name: self.shell_device_name(&device.id),
+                    detail: Some(detail(&device.id)),
+                }
+            })
+            .collect();
+        for device in catalog.map_or(&[][..], |c| c.devices.as_slice()) {
+            if seen.insert(device.id.clone()) {
+                choices.push(ShellChoice {
+                    id: device.id.clone(),
+                    name: self.shell_device_name(&device.id),
+                    detail: Some(catalog_detail(device)),
+                });
+            }
+        }
+        choices
+    }
+
+    /// Apps for the switcher: those seen in traffic with their request counts, then apps the
+    /// user installed on the device that have sent nothing yet.
+    #[must_use]
+    pub fn shell_app_choices(&self) -> Vec<ShellChoice> {
+        let device = self.filters.device.as_deref();
+        let mut seen = HashSet::new();
+        let mut choices: Vec<ShellChoice> = self
+            .shell_applications(device)
+            .into_iter()
+            .map(|app| {
+                seen.insert(app.id.clone());
+                ShellChoice {
+                    id: app.id,
+                    name: app.name,
+                    detail: Some(app.count.to_string()),
+                }
+            })
+            .collect();
+        let installed = device.and_then(|id| self.device_installed_apps.get(id));
+        for app in installed.into_iter().flatten() {
+            if app.user_installed && seen.insert(app.id.clone()) {
+                choices.push(ShellChoice {
+                    id: app.id.clone(),
+                    name: app.name.clone(),
+                    detail: Some("Installed".to_string()),
+                });
+            }
+        }
+        choices
+    }
+
+    /// Name of `app` from traffic, then from the device's installed apps, then the id.
+    #[must_use]
+    pub fn shell_app_name(&self, app: &str) -> String {
+        if let Some(entry) = self.applications_rc().iter().find(|a| a.id == app) {
+            return entry.name.clone();
+        }
+        self.device_installed_apps
+            .values()
+            .flatten()
+            .find(|a| a.id == app)
+            .map_or_else(|| app.to_string(), |a| a.name.clone())
+    }
+
+    /// Bundle id or package of the app in view when it runs on a device a driver controls.
+    #[must_use]
+    pub fn shell_app_bundle_id(&self) -> Option<&str> {
+        let app = self.filters.application.as_deref()?;
+        CONTROLLED_APP_PREFIXES
+            .iter()
+            .find_map(|prefix| app.strip_prefix(prefix))
+    }
+
+    fn device_app_counts(&self) -> Rc<HashMap<String, HashMap<String, usize>>> {
+        let key = self.snapshot_key();
+        let mut cache = self.derived.borrow_mut();
+        if let Some(derived) = cache.device_apps.as_ref().filter(|d| d.key == key) {
+            return Rc::clone(&derived.by_device);
+        }
+        let mut counts: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+        for row in self.snapshot.records.iter() {
+            if let Some(app) = application_id_ref(row) {
+                *counts
+                    .entry(row_device_id(row))
+                    .or_default()
+                    .entry(app)
+                    .or_default() += 1;
+            }
+        }
+        let by_device: HashMap<String, HashMap<String, usize>> = counts
+            .into_iter()
+            .map(|(device, apps)| {
+                let apps = apps
+                    .into_iter()
+                    .map(|(app, n)| (app.to_string(), n))
+                    .collect();
+                (device.to_string(), apps)
+            })
+            .collect();
+        let by_device = Rc::new(by_device);
+        cache.device_apps = Some(DeviceAppsDerived {
+            key,
+            by_device: Rc::clone(&by_device),
+        });
+        by_device
     }
 }
 
@@ -5683,5 +5995,202 @@ mod tests {
         assert!(store.closing_prompt.is_some());
         assert!(store.finish_closing_prompt(gen2));
         assert!(store.closing_prompt.is_none());
+    }
+    fn shell_rows() -> Vec<StateRow> {
+        let app = |id: &str| ApplicationInfo {
+            id: Some(id.into()),
+            name: Some(id.into()),
+            ..Default::default()
+        };
+        let mut sim_trip = row("sim-trip", "GET", "https://api.example.test/trips", 3.0);
+        sim_trip.device_id = Some("ios-simulator:ABC".into());
+        sim_trip.application = Some(app("com.example.trip"));
+        let mut sim_maps = row("sim-maps", "GET", "https://maps.example.test/tiles", 2.0);
+        sim_maps.device_id = Some("ios-simulator:ABC".into());
+        sim_maps.application = Some(app("com.example.maps"));
+        let mut mac_trip = row("mac-trip", "GET", "https://api.example.test/trips", 1.0);
+        mac_trip.application = Some(app("com.example.trip"));
+        vec![sim_trip, sim_maps, mac_trip]
+    }
+
+    #[test]
+    fn shell_choices_merge_traffic_with_driver_devices_and_installed_apps() {
+        let mut store = store_with(shell_rows());
+        let sim = |id: &str, name: &str, state: &str| {
+            serde_json::json!({
+                "id": id,
+                "kind": "iosSimulator",
+                "name": name,
+                "osVersion": "iOS 18.2",
+                "model": null,
+                "state": state,
+                "capabilities": ["screenshot", "listApps"],
+                "recording": false
+            })
+        };
+        store.device_catalog = Some(
+            serde_json::from_value(serde_json::json!({
+                "devices": [
+                    sim("ios-simulator:ABC", "iPhone 16", "booted"),
+                    sim("ios-simulator:DEF", "iPad Air", "shutdown")
+                ],
+                "sources": []
+            }))
+            .unwrap(),
+        );
+        let choices = store.shell_device_choices();
+        let ipad = choices
+            .iter()
+            .find(|c| c.id == "ios-simulator:DEF")
+            .unwrap();
+        assert_eq!(ipad.name, "iPad Air");
+        assert_eq!(ipad.detail.as_deref(), Some("iOS 18.2 · Shut down"));
+        let iphone = choices
+            .iter()
+            .find(|c| c.id == "ios-simulator:ABC")
+            .unwrap();
+        assert_eq!(iphone.detail.as_deref(), Some("iOS 18.2 · Booted"));
+        assert_eq!(
+            choices.last().map(|c| c.id.as_str()),
+            Some("ios-simulator:DEF"),
+            "devices without traffic come last"
+        );
+
+        store.select_shell_device(Some("ios-simulator:ABC".into()));
+        assert_eq!(
+            store.shell_catalog_device().map(|d| d.name.as_str()),
+            Some("iPhone 16")
+        );
+        store.device_installed_apps.insert(
+            "ios-simulator:ABC".into(),
+            serde_json::from_value(serde_json::json!([
+                {
+                    "id": "app:ios-simulator:com.example.new",
+                    "bundleId": "com.example.new",
+                    "name": "New App",
+                    "version": null,
+                    "userInstalled": true
+                },
+                {
+                    "id": "app:ios-simulator:com.apple.Maps",
+                    "bundleId": "com.apple.Maps",
+                    "name": "Maps",
+                    "version": null,
+                    "userInstalled": false
+                }
+            ]))
+            .unwrap(),
+        );
+        let apps: Vec<_> = store
+            .shell_app_choices()
+            .into_iter()
+            .map(|c| (c.id, c.detail))
+            .collect();
+        assert!(apps.contains(&(
+            "app:ios-simulator:com.example.new".to_string(),
+            Some("Installed".to_string())
+        )));
+        assert!(!apps.iter().any(|(id, _)| id.ends_with("com.apple.Maps")));
+        store.select_shell_app(Some("app:ios-simulator:com.example.new".into()));
+        assert_eq!(store.shell_app_bundle_id(), Some("com.example.new"));
+        assert_eq!(
+            store.shell_app_name("app:ios-simulator:com.example.new"),
+            "New App"
+        );
+    }
+
+    #[test]
+    fn device_shell_is_off_by_default_and_env_override_wins() {
+        let mut store = AppStore::default();
+        assert!(!store.device_shell_enabled());
+        store.prefs.device_shell.enabled = true;
+        assert!(store.device_shell_enabled());
+        store.device_shell_override = Some(false);
+        assert!(!store.device_shell_enabled());
+        store.prefs.device_shell.enabled = false;
+        store.device_shell_override = Some(true);
+        assert!(store.device_shell_enabled());
+    }
+
+    #[test]
+    fn shell_context_drives_filters_and_sections() {
+        let mut store = store_with(shell_rows());
+        store.filters.device = Some("192.168.1.9".into());
+        store.set_device_shell_enabled(true);
+        assert_eq!(
+            store.prefs.device_shell.device.as_deref(),
+            Some("192.168.1.9"),
+            "turning the shell on keeps the device in view"
+        );
+
+        store.select_shell_device(Some("ios-simulator:ABC".into()));
+        store.select_shell_app(Some("com.example.trip".into()));
+        assert_eq!(ids(&store.filtered_records()), ["sim-trip"]);
+        assert!(!store.has_active_filters(), "context is not a filter");
+        store.clear_all_filters();
+        assert_eq!(store.filters.device.as_deref(), Some("ios-simulator:ABC"));
+        assert_eq!(
+            store.filters.application.as_deref(),
+            Some("com.example.trip")
+        );
+
+        store.select_shell_device(Some("127.0.0.1".into()));
+        assert_eq!(store.filters.application, None, "apps do not carry over");
+        assert_eq!(
+            store.prefs.device_shell.device.as_deref(),
+            Some("127.0.0.1")
+        );
+
+        assert!(!store.select_shell_section(ShellSection::Logs));
+        assert_eq!(store.shell_section(), ShellSection::Network);
+        assert!(store.select_shell_section(ShellSection::Overview));
+        assert_eq!(store.shell_section(), ShellSection::Overview);
+
+        store.prefs.device_shell.section = ShellSection::Storage;
+        store.select_shell_device(Some("ios-simulator:ABC".into()));
+        assert_eq!(store.shell_section(), ShellSection::Storage);
+        store.select_shell_device(None);
+        assert_eq!(store.shell_device_kind(), DeviceKind::AllDevices);
+        assert_eq!(store.shell_section(), ShellSection::Network);
+
+        store.filters.device = None;
+        store.restore_shell_context();
+        assert_eq!(store.filters.device, None);
+        store.prefs.device_shell.device = Some("ios-simulator:ABC".into());
+        store.restore_shell_context();
+        assert_eq!(store.filters.device.as_deref(), Some("ios-simulator:ABC"));
+    }
+
+    #[test]
+    fn shell_applications_are_scoped_to_the_device() {
+        let store = store_with(shell_rows());
+        let names = |apps: Vec<ApplicationEntry>| {
+            apps.into_iter()
+                .map(|a| (a.id, a.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(store.shell_applications(Some("ios-simulator:ABC"))),
+            [
+                ("com.example.maps".to_string(), 1),
+                ("com.example.trip".to_string(), 1)
+            ]
+        );
+        assert_eq!(
+            names(store.shell_applications(Some("127.0.0.1"))),
+            [("com.example.trip".to_string(), 1)]
+        );
+        assert_eq!(
+            names(store.shell_applications(None)),
+            [
+                ("com.example.maps".to_string(), 1),
+                ("com.example.trip".to_string(), 2)
+            ]
+        );
+        assert!(
+            store
+                .shell_applications(Some("android-device:none"))
+                .is_empty()
+        );
     }
 }
