@@ -2164,7 +2164,8 @@ impl InspectorPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{MockBridge, UiBackendBridge};
+    use crate::bridge::MockBridge;
+    use crate::bridge::prelude::*;
     use crate::inspector::overview;
 
     #[test]

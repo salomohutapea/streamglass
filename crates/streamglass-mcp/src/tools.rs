@@ -282,6 +282,8 @@ pub struct McpContext {
     pub mutation_lock: Arc<MutationLock>,
     pub redactions: Vec<String>,
     pub devices: Option<Arc<DeviceHub>>,
+    /// Devices the user let agents read from, until Streamglass quits.
+    pub device_readers: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl fmt::Debug for McpContext {
@@ -312,6 +314,7 @@ impl McpContext {
             mutation_lock: Arc::new(MutationLock::new()),
             redactions: Vec::new(),
             devices: None,
+            device_readers: Arc::default(),
         }
     }
 

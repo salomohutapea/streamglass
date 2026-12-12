@@ -20,6 +20,11 @@ const IDB_PATHS: [&str; 3] = [
 const ANDROID_PAGE: &str = "https://developer.android.com/tools/releases/platform-tools";
 const XCODE_PAGE: &str = "https://developer.apple.com/xcode/";
 const IDB_PAGE: &str = "https://fbidb.io/docs/installation/";
+/// The `facebook/homebrew-fb` revision and PyPI release the touch tool is installed from, so
+/// what runs is what was reviewed and not whatever is newest today.
+pub const IDB_TAP_COMMIT: &str = "ab35cebf62ec5983606c674bf2bc7158e9aea7d9";
+pub const IDB_PYPI_PACKAGE: &str = "fb-idb==1.7.7";
+const NO_AUTO_UPDATE: &str = "HOMEBREW_NO_AUTO_UPDATE=1";
 
 /// Which phone family a tool belongs to, so the screen can tint it blue or green.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +120,15 @@ impl Step {
             args: args.iter().map(ToString::to_string).collect(),
         }
     }
+
+    /// The step as a person would type it.
+    #[must_use]
+    pub fn command_line(&self) -> String {
+        std::iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 /// How a tool gets installed.
@@ -138,6 +152,16 @@ impl InstallPlan {
             (Self::SystemDialog(_), _) => "Install Apple tools",
             (Self::Run(_), Tool::AndroidTools) => "Install Android tools",
             (Self::Run(_), _) => "Install",
+        }
+    }
+
+    /// The exact commands pressing the button runs, for showing before anything runs.
+    #[must_use]
+    pub fn commands(&self) -> Vec<String> {
+        match self {
+            Self::Run(steps) => steps.iter().map(Step::command_line).collect(),
+            Self::SystemDialog(step) => vec![step.command_line()],
+            Self::Page(_) => Vec::new(),
         }
     }
 
@@ -172,16 +196,34 @@ pub fn install_plan(tool: Tool, facts: &InstallFacts) -> InstallPlan {
                     .with_file_name("pipx")
                     .to_string_lossy()
                     .into_owned();
+                let tap_dir = tap_checkout(brew);
                 InstallPlan::Run(vec![
                     Step::new(brew, &["tap", "facebook/fb"]),
-                    Step::new(brew, &["install", "idb-companion"]),
-                    Step::new(brew, &["install", "pipx"]),
-                    Step::new(&pipx, &["install", "fb-idb"]),
+                    Step::new(
+                        "/usr/bin/git",
+                        &["-C", &tap_dir, "checkout", "--quiet", IDB_TAP_COMMIT],
+                    ),
+                    Step::new(
+                        "/usr/bin/env",
+                        &[NO_AUTO_UPDATE, brew, "install", "idb-companion"],
+                    ),
+                    Step::new("/usr/bin/env", &[NO_AUTO_UPDATE, brew, "install", "pipx"]),
+                    Step::new(&pipx, &["install", IDB_PYPI_PACKAGE]),
                 ])
             }
             None => InstallPlan::Page(IDB_PAGE),
         },
     }
+}
+
+/// Where Homebrew keeps its copy of the `facebook/fb` tap.
+fn tap_checkout(brew: &str) -> String {
+    let home = if brew.starts_with("/opt/homebrew") {
+        "/opt/homebrew"
+    } else {
+        "/usr/local/Homebrew"
+    };
+    format!("{home}/Library/Taps/facebook/homebrew-fb")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,6 +426,18 @@ mod tests {
             panic!("expected steps");
         };
         assert_eq!(steps.last().unwrap().program, "/opt/homebrew/bin/pipx");
+        assert_eq!(steps.last().unwrap().args, ["install", "fb-idb==1.7.7"]);
+        let plan = InstallPlan::Run(steps);
+        let commands = plan.commands();
+        assert_eq!(commands[0], "/opt/homebrew/bin/brew tap facebook/fb");
+        assert!(commands[1].ends_with(&format!("checkout --quiet {IDB_TAP_COMMIT}")));
+        assert!(commands[2].contains("HOMEBREW_NO_AUTO_UPDATE=1"));
+        assert!(
+            commands
+                .iter()
+                .all(|c| !c.contains("fb-idb ") && !c.ends_with("fb-idb"))
+        );
+        assert_eq!(IDB_TAP_COMMIT.len(), 40);
         assert_eq!(
             install_plan(Tool::Idb, &facts(false, true)),
             InstallPlan::Page(IDB_PAGE)

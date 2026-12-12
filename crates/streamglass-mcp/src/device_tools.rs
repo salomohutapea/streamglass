@@ -27,6 +27,38 @@ pub(crate) fn hub(ctx: &McpContext) -> Result<&Arc<DeviceHub>, ToolDispatchError
         .ok_or_else(|| ToolDispatchError::tool_error("Device control is unavailable"))
 }
 
+/// Ask once per device (until Streamglass quits) before an agent reads what is on its screen
+/// or in its logs and files; later reads from the same device go straight through.
+pub(crate) async fn allow_device_reading(
+    ctx: &McpContext,
+    device_id: &str,
+) -> Result<(), ToolDispatchError> {
+    if ctx.device_readers.lock().contains(device_id) {
+        return Ok(());
+    }
+    let hub = hub(ctx)?;
+    let catalog = hub.catalog().await;
+    let device = catalog
+        .device(device_id)
+        .ok_or_else(|| ToolDispatchError::tool_error(format!("No device with id {device_id}")))?;
+    let name = approval_text::prompt_name(&device.name);
+    ctx.approve(ApprovalInput {
+        kind: ApprovalKind::Device,
+        title: format!("Let the agent read {name}"),
+        detail: vec![
+            format!("Device: {name}"),
+            "The agent will be able to read this device's logs, the file names in its apps, \
+             the text on its screen and take screenshots of it."
+                .to_string(),
+            "You are asked once; this stays allowed until you quit Streamglass.".to_string(),
+        ],
+        source: None,
+    })
+    .await?;
+    ctx.device_readers.lock().insert(device_id.to_string());
+    Ok(())
+}
+
 pub(crate) fn device_id(obj: &Map<String, Value>) -> Result<String, ToolDispatchError> {
     parse_req_str(obj.get("deviceId"), "deviceId", 3, 256, true)
 }
@@ -133,7 +165,8 @@ pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
             name: "take_screenshot".into(),
             description: concat!(
                 "Save a PNG screenshot of a booted device into Streamglass's device media ",
-                "folder and return its file path.",
+                "folder and return its file path. The first read from each device asks the ",
+                "user to allow it.",
             )
             .into(),
             input_schema: schema(
@@ -146,6 +179,7 @@ pub(crate) fn register_device_tools(reg: &mut ToolRegistry) {
             let obj = req_object(&args)?;
             reject_unknown_fields(obj, &["deviceId"])?;
             let id = device_id(obj)?;
+            allow_device_reading(&ctx, &id).await?;
             run(&ctx, &id, DeviceAction::Screenshot, false, None).await
         }),
     );

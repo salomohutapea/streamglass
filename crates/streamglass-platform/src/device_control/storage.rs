@@ -18,6 +18,10 @@ const TEXT_PREVIEW_BYTES: usize = 256 * 1024;
 const HEX_PREVIEW_BYTES: usize = 1024;
 const SQLITE_TABLES: usize = 30;
 const SQLITE_ROWS: usize = 50;
+/// A preview query that runs longer than this is stopped; a crafted database can loop forever.
+const SQLITE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+/// How many SQLite virtual machine steps pass between checks of the clock.
+const SQLITE_CHECK_EVERY: i32 = 1000;
 const CELL_CHARS: usize = 200;
 const PREFS_ENTRIES: usize = 2000;
 
@@ -296,9 +300,17 @@ impl Previewer {
             FilePreview::Empty
         } else {
             match detect(path, &bytes) {
-                PreviewKind::Sqlite => FilePreview::Sqlite {
-                    tables: self.sqlite(&bytes, companions)?,
-                },
+                PreviewKind::Sqlite => {
+                    let scratch = self.scratch.clone();
+                    let tables = tokio::task::spawn_blocking(move || {
+                        sqlite_tables(&scratch, &bytes, companions, SQLITE_BUDGET)
+                    })
+                    .await
+                    .map_err(|e| {
+                        PlatformError::Command(format!("SQLite preview stopped: {e}"))
+                    })??;
+                    FilePreview::Sqlite { tables }
+                }
                 PreviewKind::PropertyList => {
                     let file = self.scratch_file("plist", &bytes)?;
                     let text = self.plist.format(&file).await;
@@ -355,27 +367,27 @@ impl Previewer {
             }
         }
     }
+}
 
-    fn sqlite(
-        &self,
-        bytes: &[u8],
-        companions: Vec<(&'static str, Vec<u8>)>,
-    ) -> Result<Vec<SqliteTable>, PlatformError> {
-        let dir = self
-            .scratch
-            .join(format!("sqlite-{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir)?;
-        let db = dir.join("data.db");
-        let result = (|| {
-            std::fs::write(&db, bytes)?;
-            for (suffix, data) in &companions {
-                std::fs::write(dir.join(format!("data.db{suffix}")), data)?;
-            }
-            read_sqlite(&db)
-        })();
-        let _ = std::fs::remove_dir_all(&dir);
-        result
-    }
+/// Copy the database (and its `-wal`/`-shm`) to a scratch folder and read a preview of it.
+fn sqlite_tables(
+    scratch: &Path,
+    bytes: &[u8],
+    companions: Vec<(&'static str, Vec<u8>)>,
+    budget: std::time::Duration,
+) -> Result<Vec<SqliteTable>, PlatformError> {
+    let dir = scratch.join(format!("sqlite-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir)?;
+    let db = dir.join("data.db");
+    let result = (|| {
+        std::fs::write(&db, bytes)?;
+        for (suffix, data) in &companions {
+            std::fs::write(dir.join(format!("data.db{suffix}")), data)?;
+        }
+        read_sqlite(&db, budget)
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 fn text_preview(bytes: &[u8]) -> FilePreview {
@@ -419,18 +431,27 @@ fn clip_cell(value: String) -> String {
 }
 
 /// Opened read-write because WAL databases need their `-shm` file; `db` is a scratch copy.
-fn read_sqlite(db: &Path) -> Result<Vec<SqliteTable>, PlatformError> {
+fn read_sqlite(db: &Path, budget: std::time::Duration) -> Result<Vec<SqliteTable>, PlatformError> {
     use rusqlite::types::ValueRef;
     let sql_err = |e: rusqlite::Error| PlatformError::Command(format!("SQLite: {e}"));
-    let conn = rusqlite::Connection::open_with_flags(
+    let mut conn = rusqlite::Connection::open_with_flags(
         db,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(sql_err)?;
+    // The database comes from an app on a device, so nothing in it may run code or run forever.
+    conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")
+        .map_err(sql_err)?;
+    let deadline = std::time::Instant::now() + budget;
+    conn.progress_handler(
+        SQLITE_CHECK_EVERY,
+        Some(move || std::time::Instant::now() >= deadline),
     )
     .map_err(sql_err)?;
     let names: Vec<String> = {
         let mut stmt = conn
             .prepare(
-                "SELECT name FROM sqlite_schema WHERE type IN ('table','view') \
+                "SELECT name FROM sqlite_schema WHERE type = 'table' \
                  AND name NOT LIKE 'sqlite_%' ORDER BY name",
             )
             .map_err(sql_err)?;
@@ -442,12 +463,18 @@ fn read_sqlite(db: &Path) -> Result<Vec<SqliteTable>, PlatformError> {
     let mut tables = Vec::new();
     for name in names.into_iter().take(SQLITE_TABLES) {
         let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-        let row_count: u64 = conn
-            .query_row(&format!("SELECT count(*) FROM {quoted}"), [], |row| {
+        let row_count: u64 =
+            match conn.query_row(&format!("SELECT count(*) FROM {quoted}"), [], |row| {
                 row.get::<_, i64>(0)
-            })
-            .map(|n| u64::try_from(n).unwrap_or(0))
-            .unwrap_or(0);
+            }) {
+                Ok(n) => u64::try_from(n).unwrap_or(0),
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
+                {
+                    return Err(sql_err(e));
+                }
+                Err(_) => 0,
+            };
         let mut stmt = conn
             .prepare(&format!("SELECT * FROM {quoted} LIMIT {SQLITE_ROWS}"))
             .map_err(sql_err)?;
@@ -658,5 +685,75 @@ mod tests {
         assert_eq!(tables[0].row_count, 1);
         assert_eq!(tables[0].rows[0], vec!["1".to_string(), "Bali".to_string()]);
         let _ = std::fs::remove_dir_all(&db_dir);
+    }
+
+    fn database(name: &str, setup: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("sg-sqlite-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("x.db");
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(setup)
+            .unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn views_are_not_listed_or_run() {
+        let (dir, db) = database(
+            "views",
+            "CREATE TABLE t (a); INSERT INTO t VALUES (1); CREATE VIEW v AS SELECT a FROM t;",
+        );
+        let tables = read_sqlite(&db, std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["t"]
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_slow_database_is_stopped_with_a_plain_error() {
+        let heavy = vec!["n"; 800].join("+");
+        let (dir, db) = database(
+            "slow",
+            &format!(
+                "CREATE TABLE big (n INTEGER, g AS ({heavy})); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 60) INSERT INTO big(n) SELECT x FROM c;"
+            ),
+        );
+        let error = read_sqlite(&db, std::time::Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("SQLite"), "{error}");
+        let tables = read_sqlite(&db, std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(tables[0].row_count, 60);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_preview_does_not_block_the_async_runtime() {
+        let (dir, db) = database("async", "CREATE TABLE t (a); INSERT INTO t VALUES (1);");
+        let bytes = std::fs::read(&db).unwrap();
+        let pv = Previewer::new(dir.join("scratch"), Arc::new(RawFormatter));
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let shown = pv
+            .preview(
+                &StoragePath::parse("databases/x.db").unwrap(),
+                FileBytes {
+                    size: bytes.len() as u64,
+                    bytes,
+                },
+                vec![],
+            )
+            .await
+            .unwrap();
+        ticker.abort();
+        assert!(matches!(shown.preview, FilePreview::Sqlite { .. }));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

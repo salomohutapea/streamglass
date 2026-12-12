@@ -124,10 +124,7 @@ impl InspectPanel {
         let device = id.clone();
         fetch(
             cx,
-            move |bridge| {
-                let path = bridge.device_frame(device)?;
-                picture::load(&path)
-            },
+            move |bridge| picture::load(&bridge.device_frame(device)?),
             move |this, result, cx| {
                 this.reading_picture = false;
                 if this.device.as_deref() != Some(id.as_str()) {

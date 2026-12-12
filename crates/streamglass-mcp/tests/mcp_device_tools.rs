@@ -187,15 +187,12 @@ fn device_tools_only_register_with_a_hub() {
 }
 
 #[tokio::test]
-async fn read_and_capture_tools_need_no_approval() {
+async fn listing_and_appearance_need_no_approval() {
     let h = harness(false);
     let (ok, text) = call(&h, "list_devices", json!({})).await;
     assert!(ok, "{text}");
     let catalog: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(catalog["devices"][0]["id"], json!(id()));
-
-    let (ok, text) = call(&h, "take_screenshot", json!({"deviceId": id()})).await;
-    assert!(ok, "{text}");
     let (ok, text) = call(
         &h,
         "set_appearance",
@@ -204,7 +201,50 @@ async fn read_and_capture_tools_need_no_approval() {
     .await;
     assert!(ok, "{text}");
     assert!(h.broker.prompts.lock().is_empty());
-    assert_eq!(h.driver.performed.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn reading_a_device_asks_once_and_then_stays_allowed() {
+    let h = harness(true);
+    for _ in 0..3 {
+        let (ok, text) = call(&h, "take_screenshot", json!({"deviceId": id()})).await;
+        assert!(ok, "{text}");
+    }
+    let prompts = h.broker.prompts.lock().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].title.contains("iPhone 16"));
+    assert!(prompts[0].detail.iter().any(|d| d.contains("logs")));
+}
+
+#[tokio::test]
+async fn a_declined_read_reads_nothing_and_asks_again_next_time() {
+    let h = harness(false);
+    for _ in 0..2 {
+        let (ok, _) = call(&h, "take_screenshot", json!({"deviceId": id()})).await;
+        assert!(!ok);
+    }
+    assert!(h.driver.performed.lock().is_empty());
+    assert_eq!(h.broker.prompts.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn every_read_tool_waits_for_the_device_grant() {
+    for (tool, args) in [
+        ("take_screenshot", json!({"deviceId": id()})),
+        ("read_device_logs", json!({"deviceId": id()})),
+        ("get_view_hierarchy", json!({"deviceId": id()})),
+        (
+            "list_app_files",
+            json!({"deviceId": id(), "bundleId": "com.example.shop"}),
+        ),
+    ] {
+        let h = harness(false);
+        let (ok, _) = call(&h, tool, args).await;
+        assert!(!ok, "{tool}");
+        let prompts = h.broker.prompts.lock().clone();
+        assert_eq!(prompts.len(), 1, "{tool}");
+        assert!(prompts[0].title.starts_with("Let the agent read"), "{tool}");
+    }
 }
 
 #[tokio::test]
@@ -361,5 +401,6 @@ async fn reading_app_files_asks_first_and_features_need_a_provider() {
         let (ok, text) = call(&h, tool, args).await;
         assert!(!ok, "{tool} should fail: {text}");
     }
-    assert_eq!(h.broker.prompts.lock().len(), 1);
+    // The file read asks, and each valid read tool asks for its device grant first.
+    assert_eq!(h.broker.prompts.lock().len(), 4);
 }

@@ -33,10 +33,11 @@ use streamglass_platform::tooling::{InstallOutcome, Tool, ToolKit, ToolReport};
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::{WorkspaceList, WorkspaceSaveInput};
 use streamglass_proxy::{ReplayRequestInput, StartRepeatJobRequest};
+use streamglass_ui::bridge::prelude::*;
 use streamglass_ui::bridge::{
     AboutInfo, ApprovalDecision, ApprovalRequest, BridgeError, BridgeResult, EngineSnapshot,
     ExportKind, ExportPayload, McpStatus, RuleKind, SearchRequest, SearchResponse,
-    SettingsSnapshot, UiBackendBridge, UiEventSink,
+    SettingsSnapshot, UiEventSink,
 };
 
 use crate::runtime;
@@ -170,7 +171,7 @@ impl RealEngineBridge {
     }
 }
 
-impl UiBackendBridge for RealEngineBridge {
+impl LifecycleBridge for RealEngineBridge {
     fn prepare_quit(&self) -> BridgeResult<streamglass_platform::devices::QuitPrepareResult> {
         let service = self.runtime.device_service().clone();
         self.runtime.block_on(async move {
@@ -186,7 +187,6 @@ impl UiBackendBridge for RealEngineBridge {
             }
         })
     }
-
     fn resume_after_cancelled_quit(&self) -> BridgeResult<()> {
         self.runtime
             .block_on(self.runtime.device_service().restore_monitor(false))
@@ -195,25 +195,23 @@ impl UiBackendBridge for RealEngineBridge {
     fn data_dir(&self) -> PathBuf {
         self.runtime.data_dir().to_path_buf()
     }
-
     fn subscribe(&self, sink: UiEventSink) {
         self.runtime.subscribe_ui(sink);
     }
-
     fn snapshot(&self) -> BridgeResult<EngineSnapshot> {
         Ok(self.runtime.snapshot())
     }
-
     fn about_info(&self) -> BridgeResult<AboutInfo> {
         Ok(AboutInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
         })
     }
-
     fn update_status(&self, force: bool) -> BridgeResult<Option<UpdateInfo>> {
         Ok(self.runtime.block_on(self.runtime.check_updates(force)))
     }
+}
 
+impl CaptureBridge for RealEngineBridge {
     fn toggle_capture(&self) -> BridgeResult<SettingsSnapshot> {
         let (running, paused) = {
             let guard = self.runtime.state().lock();
@@ -233,7 +231,6 @@ impl UiBackendBridge for RealEngineBridge {
         };
         self.settings_update(update)
     }
-
     fn toggle_proxy(&self) -> BridgeResult<SettingsSnapshot> {
         let enabled = self.runtime.state().lock().settings.proxy_enabled;
         self.settings_update(SettingsUpdate {
@@ -241,7 +238,6 @@ impl UiBackendBridge for RealEngineBridge {
             ..Default::default()
         })
     }
-
     fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize> {
         let deleted = {
             let mut guard = self.runtime.state().lock();
@@ -272,7 +268,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(deleted)
     }
-
     fn delete_records(&self, ids: Vec<String>) -> BridgeResult<usize> {
         if ids.is_empty() {
             return Ok(0);
@@ -288,7 +283,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(deleted)
     }
-
     fn pin_record(&self, id: String, pinned: bool) -> BridgeResult<()> {
         {
             let mut guard = self.runtime.state().lock();
@@ -297,7 +291,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
-
     fn set_record_saved(&self, id: String, saved: bool) -> BridgeResult<()> {
         {
             let mut guard = self.runtime.state().lock();
@@ -306,7 +299,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
-
     fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()> {
         {
             let mut guard = self.runtime.state().lock();
@@ -317,12 +309,10 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
-
     fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>> {
         let guard = self.runtime.state().lock();
         Ok(guard.records.get(&id).cloned())
     }
-
     fn load_full_body(&self, id: String, side: BodySide) -> BridgeResult<String> {
         let (msg, bodies_dir) = {
             let guard = self.runtime.state().lock();
@@ -341,7 +331,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_core_err)?;
         Ok(streamglass_core::bytes_to_utf8_lossy(&bytes))
     }
-
     fn load_full_body_raw(&self, id: String, side: BodySide) -> BridgeResult<Vec<u8>> {
         let (msg, bodies_dir) = {
             let guard = self.runtime.state().lock();
@@ -360,7 +349,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_core_err)?;
         Ok(bytes.to_vec())
     }
-
     fn load_all_events(&self, id: String) -> BridgeResult<Vec<SseEvent>> {
         let (mut events, events_file, bodies_dir) = {
             let guard = self.runtime.state().lock();
@@ -381,13 +369,11 @@ impl UiBackendBridge for RealEngineBridge {
         }
         Ok(events)
     }
-
     fn get_record_analysis(&self, id: String) -> BridgeResult<Value> {
         let mut guard = self.runtime.state().lock();
         let analysis = guard.analyze_record(&id, None).map_err(map_core_err)?;
         serde_json::to_value(analysis).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn search(&self, request: SearchRequest) -> BridgeResult<SearchResponse> {
         let mut guard = self.runtime.state().lock();
         let res = if request.conditions.is_empty()
@@ -410,13 +396,14 @@ impl UiBackendBridge for RealEngineBridge {
             warning: res.warning,
         })
     }
-
     fn device_names(&self, addresses: Vec<String>) -> BridgeResult<BTreeMap<String, String>> {
         self.runtime
             .resolve_device_names(&addresses)
             .map_err(BridgeError::Validation)
     }
+}
 
+impl SettingsBridge for RealEngineBridge {
     fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot> {
         let outcome = self
             .runtime
@@ -426,7 +413,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(self.runtime.settings_snapshot())
     }
-
     fn settings_resolve_lan_device(&self, address: String, allow: bool) -> BridgeResult<()> {
         let now = storage::now_epoch_secs();
         let closed_ids = {
@@ -447,7 +433,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
-
     fn settings_forget_lan_device(&self, address: String) -> BridgeResult<()> {
         let normalized = lan_guard::validate_devices(&[address])
             .map_err(map_core_err)?
@@ -469,7 +454,9 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
+}
 
+impl RulesBridge for RealEngineBridge {
     fn save_rules(
         &self,
         kind: RuleKind,
@@ -497,7 +484,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(new_rev)
     }
-
     fn rules_import(&self, bundles: Vec<Value>) -> BridgeResult<RuleImportSummary> {
         let summary = {
             let mut guard = self.runtime.state().lock();
@@ -506,7 +492,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(summary)
     }
-
     fn rules_create_folder(&self, input: FolderMutation) -> BridgeResult<RuleFolder> {
         let folder = {
             let mut guard = self.runtime.state().lock();
@@ -515,7 +500,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(folder)
     }
-
     fn rules_update_folder(&self, id: String, input: FolderMutation) -> BridgeResult<RuleFolder> {
         let folder = {
             let mut guard = self.runtime.state().lock();
@@ -524,7 +508,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(folder)
     }
-
     fn rules_delete_folder(&self, id: String) -> BridgeResult<()> {
         {
             let mut guard = self.runtime.state().lock();
@@ -533,12 +516,13 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
+}
 
+impl TrafficToolsBridge for RealEngineBridge {
     fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
         let guard = self.runtime.state().lock();
         Ok(guard.traffic_tools.clone())
     }
-
     fn save_traffic_tools(
         &self,
         config: TrafficRulesConfig,
@@ -554,7 +538,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(new_rev)
     }
-
     fn save_scenarios(&self, scenarios: Vec<ScenarioConfig>) -> BridgeResult<()> {
         {
             let mut guard = self.runtime.state().lock();
@@ -563,12 +546,10 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
-
     fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>> {
         let guard = self.runtime.state().lock();
         Ok(guard.codecs.clone())
     }
-
     fn save_codecs(&self, codecs: Vec<CodecProfile>) -> BridgeResult<()> {
         {
             let mut guard = self.runtime.state().lock();
@@ -577,7 +558,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
-
     fn set_codec_key(&self, codec_id: String, key: String) -> BridgeResult<()> {
         {
             let mut guard = self.runtime.state().lock();
@@ -586,7 +566,6 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(())
     }
-
     fn decode_record(&self, id: &str, codec_id: Option<&str>) -> BridgeResult<Value> {
         let (url, resp_msg, req_ctx, codecs, codec_keys) = {
             let guard = self.runtime.state().lock();
@@ -616,7 +595,6 @@ impl UiBackendBridge for RealEngineBridge {
             codec_id,
         )
     }
-
     fn decode_pending_gate(&self, token: &str, codec_id: Option<&str>) -> BridgeResult<Value> {
         let (url, resp_msg, req_ctx, codecs, codec_keys) = {
             let guard = self.runtime.state().lock();
@@ -651,12 +629,10 @@ impl UiBackendBridge for RealEngineBridge {
             codec_id,
         )
     }
-
     fn get_productivity(&self) -> BridgeResult<ProductivityConfig> {
         let guard = self.runtime.state().lock();
         Ok(guard.productivity.clone())
     }
-
     fn save_productivity(
         &self,
         config: ProductivityConfig,
@@ -672,7 +648,9 @@ impl UiBackendBridge for RealEngineBridge {
         self.runtime.emit_state_updated();
         Ok(new_rev)
     }
+}
 
+impl GatesBridge for RealEngineBridge {
     fn resolve_gate(&self, token: String, resolution: GateResolution) -> BridgeResult<()> {
         let _rt_guard = self.runtime.enter();
         self.runtime
@@ -680,11 +658,9 @@ impl UiBackendBridge for RealEngineBridge {
             .resolve_gate(&token, resolution)
             .map_err(map_core_err)
     }
-
     fn approvals(&self) -> BridgeResult<Vec<ApprovalRequest>> {
         Ok(self.runtime.pending_approvals())
     }
-
     fn approve_mcp(&self, id: String, decision: ApprovalDecision) -> BridgeResult<()> {
         let allow = matches!(decision, ApprovalDecision::Allow);
         if self.runtime.approval_broker().resolve(&id, allow) {
@@ -693,11 +669,12 @@ impl UiBackendBridge for RealEngineBridge {
             Err(BridgeError::NotFound("Approval request not found".into()))
         }
     }
-
     fn approve_lan(&self, address: String, decision: ApprovalDecision) -> BridgeResult<()> {
         self.settings_resolve_lan_device(address, matches!(decision, ApprovalDecision::Allow))
     }
+}
 
+impl ReplayBridge for RealEngineBridge {
     fn replay(&self, request: Value) -> BridgeResult<String> {
         let input: ReplayRequestInput = serde_json::from_value(request)
             .map_err(|e| BridgeError::Validation(format!("Invalid replay request: {e}")))?;
@@ -707,7 +684,6 @@ impl UiBackendBridge for RealEngineBridge {
             .replay_request(input)
             .map_err(map_core_err)
     }
-
     fn repeat_start(&self, config: Value) -> BridgeResult<String> {
         let req: StartRepeatJobRequest = serde_json::from_value(config)
             .map_err(|e| BridgeError::Validation(format!("Invalid repeat request: {e}")))?;
@@ -719,24 +695,23 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_core_err)?;
         Ok(job.id)
     }
-
     fn repeat_cancel(&self, job_id: String) -> BridgeResult<()> {
         self.runtime
             .block_on(self.runtime.proxy().cancel_repeat_job(&job_id))
             .map_err(map_core_err)?;
         Ok(())
     }
-
     fn repeat_jobs(&self) -> BridgeResult<Value> {
         let jobs = self.runtime.proxy().list_repeat_jobs();
         serde_json::to_value(jobs).map_err(|e| BridgeError::Internal(e.to_string()))
     }
+}
 
+impl SessionsBridge for RealEngineBridge {
     fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>> {
         let guard = self.runtime.state().lock();
         guard.storage.list_sessions().map_err(map_core_err)
     }
-
     fn sessions_save(&self, name: String) -> BridgeResult<CaptureSessionMeta> {
         let mut guard = self.runtime.state().lock();
         let records: Vec<CaptureRecord> = guard.records.values().cloned().collect();
@@ -745,18 +720,15 @@ impl UiBackendBridge for RealEngineBridge {
             .save_session(&name, &records)
             .map_err(map_core_err)
     }
-
     fn sessions_get(&self, id: String) -> BridgeResult<Value> {
         let guard = self.runtime.state().lock();
         let detail = guard.storage.load_session(&id).map_err(map_core_err)?;
         serde_json::to_value(detail).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn sessions_delete(&self, id: String) -> BridgeResult<()> {
         let mut guard = self.runtime.state().lock();
         guard.storage.delete_session(&id).map_err(map_core_err)
     }
-
     fn sessions_import(&self, bytes: Vec<u8>) -> BridgeResult<CaptureSessionMeta> {
         let mut cursor = Cursor::new(&bytes);
         let mut guard = self.runtime.state().lock();
@@ -765,7 +737,6 @@ impl UiBackendBridge for RealEngineBridge {
             .import_session_v2_ndjson(&mut cursor)
             .map_err(map_core_err)
     }
-
     fn sessions_export(&self, id: String) -> BridgeResult<ExportPayload> {
         let db_path = self.runtime.state().lock().storage.db_path().to_owned();
         let mut data = Vec::new();
@@ -788,11 +759,12 @@ impl UiBackendBridge for RealEngineBridge {
             bytes: data,
         })
     }
+}
 
+impl WorkspacesBridge for RealEngineBridge {
     fn workspaces_list(&self) -> BridgeResult<WorkspaceList> {
         Ok(self.runtime.block_on(self.runtime.workspaces().list()))
     }
-
     fn workspaces_save(&self, id: Option<String>, name: String) -> BridgeResult<WorkspaceList> {
         self.runtime
             .block_on(
@@ -802,37 +774,34 @@ impl UiBackendBridge for RealEngineBridge {
             )
             .map_err(map_platform_err)
     }
-
     fn workspaces_load(&self, id: String) -> BridgeResult<WorkspaceList> {
         self.runtime
             .block_on(self.runtime.workspaces().load(&id))
             .map_err(map_platform_err)
     }
-
     fn workspaces_rename(&self, id: String, name: String) -> BridgeResult<WorkspaceList> {
         self.runtime
             .block_on(self.runtime.workspaces().rename(&id, &name))
             .map_err(map_platform_err)
     }
-
     fn workspaces_delete(&self, id: String) -> BridgeResult<WorkspaceList> {
         self.runtime
             .block_on(self.runtime.workspaces().delete(&id))
             .map_err(map_platform_err)
     }
+}
 
+impl DevicesSetupBridge for RealEngineBridge {
     fn devices_inventory(&self) -> BridgeResult<DeviceInventory> {
         self.runtime
             .block_on(self.runtime.device_service().setup.inventory())
             .map_err(map_platform_err)
     }
-
     fn devices_watch(&self, enabled: bool) -> BridgeResult<()> {
         self.runtime
             .block_on(self.runtime.device_service().setup.watch(enabled))
             .map_err(map_platform_err)
     }
-
     fn devices_list(&self, _options: Value) -> BridgeResult<Value> {
         let res = self
             .runtime
@@ -840,7 +809,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_connect(&self, input: Value) -> BridgeResult<Value> {
         let req: DeviceConnectRequest = serde_json::from_value(input)
             .map_err(|e| BridgeError::Validation(format!("Invalid device request: {e}")))?;
@@ -850,7 +818,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_disconnect(&self, input: Value) -> BridgeResult<Value> {
         let req: DeviceConnectRequest = serde_json::from_value(input)
             .map_err(|e| BridgeError::Validation(format!("Invalid device request: {e}")))?;
@@ -860,7 +827,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_revert_all(&self, _input: Value) -> BridgeResult<Value> {
         let res = self
             .runtime
@@ -868,7 +834,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_set_options(&self, patch: Value) -> BridgeResult<Value> {
         let parsed: DeviceSetupOptionsPatch = serde_json::from_value(patch)
             .map_err(|e| BridgeError::Validation(format!("Invalid device options patch: {e}")))?;
@@ -878,7 +843,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_action(&self, action: Value) -> BridgeResult<Value> {
         let obj = action
             .as_object()
@@ -910,7 +874,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_confirm_user_cert(&self, input: Value) -> BridgeResult<Value> {
         let req: DeviceConnectRequest = serde_json::from_value(input)
             .map_err(|e| BridgeError::Validation(format!("Invalid device request: {e}")))?;
@@ -920,7 +883,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_reopen_cert_installer(&self, input: Value) -> BridgeResult<Value> {
         let req: DeviceConnectRequest = serde_json::from_value(input)
             .map_err(|e| BridgeError::Validation(format!("Invalid device request: {e}")))?;
@@ -929,7 +891,6 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         Ok(json!({ "ok": true }))
     }
-
     fn devices_start_adb_pairing(&self, _input: Value) -> BridgeResult<Value> {
         let res = self
             .runtime
@@ -937,12 +898,10 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_cancel_adb_pairing(&self, _input: Value) -> BridgeResult<Value> {
         self.runtime.device_service().setup.cancel_pairing();
         Ok(json!({ "ok": true }))
     }
-
     fn devices_setup_site(&self, input: Value) -> BridgeResult<Value> {
         let (proxy_port, lan_on) = {
             let st = self.runtime.state().lock();
@@ -967,7 +926,6 @@ impl UiBackendBridge for RealEngineBridge {
         let status = self.runtime.setup_site().status();
         serde_json::to_value(status).map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn devices_reboot_simulator(&self, input: Value) -> BridgeResult<Value> {
         let req: DeviceConnectRequest = serde_json::from_value(input)
             .map_err(|e| BridgeError::Validation(format!("Invalid device request: {e}")))?;
@@ -977,17 +935,17 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_platform_err)?;
         serde_json::to_value(res).map_err(|e| BridgeError::Internal(e.to_string()))
     }
+}
 
+impl DeviceControlBridge for RealEngineBridge {
     fn device_catalog(&self) -> BridgeResult<DeviceCatalog> {
         Ok(self.runtime.block_on(self.runtime.device_hub().catalog()))
     }
-
     fn device_apps(&self, device_id: String) -> BridgeResult<Vec<DeviceApp>> {
         self.runtime
             .block_on(self.runtime.device_hub().apps(&device_id))
             .map_err(map_device_err)
     }
-
     fn device_perform(
         &self,
         device_id: String,
@@ -997,7 +955,6 @@ impl UiBackendBridge for RealEngineBridge {
             .block_on(self.runtime.device_hub().perform(&device_id, &action))
             .map_err(map_device_err)
     }
-
     fn device_media(
         &self,
         device_id: Option<String>,
@@ -1008,7 +965,6 @@ impl UiBackendBridge for RealEngineBridge {
             .media(device_id.as_deref(), limit)
             .map_err(map_device_err)
     }
-
     fn device_activity(
         &self,
         device_id: Option<String>,
@@ -1019,13 +975,11 @@ impl UiBackendBridge for RealEngineBridge {
             .activity(device_id.as_deref(), limit)
             .map_err(map_device_err)
     }
-
     fn device_logs(&self, device_id: String, query: LogQuery) -> BridgeResult<LogBatch> {
         self.runtime
             .block_on(self.runtime.device_hub().logs(&device_id, &query))
             .map_err(map_device_err)
     }
-
     fn device_files(
         &self,
         device_id: String,
@@ -1040,7 +994,6 @@ impl UiBackendBridge for RealEngineBridge {
             )
             .map_err(map_device_err)
     }
-
     fn device_read_file(
         &self,
         device_id: String,
@@ -1055,73 +1008,66 @@ impl UiBackendBridge for RealEngineBridge {
             )
             .map_err(map_device_err)
     }
-
     fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree> {
         self.runtime
             .block_on(self.runtime.device_hub().view_tree(&device_id))
             .map_err(map_device_err)
     }
-
-    fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf> {
+    fn device_frame(&self, device_id: String) -> BridgeResult<Vec<u8>> {
         self.runtime
             .block_on(self.runtime.device_hub().mirror_frame(&device_id))
             .map_err(map_device_err)
     }
-
     fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport> {
         self.runtime
             .block_on(self.runtime.device_hub().input_support(&device_id))
             .map_err(map_device_err)
     }
-
     fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()> {
         self.runtime
             .block_on(self.runtime.device_hub().send_input(&device_id, command))
             .map_err(map_device_err)
     }
-
     fn device_profile(&self, device_id: String, app_id: String) -> BridgeResult<ProfileSample> {
         self.runtime
             .block_on(self.runtime.device_hub().profile(&device_id, &app_id))
             .map_err(map_device_err)
     }
-
     fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>> {
         Ok(self.runtime.block_on(tool_kit().reports()))
     }
-
     fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome> {
         self.runtime
             .block_on(tool_kit().install(tool))
             .map_err(BridgeError::Internal)
     }
+}
 
+impl AgentBridge for RealEngineBridge {
     fn mcp_status(&self) -> BridgeResult<McpStatus> {
         Ok(self.runtime.mcp_status())
     }
-
     fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus> {
         self.runtime
             .block_on(self.runtime.set_mcp_enabled(enabled))
             .map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn mcp_rotate_token(&self) -> BridgeResult<McpStatus> {
         self.runtime
             .block_on(self.runtime.rotate_mcp_token())
             .map_err(|e| BridgeError::Internal(e.to_string()))
     }
-
     fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus> {
         self.runtime
             .block_on(self.runtime.forget_mcp_redirect(&target))
             .map_err(|e| BridgeError::Validation(e.to_string()))
     }
-
     fn mcp_copy_config(&self) -> BridgeResult<String> {
         Ok(self.runtime.mcp_copy_config())
     }
+}
 
+impl ExportBridge for RealEngineBridge {
     fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload> {
         match kind {
             ExportKind::Fixture => self.export_fixture(&id),
@@ -1132,7 +1078,6 @@ impl UiBackendBridge for RealEngineBridge {
             ExportKind::SseEvents => self.export_formatted(&id, "events"),
         }
     }
-
     fn export_all(&self) -> BridgeResult<ExportPayload> {
         // Snapshot under the lock, then serialize without it so exporting never stalls the proxy.
         let (snapshot, bodies_dir): (Vec<CaptureRecord>, PathBuf) = {
@@ -1152,7 +1097,6 @@ impl UiBackendBridge for RealEngineBridge {
             bytes: buf,
         })
     }
-
     fn export_bundle(
         &self,
         ids: Vec<String>,
@@ -1194,7 +1138,6 @@ impl UiBackendBridge for RealEngineBridge {
             bytes: bundle.bytes,
         })
     }
-
     fn curl_command(&self, id: String) -> BridgeResult<String> {
         let (item, _, bodies_dir) = self.snapshot_record(&id)?;
         streamglass_core::export_record_data_with_bodies(&item, "curl", false, Some(&bodies_dir))

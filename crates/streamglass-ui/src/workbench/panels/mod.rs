@@ -239,6 +239,21 @@ pub fn fetch<T: 'static, R: Send + 'static>(
     });
 }
 
+/// Like `fetch`, for calls that can take minutes: the call runs on a thread of its own.
+pub fn fetch_long<T: 'static, R: Send + 'static>(
+    cx: &mut Context<T>,
+    op: impl FnOnce(crate::bridge::SharedBridge) -> crate::bridge::BridgeResult<R> + Send + 'static,
+    done: impl FnOnce(&mut T, crate::bridge::BridgeResult<R>, &mut Context<T>) + 'static,
+) {
+    let weak = cx.entity().downgrade();
+    device_control::spawn_long(cx, op, move |result, cx| {
+        let _ = weak.update(cx, |this, cx| {
+            done(this, result, cx);
+            cx.notify();
+        });
+    });
+}
+
 /// Read the device's apps once when a section needs them and nothing has read them yet.
 pub fn ensure_apps(device: &DeviceSummary, asked: &mut Option<String>, cx: &mut App) {
     let known = crate::store(cx)

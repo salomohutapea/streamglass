@@ -46,6 +46,7 @@ use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::tooling::{InstallOutcome, Tool, ToolReport};
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::WorkspaceList;
+use streamglass_ui::bridge::prelude::*;
 use streamglass_ui::bridge::{
     AboutInfo, ApprovalDecision, ApprovalKind, ApprovalRequest, BridgeResult, EngineSnapshot,
     ExportKind, ExportPayload, McpStatus, RuleKind, SearchRequest, SearchResponse, SettingsSection,
@@ -125,48 +126,22 @@ impl HarnessBridge {
     }
 }
 
-impl UiBackendBridge for HarnessBridge {
+impl LifecycleBridge for HarnessBridge {
     fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
     }
     fn snapshot(&self) -> BridgeResult<EngineSnapshot> {
         Ok(self.snapshot.lock().clone())
     }
-    fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
-        Ok(self.traffic_tools.clone())
-    }
-    fn get_productivity(&self) -> BridgeResult<ProductivityConfig> {
-        Ok(self.productivity.clone())
-    }
-    fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>> {
-        Ok(self.codecs.clone())
-    }
-    fn repeat_jobs(&self) -> BridgeResult<Value> {
-        Ok(self.jobs.clone())
-    }
-    fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>> {
-        Ok(self.sessions.clone())
-    }
-    fn workspaces_list(&self) -> BridgeResult<WorkspaceList> {
-        Ok(self.workspaces.clone())
-    }
-    fn devices_inventory(&self) -> BridgeResult<DeviceInventory> {
-        Ok(self.inventory.lock().clone())
-    }
-    fn mcp_status(&self) -> BridgeResult<McpStatus> {
-        Ok(self.mcp.clone())
-    }
-    fn approvals(&self) -> BridgeResult<Vec<ApprovalRequest>> {
-        Ok(self.approvals.lock().clone())
-    }
-    fn mcp_copy_config(&self) -> BridgeResult<String> {
-        Ok("{\"mcpServers\":{\"streamglass\":{\"url\":\"http://127.0.0.1:8900/mcp\"}}}".into())
-    }
-
     delegate! {
         fn subscribe(&self, sink: UiEventSink) -> ();
         fn about_info(&self) -> BridgeResult<AboutInfo>;
         fn update_status(&self, force: bool) -> BridgeResult<Option<UpdateInfo>>;
+    }
+}
+
+impl CaptureBridge for HarnessBridge {
+    delegate! {
         fn toggle_capture(&self) -> BridgeResult<SettingsSnapshot>;
         fn toggle_proxy(&self) -> BridgeResult<SettingsSnapshot>;
         fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize>;
@@ -181,34 +156,98 @@ impl UiBackendBridge for HarnessBridge {
         fn load_all_events(&self, id: String) -> BridgeResult<Vec<SseEvent>>;
         fn search(&self, request: SearchRequest) -> BridgeResult<SearchResponse>;
         fn device_names(&self, addresses: Vec<String>) -> BridgeResult<BTreeMap<String, String>>;
+    }
+}
+
+impl SettingsBridge for HarnessBridge {
+    delegate! {
         fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot>;
         fn settings_resolve_lan_device(&self, address: String, allow: bool) -> BridgeResult<()>;
         fn settings_forget_lan_device(&self, address: String) -> BridgeResult<()>;
+    }
+}
+
+impl RulesBridge for HarnessBridge {
+    delegate! {
         fn save_rules(&self, kind: RuleKind, rules: Vec<Rule>, expected_revision: u64) -> BridgeResult<u64>;
         fn rules_import(&self, bundles: Vec<Value>) -> BridgeResult<RuleImportSummary>;
         fn rules_create_folder(&self, input: FolderMutation) -> BridgeResult<RuleFolder>;
         fn rules_update_folder(&self, id: String, input: FolderMutation) -> BridgeResult<RuleFolder>;
         fn rules_delete_folder(&self, id: String) -> BridgeResult<()>;
+    }
+}
+
+impl TrafficToolsBridge for HarnessBridge {
+    fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
+        Ok(self.traffic_tools.clone())
+    }
+    fn get_productivity(&self) -> BridgeResult<ProductivityConfig> {
+        Ok(self.productivity.clone())
+    }
+    fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>> {
+        Ok(self.codecs.clone())
+    }
+    delegate! {
         fn save_traffic_tools(&self, config: TrafficRulesConfig, expected_revision: u64) -> BridgeResult<u64>;
         fn save_scenarios(&self, scenarios: Vec<ScenarioConfig>) -> BridgeResult<()>;
         fn save_codecs(&self, codecs: Vec<CodecProfile>) -> BridgeResult<()>;
         fn set_codec_key(&self, codec_id: String, key: String) -> BridgeResult<()>;
         fn save_productivity(&self, config: ProductivityConfig, expected_revision: u64) -> BridgeResult<u64>;
+    }
+}
+
+impl GatesBridge for HarnessBridge {
+    fn approvals(&self) -> BridgeResult<Vec<ApprovalRequest>> {
+        Ok(self.approvals.lock().clone())
+    }
+    delegate! {
         fn resolve_gate(&self, token: String, resolution: GateResolution) -> BridgeResult<()>;
         fn approve_mcp(&self, id: String, decision: ApprovalDecision) -> BridgeResult<()>;
         fn approve_lan(&self, address: String, decision: ApprovalDecision) -> BridgeResult<()>;
+    }
+}
+
+impl ReplayBridge for HarnessBridge {
+    fn repeat_jobs(&self) -> BridgeResult<Value> {
+        Ok(self.jobs.clone())
+    }
+    delegate! {
         fn replay(&self, request: Value) -> BridgeResult<String>;
         fn repeat_start(&self, config: Value) -> BridgeResult<String>;
         fn repeat_cancel(&self, job_id: String) -> BridgeResult<()>;
+    }
+}
+
+impl SessionsBridge for HarnessBridge {
+    fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>> {
+        Ok(self.sessions.clone())
+    }
+    delegate! {
         fn sessions_save(&self, name: String) -> BridgeResult<CaptureSessionMeta>;
         fn sessions_get(&self, id: String) -> BridgeResult<Value>;
         fn sessions_delete(&self, id: String) -> BridgeResult<()>;
         fn sessions_import(&self, bytes: Vec<u8>) -> BridgeResult<CaptureSessionMeta>;
         fn sessions_export(&self, id: String) -> BridgeResult<ExportPayload>;
+    }
+}
+
+impl WorkspacesBridge for HarnessBridge {
+    fn workspaces_list(&self) -> BridgeResult<WorkspaceList> {
+        Ok(self.workspaces.clone())
+    }
+    delegate! {
         fn workspaces_save(&self, id: Option<String>, name: String) -> BridgeResult<WorkspaceList>;
         fn workspaces_load(&self, id: String) -> BridgeResult<WorkspaceList>;
         fn workspaces_rename(&self, id: String, name: String) -> BridgeResult<WorkspaceList>;
         fn workspaces_delete(&self, id: String) -> BridgeResult<WorkspaceList>;
+    }
+}
+
+impl DevicesSetupBridge for HarnessBridge {
+    fn devices_inventory(&self) -> BridgeResult<DeviceInventory> {
+        Ok(self.inventory.lock().clone())
+    }
+    delegate! {
         fn devices_watch(&self, enabled: bool) -> BridgeResult<()>;
         fn devices_list(&self, options: Value) -> BridgeResult<Value>;
         fn devices_connect(&self, input: Value) -> BridgeResult<Value>;
@@ -222,6 +261,11 @@ impl UiBackendBridge for HarnessBridge {
         fn devices_cancel_adb_pairing(&self, input: Value) -> BridgeResult<Value>;
         fn devices_setup_site(&self, input: Value) -> BridgeResult<Value>;
         fn devices_reboot_simulator(&self, input: Value) -> BridgeResult<Value>;
+    }
+}
+
+impl DeviceControlBridge for HarnessBridge {
+    delegate! {
         fn device_catalog(&self) -> BridgeResult<DeviceCatalog>;
         fn device_apps(&self, device_id: String) -> BridgeResult<Vec<DeviceApp>>;
         fn device_perform(&self, device_id: String, action: DeviceAction) -> BridgeResult<ActionOutcome>;
@@ -231,15 +275,31 @@ impl UiBackendBridge for HarnessBridge {
         fn device_files(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<Vec<FileEntry>>;
         fn device_read_file(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<FileContents>;
         fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
-        fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf>;
+        fn device_frame(&self, device_id: String) -> BridgeResult<Vec<u8>>;
         fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport>;
         fn device_profile(&self, device_id: String, app_id: String) -> BridgeResult<ProfileSample>;
         fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>>;
         fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome>;
         fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()>;
+    }
+}
+
+impl AgentBridge for HarnessBridge {
+    fn mcp_status(&self) -> BridgeResult<McpStatus> {
+        Ok(self.mcp.clone())
+    }
+    fn mcp_copy_config(&self) -> BridgeResult<String> {
+        Ok("{\"mcpServers\":{\"streamglass\":{\"url\":\"http://127.0.0.1:8900/mcp\"}}}".into())
+    }
+    delegate! {
         fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
         fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
         fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
+    }
+}
+
+impl ExportBridge for HarnessBridge {
+    delegate! {
         fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload>;
         fn export_all(&self) -> BridgeResult<ExportPayload>;
         fn export_bundle(&self, ids: Vec<String>, kind: Option<ExportKind>) -> BridgeResult<ExportPayload>;
@@ -2675,7 +2735,7 @@ fn tool_scenes(h: &mut Harness) {
         ),
     ];
     let themes = [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)];
-    let sizes = [("small", (860.0, 330.0)), ("large", (1480.0, 300.0))];
+    let sizes = [("small", (860.0, 480.0)), ("large", (1480.0, 400.0))];
     for (case, wanted, reports, progress) in cases {
         for (theme, mode) in themes {
             for (size_name, size) in sizes {

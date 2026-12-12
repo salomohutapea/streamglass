@@ -173,13 +173,10 @@ pub async fn mirror_frame(
     State(state): State<ApiState>,
     Path(device): Path<String>,
 ) -> Result<Response, ApiError> {
-    let path = hub(&state)?
+    let bytes = hub(&state)?
         .mirror_frame(&device)
         .await
         .map_err(platform_error)?;
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|e| platform_error(e.into()))?;
     Ok(([(header::CONTENT_TYPE, "image/png")], bytes).into_response())
 }
 

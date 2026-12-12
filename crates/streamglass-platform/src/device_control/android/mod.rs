@@ -27,10 +27,12 @@ use crate::runner::{self, BoxFuture, CommandRunner, PlatformError, shell_quote};
 const QUICK: Duration = Duration::from_secs(20);
 const SLOW: Duration = Duration::from_secs(60);
 const RECORDING_STOP: Duration = Duration::from_secs(15);
+const SERIAL_CACHE: Duration = Duration::from_secs(5);
+const SIZE_CACHE: Duration = Duration::from_secs(30);
 const INFO_CACHE: Duration = Duration::from_secs(60);
 const ADB_CACHE: Duration = Duration::from_secs(30);
 const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
-const REMOTE_RECORDING: &str = "/sdcard/streamglass-recording.mp4";
+const REMOTE_RECORDING_DIR: &str = "/data/local/tmp";
 const NOTIFICATION_TEXT_CHARS: usize = 500;
 
 static AVD_RE: LazyLock<Regex> =
@@ -85,6 +87,7 @@ impl AndroidTools {
 struct Recording {
     process: Box<dyn RunningProcess>,
     local: PathBuf,
+    remote: String,
 }
 
 /// A device as adb sees it, with its serial when it is running.
@@ -103,6 +106,8 @@ pub struct AndroidDriver {
     avds: Mutex<HashMap<String, String>>,
     info: Mutex<HashMap<String, (Instant, Option<String>, Option<String>)>>,
     recordings: Mutex<HashMap<String, Recording>>,
+    serials: Mutex<HashMap<String, (Instant, String)>>,
+    sizes: Mutex<HashMap<String, (Instant, (u32, u32))>>,
 }
 
 impl std::fmt::Debug for AndroidDriver {
@@ -124,6 +129,8 @@ impl AndroidDriver {
             avds: Mutex::new(HashMap::new()),
             info: Mutex::new(HashMap::new()),
             recordings: Mutex::new(HashMap::new()),
+            serials: Mutex::new(HashMap::new()),
+            sizes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -346,16 +353,25 @@ impl AndroidDriver {
         }
     }
 
-    fn is_recording(&self, serial: &str) -> bool {
-        let mut recordings = self.recordings.lock();
-        let exited = match recordings.get_mut(serial) {
-            Some(rec) => rec.process.has_exited(),
-            None => return false,
-        };
-        if exited {
-            recordings.remove(serial);
+    /// Serial of a running device from the last few seconds' lookup; touches and live frames
+    /// come many times a second and `adb devices` is slow.
+    async fn cached_serial(&self, device_id: &str) -> Result<String, PlatformError> {
+        if let Some((at, serial)) = self.serials.lock().get(device_id)
+            && at.elapsed() < SERIAL_CACHE
+        {
+            return Ok(serial.clone());
         }
-        !exited
+        let (serial, _) = self.serial(device_id).await?;
+        self.serials
+            .lock()
+            .insert(device_id.to_string(), (Instant::now(), serial.clone()));
+        Ok(serial)
+    }
+
+    /// True while a recording has not been saved yet, including one Android ended on its own
+    /// after three minutes; stopping it then copies the movie.
+    fn is_recording(&self, serial: &str) -> bool {
+        self.recordings.lock().contains_key(serial)
     }
 
     async fn stop_recording(&self, serial: &str) -> Result<PathBuf, PlatformError> {
@@ -365,7 +381,13 @@ impl AndroidDriver {
             ));
         };
         // screenrecord finishes the movie on SIGINT; killing adb would leave it unplayable.
-        let _ = self.shell(serial, "pkill -INT screenrecord", QUICK).await;
+        let _ = self
+            .shell(
+                serial,
+                &format!("pkill -INT -f {}", shell_quote(&rec.remote)),
+                QUICK,
+            )
+            .await;
         if tokio::time::timeout(RECORDING_STOP, rec.process.wait())
             .await
             .is_err()
@@ -380,10 +402,14 @@ impl AndroidDriver {
             })?
             .to_string();
         let pulled = self
-            .adb(serial, &["pull", REMOTE_RECORDING, local.as_str()], SLOW)
+            .adb(serial, &["pull", rec.remote.as_str(), local.as_str()], SLOW)
             .await;
         let _ = self
-            .shell(serial, &format!("rm -f {REMOTE_RECORDING}"), QUICK)
+            .shell(
+                serial,
+                &format!("rm -f {}", shell_quote(&rec.remote)),
+                QUICK,
+            )
             .await;
         pulled?;
         Ok(rec.local)
@@ -449,14 +475,23 @@ impl AndroidDriver {
                     )));
                 }
                 let tools = self.tools().await?;
-                let local = media.new_file(device_id, MediaKind::Recording)?;
+                let local = media.new_file_as(device_id, MediaKind::Recording, "mp4")?;
+                let remote = format!(
+                    "{REMOTE_RECORDING_DIR}/streamglass-recording-{}.mp4",
+                    uuid::Uuid::new_v4().simple()
+                );
                 let process = self.spawner.spawn(
                     &tools.adb,
-                    &["-s", serial, "shell", "screenrecord", REMOTE_RECORDING],
+                    &["-s", serial, "shell", "screenrecord", remote.as_str()],
                 )?;
-                self.recordings
-                    .lock()
-                    .insert(serial.to_string(), Recording { process, local });
+                self.recordings.lock().insert(
+                    serial.to_string(),
+                    Recording {
+                        process,
+                        local,
+                        remote,
+                    },
+                );
                 Ok(ActionOutcome::message(format!(
                     "Recording {name} (Android stops recordings after 3 minutes)"
                 )))
@@ -811,6 +846,8 @@ pub(super) fn parse_packages(out: &str) -> Vec<DeviceApp> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use serde_json::json;
 
     use super::super::process::testing::MockSpawner;
@@ -928,6 +965,103 @@ mod tests {
         assert_eq!(
             hub.input_support(EMU).await.unwrap(),
             super::super::InputSupport::Ready
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn repeated_touches_reuse_the_device_and_screen_size() {
+        let runner = input_runner();
+        let (hub, root) = hub(runner.clone(), Arc::new(MockSpawner::default()));
+        for _ in 0..3 {
+            hub.tap(EMU, super::super::ScreenPoint::new(0.5, 0.5))
+                .await
+                .unwrap();
+        }
+        let argvs = runner.argvs();
+        let count = |word: &str| argvs.iter().filter(|a| a.iter().any(|w| w == word)).count();
+        assert_eq!(count("devices"), 1);
+        assert_eq!(
+            shells(&runner).iter().filter(|l| *l == "wm size").count(),
+            1
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn the_layout_dump_is_a_unique_file_outside_shared_storage_and_removed() {
+        let runner = MockCommandRunner::from_sync(|program, args, _| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            if program == "/sdk/emulator/emulator" {
+                return Ok(CommandOutput::ok("Pixel_8_API_35\n"));
+            }
+            Ok(CommandOutput::ok(match args.as_slice() {
+                ["devices"] => "List of devices attached\nemulator-5554\tdevice\n",
+                [_, "emulator-5554", "emu", "avd", "name"] => "Pixel_8_API_35\nOK",
+                [_, _, "shell", line] if line.starts_with("cat ") => {
+                    "<hierarchy rotation=\"0\"><node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.FrameLayout\" content-desc=\"\" clickable=\"false\" bounds=\"[0,0][1080,2400]\" /></hierarchy>"
+                }
+                [_, _, "shell", "wm density"] => "Physical density: 420",
+                _ => "",
+            }))
+        });
+        let (hub, root) = hub(runner.clone(), Arc::new(MockSpawner::default()));
+        hub.view_tree(EMU).await.unwrap();
+        let lines = shells(&runner);
+        let dump = lines
+            .iter()
+            .find(|l| l.starts_with("uiautomator dump "))
+            .unwrap();
+        let path = dump.trim_start_matches("uiautomator dump ");
+        assert!(path.starts_with("/data/local/tmp/streamglass-window-"));
+        assert!(!lines.iter().any(|l| l.contains("/sdcard")));
+        assert!(lines.contains(&format!("rm -f {path}")));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn live_frames_are_returned_in_memory() {
+        let spawner = Arc::new(MockSpawner::default());
+        *spawner.output_bytes.lock() = b"\x89PNGframe".to_vec();
+        let (hub, root) = hub(runner(), spawner);
+        assert_eq!(hub.mirror_frame(EMU).await.unwrap(), b"\x89PNGframe");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn typed_symbols_are_quoted_once() {
+        let runner = input_runner();
+        let (hub, root) = hub(runner.clone(), Arc::new(MockSpawner::default()));
+        hub.type_text(EMU, "a&b c").await.unwrap();
+        assert!(shells(&runner).contains(&"input text 'a&b%sc'".to_string()));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_recording_ended_by_android_is_still_copied_as_mp4() {
+        let runner = runner();
+        let spawner = Arc::new(MockSpawner::default());
+        let (hub, root) = hub(runner.clone(), spawner.clone());
+        hub.perform(EMU, &DeviceAction::StartRecording)
+            .await
+            .unwrap();
+        let spawned = spawner.spawned.lock()[0].clone();
+        let remote = spawned.last().unwrap().clone();
+        assert!(remote.starts_with("/data/local/tmp/streamglass-recording-"));
+        spawner.killed.store(true, Ordering::SeqCst);
+        assert!(hub.catalog().await.device(EMU).unwrap().recording);
+        let _ = hub.perform(EMU, &DeviceAction::StopRecording).await;
+        let argvs = runner.argvs();
+        let pull = argvs
+            .iter()
+            .find(|a| a.contains(&"pull".to_string()))
+            .expect("the movie is pulled");
+        assert_eq!(pull[4], remote);
+        assert!(pull[5].ends_with(".mp4"));
+        assert!(
+            shells(&runner)
+                .iter()
+                .any(|l| l.starts_with("pkill -INT -f ") && l.contains(&remote))
         );
         std::fs::remove_dir_all(root).ok();
     }

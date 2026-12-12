@@ -3556,6 +3556,7 @@ impl Render for RuleEditorWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::prelude::*;
     use crate::bridge::{EngineSnapshot, MockBridge};
     use crate::editors::rule_tree::tests::{folder, rule};
 

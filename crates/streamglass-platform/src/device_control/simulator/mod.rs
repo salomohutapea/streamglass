@@ -13,7 +13,7 @@ mod storage;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use regex::Regex;
@@ -29,6 +29,7 @@ use crate::runner::{self, BoxFuture, CommandRunner, PlatformError};
 
 const XCRUN: &str = "/usr/bin/xcrun";
 const QUICK: Duration = Duration::from_secs(20);
+const DEVICE_CACHE: Duration = Duration::from_secs(5);
 const SLOW: Duration = Duration::from_secs(120);
 const RECORDING_STOP: Duration = Duration::from_secs(15);
 const APP_DATA_DIRS: [&str; 3] = ["Documents", "Library", "tmp"];
@@ -64,6 +65,8 @@ pub struct SimulatorDriver {
     spawner: Arc<dyn ProcessSpawner>,
     recordings: Mutex<HashMap<String, Recording>>,
     idb: IdbSource,
+    known: Mutex<HashMap<String, (Instant, DeviceSummary)>>,
+    sizes: Mutex<HashMap<String, (u32, u32)>>,
 }
 
 impl std::fmt::Debug for SimulatorDriver {
@@ -82,6 +85,8 @@ impl SimulatorDriver {
             spawner,
             recordings: Mutex::new(HashMap::new()),
             idb: IdbSource::default(),
+            known: Mutex::new(HashMap::new()),
+            sizes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -123,6 +128,22 @@ impl SimulatorDriver {
                 device.name
             )))
         }
+    }
+
+    /// Like `booted`, but trusts an answer from the last few seconds: a live screen asks many
+    /// times a second and the device list is slow to read.
+    async fn known_booted(&self, device_id: &str) -> Result<DeviceSummary, PlatformError> {
+        let udid = udid_of(device_id)?.to_string();
+        if let Some((at, device)) = self.known.lock().get(&udid)
+            && at.elapsed() < DEVICE_CACHE
+        {
+            return Ok(device.clone());
+        }
+        let device = self.booted(device_id).await?;
+        self.known
+            .lock()
+            .insert(udid, (Instant::now(), device.clone()));
+        Ok(device)
     }
 
     async fn device(&self, udid: &str) -> Result<DeviceSummary, PlatformError> {
@@ -622,12 +643,25 @@ pub(super) fn checked_container(path: &Path, udid: &str) -> Result<PathBuf, Plat
 /// container's own metadata.
 pub(super) async fn clear_container(container: &Path) -> Result<usize, PlatformError> {
     let mut removed = 0;
+    let root = tokio::fs::canonicalize(container).await?;
     for dir in APP_DATA_DIRS {
-        let mut entries = match tokio::fs::read_dir(container.join(dir)).await {
-            Ok(entries) => entries,
+        let top = container.join(dir);
+        match tokio::fs::symlink_metadata(&top).await {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(PlatformError::InvalidInput(format!(
+                    "Refusing to clear {dir}: it is not a plain folder inside the app's container"
+                )));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
-        };
+        }
+        if !tokio::fs::canonicalize(&top).await?.starts_with(&root) {
+            return Err(PlatformError::InvalidInput(format!(
+                "Refusing to clear {dir}: it points outside the app's container"
+            )));
+        }
+        let mut entries = tokio::fs::read_dir(&top).await?;
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
             let meta = tokio::fs::symlink_metadata(&path).await?;
@@ -752,9 +786,31 @@ mod tests {
         );
         assert_eq!(
             idb[2],
-            ["/fake/idb", "ui", "text", "--udid", BOOTED, "hello"]
+            ["/fake/idb", "ui", "text", "--udid", BOOTED, "--", "hello"]
         );
         assert!(hub.press_key(&id, DeviceKey::Back).await.is_err());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn repeated_touches_reuse_the_device_and_screen_size() {
+        let runner = idb_runner();
+        let (hub, root) = hub_with_idb(runner.clone(), Some("/fake/idb"));
+        let id = format!("ios-simulator:{BOOTED}");
+        for _ in 0..3 {
+            hub.tap(&id, ScreenPoint::new(0.5, 0.5)).await.unwrap();
+        }
+        hub.type_text(&id, "-rf").await.unwrap();
+        let argvs = runner.argvs();
+        let count = |word: &str| argvs.iter().filter(|a| a.iter().any(|w| w == word)).count();
+        assert_eq!(count("list"), 1);
+        assert_eq!(count("describe"), 1);
+        assert_eq!(count("tap"), 3);
+        let text = argvs
+            .iter()
+            .find(|a| a.contains(&"text".to_string()))
+            .unwrap();
+        assert_eq!(text[text.len() - 2..], ["--", "-rf"]);
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -981,6 +1037,37 @@ mod tests {
         assert!(root.join(".metadata.plist").exists());
         assert!(!root.join("Library/Preferences").exists());
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clear_container_refuses_symlinked_top_folder() {
+        let base = std::env::temp_dir().join(format!("sg-symlink-{}", uuid::Uuid::new_v4()));
+        let root = base.join("container");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Documents")).unwrap();
+        let result = clear_container(&root).await;
+        assert!(result.is_err());
+        assert!(outside.join("keep.txt").exists());
+        std::fs::remove_dir_all(base).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn clear_container_removes_inner_symlink_without_following_it() {
+        let base = std::env::temp_dir().join(format!("sg-inner-{}", uuid::Uuid::new_v4()));
+        let root = base.join("container");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("Documents")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Documents/link")).unwrap();
+        assert_eq!(clear_container(&root).await.unwrap(), 1);
+        assert!(outside.join("keep.txt").exists());
+        std::fs::remove_dir_all(base).ok();
     }
 
     #[test]

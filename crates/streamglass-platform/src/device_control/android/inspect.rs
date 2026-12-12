@@ -1,6 +1,5 @@
 //! Android views through `uiautomator dump`, and mirror frames through `screencap`.
 
-use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -13,7 +12,7 @@ use super::super::inspect::{
 use super::{AndroidDriver, MAX_SCREENSHOT_BYTES, QUICK};
 use crate::runner::{BoxFuture, PlatformError};
 
-const REMOTE_DUMP: &str = "/sdcard/streamglass-window.xml";
+const REMOTE_DUMP_DIR: &str = "/data/local/tmp";
 const MIN_TARGET_DP: f64 = 48.0;
 
 static BOUNDS_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -146,10 +145,14 @@ impl ViewInspector for AndroidDriver {
     ) -> BoxFuture<'a, Result<ViewTree, PlatformError>> {
         Box::pin(async move {
             let (serial, _) = self.serial(device_id).await?;
+            let remote = format!(
+                "{REMOTE_DUMP_DIR}/streamglass-window-{}.xml",
+                uuid::Uuid::new_v4().simple()
+            );
             let dumped = self
                 .shell(
                     &serial,
-                    &format!("uiautomator dump {REMOTE_DUMP}"),
+                    &format!("uiautomator dump {remote}"),
                     Duration::from_secs(60),
                 )
                 .await?;
@@ -159,12 +162,8 @@ impl ViewInspector for AndroidDriver {
                         .to_string(),
                 ));
             }
-            let xml = self
-                .shell(&serial, &format!("cat {REMOTE_DUMP}"), QUICK)
-                .await;
-            let _ = self
-                .shell(&serial, &format!("rm -f {REMOTE_DUMP}"), QUICK)
-                .await;
+            let xml = self.shell(&serial, &format!("cat {remote}"), QUICK).await;
+            let _ = self.shell(&serial, &format!("rm -f {remote}"), QUICK).await;
             let density = parse_density(
                 &self
                     .shell(&serial, "wm density", QUICK)
@@ -180,10 +179,9 @@ impl ScreenMirror for AndroidDriver {
     fn capture_frame<'a>(
         &'a self,
         device_id: &'a str,
-        target: &'a Path,
-    ) -> BoxFuture<'a, Result<(), PlatformError>> {
+    ) -> BoxFuture<'a, Result<Vec<u8>, PlatformError>> {
         Box::pin(async move {
-            let (serial, _) = self.serial(device_id).await?;
+            let serial = self.cached_serial(device_id).await?;
             let png = self
                 .bytes(
                     &serial,
@@ -197,8 +195,7 @@ impl ScreenMirror for AndroidDriver {
                     "The device did not return a frame".to_string(),
                 ));
             }
-            std::fs::write(target, png)?;
-            Ok(())
+            Ok(png)
         })
     }
 }

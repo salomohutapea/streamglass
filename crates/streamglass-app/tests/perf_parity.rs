@@ -40,7 +40,8 @@ use streamglass_core::{
 use streamglass_platform::runner::CommandOutput;
 use streamglass_platform::runner::testing::MockCommandRunner;
 use streamglass_proxy::{ProxyEvent, RecordWriteQueue, SharedProxyState};
-use streamglass_ui::bridge::{SearchRequest, UiBackendBridge};
+use streamglass_ui::bridge::SearchRequest;
+use streamglass_ui::bridge::prelude::*;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;

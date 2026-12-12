@@ -67,6 +67,16 @@ impl MediaStore {
 
     /// New file path for a capture, creating the device folder.
     pub fn new_file(&self, device_id: &str, kind: MediaKind) -> Result<PathBuf, PlatformError> {
+        self.new_file_as(device_id, kind, kind.extension())
+    }
+
+    /// Like `new_file`, with the file extension the platform's recorder produces.
+    pub fn new_file_as(
+        &self,
+        device_id: &str,
+        kind: MediaKind,
+        extension: &str,
+    ) -> Result<PathBuf, PlatformError> {
         let dir = self.root.join(Self::device_key(device_id));
         std::fs::create_dir_all(&dir)?;
         let stem = Local::now().format("%Y-%m-%d at %H.%M.%S");
@@ -74,10 +84,10 @@ impl MediaStore {
             MediaKind::Screenshot => "Screenshot",
             MediaKind::Recording => "Recording",
         };
-        let mut path = dir.join(format!("{label} {stem}.{}", kind.extension()));
+        let mut path = dir.join(format!("{label} {stem}.{extension}"));
         let mut n = 2;
         while path.exists() {
-            path = dir.join(format!("{label} {stem} ({n}).{}", kind.extension()));
+            path = dir.join(format!("{label} {stem} ({n}).{extension}"));
             n += 1;
         }
         Ok(path)

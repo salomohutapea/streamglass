@@ -1,7 +1,6 @@
 //! Simulator views through the Simulator app's accessibility tree, and mirror frames
 //! through `simctl io screenshot`.
 
-use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -188,17 +187,25 @@ impl ScreenMirror for SimulatorDriver {
     fn capture_frame<'a>(
         &'a self,
         device_id: &'a str,
-        target: &'a Path,
-    ) -> BoxFuture<'a, Result<(), PlatformError>> {
+    ) -> BoxFuture<'a, Result<Vec<u8>, PlatformError>> {
         Box::pin(async move {
-            let device = self.booted(device_id).await?;
-            let target = path_arg(target)?;
-            self.simctl(
-                &["io", native(&device), "screenshot", "--type=png", target],
-                QUICK,
-            )
-            .await?;
-            Ok(())
+            let device = self.known_booted(device_id).await?;
+            let file = std::env::temp_dir().join(format!(
+                "streamglass-frame-{}.png",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let result = async {
+                let target = path_arg(&file)?;
+                self.simctl(
+                    &["io", native(&device), "screenshot", "--type=png", target],
+                    QUICK,
+                )
+                .await?;
+                Ok(tokio::fs::read(&file).await?)
+            }
+            .await;
+            let _ = tokio::fs::remove_file(&file).await;
+            result
         })
     }
 }

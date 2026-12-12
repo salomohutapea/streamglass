@@ -1,11 +1,9 @@
 //! Routes device ids to the family that owns them.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use parking_lot::Mutex;
 
 use super::activity::{ActivityEntry, ActivityLog};
 use super::android::AndroidDriver;
@@ -24,9 +22,6 @@ use super::{
 };
 use crate::runner::{BoxFuture, CommandRunner, PlatformError};
 
-/// Mirror frames kept per device; older ones are removed so the folder stays small.
-const FRAMES_KEPT: u64 = 3;
-
 /// Property lists shown as their raw text when no formatter is available.
 struct RawPlist;
 
@@ -42,7 +37,6 @@ pub struct DeviceHub {
     logs: LogHub,
     previewer: Previewer,
     activity: ActivityLog,
-    frames: Mutex<HashMap<String, u64>>,
 }
 
 impl std::fmt::Debug for DeviceHub {
@@ -74,7 +68,6 @@ impl DeviceHub {
             previewer,
             media,
             activity: ActivityLog::default(),
-            frames: Mutex::new(HashMap::new()),
         }
     }
 
@@ -265,24 +258,10 @@ impl DeviceHub {
         inspector.view_tree(device_id).await
     }
 
-    /// Captures the screen into a new PNG frame and returns its path.
-    pub async fn mirror_frame(&self, device_id: &str) -> Result<PathBuf, PlatformError> {
+    /// The screen right now as PNG bytes, held in memory only.
+    pub async fn mirror_frame(&self, device_id: &str) -> Result<Vec<u8>, PlatformError> {
         let mirror = self.feature(device_id, |f| f.mirror.clone(), Capability::Mirror)?;
-        let dir = self.media.scratch_dir("frames");
-        std::fs::create_dir_all(&dir)?;
-        let key = MediaStore::device_key(device_id);
-        let n = {
-            let mut frames = self.frames.lock();
-            let n = frames.entry(device_id.to_string()).or_insert(0);
-            *n += 1;
-            *n
-        };
-        let target = dir.join(format!("{key}-{n}.png"));
-        mirror.capture_frame(device_id, &target).await?;
-        if n > FRAMES_KEPT {
-            let _ = std::fs::remove_file(dir.join(format!("{key}-{}.png", n - FRAMES_KEPT)));
-        }
-        Ok(target)
+        mirror.capture_frame(device_id).await
     }
 
     /// Whether the screen can be touched, or only watched, with the reason when it can't.
@@ -343,7 +322,6 @@ impl DeviceHub {
     pub async fn shutdown(&self) {
         self.logs.stop_all();
         run_in_order(self.families.iter().map(|f| f.control.shutdown())).await;
-        let _ = std::fs::remove_dir_all(self.media.scratch_dir("frames"));
         let _ = std::fs::remove_dir_all(self.media.scratch_dir("previews"));
     }
 

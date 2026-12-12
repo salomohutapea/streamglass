@@ -26,6 +26,7 @@ pub trait AppProfiler: Send + Sync {
 pub fn check_app_id(app_id: &str) -> Result<(), PlatformError> {
     let ok = !app_id.is_empty()
         && app_id.len() <= 200
+        && app_id.starts_with(|c: char| c.is_ascii_alphanumeric())
         && app_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
@@ -72,5 +73,7 @@ mod tests {
         assert!(check_app_id("com.example.app").is_ok());
         assert!(check_app_id("com.example.app; rm -rf").is_err());
         assert!(check_app_id("").is_err());
+        assert!(check_app_id("-n").is_err());
+        assert!(check_app_id("--help").is_err());
     }
 }

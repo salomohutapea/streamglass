@@ -25,9 +25,9 @@ use streamglass_core::{
 use streamglass_platform::instance_lock::InstanceLock;
 use streamglass_platform::runner::CommandOutput;
 use streamglass_platform::runner::testing::MockCommandRunner;
+use streamglass_ui::bridge::prelude::*;
 use streamglass_ui::bridge::{
-    BridgeError, ExportKind, RuleKind, SearchRequest, UiBackendBridge, UiEvent, parse_codec_decode,
-    ui_event_channel,
+    BridgeError, ExportKind, RuleKind, SearchRequest, UiEvent, parse_codec_decode, ui_event_channel,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;

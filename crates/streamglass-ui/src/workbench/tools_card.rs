@@ -11,8 +11,8 @@ use gpui_kit::{
 };
 use streamglass_platform::tooling::{InstallOutcome, Tool, ToolFamily, ToolReport};
 
-use super::panels::fetch;
-use super::tools_plan::{Progress, RowTone, ToolRow, finished_message, rows};
+use super::panels::{fetch, fetch_long};
+use super::tools_plan::{ButtonAction, Progress, RowTone, ToolRow, finished_message, rows};
 use crate::components::signal::{self, SignalButton};
 use crate::theme::{ActiveStreamglassTheme, Color, Platform, space, typography};
 use crate::workbench::device_control;
@@ -97,8 +97,8 @@ impl ToolsCard {
             .is_some_and(|r| !rows(r, &self.wanted, &self.progress).is_empty())
     }
 
-    fn press(&mut self, tool: Tool, label: &'static str, cx: &mut Context<Self>) {
-        if label == "Check again" {
+    fn press(&mut self, tool: Tool, action: ButtonAction, cx: &mut Context<Self>) {
+        if action == ButtonAction::CheckAgain {
             self.progress.remove(&tool);
             self.check(cx);
             cx.notify();
@@ -106,7 +106,7 @@ impl ToolsCard {
         }
         self.progress.insert(tool, Progress::Installing);
         cx.notify();
-        fetch(
+        fetch_long(
             cx,
             move |bridge| bridge.install_tool(tool),
             move |this, result, cx| match result {
@@ -148,14 +148,15 @@ impl ToolsCard {
             RowTone::Bad => (IconName::TriangleAlert, palette.danger),
         };
         let tool = row.tool;
-        let button = row.button.map(|label| {
+        let button = row.button.map(|button| {
+            let (label, action) = (button.label, button.action);
             let weak = cx.entity().downgrade();
             let primary = row.tone != RowTone::Bad;
             let b = SignalButton::new(SharedString::from(format!("tool-{}", tool.id())))
                 .label(label)
                 .accent(accent)
                 .on_click(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| this.press(tool, label, cx));
+                    let _ = weak.update(cx, |this, cx| this.press(tool, action, cx));
                 });
             if primary { b.primary() } else { b }
         });
@@ -185,12 +186,41 @@ impl ToolsCard {
                             .text_size(px(typography::LABEL))
                             .text_color(palette.text_secondary.to_hsla())
                             .child(SharedString::from(row.detail.clone())),
-                    ),
+                    )
+                    .when(!row.commands.is_empty(), |el| {
+                        el.child(command_list(&row.commands, palette))
+                    }),
             )
             .child(signal::status_chip(row.status, tone, palette))
             .when_some(button, |el, b| el.child(b))
             .into_any_element()
     }
+}
+
+/// The exact commands an install runs, listed before anyone presses the button.
+fn command_list(
+    commands: &[String],
+    palette: &crate::theme::StreamglassPalette,
+) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::XXS))
+        .child(
+            div()
+                .text_size(px(typography::LABEL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text.to_hsla())
+                .child("Pressing the button runs:"),
+        )
+        .children(commands.iter().map(|line| {
+            div()
+                .text_size(px(typography::LABEL))
+                .font_family("Menlo")
+                .text_color(palette.text_secondary.to_hsla())
+                .child(SharedString::from(line.clone()))
+        }))
+        .into_any_element()
 }
 
 impl Render for ToolsCard {

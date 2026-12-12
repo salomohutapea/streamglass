@@ -7,7 +7,7 @@ use streamglass_platform::device_control::{
 };
 
 use crate::approvals::{ApprovalInput, ApprovalKind};
-use crate::device_tools::{bundle_id, device_id, handler, hub, run, schema};
+use crate::device_tools::{allow_device_reading, bundle_id, device_id, handler, hub, run, schema};
 use crate::tools::{
     ToolAnnotations, ToolDefinition, ToolDispatchError, ToolRegistry, opt_str, parse_bool,
     parse_int, parse_number, reject_unknown_fields, req_object,
@@ -69,7 +69,8 @@ pub(crate) fn register_device_feature_tools(reg: &mut ToolRegistry) {
             description: concat!(
                 "Read recent log lines from a booted device (os_log on iOS simulators, logcat ",
                 "on Android). Pass bundleId to keep only that app's lines, minLevel to skip ",
-                "chatter and the returned cursor as after to get only newer lines.",
+                "chatter and the returned cursor as after to get only newer lines. The first ",
+                "read from each device asks the user to allow it.",
             )
             .into(),
             input_schema: schema(
@@ -108,6 +109,8 @@ pub(crate) fn register_device_feature_tools(reg: &mut ToolRegistry) {
                 },
                 text: opt_str(obj.get("text"), "text", 0, MAX_TEXT_FIELD, true)?,
             };
+            hub(&ctx)?;
+            allow_device_reading(&ctx, &id).await?;
             Ok(serde_json::to_value(hub(&ctx)?.logs(&id, &query).await?)?)
         }),
     );
@@ -118,7 +121,8 @@ pub(crate) fn register_device_feature_tools(reg: &mut ToolRegistry) {
             description: concat!(
                 "List a folder in an app's data on a booted device: name, size, modified time ",
                 "and whether it is a folder. path is relative to the app's data folder; leave ",
-                "it out for the top. Android only allows this for debug builds.",
+                "it out for the top. Android only allows this for debug builds. The first ",
+                "read from each device asks the user to allow it.",
             )
             .into(),
             input_schema: schema(
@@ -137,6 +141,8 @@ pub(crate) fn register_device_feature_tools(reg: &mut ToolRegistry) {
             let id = device_id(obj)?;
             let bundle = bundle_id(obj)?;
             let path = storage_path(obj)?;
+            hub(&ctx)?;
+            allow_device_reading(&ctx, &id).await?;
             Ok(serde_json::to_value(
                 hub(&ctx)?.list_files(&id, &bundle, &path).await?,
             )?)
@@ -201,7 +207,8 @@ pub(crate) fn register_device_feature_tools(reg: &mut ToolRegistry) {
                 "Read the views on a booted device's screen as a tree (role, label, value, ",
                 "identifier, frame) with an accessibility audit listing unlabelled controls and ",
                 "touch targets that are too small. iOS needs Streamglass allowed under ",
-                "Accessibility in System Settings.",
+                "Accessibility in System Settings. The first read from each device asks the ",
+                "user to allow it.",
             )
             .into(),
             input_schema: schema(
@@ -221,6 +228,8 @@ pub(crate) fn register_device_feature_tools(reg: &mut ToolRegistry) {
                 Some(v) => parse_bool(Some(v), "issuesOnly")?,
                 None => false,
             };
+            hub(&ctx)?;
+            allow_device_reading(&ctx, &id).await?;
             let tree = hub(&ctx)?.view_tree(&id).await?;
             if issues_only {
                 return Ok(json!({ "issues": tree.issues, "note": tree.note }));

@@ -1,8 +1,6 @@
 //! What is on a device's screen: the view hierarchy with an accessibility audit, and live
 //! frames for mirroring.
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 
 use crate::runner::{BoxFuture, PlatformError};
@@ -199,13 +197,13 @@ pub trait ViewInspector: Send + Sync {
     ) -> BoxFuture<'a, Result<ViewTree, PlatformError>>;
 }
 
-/// A device family that can capture its screen as PNG frames for mirroring.
+/// A device family that can capture its screen as PNG frames for mirroring; frames stay in
+/// memory so watching a screen writes nothing to disk.
 pub trait ScreenMirror: Send + Sync {
     fn capture_frame<'a>(
         &'a self,
         device_id: &'a str,
-        target: &'a Path,
-    ) -> BoxFuture<'a, Result<(), PlatformError>>;
+    ) -> BoxFuture<'a, Result<Vec<u8>, PlatformError>>;
 }
 
 #[cfg(test)]

@@ -57,7 +57,11 @@ impl AppProfiler for AndroidDriver {
             let pid = self
                 .shell(&serial, &format!("pidof {app_id}"), QUICK)
                 .await?;
-            let pid = pid.split_whitespace().next().map(str::to_string);
+            let pid = pid
+                .split_whitespace()
+                .next()
+                .filter(|p| p.chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_string);
             let Some(pid) = pid else {
                 return Err(PlatformError::Command(format!(
                     "{app_id} is not running. Open the app on the device first."

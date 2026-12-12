@@ -101,7 +101,17 @@ impl SimulatorDriver {
         runner::run_trimmed(self.runner.as_ref(), &idb, args, QUICK).await
     }
 
+    /// The screen size never changes on a simulator, so it is read once per device.
     async fn point_size(&self, udid: &str) -> Result<(u32, u32), PlatformError> {
+        if let Some(size) = self.sizes.lock().get(udid) {
+            return Ok(*size);
+        }
+        let size = self.read_point_size(udid).await?;
+        self.sizes.lock().insert(udid.to_string(), size);
+        Ok(size)
+    }
+
+    async fn read_point_size(&self, udid: &str) -> Result<(u32, u32), PlatformError> {
         let json = self
             .run_idb(&["describe", "--udid", udid, "--json"])
             .await?;
@@ -129,7 +139,7 @@ impl DeviceInput for SimulatorDriver {
     ) -> BoxFuture<'a, Result<(), PlatformError>> {
         Box::pin(async move {
             let udid = udid_of(device_id)?;
-            self.booted(device_id).await?;
+            self.known_booted(device_id).await?;
             let (w, h) = self.point_size(udid).await?;
             let (x, y) = at.in_pixels(w, h);
             self.run_idb(&["ui", "tap", "--udid", udid, &x.to_string(), &y.to_string()])
@@ -147,7 +157,7 @@ impl DeviceInput for SimulatorDriver {
     ) -> BoxFuture<'a, Result<(), PlatformError>> {
         Box::pin(async move {
             let udid = udid_of(device_id)?;
-            self.booted(device_id).await?;
+            self.known_booted(device_id).await?;
             let (w, h) = self.point_size(udid).await?;
             let (x1, y1) = from.in_pixels(w, h);
             let (x2, y2) = to.in_pixels(w, h);
@@ -177,8 +187,9 @@ impl DeviceInput for SimulatorDriver {
         Box::pin(async move {
             check_typed_text(text)?;
             let udid = udid_of(device_id)?;
-            self.booted(device_id).await?;
-            self.run_idb(&["ui", "text", "--udid", udid, text]).await?;
+            self.known_booted(device_id).await?;
+            self.run_idb(&["ui", "text", "--udid", udid, "--", text])
+                .await?;
             Ok(())
         })
     }
@@ -191,7 +202,7 @@ impl DeviceInput for SimulatorDriver {
         Box::pin(async move {
             let button = button_name(key)?;
             let udid = udid_of(device_id)?;
-            self.booted(device_id).await?;
+            self.known_booted(device_id).await?;
             self.run_idb(&["ui", "button", "--udid", udid, button])
                 .await?;
             Ok(())

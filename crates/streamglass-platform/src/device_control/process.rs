@@ -9,6 +9,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use crate::runner::{BoxFuture, PlatformError};
 
+const STDERR_LIMIT: u64 = 64 * 1024;
+
 /// Receives each stdout line of a streaming process.
 pub type LineSink = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -123,30 +125,40 @@ impl ProcessSpawner for TokioProcessSpawner {
                 .stdout
                 .take()
                 .ok_or_else(|| PlatformError::Command(format!("{program} has no output")))?;
+            let mut stderr_pipe = child.stderr.take();
             let read = async {
-                let mut out = Vec::new();
-                let mut chunk = [0_u8; 64 * 1024];
-                loop {
-                    let n = stdout.read(&mut chunk).await?;
-                    if n == 0 {
-                        break;
+                let drain_stderr = async {
+                    let mut text = String::new();
+                    if let Some(err) = stderr_pipe.as_mut() {
+                        let _ = err.take(STDERR_LIMIT).read_to_string(&mut text).await;
+                        let mut sink = [0_u8; 8192];
+                        while matches!(err.read(&mut sink).await, Ok(n) if n > 0) {}
                     }
-                    if out.len() + n > max_bytes {
-                        return Err(PlatformError::StorageLimit(format!(
-                            "The output of {program} is larger than {} MB",
-                            max_bytes / (1024 * 1024)
-                        )));
+                    text
+                };
+                let read_stdout = async {
+                    let mut out = Vec::new();
+                    let mut chunk = [0_u8; 64 * 1024];
+                    loop {
+                        let n = stdout.read(&mut chunk).await?;
+                        if n == 0 {
+                            return Ok(out);
+                        }
+                        if out.len() + n > max_bytes {
+                            return Err(PlatformError::StorageLimit(format!(
+                                "The output of {program} is larger than {} MB",
+                                max_bytes / (1024 * 1024)
+                            )));
+                        }
+                        out.extend_from_slice(&chunk[..n]);
                     }
-                    out.extend_from_slice(&chunk[..n]);
-                }
+                };
+                let (out, stderr) = tokio::join!(read_stdout, drain_stderr);
+                let out = out?;
                 let status = child.wait().await?;
                 if status.success() {
                     Ok(out)
                 } else {
-                    let mut stderr = String::new();
-                    if let Some(mut err) = child.stderr.take() {
-                        let _ = err.read_to_string(&mut stderr).await;
-                    }
                     Err(PlatformError::CommandFailed {
                         program: program.to_string(),
                         status_code: status.code(),
@@ -287,5 +299,30 @@ pub mod testing {
         fn kill(&mut self) -> BoxFuture<'_, ()> {
             Box::pin(async move { self.killed.store(true, Ordering::SeqCst) })
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod real_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn noisy_stderr_does_not_block_output() {
+        let script = "head -c 300000 /dev/zero >&2; printf done";
+        let out = TokioProcessSpawner
+            .output("/bin/sh", &["-c", script], 1024, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(out, b"done");
+    }
+
+    #[tokio::test]
+    async fn failed_command_reports_bounded_stderr() {
+        let script = "head -c 300000 /dev/zero | tr '\\0' 'x' >&2; exit 3";
+        let err = TokioProcessSpawner
+            .output("/bin/sh", &["-c", script], 1024, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err.stderr_text().len(), STDERR_LIMIT as usize);
     }
 }

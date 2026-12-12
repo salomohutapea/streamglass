@@ -42,9 +42,9 @@ pub fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), BridgeError> {
     Ok((rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
-/// Read a frame file and decode it; runs off the UI thread.
-pub fn load(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), BridgeError> {
-    decode(&std::fs::read(path).map_err(|e| BridgeError::Io(e.to_string()))?)
+/// Decode a frame the bridge returned; runs off the UI thread.
+pub fn load(png: &[u8]) -> Result<(u32, u32, Vec<u8>), BridgeError> {
+    decode(png)
 }
 
 #[cfg(test)]

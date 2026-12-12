@@ -1,6 +1,6 @@
 //! Touch, drag, typing and keys on Android through `adb shell input`.
 
-use super::{AndroidDriver, QUICK};
+use super::{AndroidDriver, QUICK, SIZE_CACHE};
 use crate::device_control::input::{
     DeviceInput, DeviceKey, InputSupport, ScreenPoint, check_typed_text, clamp_drag_millis,
 };
@@ -22,7 +22,8 @@ pub(super) fn parse_wm_size(text: &str) -> Option<(u32, u32)> {
     find("Override size:").or_else(|| find("Physical size:"))
 }
 
-/// `adb shell input text` splits on spaces and treats many characters as shell syntax.
+/// `adb shell input text` splits on spaces, so only spaces change; the whole text is quoted
+/// once for the device shell by the caller.
 pub(super) fn encode_input_text(text: &str) -> Result<String, PlatformError> {
     check_typed_text(text)?;
     if !text.is_ascii() {
@@ -30,19 +31,7 @@ pub(super) fn encode_input_text(text: &str) -> Result<String, PlatformError> {
             "Android can only be typed to with plain English letters, numbers and symbols".into(),
         ));
     }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        match c {
-            ' ' => out.push_str("%s"),
-            '%' => out.push_str("\\%"),
-            c if "\\'\"&|<>()*;$`?~!#^{}[]".contains(c) => {
-                out.push('\\');
-                out.push(c);
-            }
-            c => out.push(c),
-        }
-    }
-    Ok(out)
+    Ok(text.replace(' ', "%s"))
 }
 
 /// Next `user_rotation` value (0 to 3, quarter turns clockwise) after turning left or right.
@@ -64,6 +53,19 @@ fn keycode(key: DeviceKey) -> Option<u8> {
 
 impl AndroidDriver {
     async fn screen_size(&self, serial: &str) -> Result<(u32, u32), PlatformError> {
+        if let Some((at, size)) = self.sizes.lock().get(serial)
+            && at.elapsed() < SIZE_CACHE
+        {
+            return Ok(*size);
+        }
+        let size = self.read_screen_size(serial).await?;
+        self.sizes
+            .lock()
+            .insert(serial.to_string(), (std::time::Instant::now(), size));
+        Ok(size)
+    }
+
+    async fn read_screen_size(&self, serial: &str) -> Result<(u32, u32), PlatformError> {
         let out = self.shell(serial, "wm size", QUICK).await?;
         parse_wm_size(&out)
             .filter(|(w, h)| *w > 0 && *h > 0)
@@ -78,6 +80,7 @@ impl AndroidDriver {
             .and_then(|v| v.trim().parse::<u8>().ok())
             .unwrap_or(0)
             % 4;
+        self.sizes.lock().remove(serial);
         let next = next_rotation(current, key);
         self.shell(
             serial,
@@ -106,7 +109,7 @@ impl DeviceInput for AndroidDriver {
         at: ScreenPoint,
     ) -> BoxFuture<'a, Result<(), PlatformError>> {
         Box::pin(async move {
-            let (serial, _) = self.serial(device_id).await?;
+            let serial = self.cached_serial(device_id).await?;
             let (w, h) = self.screen_size(&serial).await?;
             let (x, y) = at.in_pixels(w, h);
             self.shell(&serial, &format!("input tap {x} {y}"), QUICK)
@@ -123,7 +126,7 @@ impl DeviceInput for AndroidDriver {
         millis: u32,
     ) -> BoxFuture<'a, Result<(), PlatformError>> {
         Box::pin(async move {
-            let (serial, _) = self.serial(device_id).await?;
+            let serial = self.cached_serial(device_id).await?;
             let (w, h) = self.screen_size(&serial).await?;
             let (x1, y1) = from.in_pixels(w, h);
             let (x2, y2) = to.in_pixels(w, h);
@@ -145,7 +148,7 @@ impl DeviceInput for AndroidDriver {
     ) -> BoxFuture<'a, Result<(), PlatformError>> {
         Box::pin(async move {
             let encoded = encode_input_text(text)?;
-            let (serial, _) = self.serial(device_id).await?;
+            let serial = self.cached_serial(device_id).await?;
             self.shell(
                 &serial,
                 &format!("input text {}", shell_quote(&encoded)),
@@ -162,7 +165,7 @@ impl DeviceInput for AndroidDriver {
         key: DeviceKey,
     ) -> BoxFuture<'a, Result<(), PlatformError>> {
         Box::pin(async move {
-            let (serial, _) = self.serial(device_id).await?;
+            let serial = self.cached_serial(device_id).await?;
             match keycode(key) {
                 Some(code) => {
                     self.shell(&serial, &format!("input keyevent {code}"), QUICK)
@@ -195,8 +198,8 @@ mod tests {
     #[test]
     fn typed_text_is_made_safe_for_the_device_shell() {
         assert_eq!(encode_input_text("hello world").unwrap(), "hello%sworld");
-        assert_eq!(encode_input_text("a&b").unwrap(), "a\\&b");
-        assert_eq!(encode_input_text("100%").unwrap(), "100\\%");
+        assert_eq!(encode_input_text("a&b").unwrap(), "a&b");
+        assert_eq!(encode_input_text("it's $HOME").unwrap(), "it's%s$HOME");
         assert!(encode_input_text("héllo").is_err());
         assert!(encode_input_text("").is_err());
     }

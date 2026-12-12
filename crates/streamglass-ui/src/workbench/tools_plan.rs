@@ -24,14 +24,38 @@ pub enum RowTone {
     Bad,
 }
 
+/// What pressing a row's button does; the card acts on this, never on the button's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonAction {
+    Install,
+    CheckAgain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowButton {
+    pub label: &'static str,
+    pub action: ButtonAction,
+}
+
+impl RowButton {
+    fn install(label: &'static str) -> Self {
+        Self {
+            label,
+            action: ButtonAction::Install,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolRow {
     pub tool: Tool,
     pub tone: RowTone,
     pub status: &'static str,
     /// Button text; `None` while installing or once there is nothing left to press.
-    pub button: Option<&'static str>,
+    pub button: Option<RowButton>,
     pub detail: String,
+    /// The exact commands the button runs, shown before anything runs.
+    pub commands: Vec<String>,
 }
 
 /// Rows for the `wanted` tools that are missing or have something to say. A tool that is
@@ -48,7 +72,8 @@ pub fn rows(
             let report = reports.iter().find(|r| r.tool == tool)?;
             let progress = progress.get(&tool).cloned().unwrap_or_default();
             let promise = report.plan.as_ref().map_or("", |p| p.promise());
-            let button = report.plan.as_ref().map(|p| p.button(tool));
+            let button = report.plan.as_ref().map(|p| RowButton::install(p.button(tool)));
+            let commands = report.plan.as_ref().map(|p| p.commands()).unwrap_or_default();
             match (&report.state, progress) {
                 (_, Progress::Installing) => Some(ToolRow {
                     tool,
@@ -56,13 +81,15 @@ pub fn rows(
                     status: "Installing",
                     button: None,
                     detail: "Please wait. This can take a few minutes, and you can keep using other sections.".into(),
+                    commands: Vec::new(),
                 }),
                 (_, Progress::Failed(reason)) => Some(ToolRow {
                     tool,
                     tone: RowTone::Bad,
                     status: "Did not work",
-                    button: Some("Try again"),
+                    button: Some(RowButton::install("Try again")),
                     detail: reason,
+                    commands,
                 }),
                 (ToolState::Ready, Progress::Finished(message)) => Some(ToolRow {
                     tool,
@@ -70,20 +97,26 @@ pub fn rows(
                     status: "Ready",
                     button: None,
                     detail: message,
+                    commands: Vec::new(),
                 }),
                 (ToolState::Missing, Progress::Finished(message)) => Some(ToolRow {
                     tool,
                     tone: RowTone::Missing,
                     status: "Not installed yet",
-                    button: Some("Check again"),
+                    button: Some(RowButton {
+                        label: "Check again",
+                        action: ButtonAction::CheckAgain,
+                    }),
                     detail: message,
+                    commands: Vec::new(),
                 }),
                 (ToolState::Missing, Progress::Idle) => Some(ToolRow {
                     tool,
                     tone: RowTone::Missing,
                     status: "Not installed",
-                    button: button,
+                    button,
                     detail: format!("{} {promise}", tool.purpose()),
+                    commands,
                 }),
                 (ToolState::Ready, Progress::Idle) => None,
             }
@@ -162,7 +195,12 @@ mod tests {
         let r = rows(&reports, &[Tool::AndroidTools], &HashMap::new());
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].tone, RowTone::Missing);
-        assert_eq!(r[0].button, Some("Install Android tools"));
+        assert_eq!(r[0].button.map(|b| b.label), Some("Install Android tools"));
+        assert_eq!(r[0].button.map(|b| b.action), Some(ButtonAction::Install));
+        assert_eq!(
+            r[0].commands,
+            ["/opt/homebrew/bin/brew install --cask android-platform-tools"]
+        );
         assert!(r[0].detail.contains("Android"));
     }
 
@@ -193,7 +231,9 @@ mod tests {
         let progress = HashMap::from([(Tool::Idb, Progress::Failed("No network.".into()))]);
         let r = rows(&reports, &[Tool::Idb], &progress);
         assert_eq!(r[0].tone, RowTone::Bad);
-        assert_eq!(r[0].button, Some("Try again"));
+        assert_eq!(r[0].button.map(|b| b.label), Some("Try again"));
+        assert_eq!(r[0].button.map(|b| b.action), Some(ButtonAction::Install));
+        assert!(!r[0].commands.is_empty());
         assert_eq!(r[0].detail, "No network.");
     }
 
@@ -205,7 +245,11 @@ mod tests {
             Progress::Finished(finished_message(&InstallOutcome::OpenPage("https://x"))),
         )]);
         let r = rows(&reports, &[Tool::AppleTools], &progress);
-        assert_eq!(r[0].button, Some("Check again"));
+        assert_eq!(
+            r[0].button.map(|b| b.action),
+            Some(ButtonAction::CheckAgain)
+        );
+        assert!(r[0].commands.is_empty());
     }
 
     #[test]

@@ -187,7 +187,10 @@ impl Stream {
 /// One log stream per device, started on first read and stopped when idle.
 pub struct LogHub {
     spawner: Arc<dyn ProcessSpawner>,
-    streams: Mutex<HashMap<String, Arc<Stream>>>,
+    streams: Arc<Mutex<HashMap<String, Arc<Stream>>>>,
+    /// Held while a stream is being started so two readers never start two.
+    starting: tokio::sync::Mutex<()>,
+    idle: Duration,
     processes: Mutex<HashMap<(String, String), (Instant, AppProcesses)>>,
 }
 
@@ -202,9 +205,31 @@ impl std::fmt::Debug for LogHub {
 impl LogHub {
     #[must_use]
     pub fn new(spawner: Arc<dyn ProcessSpawner>) -> Self {
+        Self::with_idle(spawner, IDLE_STREAM)
+    }
+
+    /// A hub that stops streams nobody has read for `idle`, even when no one reads any more.
+    #[must_use]
+    pub fn with_idle(spawner: Arc<dyn ProcessSpawner>, idle: Duration) -> Self {
+        let streams: Arc<Mutex<HashMap<String, Arc<Stream>>>> = Arc::default();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&streams);
+            let every = (idle / 4).max(Duration::from_millis(10));
+            runtime.spawn(async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    let Some(streams) = weak.upgrade() else {
+                        return;
+                    };
+                    reap(&streams, idle, None);
+                }
+            });
+        }
         Self {
             spawner,
-            streams: Mutex::new(HashMap::new()),
+            streams,
+            starting: tokio::sync::Mutex::new(()),
+            idle,
             processes: Mutex::new(HashMap::new()),
         }
     }
@@ -270,6 +295,7 @@ impl LogHub {
         provider: &dyn LogProvider,
         device_id: &str,
     ) -> Result<Arc<Stream>, PlatformError> {
+        let _starting = self.starting.lock().await;
         if let Some(stream) = self.streams.lock().get(device_id).cloned()
             && stream.running()
         {
@@ -332,10 +358,21 @@ impl LogHub {
     }
 
     fn stop_idle(&self, keep: &str) {
-        self.streams
-            .lock()
-            .retain(|id, s| id == keep || s.last_read.lock().elapsed() < IDLE_STREAM);
+        reap(&self.streams, self.idle, Some(keep));
     }
+
+    /// Devices with a stream running right now.
+    #[must_use]
+    pub fn active_streams(&self) -> usize {
+        self.streams.lock().len()
+    }
+}
+
+/// Drop streams nobody read for `idle`; dropping one kills its process.
+fn reap(streams: &Mutex<HashMap<String, Arc<Stream>>>, idle: Duration, keep: Option<&str>) {
+    streams
+        .lock()
+        .retain(|id, s| Some(id.as_str()) == keep || s.last_read.lock().elapsed() < idle);
 }
 
 fn clip(message: &str) -> String {
@@ -436,6 +473,32 @@ mod tests {
                 })
             })
         }
+    }
+
+    #[tokio::test]
+    async fn two_readers_share_one_stream() {
+        let spawner = Arc::new(MockSpawner::default());
+        let hub = LogHub::new(spawner.clone());
+        let query = LogQuery::default();
+        let (a, b) = tokio::join!(
+            hub.read(&FakeProvider, "d1", &query),
+            hub.read(&FakeProvider, "d1", &query)
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(spawner.spawned.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stream_nobody_reads_is_stopped_on_its_own() {
+        let spawner = Arc::new(MockSpawner::default());
+        let hub = LogHub::with_idle(spawner.clone(), Duration::from_millis(40));
+        hub.read(&FakeProvider, "d1", &LogQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(hub.active_streams(), 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(hub.active_streams(), 0);
     }
 
     #[test]
