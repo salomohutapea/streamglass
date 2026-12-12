@@ -93,7 +93,11 @@ impl ActivityPanel {
                         this.entries = entries;
                         this.error = None;
                     }
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => {
+                        this.error = Some(crate::workbench::plain_words::plain_error(
+                            &error.to_string(),
+                        ))
+                    }
                 }
             },
         );

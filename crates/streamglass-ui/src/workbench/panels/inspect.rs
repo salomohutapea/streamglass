@@ -101,7 +101,11 @@ impl InspectPanel {
                             this.tree = Some(tree);
                             this.tree_error = None;
                         }
-                        Err(error) => this.tree_error = Some(error.to_string()),
+                        Err(error) => {
+                            this.tree_error = Some(crate::workbench::plain_words::plain_error(
+                                &error.to_string(),
+                            ))
+                        }
                     }
                 },
             );

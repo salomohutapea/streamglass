@@ -27,7 +27,9 @@ use streamglass_platform::device_setup::{
 };
 use streamglass_platform::devices::DeviceActionInput;
 use streamglass_platform::runner::PlatformError;
+use streamglass_platform::runner::TokioCommandRunner;
 use streamglass_platform::setup_site;
+use streamglass_platform::tooling::{InstallOutcome, Tool, ToolKit, ToolReport};
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::{WorkspaceList, WorkspaceSaveInput};
 use streamglass_proxy::{ReplayRequestInput, StartRepeatJobRequest};
@@ -1078,6 +1080,16 @@ impl UiBackendBridge for RealEngineBridge {
             .map_err(map_device_err)
     }
 
+    fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>> {
+        Ok(self.runtime.block_on(tool_kit().reports()))
+    }
+
+    fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome> {
+        self.runtime
+            .block_on(tool_kit().install(tool))
+            .map_err(BridgeError::Internal)
+    }
+
     fn mcp_status(&self) -> BridgeResult<McpStatus> {
         Ok(self.runtime.mcp_status())
     }
@@ -1222,4 +1234,8 @@ fn map_platform_err(err: PlatformError) -> BridgeError {
         PlatformError::Io(e) => BridgeError::Io(e.to_string()),
         other => BridgeError::Internal(other.to_string()),
     }
+}
+
+fn tool_kit() -> ToolKit {
+    ToolKit::new(std::sync::Arc::new(TokioCommandRunner))
 }

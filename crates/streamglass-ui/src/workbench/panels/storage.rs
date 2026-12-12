@@ -119,7 +119,9 @@ impl StoragePanel {
                         });
                         Load::Ready(entries)
                     }
-                    Err(error) => Load::Failed(error.to_string()),
+                    Err(error) => Load::Failed(crate::workbench::plain_words::plain_error(
+                        &error.to_string(),
+                    )),
                 };
             },
         );
@@ -142,7 +144,9 @@ impl StoragePanel {
                 }
                 this.contents = match result {
                     Ok(contents) => Load::Ready(contents),
-                    Err(error) => Load::Failed(error.to_string()),
+                    Err(error) => Load::Failed(crate::workbench::plain_words::plain_error(
+                        &error.to_string(),
+                    )),
                 };
             },
         );

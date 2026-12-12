@@ -21,6 +21,7 @@ use gpui_kit::{
 use streamglass_platform::device_control::{
     Capability, DeviceAction, DeviceKey, DeviceSummary, InputCommand, InputSupport,
 };
+use streamglass_platform::tooling::Tool;
 
 use super::{Gate, SectionPanel, Throttle, Ticker, fetch, gate, gated_page, scroll_page};
 use crate::components::signal::{self, SignalButton};
@@ -33,6 +34,7 @@ use crate::workbench::picture::{self, Picture};
 use crate::workbench::screen_plan::{
     Frame, LiveStatus, classify_gesture, fit_picture, next_frame_delay, screen_keys,
 };
+use crate::workbench::tools_card::ToolsCard;
 use crate::zoom::px;
 
 /// Largest box the picture is fitted into, in layout pixels.
@@ -55,6 +57,7 @@ pub struct ScreenPanel {
     asked_support: Option<String>,
     input_error: Option<String>,
     text: Entity<InputState>,
+    tools: Entity<ToolsCard>,
     bounds: Rc<Cell<Option<Frame>>>,
     press: Rc<RefCell<Option<Press>>>,
 }
@@ -74,6 +77,7 @@ impl ScreenPanel {
             input_error: None,
             text: cx
                 .new(|cx| InputState::new(window, cx).placeholder("Text to type on the device")),
+            tools: cx.new(|_| ToolsCard::new(Vec::new())),
             bounds: Rc::new(Cell::new(None)),
             press: Rc::new(RefCell::new(None)),
         }
@@ -124,7 +128,9 @@ impl ScreenPanel {
                     }
                     Err(error) => {
                         this.failures += 1;
-                        this.last_error = Some(error.to_string());
+                        this.last_error = Some(crate::workbench::plain_words::plain_error(
+                            &error.to_string(),
+                        ));
                     }
                 }
             },
@@ -152,7 +158,7 @@ impl ScreenPanel {
                     return;
                 }
                 this.support = Some(result.unwrap_or_else(|error| InputSupport::ViewOnly {
-                    reason: error.to_string(),
+                    reason: crate::workbench::plain_words::plain_error(&error.to_string()),
                 }));
             },
         );
@@ -177,7 +183,9 @@ impl ScreenPanel {
                 if this.device.as_deref() != Some(asked.as_str()) {
                     return;
                 }
-                this.input_error = result.err().map(|e| e.to_string());
+                this.input_error = result
+                    .err()
+                    .map(|e| crate::workbench::plain_words::plain_error(&e.to_string()));
                 this.reads.reset();
             },
         );
@@ -463,7 +471,26 @@ impl Render for ScreenPanel {
                 .into_any_element();
         };
         self.reset_for(&device, cx);
+        let apple = device.kind == streamglass_platform::device_control::DeviceKind::IosSimulator;
+        let view_only = matches!(self.support, Some(InputSupport::ViewOnly { .. }));
+        self.tools.update(cx, |t, cx| {
+            t.set_wanted(
+                if apple && view_only {
+                    vec![Tool::Idb]
+                } else {
+                    Vec::new()
+                },
+                cx,
+            );
+            if apple && view_only {
+                t.ensure_checked(cx);
+            }
+        });
+        if view_only && self.tools.read(cx).is_ready(Tool::Idb) {
+            self.asked_support = None;
+        }
         self.ask_support(&device, cx);
+        let tools_needed = self.tools.read(cx).visible();
         let delay = next_frame_delay(std::time::Duration::ZERO, self.failures);
         if self.reads.due(delay) {
             self.read_picture(cx);
@@ -489,6 +516,7 @@ impl Render for ScreenPanel {
                         Vec::new(),
                         &palette,
                     ))
+                    .when(tools_needed, |el| el.child(self.tools.clone()))
                     .child(signal::card_grid().child(screen_card).child(controls)),
             )
             .into_any_element()

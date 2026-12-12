@@ -125,7 +125,11 @@ impl SimulatePanel {
                     this.tools = Some(config);
                     this.tools_error = None;
                 }
-                Err(error) => this.tools_error = Some(error.to_string()),
+                Err(error) => {
+                    this.tools_error = Some(crate::workbench::plain_words::plain_error(
+                        &error.to_string(),
+                    ))
+                }
             },
         );
     }
@@ -146,7 +150,9 @@ impl SimulatePanel {
             |this, result, cx| {
                 this.saving = false;
                 if let Err(error) = result {
-                    this.tools_error = Some(error.to_string());
+                    this.tools_error = Some(crate::workbench::plain_words::plain_error(
+                        &error.to_string(),
+                    ));
                     this.load_tools(cx);
                 }
             },

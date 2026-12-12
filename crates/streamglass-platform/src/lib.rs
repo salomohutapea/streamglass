@@ -15,6 +15,7 @@ pub mod runner;
 pub mod setup_site;
 pub mod socket_owners;
 pub mod system_proxy;
+pub mod tooling;
 pub mod updater;
 pub mod workspaces;
 

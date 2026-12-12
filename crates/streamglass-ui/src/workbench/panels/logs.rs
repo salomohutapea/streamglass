@@ -163,7 +163,11 @@ impl LogsPanel {
                         let over = this.lines.len().saturating_sub(BUFFER);
                         this.lines.drain(..over);
                     }
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => {
+                        this.error = Some(crate::workbench::plain_words::plain_error(
+                            &error.to_string(),
+                        ))
+                    }
                 }
             },
         );

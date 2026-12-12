@@ -44,6 +44,7 @@ use streamglass_platform::device_control::{
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::devices::QuitPrepareResult;
+use streamglass_platform::tooling::{InstallOutcome, InstallPlan, Tool, ToolReport, ToolState};
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::WorkspaceList;
 
@@ -1043,6 +1044,10 @@ pub trait UiBackendBridge: Send + Sync {
     fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport>;
     /// Touch, drag, type or press a key on the device screen.
     fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()>;
+    /// Which helper programs are installed and what installing each missing one would do.
+    fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>>;
+    /// Install one helper program. Only called after the person presses its button.
+    fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome>;
 
     // --- agent (MCP) -------------------------------------------------------------
     fn mcp_status(&self) -> BridgeResult<McpStatus>;
@@ -1147,6 +1152,8 @@ pub const BRIDGE_OPERATIONS: &[&str] = &[
     "device_view_tree",
     "device_frame",
     "device_input_support",
+    "tool_reports",
+    "install_tool",
     "device_input",
     "mcp_status",
     "mcp_set_enabled",
@@ -1216,6 +1223,7 @@ struct MockInner {
     device_actions: Vec<(String, DeviceAction)>,
     device_features: MockDeviceFeatures,
     device_inputs: Vec<(String, InputCommand)>,
+    installed_tools: Vec<Tool>,
 }
 
 /// Seeded results for the mock's device feature calls; a missing seed answers like a
@@ -1233,6 +1241,10 @@ pub struct MockDeviceFeatures {
     pub input: Option<InputSupport>,
     /// Per-device answers that win over `input`.
     pub input_by_device: HashMap<String, InputSupport>,
+    /// What `tool_reports` answers; installing a tool flips it to ready.
+    pub tools: Vec<ToolReport>,
+    /// Set to make `install_tool` fail with this text.
+    pub install_error: Option<String>,
 }
 
 fn not_supported(what: &str) -> BridgeError {
@@ -1288,6 +1300,12 @@ impl MockBridge {
     #[must_use]
     pub fn device_actions(&self) -> Vec<(String, DeviceAction)> {
         self.inner.lock().device_actions.clone()
+    }
+
+    /// Tools whose install button was pressed, in order.
+    #[must_use]
+    pub fn installed_tools(&self) -> Vec<Tool> {
+        self.inner.lock().installed_tools.clone()
     }
 
     /// Touches, drags, typing and keys sent to devices, oldest first.
@@ -2193,6 +2211,33 @@ impl UiBackendBridge for MockBridge {
             None => Err(not_supported("touch and typing")),
         }
     }
+    fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>> {
+        self.call("tool_reports")?;
+        Ok(self.inner.lock().device_features.tools.clone())
+    }
+    fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome> {
+        self.call("install_tool")?;
+        let mut inner = self.inner.lock();
+        if let Some(error) = inner.device_features.install_error.clone() {
+            return Err(BridgeError::Internal(error));
+        }
+        let report = inner
+            .device_features
+            .tools
+            .iter_mut()
+            .find(|r| r.tool == tool);
+        let outcome = match report.as_ref().and_then(|r| r.plan.clone()) {
+            Some(InstallPlan::Page(url)) => InstallOutcome::OpenPage(url),
+            Some(InstallPlan::SystemDialog(_)) => InstallOutcome::FollowTheWindow,
+            _ => InstallOutcome::Installed,
+        };
+        if let (Some(report), InstallOutcome::Installed) = (report, &outcome) {
+            report.state = ToolState::Ready;
+            report.plan = None;
+        }
+        inner.installed_tools.push(tool);
+        Ok(outcome)
+    }
     fn mcp_status(&self) -> BridgeResult<McpStatus> {
         self.call("mcp_status")?;
         Ok(self.inner.lock().mcp.clone())
@@ -2377,7 +2422,7 @@ mod tests {
         for op in BRIDGE_OPERATIONS {
             assert!(seen.insert(*op), "duplicate {op}");
         }
-        assert_eq!(BRIDGE_OPERATIONS.len(), 88);
+        assert_eq!(BRIDGE_OPERATIONS.len(), 90);
     }
 
     #[test]
@@ -2568,5 +2613,53 @@ mod tests {
         assert_eq!(Toast::new("SSL inspection enabled").icon, ToastIcon::Shield);
         assert_eq!(ApprovalKind::Response.label(), "Changes responses");
         assert_eq!(ToolId::ALL.len(), 19);
+    }
+
+    #[test]
+    fn pressing_install_marks_the_tool_ready_and_a_page_install_changes_nothing() {
+        use streamglass_platform::tooling::{InstallFacts, install_plan};
+        let facts = |brew: bool| InstallFacts {
+            brew: brew.then(|| "/opt/homebrew/bin/brew".to_string()),
+            command_line_tools: true,
+        };
+        let report = |tool: Tool, brew: bool| ToolReport {
+            tool,
+            state: ToolState::Missing,
+            plan: Some(install_plan(tool, &facts(brew))),
+        };
+        let bridge =
+            MockBridge::new(std::env::temp_dir()).with_device_features(MockDeviceFeatures {
+                tools: vec![
+                    report(Tool::AndroidTools, true),
+                    report(Tool::AppleTools, true),
+                ],
+                ..MockDeviceFeatures::default()
+            });
+        assert_eq!(
+            bridge.install_tool(Tool::AndroidTools).unwrap(),
+            InstallOutcome::Installed
+        );
+        assert!(matches!(
+            bridge.install_tool(Tool::AppleTools).unwrap(),
+            InstallOutcome::OpenPage(_)
+        ));
+        let after = bridge.tool_reports().unwrap();
+        assert_eq!(after[0].state, ToolState::Ready);
+        assert_eq!(after[1].state, ToolState::Missing);
+        assert_eq!(
+            bridge.installed_tools(),
+            [Tool::AndroidTools, Tool::AppleTools]
+        );
+    }
+
+    #[test]
+    fn a_failed_install_surfaces_its_plain_reason() {
+        let bridge =
+            MockBridge::new(std::env::temp_dir()).with_device_features(MockDeviceFeatures {
+                install_error: Some("Installing Android tools did not work.".into()),
+                ..MockDeviceFeatures::default()
+            });
+        let error = bridge.install_tool(Tool::AndroidTools).unwrap_err();
+        assert!(error.to_string().contains("did not work"));
     }
 }

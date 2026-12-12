@@ -114,7 +114,7 @@ pub fn perform(device_id: String, action: DeviceAction, cx: &mut App) {
             let saved_file = matches!(&result, Ok(outcome) if outcome.file.is_some());
             let message = match result {
                 Ok(outcome) => outcome.message,
-                Err(error) => error.to_string(),
+                Err(error) => super::plain_words::plain_error(&error.to_string()),
             };
             common::update_store(cx, true, |s, _| {
                 s.device_action_running.remove(&device_id);

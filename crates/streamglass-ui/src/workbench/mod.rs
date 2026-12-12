@@ -19,12 +19,15 @@ pub mod footer;
 pub mod overview;
 pub mod panels;
 pub mod picture;
+pub mod plain_words;
 pub mod plan;
 pub mod root;
 pub mod screen_plan;
 pub mod sections;
 pub mod sidebar;
 pub mod toolbar;
+pub mod tools_card;
+pub mod tools_plan;
 pub mod traffic_table;
 
 pub use root::{WorkbenchRoot, inspector_drag_height, inspector_drag_width, sidebar_drag_width};

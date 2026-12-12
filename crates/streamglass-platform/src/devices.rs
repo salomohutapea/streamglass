@@ -139,6 +139,9 @@ pub async fn find_adb_with_env(runner: &dyn CommandRunner, env: &AdbEnv) -> Opti
 
     #[cfg(not(windows))]
     {
+        // Programs started from the Dock do not see Homebrew's folder on their path.
+        candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
+        candidates.push(PathBuf::from("/usr/local/bin/adb"));
         let path_hit = if let Some(hit) =
             runner::run_optional(runner, "/usr/bin/which", &["adb"], Duration::from_secs(15)).await
         {

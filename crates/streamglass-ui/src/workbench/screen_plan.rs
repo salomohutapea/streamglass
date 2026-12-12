@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use super::plain_words::plain_error;
 use gpui_kit::assets::IconName;
 use streamglass_platform::device_control::{DeviceKey, DeviceKind, InputCommand, ScreenPoint};
 
@@ -122,7 +123,7 @@ impl LiveStatus {
     pub fn of(has_picture: bool, failures: u32, last_error: Option<&str>) -> Self {
         match (has_picture, failures, last_error) {
             (_, n, Some(reason)) if n >= 3 => Self::Struggling {
-                reason: friendly_error(reason),
+                reason: plain_error(reason),
             },
             (true, _, _) => Self::Live,
             _ => Self::Starting,
@@ -136,23 +137,6 @@ impl LiveStatus {
             Self::Live => format!("Live, {} pictures a second", frames_per_second()),
             Self::Struggling { .. } => "Can't reach the screen".into(),
         }
-    }
-}
-
-/// A plain explanation with the next step, for whatever the device tools reported.
-#[must_use]
-pub fn friendly_error(raw: &str) -> String {
-    let lower = raw.to_lowercase();
-    if lower.contains("boot") || lower.contains("not running") || lower.contains("offline") {
-        "The device is not running. Start it, then come back to this screen.".into()
-    } else if lower.contains("adb") && lower.contains("not found") {
-        "Android tools are missing. Install them from Settings, then try again.".into()
-    } else if lower.contains("unauthorized") {
-        "The device is asking to trust this computer. Accept the prompt on the device, then try again."
-            .into()
-    } else {
-        "The screen could not be read. Check that the device is on and unlocked, then try again."
-            .into()
     }
 }
 
@@ -296,20 +280,6 @@ mod tests {
         assert!(reason.contains("not running"));
         assert_eq!(LiveStatus::Live.label(), "Live, 4 pictures a second");
         assert!(!LiveStatus::Starting.label().ends_with('…'));
-    }
-
-    #[test]
-    fn every_error_says_what_to_do_next() {
-        for raw in [
-            "Boot X first",
-            "adb not found",
-            "device unauthorized",
-            "weird",
-        ] {
-            let text = friendly_error(raw);
-            assert!(text.ends_with('.'));
-            assert!(text.contains("try again") || text.contains("Start it"));
-        }
     }
 
     #[test]

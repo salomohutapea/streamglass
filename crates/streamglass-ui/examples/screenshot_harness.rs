@@ -25,8 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Modifiers, Render, ScrollDelta,
-    ScrollEvent, VisualTestAppContext, Window, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers,
+    ParentElement as _, Render, ScrollDelta, ScrollEvent, Styled as _, VisualTestAppContext,
+    Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -42,6 +43,7 @@ use streamglass_platform::device_control::{
     StoragePath, ViewTree,
 };
 use streamglass_platform::device_setup::DeviceInventory;
+use streamglass_platform::tooling::{InstallOutcome, Tool, ToolReport};
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::WorkspaceList;
 use streamglass_ui::bridge::{
@@ -231,6 +233,8 @@ impl UiBackendBridge for HarnessBridge {
         fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
         fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf>;
         fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport>;
+        fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>>;
+        fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome>;
         fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()>;
         fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
         fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
@@ -2568,6 +2572,139 @@ fn snapshot_scenes(h: &mut Harness) {
     }
 }
 
+/// A tools card on the page background, for the install-button scenes.
+struct ToolsFrame(Entity<streamglass_ui::workbench::tools_card::ToolsCard>);
+
+impl Render for ToolsFrame {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = streamglass_ui::theme::ActiveStreamglassTheme::palette(cx);
+        div()
+            .size_full()
+            .p(px(32.))
+            .bg(palette.bg.to_hsla())
+            .child(self.0.clone())
+    }
+}
+
+/// Each state of the tools card, in light and dark at a small and a large width.
+fn tool_scenes(h: &mut Harness) {
+    use std::collections::HashMap;
+    use streamglass_platform::tooling::{
+        InstallFacts, InstallOutcome, Tool, ToolReport, ToolState, install_plan,
+    };
+    use streamglass_ui::workbench::tools_plan::{Progress, finished_message};
+    let facts = |brew: bool, clt: bool| InstallFacts {
+        brew: brew.then(|| "/opt/homebrew/bin/brew".to_string()),
+        command_line_tools: clt,
+    };
+    let missing = |tool: Tool, f: &InstallFacts| ToolReport {
+        tool,
+        state: ToolState::Missing,
+        plan: Some(install_plan(tool, f)),
+    };
+    let ready = |tool: Tool| ToolReport {
+        tool,
+        state: ToolState::Ready,
+        plan: None,
+    };
+    type Case = (
+        &'static str,
+        Vec<Tool>,
+        Vec<ToolReport>,
+        HashMap<Tool, Progress>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "android-missing",
+            vec![Tool::AndroidTools],
+            vec![missing(Tool::AndroidTools, &facts(true, true))],
+            HashMap::new(),
+        ),
+        (
+            "android-no-homebrew",
+            vec![Tool::AndroidTools],
+            vec![missing(Tool::AndroidTools, &facts(false, true))],
+            HashMap::new(),
+        ),
+        (
+            "installing",
+            vec![Tool::AndroidTools],
+            vec![missing(Tool::AndroidTools, &facts(true, true))],
+            HashMap::from([(Tool::AndroidTools, Progress::Installing)]),
+        ),
+        (
+            "installed",
+            vec![Tool::AndroidTools],
+            vec![ready(Tool::AndroidTools)],
+            HashMap::from([(
+                Tool::AndroidTools,
+                Progress::Finished(finished_message(&InstallOutcome::Installed)),
+            )]),
+        ),
+        (
+            "failed",
+            vec![Tool::Idb],
+            vec![missing(Tool::Idb, &facts(true, true))],
+            HashMap::from([(
+                Tool::Idb,
+                Progress::Failed(
+                    "Installing iPhone touch tool did not work. You can press the button to try again, or install it yourself from the download page. Details: Error: no network".into(),
+                ),
+            )]),
+        ),
+        (
+            "apple-dialog",
+            vec![Tool::AppleTools],
+            vec![missing(Tool::AppleTools, &facts(true, false))],
+            HashMap::new(),
+        ),
+        (
+            "apple-xcode",
+            vec![Tool::AppleTools],
+            vec![missing(Tool::AppleTools, &facts(true, true))],
+            HashMap::new(),
+        ),
+    ];
+    let themes = [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)];
+    let sizes = [("small", (860.0, 330.0)), ("large", (1480.0, 300.0))];
+    for (case, wanted, reports, progress) in cases {
+        for (theme, mode) in themes {
+            for (size_name, size) in sizes {
+                let (wanted, reports, progress) =
+                    (wanted.clone(), reports.clone(), progress.clone());
+                let apple = wanted
+                    .iter()
+                    .any(|t| t.family() == streamglass_platform::tooling::ToolFamily::Apple);
+                let device = if apple {
+                    fixtures::IOS_ID
+                } else {
+                    fixtures::ANDROID_ID
+                };
+                h.view_scene(
+                    &format!("snap-tools-{case}-{theme}-{size_name}"),
+                    WindowKind::Main,
+                    size,
+                    mode,
+                    fixtures::populated_snapshot(),
+                    move |s| {
+                        s.device_shell_override = Some(true);
+                        s.filters.device = Some(device.to_string());
+                    },
+                    move |_, cx| {
+                        let card = cx.new(|_| {
+                            streamglass_ui::workbench::tools_card::ToolsCard::with_state(
+                                wanted, reports, progress,
+                            )
+                        });
+                        ToolsFrame(card)
+                    },
+                    |h, handle, _| h.settle(handle),
+                );
+            }
+        }
+    }
+}
+
 fn shell_scenes(h: &mut Harness) {
     use fixtures::{ANDROID_ID, IOS_ID};
     let main_size = (1440.0, 860.0);
@@ -2650,6 +2787,7 @@ fn main() {
     run_scenes(&mut harness);
     shell_scenes(&mut harness);
     snapshot_scenes(&mut harness);
+    tool_scenes(&mut harness);
 
     println!(
         "\n{} screenshots, {} failures",

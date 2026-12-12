@@ -32,6 +32,8 @@ use crate::theme::{
     typography,
 };
 use crate::workbench::plan::{self, OverviewCard, OverviewFacts};
+use crate::workbench::tools_card::ToolsCard;
+use crate::workbench::tools_plan;
 
 /// Apps listed on the Overview before the rest is left to the Network section.
 const OVERVIEW_APPS_MAX: usize = 8;
@@ -66,6 +68,7 @@ pub struct OverviewPanel {
     confirm_clear: Option<String>,
     /// Device and state whose apps and media were last read.
     loaded_for: Option<(String, DeviceState)>,
+    tools: Entity<ToolsCard>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -85,6 +88,7 @@ impl OverviewPanel {
                 .default_value(DEFAULT_PUSH_MESSAGE)
         });
         let push = cx.new(|cx| TextareaState::new(window, cx).rows(5));
+        let tools = cx.new(|_| ToolsCard::new(Vec::new()));
         let subscriptions = vec![
             cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
                 if matches!(event, StoreEvent::Changed) {
@@ -109,6 +113,7 @@ impl OverviewPanel {
             permission: PermissionService::Photos,
             confirm_clear: None,
             loaded_for: None,
+            tools,
             _subscriptions: subscriptions,
         }
     }
@@ -1124,6 +1129,13 @@ impl Render for OverviewPanel {
                 .into_any_element(),
         );
 
+        let wanted = tools_plan::basics_for(tools_plan::family_of(kind.platform()));
+        self.tools.update(cx, |t, cx| {
+            t.set_wanted(wanted, cx);
+            t.ensure_checked(cx);
+        });
+        let tools_needed = self.tools.read(cx).visible();
+
         let stats = signal::card_grid()
             .child(signal::stat_tile(
                 "Requests",
@@ -1194,6 +1206,7 @@ impl Render for OverviewPanel {
                         header_actions,
                         &palette,
                     ))
+                    .when(tools_needed, |el| el.child(self.tools.clone()))
                     .child(stats)
                     .children(device_rows),
             )
