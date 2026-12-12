@@ -564,7 +564,7 @@ impl Render for LogsPanel {
             .items_center()
             .gap(px(space::MD))
             .child(
-                div().flex_1().min_w(px(220.)).child(
+                div().flex_1().min_w(px(layout::FIELD_MIN_WIDTH)).child(
                     Input::new(&self.search)
                         .small()
                         .cleanable(true)

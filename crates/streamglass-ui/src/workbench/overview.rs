@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -26,10 +26,12 @@ use super::sections::device_kind_icon;
 use crate::actions::OpenConnectDevice;
 use crate::components::signal::{self, SignalButton};
 use crate::shell::{DeviceKind, ShellSection};
-use crate::state::{AppStore, StoreEvent};
+use crate::state::{AppStore, ApplicationEntry, StoreEvent};
 use crate::theme::{
-    ActiveStreamglassTheme, Color, PlatformAccent, StreamglassPalette, radii, space, typography,
+    ActiveStreamglassTheme, Color, PlatformAccent, StreamglassPalette, layout, radii, space,
+    typography,
 };
+use crate::workbench::plan::{self, OverviewCard, OverviewFacts};
 
 /// Apps listed on the Overview before the rest is left to the Network section.
 const OVERVIEW_APPS_MAX: usize = 8;
@@ -359,7 +361,12 @@ impl OverviewPanel {
             .flex()
             .items_center()
             .gap(px(space::MD))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.link)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(signal::text_field(&self.link)),
+            )
             .child(
                 SignalButton::new("overview-open-link")
                     .label("Open")
@@ -433,6 +440,27 @@ impl OverviewPanel {
             .map_or_else(|| bundle.clone(), |a| a.name.clone());
         let picker = self.app_picker(device, target, cx);
         let lifecycle = can(Capability::AppLifecycle);
+        let controls = signal::wrap_row()
+            .child(self.action(
+                "overview-launch",
+                "Open app",
+                IconName::Play,
+                lifecycle,
+                DeviceAction::LaunchApp {
+                    bundle_id: bundle.clone(),
+                },
+                cx,
+            ))
+            .child(self.action(
+                "overview-terminate",
+                "Close app",
+                IconName::Square,
+                lifecycle,
+                DeviceAction::TerminateApp {
+                    bundle_id: bundle.clone(),
+                },
+                cx,
+            ));
         let mut card = card(palette)
             .child(signal::identity_header(
                 IconName::AppWindow,
@@ -442,44 +470,83 @@ impl OverviewPanel {
                 accent,
                 palette,
             ))
-            .child(
-                signal::wrap_row()
-                    .child(self.action(
-                        "overview-launch",
-                        "Open app",
-                        IconName::Play,
-                        lifecycle,
-                        DeviceAction::LaunchApp {
-                            bundle_id: bundle.clone(),
-                        },
-                        cx,
-                    ))
-                    .child(self.action(
-                        "overview-terminate",
-                        "Close app",
-                        IconName::Square,
-                        lifecycle,
-                        DeviceAction::TerminateApp {
-                            bundle_id: bundle.clone(),
-                        },
-                        cx,
-                    )),
-            );
-        if d.supports(Capability::Permissions) {
-            let content =
-                self.render_permissions(device, &bundle, can(Capability::Permissions), cx);
-            card = card.child(signal::group("Permissions", accent, palette, content));
-        }
-        if d.supports(Capability::Push) {
-            let content =
-                self.render_notification(&bundle, can(Capability::Push), accent, palette, cx);
-            card = card.child(signal::group("Test notification", accent, palette, content));
-        }
+            .child(signal::group("Control", accent, palette, controls));
         if d.supports(Capability::ClearData) {
             let content = self.render_clear(&bundle, can(Capability::ClearData), palette, cx);
             card = card.child(signal::group("Reset", accent, palette, content));
         }
         card.into_any_element()
+    }
+
+    fn render_permissions_card(
+        &mut self,
+        device: &ControlledDevice,
+        accent: &PlatformAccent,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bundle = self.target_bundle(device, cx).unwrap_or_default();
+        let enabled = device.running.is_none() && device.summary.supports(Capability::Permissions);
+        let content = self.render_permissions(device, &bundle, enabled, cx);
+        card(palette)
+            .child(signal::card_header(
+                IconName::ShieldCheck,
+                "Permissions",
+                Some("Allow or deny what this app may use.".into()),
+                None,
+                accent,
+                palette,
+            ))
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_notification_card(
+        &mut self,
+        device: &ControlledDevice,
+        accent: &PlatformAccent,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let bundle = self.target_bundle(device, cx).unwrap_or_default();
+        let enabled = device.running.is_none() && device.summary.supports(Capability::Push);
+        let content = self.render_notification(&bundle, enabled, accent, palette, cx);
+        card(palette)
+            .child(signal::card_header(
+                IconName::Bell,
+                "Test notification",
+                Some("Send a notification to this app on the device.".into()),
+                None,
+                accent,
+                palette,
+            ))
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_overview_card(
+        &mut self,
+        which: OverviewCard,
+        device: &ControlledDevice,
+        apps: &[ApplicationEntry],
+        accent: &PlatformAccent,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match which {
+            OverviewCard::Device => self.render_device_card(device, accent, palette, cx),
+            OverviewCard::App => self.render_app_card(device, accent, palette, cx),
+            OverviewCard::Permissions => self.render_permissions_card(device, accent, palette, cx),
+            OverviewCard::Link => {
+                let enabled = device.running.is_none() && device.summary.state.is_booted();
+                self.render_link_card(enabled, accent, palette, cx)
+            }
+            OverviewCard::Notification => {
+                self.render_notification_card(device, accent, palette, cx)
+            }
+            OverviewCard::Media => render_media(&device.media, accent, palette),
+            OverviewCard::Apps => render_apps_card(apps, accent, palette),
+        }
     }
 
     fn render_notification(
@@ -497,10 +564,18 @@ impl OverviewPanel {
         let fields = div()
             .w_full()
             .flex()
-            .flex_col()
-            .gap(px(space::LG))
-            .child(labelled("Title", Input::new(&self.push_title), palette))
-            .child(labelled("Message", Input::new(&self.push_message), palette))
+            .flex_wrap()
+            .gap(px(space::XL))
+            .child(
+                labelled("Title", signal::text_field(&self.push_title), palette)
+                    .flex_1()
+                    .min_w(px(layout::FIELD_MIN_WIDTH)),
+            )
+            .child(
+                labelled("Message", signal::text_field(&self.push_message), palette)
+                    .flex_1()
+                    .min_w(px(layout::FIELD_MIN_WIDTH)),
+            )
             .when(advanced, |el| {
                 el.child(labelled(
                     "Notification data (for developers)",
@@ -536,7 +611,7 @@ impl OverviewPanel {
                             } else {
                                 IconName::ChevronRight
                             })
-                            .chip()
+                            .tool()
                             .selected(advanced)
                             .accent(*accent)
                             .on_click(move |_, window, cx| {
@@ -728,8 +803,73 @@ impl OverviewPanel {
     }
 }
 
+fn render_apps_card(
+    apps: &[ApplicationEntry],
+    accent: &PlatformAccent,
+    palette: &StreamglassPalette,
+) -> AnyElement {
+    let rows = apps.iter().take(OVERVIEW_APPS_MAX).map(|app| {
+        let id = app.id.clone();
+        div()
+            .id(SharedString::from(format!("shell-overview-app-{}", app.id)))
+            .w_full()
+            .min_h(px(layout::CONTROL_HEIGHT))
+            .flex()
+            .items_center()
+            .gap(px(space::MD))
+            .px(px(space::MD))
+            .rounded(px(radii::CONTROL))
+            .cursor_pointer()
+            .hover(|s| s.bg(palette.hover.to_hsla()))
+            .tooltip_text(format!("Show {} in Network", app.name))
+            .on_click(move |_, _, cx| {
+                let id = id.clone();
+                common::update_store(cx, true, |s, _| {
+                    s.select_shell_app(Some(id));
+                    s.select_shell_section(ShellSection::Network);
+                });
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(typography::LABEL))
+                    .child(app.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(typography::CAPTION))
+                    .text_color(palette.text_secondary.to_hsla())
+                    .child(SharedString::from(format!("{} requests", app.count))),
+            )
+            .child(icon(IconName::ChevronRight, layout::ICON_SM, palette.muted))
+    });
+    card(palette)
+        .child(signal::card_header(
+            IconName::Network,
+            "Apps using the network",
+            Some("Click an app to see its requests.".into()),
+            None,
+            accent,
+            palette,
+        ))
+        .map(|el| {
+            if apps.is_empty() {
+                el.child(muted_line(
+                    "No requests from this device yet. Turn on recording and use an app.",
+                    palette,
+                ))
+            } else {
+                el.gap(px(space::XS)).children(rows)
+            }
+        })
+        .into_any_element()
+}
+
 fn card(palette: &StreamglassPalette) -> gpui_kit::Div {
-    signal::card(palette).w_full()
+    signal::grid_card(palette)
 }
 
 fn labelled(
@@ -741,10 +881,11 @@ fn labelled(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(space::SM))
+        .gap(px(space::MD))
         .child(
             div()
                 .text_size(px(typography::LABEL))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.text_secondary.to_hsla())
                 .child(label),
         )
@@ -819,7 +960,7 @@ fn render_media(
         div()
             .id(SharedString::from(format!("overview-media-{ix}")))
             .w_full()
-            .min_h(px(32.))
+            .min_h(px(layout::CONTROL_HEIGHT))
             .flex()
             .items_center()
             .gap(px(space::MD))
@@ -1008,90 +1149,37 @@ impl Render for OverviewPanel {
                 ))
             });
 
-        let cards = match &controlled {
+        let device_rows: Vec<gpui_kit::Div> = match &controlled {
             Some(d) => {
-                let link_enabled = d.running.is_none()
-                    && d.summary.state.is_booted()
-                    && d.summary.supports(Capability::OpenUrl);
-                let mut left =
-                    signal::card_column().child(self.render_device_card(d, &accent, &palette, cx));
-                if d.summary.supports(Capability::OpenUrl) {
-                    left = left.child(self.render_link_card(link_enabled, &accent, &palette, cx));
+                let facts = OverviewFacts::new(
+                    d.summary.state.is_booted(),
+                    !d.apps.is_empty() && self.target_bundle(d, cx).is_some(),
+                    |capability| d.summary.supports(capability),
+                );
+                let mut rows = Vec::new();
+                for row in plan::overview_rows(facts) {
+                    let mut grid = signal::card_grid();
+                    for which in row {
+                        grid = grid.child(
+                            self.render_overview_card(which, d, &apps, &accent, &palette, cx),
+                        );
+                    }
+                    rows.push(grid);
                 }
-                left = left.child(render_media(&d.media, &accent, &palette));
-                let right =
-                    signal::card_column().child(self.render_app_card(d, &accent, &palette, cx));
-                signal::card_columns().child(left).child(right)
+                rows
             }
-            None => signal::card_columns().child(signal::notice(
-                device_kind_icon(kind),
-                "Device controls",
-                quick_actions_hint(kind, device.is_some(), source_error),
-                None,
-                &accent,
-                &palette,
-            )),
+            None => vec![
+                signal::card_grid().child(signal::notice(
+                    device_kind_icon(kind),
+                    "Device controls",
+                    quick_actions_hint(kind, device.is_some(), source_error),
+                    None,
+                    &accent,
+                    &palette,
+                )),
+                signal::card_grid().child(render_apps_card(&apps, &accent, &palette)),
+            ],
         };
-
-        let app_rows = apps.iter().take(OVERVIEW_APPS_MAX).map(|app| {
-            let id = app.id.clone();
-            div()
-                .id(SharedString::from(format!("shell-overview-app-{}", app.id)))
-                .w_full()
-                .min_h(px(32.))
-                .flex()
-                .items_center()
-                .gap(px(space::MD))
-                .px(px(space::MD))
-                .rounded(px(radii::CONTROL))
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.hover.to_hsla()))
-                .tooltip_text(format!("Show {} in Network", app.name))
-                .on_click(move |_, _, cx| {
-                    let id = id.clone();
-                    common::update_store(cx, true, |s, _| {
-                        s.select_shell_app(Some(id));
-                        s.select_shell_section(ShellSection::Network);
-                    });
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(typography::LABEL))
-                        .child(app.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(typography::CAPTION))
-                        .text_color(palette.text_secondary.to_hsla())
-                        .child(SharedString::from(format!("{} requests", app.count))),
-                )
-                .child(icon(IconName::ChevronRight, 14., palette.muted))
-                .into_any_element()
-        });
-        let apps_card = signal::card(&palette)
-            .w_full()
-            .child(signal::card_header(
-                IconName::Network,
-                "Apps using the network",
-                Some("Click an app to see its requests.".into()),
-                None,
-                &accent,
-                &palette,
-            ))
-            .map(|el| {
-                if apps.is_empty() {
-                    el.child(muted_line(
-                        "No requests from this device yet. Turn on recording and use an app.",
-                        &palette,
-                    ))
-                } else {
-                    el.gap(px(space::XS)).children(app_rows)
-                }
-            });
 
         div()
             .id("overview-page")
@@ -1107,8 +1195,7 @@ impl Render for OverviewPanel {
                         &palette,
                     ))
                     .child(stats)
-                    .child(cards)
-                    .child(apps_card),
+                    .children(device_rows),
             )
     }
 }

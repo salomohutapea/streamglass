@@ -684,7 +684,6 @@ impl Render for InspectPanel {
                     .child(self.render_elements(tree, &accent, &palette, view));
                 vec![
                     signal::card_grid()
-                        .items_start()
                         .child(self.render_screen(Some(tree), &accent, &palette))
                         .child(side)
                         .into_any_element(),

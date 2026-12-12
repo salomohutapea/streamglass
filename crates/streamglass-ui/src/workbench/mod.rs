@@ -18,6 +18,7 @@ pub mod filter_bar;
 pub mod footer;
 pub mod overview;
 pub mod panels;
+pub mod plan;
 pub mod root;
 pub mod sections;
 pub mod sidebar;

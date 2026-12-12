@@ -22,7 +22,8 @@ use crate::components::{GlassSpec, fade_in, glass_capsule, prevent_window_drag};
 use crate::shell::DeviceKind;
 use crate::state::{AppStore, StoreEvent};
 use crate::theme::{
-    ActiveStreamglassTheme, StreamglassPalette, alpha, metrics, motion, radii, space, typography,
+    ActiveStreamglassTheme, Color, Platform, StreamglassPalette, alpha, metrics, motion, radii,
+    space, typography,
 };
 
 const MENU_WIDTH: f32 = 280.0;
@@ -119,6 +120,7 @@ impl DeviceSwitcher {
         id: &'static str,
         menu: SwitcherMenu,
         glyph: Option<IconName>,
+        glyph_tint: Color,
         label: String,
         tooltip: &'static str,
         palette: &StreamglassPalette,
@@ -151,7 +153,7 @@ impl DeviceSwitcher {
             .tooltip_text(tooltip)
             .on_click(cx.listener(move |this, _, window, cx| this.toggle(menu, window, cx)))
             .when_some(glyph, |el, glyph| {
-                el.child(icon(glyph, metrics::ICON - 2., palette.text_secondary))
+                el.child(icon(glyph, metrics::ICON - 2., glyph_tint))
             })
             .child(
                 div()
@@ -389,7 +391,7 @@ fn separator(palette: &StreamglassPalette) -> AnyElement {
 
 impl Render for DeviceSwitcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (enabled, kind, device_label, app_label) = {
+        let (enabled, kind, device_label, app_label, platform) = {
             let s = self.store.read(cx);
             let kind = s.shell_device_kind();
             let device_label = s
@@ -402,17 +404,29 @@ impl Render for DeviceSwitcher {
                 .application
                 .as_deref()
                 .map_or_else(|| "All apps".to_string(), |id| s.shell_app_name(id));
-            (s.device_shell_enabled(), kind, device_label, app_label)
+            (
+                s.device_shell_enabled(),
+                kind,
+                device_label,
+                app_label,
+                s.shell_platform(),
+            )
         };
         if !enabled {
             self.open = None;
             return div().into_any_element();
         }
         let palette = ActiveStreamglassTheme::palette(cx);
+        let device_tint = if platform == Platform::Neutral {
+            palette.text_secondary
+        } else {
+            palette.platform(platform).accent
+        };
         let device = self.trigger(
             "shell-device-trigger",
             SwitcherMenu::Device,
             Some(device_kind_icon(kind)),
+            device_tint,
             device_label,
             "Switch device (⌃⌘D)",
             &palette,
@@ -422,6 +436,7 @@ impl Render for DeviceSwitcher {
             "shell-app-trigger",
             SwitcherMenu::App,
             None,
+            palette.text_secondary,
             app_label,
             "Switch app (⌃⌘A)",
             &palette,

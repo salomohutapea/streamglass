@@ -711,7 +711,6 @@ impl Render for StoragePanel {
                 };
                 vec![
                     signal::card_grid()
-                        .items_start()
                         .child(files)
                         .child(preview)
                         .into_any_element(),

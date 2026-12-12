@@ -2,9 +2,9 @@
 //! larger text and higher contrast. Each card only shows what the device in view can do.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, ParentElement as _,
@@ -19,9 +19,12 @@ use super::{SectionPanel, fetch, scroll_page};
 use crate::components::signal::{self, Segment, SignalButton};
 use crate::shell::ShellSection;
 use crate::state::StoreEvent;
-use crate::theme::{ActiveStreamglassTheme, PlatformAccent, StreamglassPalette, space, typography};
+use crate::theme::{
+    ActiveStreamglassTheme, PlatformAccent, StreamglassPalette, layout, space, typography,
+};
 use crate::windows::traffic_tools::{PRESETS, apply_preset, matching_preset};
 use crate::workbench::device_control;
+use crate::workbench::plan::{self, SimulateCard, SimulateFacts};
 use crate::zoom::px;
 
 /// Well-known places to jump to.
@@ -257,14 +260,14 @@ impl SimulatePanel {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(140.))
-                    .child(Input::new(&self.latitude).small()),
+                    .min_w(px(layout::FIELD_MIN_WIDTH))
+                    .child(signal::text_field(&self.latitude)),
             )
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(140.))
-                    .child(Input::new(&self.longitude).small()),
+                    .min_w(px(layout::FIELD_MIN_WIDTH))
+                    .child(signal::text_field(&self.longitude)),
             )
             .child(
                 SignalButton::new("simulate-set-location")
@@ -672,25 +675,37 @@ impl Render for SimulatePanel {
         if let Some(device) = &device {
             self.sync_device(device);
         }
-        let network = self.render_proxy_network(&accent, &palette, cx);
-        let mut cards = signal::card_grid().items_start();
+        let mut network = Some(self.render_proxy_network(&accent, &palette, cx));
+        let mut rows = Vec::new();
         let mut notice = None;
         match &device {
-            Some(device) if device.state.is_booted() => {
+            Some(device) => {
                 let busy = crate::store(cx)
                     .read(cx)
                     .device_action_running
                     .contains_key(&device.id);
-                let ready = !busy;
-                if device.supports(Capability::Location) {
-                    cards = cards.child(self.render_location(device, ready, &accent, &palette, cx));
+                let facts = SimulateFacts::new(device.state.is_booted(), |c| device.supports(c));
+                for row in plan::simulate_rows(facts) {
+                    let mut grid = signal::card_grid();
+                    for which in row {
+                        let card = match which {
+                            SimulateCard::Location => {
+                                Some(self.render_location(device, !busy, &accent, &palette, cx))
+                            }
+                            SimulateCard::PhoneNetwork => {
+                                self.render_device_network(device, !busy, &accent, &palette, cx)
+                            }
+                            SimulateCard::Accessibility => {
+                                self.render_accessibility(device, !busy, &accent, &palette, cx)
+                            }
+                            SimulateCard::NetworkSpeed => network.take(),
+                        };
+                        grid = grid.children(card);
+                    }
+                    rows.push(grid);
                 }
-                cards = cards
-                    .children(self.render_device_network(device, ready, &accent, &palette, cx));
-                cards =
-                    cards.children(self.render_accessibility(device, ready, &accent, &palette, cx));
             }
-            _ => {
+            None => {
                 if let super::Gate::Blocked(blocked) = super::gate(
                     ShellSection::Simulate,
                     Capability::Location,
@@ -700,9 +715,9 @@ impl Render for SimulatePanel {
                 ) {
                     notice = Some(blocked);
                 }
+                rows.push(signal::card_grid().children(network.take()));
             }
         }
-        cards = cards.child(network);
         scroll_page("simulate-page", &palette).child(
             signal::page()
                 .child(signal::page_header(
@@ -712,7 +727,7 @@ impl Render for SimulatePanel {
                     &palette,
                 ))
                 .children(notice)
-                .child(cards),
+                .children(rows),
         )
     }
 }

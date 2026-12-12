@@ -37,7 +37,7 @@ use crate::components::{
 use crate::overlays::walkthrough::{targets, walkthrough_target};
 use crate::state::{AppStore, CaptureStatus, StoreEvent};
 use crate::theme::{
-    ActiveStreamglassTheme, Color, Platform, StreamglassPalette, ThemeMode, alpha, metrics, motion,
+    ActiveStreamglassTheme, Color, StreamglassPalette, ThemeMode, alpha, metrics, motion,
     radii, space, typography,
 };
 
@@ -1325,9 +1325,6 @@ impl Render for Toolbar {
             }))
             .pr(px(layout.trailing_inset()))
             .child(glass_scope_begin("tb"))
-            .when(platform != Platform::Neutral, |el| {
-                el.border_t_2().border_color(accent.accent.to_hsla())
-            })
             .child(left)
             .child(center)
             .child(right)

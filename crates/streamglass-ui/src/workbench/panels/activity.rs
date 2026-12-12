@@ -16,7 +16,9 @@ use super::{SectionPanel, Ticker, fetch, scroll_page};
 use crate::components::signal::{self, Segment, SignalButton};
 use crate::shell::ShellSection;
 use crate::state::StoreEvent;
-use crate::theme::{ActiveStreamglassTheme, PlatformAccent, StreamglassPalette, typography};
+use crate::theme::{
+    ActiveStreamglassTheme, PlatformAccent, StreamglassPalette, layout, space, typography,
+};
 use crate::zoom::px;
 
 const REFRESH: Duration = Duration::from_secs(2);
@@ -137,29 +139,28 @@ impl ActivityPanel {
             .w_full()
             .flex()
             .items_start()
-            .gap(px(12.))
-            .py(px(10.))
+            .gap(px(space::LG))
+            .py(px(space::LG))
             .border_b_1()
             .border_color(palette.line_subtle.to_hsla())
-            .child(
-                div()
-                    .flex_none()
-                    .pt(px(1.))
-                    .child(crate::components::icon(glyph, 16., tone)),
-            )
+            .child(div().flex_none().pt(px(1.)).child(crate::components::icon(
+                glyph,
+                layout::ICON,
+                tone,
+            )))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(space::XXS))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(space::MD))
                             .child(
                                 div()
                                     .text_size(px(typography::BODY))
@@ -189,7 +190,7 @@ impl ActivityPanel {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(space::XS))
                     .when_some(file, |el, path| {
                         el.child(
                             SignalButton::new(SharedString::from(format!(

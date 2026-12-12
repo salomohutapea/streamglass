@@ -8,11 +8,12 @@ use std::rc::Rc;
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div,
+    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, RenderOnce, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, div,
 };
 
 use super::primitives::{TooltipText as _, focus_ring_shadow, icon};
@@ -37,6 +38,7 @@ pub fn page() -> Div {
         .w_full()
         .max_w(px(layout::PAGE_MAX_WIDTH))
         .mx_auto()
+        .min_h_full()
         .px(px(layout::PAGE_PAD_X))
         .pt(px(layout::PAGE_PAD_TOP))
         .pb(px(layout::PAGE_PAD_BOTTOM))
@@ -239,7 +241,7 @@ pub fn identity_header(
     header_row(glyph, text, trailing, accent)
 }
 
-/// Dropdown trigger drawn like a [`SignalButton`]; attach the menu with `dropdown_menu`.
+/// Dropdown trigger drawn like a secondary [`SignalButton`]; attach the menu with `dropdown_menu`.
 #[must_use]
 pub fn picker(
     id: impl Into<ElementId>,
@@ -251,12 +253,22 @@ pub fn picker(
     Button::new(id)
         .label(label)
         .outline()
+        .dropdown_caret(true)
         .h(px(layout::CONTROL_HEIGHT))
-        .px(px(14.))
+        .px(px(layout::CONTROL_PAD_X))
         .rounded(px(radii::CONTROL))
+        .bg(palette.panel.to_hsla())
         .border_color(palette.line_strong.to_hsla())
+        .text_size(px(typography::LABEL))
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .when_some(glyph, |button, glyph| button.icon(glyph))
+}
+
+/// Single-line text field at the same height as a button, so a field and its action line up.
+#[must_use]
+pub fn text_field(state: &Entity<InputState>) -> Input {
+    Styled::h(Input::new(state), px(layout::CONTROL_HEIGHT))
 }
 
 /// A titled group of controls inside a card: an accent bar and a clear heading above its
@@ -395,11 +407,11 @@ pub fn status_chip(
     div()
         .flex_none()
         .h(px(layout::CONTROL_HEIGHT))
-        .px(px(space::LG))
+        .px(px(layout::CHIP_PAD_X))
         .flex()
         .items_center()
         .gap(px(space::MD))
-        .rounded(px(radii::CHIP))
+        .rounded(px(radii::CONTROL))
         .border_1()
         .border_color(tone.opacity(0.45).to_hsla())
         .bg(tone.opacity(0.12).to_hsla())
@@ -431,7 +443,7 @@ pub fn detail_row(
         .child(
             div()
                 .flex_none()
-                .w(px(120.))
+                .w(px(layout::DETAIL_KEY_WIDTH))
                 .text_size(px(typography::LABEL))
                 .text_color(palette.muted.to_hsla())
                 .child(key.into()),
@@ -457,6 +469,47 @@ pub enum ButtonStyle {
     Tool,
     /// Rounded filter chip; `selected` gives it the accent border.
     Chip,
+}
+
+/// Size, padding, corner and icon of a button style. Every control-height style shares one
+/// spec, so primary, secondary, quiet and danger buttons always line up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ButtonSpec {
+    pub height: f32,
+    pub pad_x: f32,
+    pub radius: f32,
+    pub icon: f32,
+}
+
+impl ButtonSpec {
+    const CONTROL: Self = Self {
+        height: layout::CONTROL_HEIGHT,
+        pad_x: layout::CONTROL_PAD_X,
+        radius: radii::CONTROL,
+        icon: layout::ICON,
+    };
+    const CHIP: Self = Self {
+        height: layout::CHIP_HEIGHT,
+        pad_x: layout::CHIP_PAD_X,
+        radius: radii::CHIP,
+        icon: layout::ICON_SM,
+    };
+
+    /// Width of a button that shows only an icon: a square of the button height.
+    #[must_use]
+    pub fn icon_only_width(self) -> f32 {
+        self.height
+    }
+}
+
+impl ButtonStyle {
+    #[must_use]
+    pub fn spec(self) -> ButtonSpec {
+        match self {
+            Self::Chip => ButtonSpec::CHIP,
+            Self::Default | Self::Primary | Self::Danger | Self::Tool => ButtonSpec::CONTROL,
+        }
+    }
 }
 
 /// Button used across the device sections. Disabled buttons drop out of the tab order.
@@ -601,11 +654,7 @@ impl RenderOnce for SignalButton {
             ButtonStyle::Default | ButtonStyle::Chip => accent.soft,
             ButtonStyle::Tool => palette.hover,
         };
-        let height = if self.style == ButtonStyle::Chip {
-            layout::CHIP_HEIGHT
-        } else {
-            layout::CONTROL_HEIGHT
-        };
+        let spec = self.style.spec();
         let icon_only = self.label.is_none();
         let enabled = self.enabled;
         let interactive = enabled && !self.inert;
@@ -615,35 +664,21 @@ impl RenderOnce for SignalButton {
         div()
             .id(self.id)
             .flex_none()
-            .h(px(height))
+            .h(px(spec.height))
             .when_else(
                 icon_only,
-                |el| el.w(px(height)).justify_center(),
-                |el| {
-                    el.px(px(if self.style == ButtonStyle::Chip {
-                        11.
-                    } else {
-                        14.
-                    }))
-                },
+                |el| el.w(px(spec.icon_only_width())).justify_center(),
+                |el| el.px(px(spec.pad_x)),
             )
             .flex()
             .items_center()
             .gap(px(space::SM))
-            .rounded(px(if self.style == ButtonStyle::Chip {
-                radii::CHIP
-            } else {
-                radii::CONTROL
-            }))
+            .rounded(px(spec.radius))
             .border_1()
             .border_color(border.to_hsla())
             .bg(fill.to_hsla())
             .text_size(px(typography::LABEL))
-            .font_weight(if self.style == ButtonStyle::Primary {
-                FontWeight::SEMIBOLD
-            } else {
-                FontWeight::MEDIUM
-            })
+            .font_weight(FontWeight::MEDIUM)
             .text_color(ink.to_hsla())
             .when(!enabled, |el| el.opacity(alpha::DISABLED))
             .when(interactive, move |el| {
@@ -656,7 +691,7 @@ impl RenderOnce for SignalButton {
                     })
             })
             .when_some(tooltip, |el, text| el.tooltip_text(text))
-            .children(self.glyph.map(|g| icon(g, 15., ink)))
+            .children(self.glyph.map(|g| icon(g, spec.icon, ink)))
             .children(self.label.map(|l| div().truncate().child(l)))
     }
 }
@@ -719,7 +754,7 @@ pub fn segmented(
             div()
                 .id(ElementId::Name(segment.id))
                 .h(px(layout::CHIP_HEIGHT))
-                .px(px(space::MD + 2.))
+                .px(px(layout::CHIP_PAD_X))
                 .flex()
                 .items_center()
                 .rounded(px(radii::CHIP))
@@ -897,7 +932,9 @@ pub fn notice(
     palette: &StreamglassPalette,
 ) -> Div {
     card(palette)
+        .flex_grow(1.)
         .items_center()
+        .justify_center()
         .gap(px(space::MD))
         .py(px(space::XXXL + space::MD))
         .text_center()
@@ -922,5 +959,64 @@ pub fn notice(
 /// Wraps children in a row that wraps instead of overflowing.
 #[must_use]
 pub fn wrap_row() -> Div {
-    div().flex().flex_wrap().items_center().gap(px(space::SM))
+    div().flex().flex_wrap().items_center().gap(px(space::MD))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONTROL_STYLES: [ButtonStyle; 4] = [
+        ButtonStyle::Default,
+        ButtonStyle::Primary,
+        ButtonStyle::Danger,
+        ButtonStyle::Tool,
+    ];
+
+    #[test]
+    fn primary_secondary_quiet_and_danger_buttons_share_one_spec() {
+        let first = CONTROL_STYLES[0].spec();
+        for style in CONTROL_STYLES {
+            assert_eq!(
+                style.spec(),
+                first,
+                "{style:?} differs from the control spec"
+            );
+        }
+    }
+
+    #[test]
+    fn chips_are_the_only_compact_style_and_keep_the_same_proportions() {
+        let control = ButtonStyle::Default.spec();
+        let chip = ButtonStyle::Chip.spec();
+        assert!(chip.height < control.height);
+        assert!(chip.pad_x <= control.pad_x);
+        assert!(chip.icon <= control.icon);
+        assert!(chip.radius <= control.radius);
+    }
+
+    #[test]
+    fn icon_only_buttons_are_square() {
+        for style in [ButtonStyle::Tool, ButtonStyle::Chip] {
+            let spec = style.spec();
+            assert_eq!(spec.icon_only_width(), spec.height);
+        }
+    }
+
+    #[test]
+    fn the_control_spec_matches_the_theme_tokens() {
+        let spec = ButtonStyle::Primary.spec();
+        assert_eq!(spec.height, layout::CONTROL_HEIGHT);
+        assert_eq!(spec.pad_x, layout::CONTROL_PAD_X);
+        assert_eq!(spec.radius, radii::CONTROL);
+        assert_eq!(spec.icon, layout::ICON);
+    }
+
+    #[test]
+    fn an_icon_and_its_label_fit_inside_the_button() {
+        for style in CONTROL_STYLES.into_iter().chain([ButtonStyle::Chip]) {
+            let spec = style.spec();
+            assert!(spec.icon + 2.0 * space::XS <= spec.height);
+        }
+    }
 }

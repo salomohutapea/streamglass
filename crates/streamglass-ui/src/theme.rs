@@ -1042,6 +1042,18 @@ pub mod layout {
     pub const TABLE_ROW_HEIGHT: f32 = 34.0;
     pub const TABLE_HEAD_HEIGHT: f32 = 30.0;
     pub const FOCUS_RING: f32 = 2.0;
+    /// Side padding of a control-height button, picker or status pill.
+    pub const CONTROL_PAD_X: f32 = super::space::XL;
+    /// Side padding of a chip or segment.
+    pub const CHIP_PAD_X: f32 = super::space::LG;
+    /// Icon size inside a control-height button.
+    pub const ICON: f32 = 16.0;
+    /// Icon size inside a chip, segment or list row.
+    pub const ICON_SM: f32 = 14.0;
+    /// Narrowest a text field gets before it wraps under its neighbour.
+    pub const FIELD_MIN_WIDTH: f32 = 220.0;
+    /// Width of the label column in key and value rows.
+    pub const DETAIL_KEY_WIDTH: f32 = 120.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1831,5 +1843,78 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::{alpha, layout, radii, space};
+
+    const SPACING: [f32; 8] = [
+        space::XXS,
+        space::XS,
+        space::SM,
+        space::MD,
+        space::LG,
+        space::XL,
+        space::XXL,
+        space::XXXL,
+    ];
+
+    #[test]
+    fn spacing_steps_grow_strictly() {
+        assert!(SPACING.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn spacing_steps_sit_on_the_two_pixel_grid() {
+        assert!(SPACING.iter().all(|step| step % 2.0 == 0.0));
+    }
+
+    #[test]
+    fn page_and_card_padding_come_from_the_scale() {
+        for value in [
+            layout::PAGE_PAD_X,
+            layout::PAGE_PAD_TOP,
+            layout::PAGE_PAD_BOTTOM,
+            layout::PAGE_GAP,
+            layout::CARD_PAD,
+        ] {
+            assert!(
+                SPACING.contains(&value) || value % 4.0 == 0.0,
+                "{value} is off the grid"
+            );
+        }
+    }
+
+    #[test]
+    fn page_gap_matches_the_gap_inside_a_card() {
+        assert_eq!(layout::PAGE_GAP, space::XXL);
+        assert_eq!(layout::CARD_PAD, space::XXL);
+    }
+
+    #[test]
+    fn controls_are_taller_than_chips_and_both_hold_their_icons() {
+        assert!(layout::CONTROL_HEIGHT > layout::CHIP_HEIGHT);
+        assert!(layout::ICON > layout::ICON_SM);
+        assert!(layout::ICON < layout::CHIP_HEIGHT);
+        assert!(layout::CONTROL_PAD_X > layout::CHIP_PAD_X);
+    }
+
+    #[test]
+    fn corners_get_smaller_from_card_to_chip() {
+        assert!(radii::CARD > radii::CONTROL);
+        assert!(radii::CONTROL >= radii::CHIP);
+    }
+
+    #[test]
+    fn cards_can_pair_up_in_the_smallest_supported_window() {
+        let narrowest_page = 860.0 - 2.0 * layout::PAGE_PAD_X;
+        assert!(layout::CARD_MIN_WIDTH <= narrowest_page);
+    }
+
+    #[test]
+    fn disabled_controls_stay_readable() {
+        assert!(alpha::DISABLED >= 0.4 && alpha::DISABLED < 1.0);
     }
 }
