@@ -741,6 +741,8 @@ pub fn segmented(
     div()
         .flex()
         .flex_wrap()
+        .self_start()
+        .max_w_full()
         .gap(px(space::XXS))
         .p(px(space::XXS))
         .rounded(px(radii::CONTROL + 1.))

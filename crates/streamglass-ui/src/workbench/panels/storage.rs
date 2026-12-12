@@ -321,7 +321,6 @@ impl StoragePanel {
             .flex_grow(1.)
             .flex_basis(px(layout::CARD_MIN_WIDTH))
             .min_w(px(layout::CARD_MIN_WIDTH))
-            .max_w(px(420.))
             .child(signal::card_header(
                 IconName::FolderOpen,
                 "Files",
@@ -342,7 +341,7 @@ impl StoragePanel {
         cx: &App,
     ) -> AnyElement {
         let card = signal::card(palette)
-            .flex_grow(1.)
+            .flex_grow(2.)
             .flex_basis(px(420.))
             .min_w(px(layout::CARD_MIN_WIDTH));
         let Some(file) = &self.file else {
@@ -354,7 +353,7 @@ impl StoragePanel {
                 accent,
                 palette,
             )
-            .flex_grow(1.)
+            .flex_grow(2.)
             .flex_basis(px(420.))
             .min_w(px(layout::CARD_MIN_WIDTH))
             .into_any_element();

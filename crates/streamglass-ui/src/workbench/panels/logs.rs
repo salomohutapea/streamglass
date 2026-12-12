@@ -83,9 +83,7 @@ pub struct LogsPanel {
 impl LogsPanel {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = crate::store(cx);
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search messages, sources or process ids")
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search logs"));
         let subscriptions = vec![
             cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
                 if matches!(event, StoreEvent::Changed) {
