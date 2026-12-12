@@ -227,18 +227,27 @@ pub fn identity_header(
     accent: &PlatformAccent,
     palette: &StreamglassPalette,
 ) -> Div {
+    let name = name.into();
     let identifier = identifier.into();
-    let text = header_text(name.into(), palette).child(
-        div()
-            .id(SharedString::from(format!("identity-{identifier}")))
-            .truncate()
-            .whitespace_nowrap()
-            .text_size(px(typography::LABEL))
-            .text_color(palette.text_secondary.to_hsla())
-            .tooltip_text(identifier.clone())
-            .child(identifier),
-    );
+    let text =
+        header_text(name.clone(), palette).when(shows_identifier(&name, &identifier), |el| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("identity-{identifier}")))
+                    .truncate()
+                    .whitespace_nowrap()
+                    .text_size(px(typography::LABEL))
+                    .text_color(palette.text_secondary.to_hsla())
+                    .tooltip_text(identifier.clone())
+                    .child(identifier),
+            )
+        });
     header_row(glyph, text, trailing, accent)
+}
+
+/// The identifier line is only useful when it says something the title does not.
+fn shows_identifier(name: &str, identifier: &str) -> bool {
+    !identifier.is_empty() && name != identifier
 }
 
 /// Dropdown trigger drawn like a secondary [`SignalButton`]; attach the menu with `dropdown_menu`.
@@ -964,6 +973,16 @@ pub fn wrap_row() -> Div {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn identifier_hidden_when_it_repeats_the_title() {
+        assert!(!super::shows_identifier(
+            "com.example.app",
+            "com.example.app"
+        ));
+        assert!(!super::shows_identifier("Maps", ""));
+        assert!(super::shows_identifier("Maps", "com.example.maps"));
+    }
+
     use super::*;
 
     const CONTROL_STYLES: [ButtonStyle; 4] = [
