@@ -6,7 +6,7 @@ use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AnyView, App, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, AnyView, App, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, div,
 };
 
@@ -14,7 +14,7 @@ use super::common::{self, TooltipText as _, icon};
 use crate::components;
 use crate::shell::{DeviceKind, ShellSection};
 use crate::state::AppStore;
-use crate::theme::{Color, StreamglassPalette, layout, metrics, radii, space, typography};
+use crate::theme::{Color, StreamglassPalette, metrics, radii, space};
 
 #[must_use]
 pub fn section_icon(section: ShellSection) -> IconName {
@@ -48,25 +48,36 @@ pub fn go_to_section(section: ShellSection, cx: &mut App) {
     });
 }
 
-/// The section rail: every section the current device offers, with its name and shortcut.
+/// One button on the rail: what it opens and what its tooltip says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RailItem {
+    pub section: ShellSection,
+    pub tooltip: String,
+    pub divider_after: bool,
+}
+
+/// The rail's buttons in order; the name and shortcut are the tooltip because there is no text.
+#[must_use]
+pub fn rail_items(sections: &[ShellSection]) -> Vec<RailItem> {
+    sections
+        .iter()
+        .map(|&section| RailItem {
+            section,
+            tooltip: format!("{}  {}", section.label(), section.shortcut()),
+            divider_after: section == ShellSection::Network,
+        })
+        .collect()
+}
+
+/// The section rail: a narrow strip of icons, one per section the current device offers.
 #[must_use]
 pub fn render_section_rail(store: &AppStore, palette: &StreamglassPalette) -> AnyElement {
     let current = store.shell_section();
     let accent = palette.platform(store.shell_platform());
     let ring = components::focus_ring_shadow(palette);
-    let sections = store.shell_device_kind().sections();
-    let mut items: Vec<AnyElement> = Vec::with_capacity(sections.len() + 2);
-    items.push(
-        div()
-            .px(px(space::MD + 2.))
-            .pb(px(space::MD))
-            .text_size(px(typography::RAIL_GROUP))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(palette.muted.to_hsla())
-            .child(SharedString::from("DEVICE"))
-            .into_any_element(),
-    );
-    for &section in sections {
+    let mut items: Vec<AnyElement> = Vec::new();
+    for item in rail_items(store.shell_device_kind().sections()) {
+        let section = item.section;
         let selected = section == current;
         let tint = if selected {
             accent.accent
@@ -80,13 +91,13 @@ pub fn render_section_rail(store: &AppStore, palette: &StreamglassPalette) -> An
                     "shell-rail-{}",
                     section.as_str()
                 )))
-                .w_full()
-                .h(px(layout::RAIL_ITEM_HEIGHT))
+                .relative()
+                .w(px(metrics::RAIL_BUTTON))
+                .h(px(metrics::RAIL_BUTTON))
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(space::MD + 2.))
-                .px(px(space::MD + 2.))
+                .justify_center()
                 .rounded(px(radii::CONTROL))
                 .border_1()
                 .cursor_pointer()
@@ -103,45 +114,29 @@ pub fn render_section_rail(store: &AppStore, palette: &StreamglassPalette) -> An
                             .hover(|s| s.bg(palette.hover.to_hsla()))
                     },
                 )
-                .tooltip_text(section.summary())
+                .tooltip_text(item.tooltip)
                 .on_click(move |_, _, cx| go_to_section(section, cx))
+                .when(selected, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(-space::XS))
+                            .top(px(space::SM))
+                            .bottom(px(space::SM))
+                            .w(px(3.))
+                            .rounded(px(2.))
+                            .bg(accent.accent.to_hsla()),
+                    )
+                })
                 .child(icon(section_icon(section), metrics::ICON, tint))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(typography::BODY))
-                        .font_weight(if selected {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(
-                            if selected {
-                                palette.text
-                            } else {
-                                palette.text_secondary
-                            }
-                            .to_hsla(),
-                        )
-                        .child(SharedString::from(section.label())),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(typography::RAIL_GROUP))
-                        .text_color(palette.muted.to_hsla())
-                        .child(SharedString::from(section.shortcut())),
-                )
                 .into_any_element(),
         );
-        if section == ShellSection::Network {
+        if item.divider_after {
             items.push(
                 div()
                     .h(px(1.))
-                    .mx(px(space::MD + 2.))
-                    .my(px(space::MD))
+                    .w(px(metrics::RAIL_BUTTON - space::MD))
+                    .my(px(space::XS))
                     .bg(palette.line.to_hsla())
                     .into_any_element(),
             );
@@ -154,9 +149,9 @@ pub fn render_section_rail(store: &AppStore, palette: &StreamglassPalette) -> An
         .w(px(metrics::SECTION_RAIL_WIDTH))
         .flex()
         .flex_col()
+        .items_center()
         .gap(px(space::XXS))
-        .px(px(space::MD + 2.))
-        .py(px(space::LG + 2.))
+        .py(px(space::LG))
         .overflow_y_scroll()
         .bg(palette.sidebar.to_hsla())
         .border_r_1()
@@ -178,4 +173,36 @@ pub fn render_section(palette: &StreamglassPalette, view: AnyView) -> AnyElement
         .bg(palette.bg.to_hsla())
         .child(view)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::metrics;
+
+    #[test]
+    fn every_section_gets_one_button_named_in_its_tooltip() {
+        let items = rail_items(&ShellSection::ALL);
+        assert_eq!(items.len(), ShellSection::ALL.len());
+        for item in &items {
+            assert!(item.tooltip.starts_with(item.section.label()));
+            assert!(item.tooltip.contains(item.section.shortcut()));
+        }
+    }
+
+    #[test]
+    fn a_divider_follows_network_only() {
+        let dividers: Vec<_> = rail_items(&ShellSection::ALL)
+            .into_iter()
+            .filter(|i| i.divider_after)
+            .map(|i| i.section)
+            .collect();
+        assert_eq!(dividers, [ShellSection::Network]);
+    }
+
+    #[test]
+    fn the_rail_is_a_narrow_strip_that_fits_its_buttons() {
+        assert!(metrics::SECTION_RAIL_WIDTH <= 48.);
+        assert!(metrics::RAIL_BUTTON <= metrics::SECTION_RAIL_WIDTH - 8.);
+    }
 }

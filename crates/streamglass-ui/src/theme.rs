@@ -1038,7 +1038,6 @@ pub mod layout {
     pub const CONTROL_HEIGHT: f32 = 32.0;
     pub const CHIP_HEIGHT: f32 = 26.0;
     pub const ICON_CHIP: f32 = 34.0;
-    pub const RAIL_ITEM_HEIGHT: f32 = 32.0;
     pub const TABLE_ROW_HEIGHT: f32 = 34.0;
     pub const TABLE_HEAD_HEIGHT: f32 = 30.0;
     pub const FOCUS_RING: f32 = 2.0;
@@ -1110,7 +1109,9 @@ pub mod metrics {
     pub const SIDEBAR_HOVER_WIDTH: f32 = 216.0;
     pub const SIDEBAR_SPLITTER: f32 = 5.0;
     /// Device-first shell: the section rail left of the sidebar.
-    pub const SECTION_RAIL_WIDTH: f32 = 184.0;
+    pub const SECTION_RAIL_WIDTH: f32 = 46.0;
+    /// Square hit area of one rail button.
+    pub const RAIL_BUTTON: f32 = 34.0;
     pub const SPLITTER_KEY_STEP: f32 = 10.0;
 
     // Inspector
