@@ -17,7 +17,7 @@ use streamglass_platform::device_control::{
     Capability, DeviceSummary, IssueKind, ViewNode, ViewTree,
 };
 
-use super::{Gate, SectionPanel, Ticker, fetch, gate, gated_page, scroll_page};
+use super::{Gate, SectionPanel, Throttle, Ticker, fetch, gate, gated_page, scroll_page};
 use crate::bridge::BridgeError;
 use crate::components::signal::{self, SignalButton};
 use crate::components::{TooltipText as _, icon};
@@ -46,6 +46,7 @@ pub struct InspectPanel {
     reading_tree: bool,
     picture: Option<Picture>,
     reading_picture: bool,
+    live_reads: Throttle,
     live: bool,
     boxes: bool,
     selected: Option<Vec<usize>>,
@@ -61,6 +62,7 @@ impl InspectPanel {
             reading_tree: false,
             picture: None,
             reading_picture: false,
+            live_reads: Throttle::default(),
             live: false,
             boxes: true,
             selected: None,
@@ -625,7 +627,9 @@ impl Render for InspectPanel {
         };
         self.reset_for(&device, cx);
         if self.live && device.supports(Capability::Screenshot) {
-            self.read_picture(cx);
+            if self.live_reads.due(LIVE_EVERY) {
+                self.read_picture(cx);
+            }
             self.ticker.schedule(ShellSection::Inspect, LIVE_EVERY, cx);
         }
 

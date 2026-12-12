@@ -2,7 +2,6 @@
 //! larger text and higher contrast. Each card only shows what the device in view can do.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Sizable as _};
@@ -370,13 +369,18 @@ impl SimulatePanel {
                         ),
                 );
             }
-            card = card
-                .child(signal::group(
-                    "Move along a route",
-                    accent,
-                    palette,
-                    div().w_full().flex().flex_col().gap(px(space::LG)).child(speeds).child(routes),
-                ));
+            card = card.child(signal::group(
+                "Move along a route",
+                accent,
+                palette,
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::LG))
+                    .child(speeds)
+                    .child(routes),
+            ));
         }
         card.into_any_element()
     }
@@ -502,13 +506,12 @@ impl SimulatePanel {
                     )
                 })
                 .collect();
-            card = card
-                .child(signal::group(
-                    "Emulator speed",
-                    accent,
-                    palette,
-                    signal::segmented(segments, accent, palette),
-                ));
+            card = card.child(signal::group(
+                "Emulator speed",
+                accent,
+                palette,
+                signal::segmented(segments, accent, palette),
+            ));
         }
         Some(card.into_any_element())
     }
@@ -526,35 +529,32 @@ impl SimulatePanel {
         }
         let weak = cx.entity().downgrade();
         let current = self.text_size;
-        let size_menu = Button::new("simulate-text-size")
-            .label(current.map_or("Pick a size", ContentSize::label))
-            .icon(IconName::Type)
-            .small()
-            .cursor_pointer()
-            .disabled(!ready)
-            .dropdown_menu(move |mut menu, _, _| {
-                for size in ContentSize::ALL {
-                    let weak = weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(size.label())
-                            .checked(current == Some(size))
-                            .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    if let Some(device) = super::device_in_view(cx) {
-                                        this.text_size = Some(size);
-                                        this.run(
-                                            &device,
-                                            DeviceAction::SetContentSize { size },
-                                            cx,
-                                        );
-                                        cx.notify();
-                                    }
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let size_menu = signal::picker(
+            "simulate-text-size",
+            current.map_or("Pick a size", ContentSize::label),
+            Some(IconName::Type),
+            cx,
+        )
+        .disabled(!ready)
+        .dropdown_menu(move |mut menu, _, _| {
+            for size in ContentSize::ALL {
+                let weak = weak.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(size.label())
+                        .checked(current == Some(size))
+                        .on_click(move |_, _, cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                if let Some(device) = super::device_in_view(cx) {
+                                    this.text_size = Some(size);
+                                    this.run(&device, DeviceAction::SetContentSize { size }, cx);
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                );
+            }
+            menu
+        });
         let contrast_weak = cx.entity().downgrade();
         Some(
             signal::grid_card(palette)

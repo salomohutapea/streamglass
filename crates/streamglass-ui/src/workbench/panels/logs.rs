@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use streamglass_platform::device_control::{Capability, LogLevel, LogLine, LogQuery};
 
-use super::{Gate, SectionPanel, Ticker, fetch, gate, gated_page, scroll_page};
+use super::{Gate, SectionPanel, Throttle, Ticker, fetch, gate, gated_page, scroll_page};
 use crate::components::signal::{self, Segment, SignalButton};
 use crate::components::{icon, mono_font};
 use crate::shell::ShellSection;
@@ -76,6 +76,7 @@ pub struct LogsPanel {
     search: Entity<InputState>,
     scroll: UniformListScrollHandle,
     ticker: Ticker,
+    polls: Throttle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -113,6 +114,7 @@ impl LogsPanel {
             search,
             scroll: UniformListScrollHandle::new(),
             ticker: Ticker::default(),
+            polls: Throttle::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -131,9 +133,10 @@ impl LogsPanel {
             self.source = Some(source.clone());
             self.cursor = None;
             self.error = None;
+            self.polls.reset();
             self.clear();
         }
-        if self.loading || self.paused {
+        if self.loading || self.paused || !self.polls.due(REFRESH) {
             return;
         }
         self.loading = true;
@@ -378,6 +381,8 @@ impl LogsPanel {
         let mut list = uniform_list("logs-rows", count, cx.processor(Self::render_rows))
             .track_scroll(&self.scroll)
             .flex_1()
+            .min_h_0()
+            .overflow_hidden()
             .w_full();
         list.style().restrict_scroll_to_axis = Some(true);
         signal::card(palette)

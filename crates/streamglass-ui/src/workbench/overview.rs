@@ -5,7 +5,6 @@ use std::path::PathBuf;
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -29,7 +28,7 @@ use crate::components::signal::{self, SignalButton};
 use crate::shell::{DeviceKind, ShellSection};
 use crate::state::{AppStore, StoreEvent};
 use crate::theme::{
-    ActiveStreamglassTheme, Color, PlatformAccent, StreamglassPalette, layout, radii, space, typography,
+    ActiveStreamglassTheme, Color, PlatformAccent, StreamglassPalette, radii, space, typography,
 };
 
 /// Apps listed on the Overview before the rest is left to the Network section.
@@ -171,7 +170,12 @@ impl OverviewPanel {
             let raw = self.push.read(cx).value().to_string();
             match serde_json::from_str::<Value>(&raw) {
                 Ok(payload) => payload,
-                Err(error) => return self.toast(format!("The advanced notification data has a mistake: {error}"), cx),
+                Err(error) => {
+                    return self.toast(
+                        format!("The advanced notification data has a mistake: {error}"),
+                        cx,
+                    );
+                }
             }
         } else {
             let title = self.push_title.read(cx).value().trim().to_string();
@@ -195,9 +199,10 @@ impl OverviewPanel {
         if on {
             let title = self.push_title.read(cx).value().to_string();
             let message = self.push_message.read(cx).value().to_string();
-            let pretty = serde_json::to_string_pretty(&push_payload(&title, &message))
-                .unwrap_or_default();
-            self.push.update(cx, |t, cx| t.set_value(pretty, window, cx));
+            let pretty =
+                serde_json::to_string_pretty(&push_payload(&title, &message)).unwrap_or_default();
+            self.push
+                .update(cx, |t, cx| t.set_value(pretty, window, cx));
         }
         self.push_advanced = on;
         cx.notify();
@@ -354,12 +359,7 @@ impl OverviewPanel {
             .flex()
             .items_center()
             .gap(px(space::MD))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.link)),
-            )
+            .child(div().flex_1().min_w_0().child(Input::new(&self.link)))
             .child(
                 SignalButton::new("overview-open-link")
                     .label("Open")
@@ -434,10 +434,10 @@ impl OverviewPanel {
         let picker = self.app_picker(device, target, cx);
         let lifecycle = can(Capability::AppLifecycle);
         let mut card = card(palette)
-            .child(signal::card_header(
+            .child(signal::identity_header(
                 IconName::AppWindow,
                 name,
-                Some(SharedString::from(bundle.clone())),
+                bundle.clone(),
                 Some(picker),
                 accent,
                 palette,
@@ -466,11 +466,13 @@ impl OverviewPanel {
                     )),
             );
         if d.supports(Capability::Permissions) {
-            let content = self.render_permissions(device, &bundle, can(Capability::Permissions), cx);
+            let content =
+                self.render_permissions(device, &bundle, can(Capability::Permissions), cx);
             card = card.child(signal::group("Permissions", accent, palette, content));
         }
         if d.supports(Capability::Push) {
-            let content = self.render_notification(&bundle, can(Capability::Push), accent, palette, cx);
+            let content =
+                self.render_notification(&bundle, can(Capability::Push), accent, palette, cx);
             card = card.child(signal::group("Test notification", accent, palette, content));
         }
         if d.supports(Capability::ClearData) {
@@ -498,11 +500,7 @@ impl OverviewPanel {
             .flex_col()
             .gap(px(space::LG))
             .child(labelled("Title", Input::new(&self.push_title), palette))
-            .child(labelled(
-                "Message",
-                Input::new(&self.push_message),
-                palette,
-            ))
+            .child(labelled("Message", Input::new(&self.push_message), palette))
             .when(advanced, |el| {
                 el.child(labelled(
                     "Notification data (for developers)",
@@ -568,7 +566,7 @@ impl OverviewPanel {
             .iter()
             .map(|a| (a.bundle_id.clone(), a.name.clone(), a.user_installed))
             .collect();
-        picker_button("overview-target-app", label, cx)
+        signal::picker("overview-target-app", label, None, cx)
             .dropdown_menu(move |mut menu, _, _| {
                 let mut added_system = !menu_apps.iter().any(|(_, _, user)| *user);
                 for (bundle, name, user) in &menu_apps {
@@ -610,23 +608,24 @@ impl OverviewPanel {
         }
         let permission = self.permission;
         let entity = cx.entity().downgrade();
-        let service_picker = picker_button("overview-permission-service", permission.label(), cx)
-            .dropdown_menu(move |mut menu, _, _| {
-                for &service in &services {
-                    let entity = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(service.label())
-                            .checked(service == permission)
-                            .on_click(move |_, _, cx| {
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.permission = service;
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let service_picker =
+            signal::picker("overview-permission-service", permission.label(), None, cx)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for &service in &services {
+                        let entity = entity.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(service.label())
+                                .checked(service == permission)
+                                .on_click(move |_, _, cx| {
+                                    let _ = entity.update(cx, |this, cx| {
+                                        this.permission = service;
+                                        cx.notify();
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                });
         let mut row = signal::wrap_row().child(service_picker);
         for (id, label, glyph, change) in [
             (
@@ -727,19 +726,6 @@ impl OverviewPanel {
             )
             .into_any_element()
     }
-}
-
-/// Dropdown trigger drawn like a [`SignalButton`] so pickers and buttons share one row.
-fn picker_button(id: &'static str, label: &'static str, cx: &App) -> Button {
-    let palette = ActiveStreamglassTheme::palette(cx);
-    Button::new(id)
-        .label(label)
-        .outline()
-        .h(px(layout::CONTROL_HEIGHT))
-        .px(px(14.))
-        .rounded(px(radii::CONTROL))
-        .border_color(palette.line_strong.to_hsla())
-        .cursor_pointer()
 }
 
 fn card(palette: &StreamglassPalette) -> gpui_kit::Div {
@@ -968,18 +954,22 @@ impl Render for OverviewPanel {
         let subtitle = controlled.as_ref().map_or_else(
             || plain_kind(kind).to_string(),
             |d| {
-                [Some(plain_kind(kind).to_string()), d.summary.os_version.clone()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" · ")
+                [
+                    Some(plain_kind(kind).to_string()),
+                    d.summary.os_version.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
             },
         );
         let mut header_actions: Vec<AnyElement> = Vec::new();
         if let Some(d) = controlled.as_ref() {
-            let word = d
-                .running
-                .map_or_else(|| state_word(d.summary.state).to_string(), |l| format!("{l}…"));
+            let word = d.running.map_or_else(
+                || state_word(d.summary.state).to_string(),
+                |l| format!("{l}…"),
+            );
             header_actions.push(
                 signal::status_chip(word, status_tone(d.summary.state, &palette), &palette)
                     .into_any_element(),
@@ -1023,12 +1013,14 @@ impl Render for OverviewPanel {
                 let link_enabled = d.running.is_none()
                     && d.summary.state.is_booted()
                     && d.summary.supports(Capability::OpenUrl);
-                let mut left = signal::card_column().child(self.render_device_card(d, &accent, &palette, cx));
+                let mut left =
+                    signal::card_column().child(self.render_device_card(d, &accent, &palette, cx));
                 if d.summary.supports(Capability::OpenUrl) {
                     left = left.child(self.render_link_card(link_enabled, &accent, &palette, cx));
                 }
                 left = left.child(render_media(&d.media, &accent, &palette));
-                let right = signal::card_column().child(self.render_app_card(d, &accent, &palette, cx));
+                let right =
+                    signal::card_column().child(self.render_app_card(d, &accent, &palette, cx));
                 signal::card_columns().child(left).child(right)
             }
             None => signal::card_columns().child(signal::notice(

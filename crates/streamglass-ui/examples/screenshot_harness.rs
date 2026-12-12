@@ -38,7 +38,7 @@ use streamglass_core::{
 };
 use streamglass_platform::device_control::{
     ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
-    FileContents, FileEntry, LogBatch, LogQuery, StoragePath, ViewTree,
+    FileContents, FileEntry, LogBatch, LogLevel, LogLine, LogQuery, StoragePath, ViewTree,
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::updater::UpdateInfo;
@@ -51,8 +51,8 @@ use streamglass_ui::bridge::{
 use streamglass_ui::editors::{PausedWindow, RuleEditorMode, RuleEditorWindow};
 use streamglass_ui::inspector::{DetachedInspectorWindow, InspectorPanel};
 use streamglass_ui::overlays::OverlayHost;
-use streamglass_ui::shell::ShellSection;
 use streamglass_ui::prefs::{ColumnId, DeviceIcon, DeviceLabel, InspectorPosition, UiPreferences};
+use streamglass_ui::shell::ShellSection;
 use streamglass_ui::state::{
     ActiveOverlay, AppStore, ExtraCondition, InspectorTab, Joiner, MatchMode, SearchScope,
 };
@@ -60,7 +60,7 @@ use streamglass_ui::theme::{ThemeMode, WindowKind, apply_streamglass_theme};
 use streamglass_ui::windows::{AboutWindow, ConnectDeviceWindow, SettingsWindow, ToolsWindow};
 use streamglass_ui::workbench::sidebar::domain_node_id;
 use streamglass_ui::workbench::{WorkbenchRoot, traffic_table};
-use streamglass_ui::{MockBridge, SharedBridge};
+use streamglass_ui::{MockBridge, MockDeviceFeatures, SharedBridge};
 
 /// Fixed epoch (2026-01-01T00:00:00Z) so every run renders identical data.
 const T0: f64 = 1_767_225_600.0;
@@ -95,7 +95,8 @@ impl HarnessBridge {
         let populated = fixtures::populated_snapshot();
         let inner = MockBridge::new(data_dir.clone())
             .with_snapshot(populated.clone())
-            .with_device_catalog(fixtures::device_catalog());
+            .with_device_catalog(fixtures::device_catalog())
+            .with_device_features(fixtures::device_features());
         for record in fixtures::details() {
             inner.insert_detail(record);
         }
@@ -1059,7 +1060,32 @@ mod fixtures {
             "permissions",
             "clearData",
             "appLifecycle",
-            "listApps"
+            "listApps",
+            "location",
+            "accessibility",
+            "logs",
+            "storage",
+            "viewTree"
+        ]);
+        let android_caps = json!([
+            "power",
+            "screenshot",
+            "recording",
+            "openUrl",
+            "push",
+            "appearance",
+            "permissions",
+            "clearData",
+            "appLifecycle",
+            "listApps",
+            "location",
+            "locationRoute",
+            "accessibility",
+            "airplaneMode",
+            "emulatorNetwork",
+            "logs",
+            "storage",
+            "viewTree"
         ]);
         serde_json::from_value(json!({
             "devices": [
@@ -1082,11 +1108,137 @@ mod fixtures {
                     "state": "shutdown",
                     "capabilities": caps,
                     "recording": false
+                },
+                {
+                    "id": ANDROID_ID,
+                    "kind": "androidEmulator",
+                    "name": "Pixel 9 emulator",
+                    "osVersion": "Android 15",
+                    "model": "sdk_gphone64_arm64",
+                    "state": "booted",
+                    "capabilities": android_caps,
+                    "recording": false
                 }
             ],
             "sources": [{ "kind": "iosSimulator", "available": true, "error": null }]
         }))
         .expect("device catalog fixture")
+    }
+
+    pub fn device_features() -> MockDeviceFeatures {
+        let line = |seq: u64, level: LogLevel, tag: &str, message: &str| LogLine {
+            seq,
+            time: format!("09:41:{:02}.{:03}", seq * 3 % 60, seq * 37 % 1000),
+            level,
+            process: "TravelDemo".into(),
+            pid: Some(4127),
+            tag: tag.into(),
+            message: message.into(),
+        };
+        let logs = vec![
+            line(
+                1,
+                LogLevel::Info,
+                "com.example.travel:app",
+                "Launched with 3 saved trips",
+            ),
+            line(
+                2,
+                LogLevel::Debug,
+                "com.example.travel:net",
+                "GET /v2/me finished in 182 ms",
+            ),
+            line(
+                3,
+                LogLevel::Info,
+                "com.example.travel:search",
+                "Searching Jakarta to Bali, 2 adults",
+            ),
+            line(
+                4,
+                LogLevel::Warning,
+                "com.example.travel:net",
+                "Slow response from api.travelmate.test (2.4 s)",
+            ),
+            line(
+                5,
+                LogLevel::Debug,
+                "com.example.travel:cache",
+                "Loaded 24 fares from the cache",
+            ),
+            line(
+                6,
+                LogLevel::Error,
+                "com.example.travel:pay",
+                "Payment sheet could not open: no saved card",
+            ),
+            line(
+                7,
+                LogLevel::Info,
+                "com.example.travel:app",
+                "Moved to the background",
+            ),
+        ];
+        let entry = |name: &str, path: &str, is_dir: bool, size: Option<u64>| FileEntry {
+            name: name.into(),
+            path: StoragePath::parse(path).expect("fixture path"),
+            is_dir,
+            size,
+            modified: Some("2026-01-01 09:41".into()),
+        };
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            String::new(),
+            vec![
+                entry("Documents", "Documents", true, None),
+                entry("Library", "Library", true, None),
+                entry("tmp", "tmp", true, None),
+            ],
+        );
+        files.insert(
+            "Documents".into(),
+            vec![
+                entry("trips.json", "Documents/trips.json", false, Some(4_812)),
+                entry("profile.plist", "Documents/profile.plist", false, Some(932)),
+                entry(
+                    "receipt-0412.pdf",
+                    "Documents/receipt-0412.pdf",
+                    false,
+                    Some(128_400),
+                ),
+            ],
+        );
+        let view_tree = serde_json::from_value(json!({
+            "root": {
+                "role": "Window", "label": null, "value": null, "identifier": null,
+                "frame": {"x": 0.0, "y": 0.0, "width": 402.0, "height": 874.0},
+                "interactive": false,
+                "children": [
+                    {"role": "Button", "label": "Search flights", "value": null, "identifier": "search",
+                     "frame": {"x": 24.0, "y": 640.0, "width": 354.0, "height": 52.0},
+                     "interactive": true, "children": []},
+                    {"role": "Button", "label": null, "value": null, "identifier": "close",
+                     "frame": {"x": 350.0, "y": 70.0, "width": 28.0, "height": 28.0},
+                     "interactive": true, "children": []},
+                    {"role": "StaticText", "label": "Where to next?", "value": null, "identifier": null,
+                     "frame": {"x": 24.0, "y": 120.0, "width": 260.0, "height": 34.0},
+                     "interactive": false, "children": []}
+                ]
+            },
+            "pointsPerUnit": 1.0, "minTarget": 44.0, "truncated": false,
+            "issues": [
+                {"kind": "missingLabel", "path": [1], "role": "Button", "detail": "This button has no label for screen readers."},
+                {"kind": "smallTarget", "path": [1], "role": "Button", "detail": "28 by 28 points; aim for at least 44."}
+            ],
+            "note": null
+        }))
+        .expect("view tree fixture");
+        MockDeviceFeatures {
+            logs: Some(logs),
+            files,
+            view_tree: Some(view_tree),
+            ..MockDeviceFeatures::default()
+        }
     }
 
     pub fn device_apps() -> Vec<DeviceApp> {
@@ -1456,6 +1608,7 @@ impl Harness {
         let data_dir = self.data_dir.clone();
         let inventory = self.bridge.inventory.lock().clone();
         let mcp = self.bridge.mcp.clone();
+        let catalog = self.bridge.device_catalog().ok();
         self.cx.update(|cx| {
             apply_streamglass_theme(mode, None, cx);
             let store = streamglass_ui::store(cx);
@@ -1470,6 +1623,7 @@ impl Harness {
                 // Never let a queued route reach the window manager (it would open on-screen windows).
                 fresh.pending_routes.clear();
                 fresh.device_inventory = Some(inventory);
+                fresh.device_catalog = catalog;
                 fresh.mcp_status = Some(mcp);
                 tweak(&mut fresh);
                 *s = fresh;
@@ -2321,6 +2475,9 @@ fn shell_scenes(h: &mut Harness) {
                     s.device_shell_override = Some(true);
                     s.filters.device = device.map(str::to_string);
                     s.prefs.device_shell.section = section;
+                    if section == ShellSection::Storage && device == Some(IOS_ID) {
+                        s.filters.application = Some("app:ios-simulator:com.example.travel".into());
+                    }
                 },
                 |h, main| h.settle(main.handle),
             );

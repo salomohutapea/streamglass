@@ -206,7 +206,7 @@ impl StoragePanel {
                     .label(name)
                     .tool()
                     .selected(ix == last)
-                    .enabled(ix != last)
+                    .inert(ix == last)
                     .on_click(move |_, _, cx| {
                         let place = place.clone();
                         let _ = weak.update(cx, |this, cx| this.open_folder(place, cx));
@@ -346,16 +346,18 @@ impl StoragePanel {
             .flex_basis(px(420.))
             .min_w(px(layout::CARD_MIN_WIDTH));
         let Some(file) = &self.file else {
-            return card
-                .child(signal::notice(
-                    IconName::Eye,
-                    "Pick a file to look inside",
-                    "Saved settings, databases, images and text files open here.",
-                    None,
-                    accent,
-                    palette,
-                ))
-                .into_any_element();
+            return signal::notice(
+                IconName::Eye,
+                "Pick a file to look inside",
+                "Saved settings, databases, images and text files open here.",
+                None,
+                accent,
+                palette,
+            )
+            .flex_grow(1.)
+            .flex_basis(px(420.))
+            .min_w(px(layout::CARD_MIN_WIDTH))
+            .into_any_element();
         };
         let name = file.path.name().to_string();
         let (detail, body): (Option<SharedString>, AnyElement) = match &self.contents {

@@ -754,7 +754,8 @@ impl Render for WorkbenchRoot {
                 .child(content),
         };
 
-        let footer = footer::render_footer(self.store.read(cx), &palette, shown, cx);
+        let network_tools = shell_section.is_none_or(|s| s == ShellSection::Network);
+        let footer = footer::render_footer(self.store.read(cx), &palette, shown, network_tools, cx);
 
         // `window_drag_root` hooks the window-sized root so a press that starts on the 52px
         // toolbar keeps moving the window after the pointer leaves it (dragging straight down),

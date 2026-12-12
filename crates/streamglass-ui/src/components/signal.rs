@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
@@ -161,7 +162,40 @@ pub fn icon_chip(glyph: IconName, accent: &PlatformAccent) -> Div {
         .child(icon(glyph, 16., accent.accent))
 }
 
-/// Card title row: icon chip, title, optional explanation and trailing controls.
+fn header_row(
+    glyph: IconName,
+    text: Div,
+    trailing: Option<AnyElement>,
+    accent: &PlatformAccent,
+) -> Div {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(space::LG))
+        .child(icon_chip(glyph, accent))
+        .child(text.flex_1().min_w_0())
+        .children(trailing.map(|t| div().flex_none().child(t)))
+}
+
+fn header_title(title: SharedString, palette: &StreamglassPalette) -> Div {
+    div()
+        .text_size(px(typography::CARD_TITLE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.text.to_hsla())
+        .truncate()
+        .child(title)
+}
+
+fn header_text(title: SharedString, palette: &StreamglassPalette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(space::XXS))
+        .child(header_title(title, palette))
+}
+
+/// Card title row: icon chip, title, an explanation that wraps, and trailing controls.
 #[must_use]
 pub fn card_header(
     glyph: IconName,
@@ -171,40 +205,58 @@ pub fn card_header(
     accent: &PlatformAccent,
     palette: &StreamglassPalette,
 ) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(space::LG))
-        .child(icon_chip(glyph, accent))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::XXS))
-                .child(
-                    div()
-                        .text_size(px(typography::CARD_TITLE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text.to_hsla())
-                        .truncate()
-                        .child(title.into()),
-                )
-                .children(detail.map(|line| {
-                    div()
-                        .id(SharedString::from(format!("card-detail-{line}")))
-                        .min_w_0()
-                        .truncate()
-                        .whitespace_nowrap()
-                        .text_size(px(typography::LABEL))
-                        .text_color(palette.text_secondary.to_hsla())
-                        .tooltip_text(line.clone())
-                        .child(line)
-                })),
-        )
-        .children(trailing.map(|t| div().flex_none().child(t)))
+    let text = header_text(title.into(), palette).children(detail.map(|line| {
+        div()
+            .text_size(px(typography::LABEL))
+            .text_color(palette.text_secondary.to_hsla())
+            .child(line)
+    }));
+    header_row(glyph, text, trailing, accent)
+}
+
+/// Card title row for something with a name and an identifier, such as an app: the identifier
+/// stays on one line and the tooltip carries all of it.
+#[must_use]
+pub fn identity_header(
+    glyph: IconName,
+    name: impl Into<SharedString>,
+    identifier: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    accent: &PlatformAccent,
+    palette: &StreamglassPalette,
+) -> Div {
+    let identifier = identifier.into();
+    let text = header_text(name.into(), palette).child(
+        div()
+            .id(SharedString::from(format!("identity-{identifier}")))
+            .truncate()
+            .whitespace_nowrap()
+            .text_size(px(typography::LABEL))
+            .text_color(palette.text_secondary.to_hsla())
+            .tooltip_text(identifier.clone())
+            .child(identifier),
+    );
+    header_row(glyph, text, trailing, accent)
+}
+
+/// Dropdown trigger drawn like a [`SignalButton`]; attach the menu with `dropdown_menu`.
+#[must_use]
+pub fn picker(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    glyph: Option<IconName>,
+    cx: &App,
+) -> Button {
+    let palette = ActiveStreamglassTheme::palette(cx);
+    Button::new(id)
+        .label(label)
+        .outline()
+        .h(px(layout::CONTROL_HEIGHT))
+        .px(px(14.))
+        .rounded(px(radii::CONTROL))
+        .border_color(palette.line_strong.to_hsla())
+        .cursor_pointer()
+        .when_some(glyph, |button, glyph| button.icon(glyph))
 }
 
 /// A titled group of controls inside a card: an accent bar and a clear heading above its
@@ -417,6 +469,7 @@ pub struct SignalButton {
     style: ButtonStyle,
     selected: bool,
     enabled: bool,
+    inert: bool,
     accent: Option<PlatformAccent>,
     on_click: Option<ClickHandler>,
 }
@@ -432,6 +485,7 @@ impl SignalButton {
             style: ButtonStyle::Default,
             selected: false,
             enabled: true,
+            inert: false,
             accent: None,
             on_click: None,
         }
@@ -494,6 +548,14 @@ impl SignalButton {
         self
     }
 
+    /// Full-contrast label that takes no clicks, hover or focus, such as the current place in a
+    /// breadcrumb.
+    #[must_use]
+    pub fn inert(mut self, inert: bool) -> Self {
+        self.inert = inert;
+        self
+    }
+
     #[must_use]
     pub fn accent(mut self, accent: PlatformAccent) -> Self {
         self.accent = Some(accent);
@@ -546,6 +608,7 @@ impl RenderOnce for SignalButton {
         };
         let icon_only = self.label.is_none();
         let enabled = self.enabled;
+        let interactive = enabled && !self.inert;
         let ring = focus_ring_shadow(&palette);
         let on_click = self.on_click;
         let tooltip = self.tooltip;
@@ -583,7 +646,7 @@ impl RenderOnce for SignalButton {
             })
             .text_color(ink.to_hsla())
             .when(!enabled, |el| el.opacity(alpha::DISABLED))
-            .when(enabled, move |el| {
+            .when(interactive, move |el| {
                 el.cursor_pointer()
                     .tab_index(0)
                     .hover(move |s| s.bg(hover.to_hsla()))

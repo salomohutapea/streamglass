@@ -11,11 +11,9 @@ pub mod storage;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, EntityId, InteractiveElement as _,
@@ -168,6 +166,32 @@ pub fn app_name(device_id: &str, bundle: &str, cx: &App) -> String {
         .map_or_else(|| bundle.to_string(), |a| a.name.clone())
 }
 
+/// Lets a read start at most once per interval, so a read that finishes and redraws the panel
+/// cannot start the next one straight away.
+#[derive(Default)]
+pub struct Throttle {
+    last: Option<Instant>,
+}
+
+impl Throttle {
+    /// True when a read may start now; the next one waits for `every` (less a little slack so the
+    /// ticker's own redraw lands on a due read).
+    pub fn due(&mut self, every: Duration) -> bool {
+        if self
+            .last
+            .is_some_and(|at| at.elapsed() < every.mul_f32(0.9))
+        {
+            return false;
+        }
+        self.last = Some(Instant::now());
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
 /// Redraws a section on a timer while it is on screen, so it can read the device again. Nothing
 /// runs while the section is hidden or the app is in Network-only mode.
 #[derive(Default)]
@@ -255,11 +279,7 @@ pub fn app_menu(
     );
     let current = current.map(str::to_string);
     let on_pick = Rc::new(on_pick);
-    Button::new(id)
-        .label(label)
-        .icon(IconName::AppWindow)
-        .small()
-        .cursor_pointer()
+    signal::picker(id, label, Some(IconName::AppWindow), cx)
         .dropdown_menu(move |mut menu, _, _| {
             let mut separated = !apps.iter().any(|(_, _, user)| *user);
             for (bundle, name, user) in &apps {

@@ -1240,7 +1240,6 @@ impl FilterBar {
                 )
             });
 
-        let all_hover = palette.accent.mix(Color::TRANSPARENT, 20.0).to_hsla();
         div()
             .relative()
             .w_full()
@@ -1307,7 +1306,6 @@ impl FilterBar {
                                                 .mix(Color::TRANSPARENT, 12.0)
                                                 .to_hsla())
                                             .text_color(palette.accent.to_hsla())
-                                            .hover(move |s| s.bg(all_hover))
                                     },
                                     |el| el.border_color(Color::TRANSPARENT.to_hsla()),
                                 ),
