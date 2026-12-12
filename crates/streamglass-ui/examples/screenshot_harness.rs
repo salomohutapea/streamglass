@@ -1276,7 +1276,7 @@ mod fixtures {
             input_by_device: std::collections::HashMap::from([(
                 IOS_ID.to_string(),
                 InputSupport::ViewOnly {
-                    reason: "Touching the iPhone screen needs the free \"idb\" tool, which is not installed. You can still watch the screen.".into(),
+                    reason: "Touching the iPhone screen needs a free helper tool that is not installed yet. Press Install in the box above. You can still watch the screen.".into(),
                 },
             )]),
             ..MockDeviceFeatures::default()

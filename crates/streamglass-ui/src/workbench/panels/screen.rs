@@ -364,7 +364,7 @@ impl ScreenPanel {
             .child(signal::card_header(
                 IconName::Smartphone,
                 "Controls",
-                Some(device.name.clone().into()),
+                None,
                 Some(signal::status_chip(status.label(), tone, palette).into_any_element()),
                 accent,
                 palette,
@@ -383,6 +383,7 @@ impl ScreenPanel {
                 div()
                     .w_full()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(space::MD))
                     .child(
