@@ -17,6 +17,7 @@ use super::common::{self, TooltipText as _};
 use super::device_switcher::SwitcherMenu;
 use super::filter_bar::FilterBar;
 use super::footer;
+use super::panels::SectionPanels;
 use super::sections;
 use super::sidebar::{self, Sidebar};
 use super::toolbar::Toolbar;
@@ -28,10 +29,10 @@ use crate::actions::{
     InspectResponse, InspectorPositionBelow, InspectorPositionRight, NewBreakpointFromSelection,
     NewScriptFromSelection, OpenAppPicker, OpenCommandPalette, OpenCreateMock, OpenDeviceSwitcher,
     OpenShare, OpenShortcutSheet, PinSelected, ShowActivitySection, ShowInspectSection,
-    ShowLogsSection, ShowNetworkSection, ShowOverviewSection, ShowSimulateSection,
-    ShowStorageSection, ShowWalkthrough, ShowWelcomeTour, SplitterDecrease, SplitterIncrease,
-    ToggleCapture, ToggleInspector, ToggleProxy, ToggleSidebar, UndoDelete, ViewAllRequests,
-    ViewPinnedRequests, ViewSseRequests, contexts,
+    ShowLogsSection, ShowNetworkSection, ShowOverviewSection, ShowProfilerSection,
+    ShowScreenSection, ShowSimulateSection, ShowStorageSection, ShowWalkthrough, ShowWelcomeTour,
+    SplitterDecrease, SplitterIncrease, ToggleCapture, ToggleInspector, ToggleProxy, ToggleSidebar,
+    UndoDelete, ViewAllRequests, ViewPinnedRequests, ViewSseRequests, contexts,
 };
 use crate::bridge::{ExportKind, ToolId, UtilityWindowRoute};
 use crate::components;
@@ -174,6 +175,8 @@ pub struct WorkbenchRoot {
     sidebar: Entity<Sidebar>,
     filter_bar: Entity<FilterBar>,
     table: Entity<TrafficTable>,
+    /// Device-first shell's Overview; built the first time it is shown.
+    panels: SectionPanels,
     /// Phase 3.3 mounts `InspectorPanel` (and `OverlayHost` above everything) here.
     inspector: Option<AnyView>,
     overlay_host: Option<AnyView>,
@@ -223,6 +226,7 @@ impl WorkbenchRoot {
             sidebar,
             filter_bar,
             table,
+            panels: SectionPanels::default(),
             inspector: None,
             overlay_host: None,
             split_focus: [
@@ -711,15 +715,24 @@ impl Render for WorkbenchRoot {
 
         // Without the shell this is today's workbench; with it, the workbench is the Network
         // section beside the section rail.
-        let body = match shell_section {
+        let panel = match shell_section {
             Some(section) if section != ShellSection::Network => {
+                self.panels.get(section, window, cx)
+            }
+            _ => None,
+        };
+        let header = panel.as_ref().map(|(_, header)| header.clone());
+        self.toolbar
+            .update(cx, |toolbar, cx| toolbar.set_section_header(header, cx));
+        let body = match panel {
+            Some((view, _)) => {
                 let s = self.store.read(cx);
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .child(sections::render_section_rail(s, &palette))
-                    .child(sections::render_section(s, &palette))
+                    .child(sections::render_section(&palette, view))
                     // Hidden workbench views must not leave their glass layers on screen.
                     .children(
                         ["sb", "fb", "tbl", "insp"]
@@ -741,7 +754,8 @@ impl Render for WorkbenchRoot {
                 .child(content),
         };
 
-        let footer = footer::render_footer(self.store.read(cx), &palette, shown, cx);
+        let network_tools = shell_section.is_none_or(|s| s == ShellSection::Network);
+        let footer = footer::render_footer(self.store.read(cx), &palette, shown, network_tools, cx);
 
         // `window_drag_root` hooks the window-sized root so a press that starts on the 52px
         // toolbar keeps moving the window after the pointer leaves it (dragging straight down),
@@ -927,6 +941,12 @@ impl Render for WorkbenchRoot {
             }))
             .on_action(cx.listener(|this, _: &ShowInspectSection, _, cx| {
                 this.show_section(ShellSection::Inspect, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowProfilerSection, _, cx| {
+                this.show_section(ShellSection::Profiler, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowScreenSection, _, cx| {
+                this.show_section(ShellSection::Screen, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenDeviceSwitcher, window, cx| {
                 this.open_switcher(SwitcherMenu::Device, window, cx);

@@ -787,7 +787,7 @@ impl InspectorPanel {
             None => notice,
         };
         let button_label = if loading {
-            "Loading full body…".to_string()
+            "Loading full body".to_string()
         } else {
             load_full_body_label(message)
         };
@@ -858,7 +858,7 @@ impl InspectorPanel {
             let label = if self.record.is_none() && self.load_error.is_some() {
                 "Unavailable"
             } else if self.record.is_none() {
-                "Loading…"
+                "Loading"
             } else {
                 "No body"
             };
@@ -1187,7 +1187,7 @@ impl InspectorPanel {
             let (glyph, label) = if self.record.is_none() && self.load_error.is_some() {
                 (IconName::CircleAlert, "Unavailable")
             } else if self.record.is_none() {
-                (IconName::Clock, "Loading…")
+                (IconName::Clock, "Loading")
             } else {
                 (IconName::Braces, "Empty Body")
             };
@@ -1280,7 +1280,7 @@ impl InspectorPanel {
                 .child(self.request_body.clone())
                 .into_any_element();
         }
-        empty_pane(IconName::Clock, "Loading…", None, &palette)
+        empty_pane(IconName::Clock, "Loading", None, &palette)
     }
 
     /// Proxyman-style Request -> Raw tab: syntax-colored HTTP wire view (method/target/proto,
@@ -1295,7 +1295,7 @@ impl InspectorPanel {
             let (glyph, label) = if self.record.is_none() && self.load_error.is_some() {
                 (IconName::CircleAlert, "Unavailable")
             } else if self.record.is_none() {
-                (IconName::Clock, "Loading…")
+                (IconName::Clock, "Loading")
             } else {
                 (IconName::CodeXml, "No Request Data")
             };
@@ -1661,9 +1661,9 @@ impl InspectorPanel {
             let (glyph, label) = if self.record.is_none() && self.load_error.is_some() {
                 (IconName::CircleAlert, "Unavailable")
             } else if self.record.is_none() {
-                (IconName::Clock, "Loading…")
+                (IconName::Clock, "Loading")
             } else {
-                (IconName::Clock, "Waiting for response…")
+                (IconName::Clock, "Waiting for response")
             };
             return empty_pane(glyph, label, None, &palette);
         };
@@ -1794,7 +1794,7 @@ impl InspectorPanel {
                 }))
                 .into_any_element();
         }
-        empty_pane(IconName::Clock, "Loading…", None, &palette)
+        empty_pane(IconName::Clock, "Loading", None, &palette)
     }
 
     /// Proxyman-style Response -> Raw tab: syntax-colored HTTP wire view (HTTP/1.1 + colored
@@ -1809,9 +1809,9 @@ impl InspectorPanel {
             let (glyph, label) = if self.record.is_none() && self.load_error.is_some() {
                 (IconName::CircleAlert, "Unavailable")
             } else if self.record.is_none() {
-                (IconName::Clock, "Loading…")
+                (IconName::Clock, "Loading")
             } else {
-                (IconName::Clock, "Waiting for response…")
+                (IconName::Clock, "Waiting for response")
             };
             return empty_pane(glyph, label, None, &palette);
         };
@@ -2164,7 +2164,8 @@ impl InspectorPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::{MockBridge, UiBackendBridge};
+    use crate::bridge::MockBridge;
+    use crate::bridge::prelude::*;
     use crate::inspector::overview;
 
     #[test]

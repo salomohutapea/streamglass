@@ -15,6 +15,7 @@ use streamglass_core::{
     Settings, SettingsUpdate, SseEvent, SseStatus, TimingBreakdown,
 };
 use streamglass_ui::actions::{self, ShortcutGroup};
+use streamglass_ui::bridge::prelude::*;
 use streamglass_ui::bridge::{
     BRIDGE_OPERATIONS, BridgeError, EngineSnapshot, ExportKind, RuleKind, SettingsSection,
     SetupPage, ToolId, UiEvent, UtilityWindowRoute, parse_codec_decode, synthetic_row,
@@ -60,7 +61,7 @@ use streamglass_ui::workbench::traffic_table::{
     build_curl, click_input, context_menu_input, curl_toast, drag_width, drop_after, escape_input,
     join_curl_commands, row_alt, shell_quote, table_content_width,
 };
-use streamglass_ui::{EVENT_PUMP_INTERVAL, MockBridge, UiBackendBridge};
+use streamglass_ui::{EVENT_PUMP_INTERVAL, MockBridge};
 
 // ---------------------------------------------------------------------------
 // Synthetic fixtures
@@ -2322,10 +2323,10 @@ fn shortcuts_and_key_bindings_are_complete_and_parse() {
 // ===========================================================================
 
 #[test]
-fn bridge_exposes_exactly_76_operations_including_keyed_codec_hooks() {
-    assert_eq!(BRIDGE_OPERATIONS.len(), 76);
+fn bridge_exposes_exactly_91_operations_including_keyed_codec_hooks() {
+    assert_eq!(BRIDGE_OPERATIONS.len(), 91);
     let unique: HashSet<_> = BRIDGE_OPERATIONS.iter().collect();
-    assert_eq!(unique.len(), 76);
+    assert_eq!(unique.len(), 91);
     for op in [
         "set_codec_key",
         "decode_record",

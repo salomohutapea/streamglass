@@ -59,5 +59,9 @@ screenshot-harness = ["gpui-kit/test-support"]
 name = "screenshot_harness"
 required-features = ["screenshot-harness"]
 
+[[test]]
+name = "section_snapshots"
+required-features = ["screenshot-harness"]
+
 [lints]
 workspace = true

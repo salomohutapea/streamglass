@@ -38,6 +38,25 @@ On **Android → Emulator**, select **Connect** for an online emulator, or **Con
 
 On **iOS → Simulator**, select **Connect** for a booted simulator, or **Connect all**. Streamglass installs the public root certificate with `simctl` and enables this Mac's proxy, which also affects Mac apps using that network. Full Xcode and a booted simulator are required. Once the certificate is installed, use **Reboot Simulator** beside **HTTPS certificate** if you need to reload the simulator’s trust store. This restarts the selected simulator. Add intended domains to the TLS allowlist, reopen the app, and make an HTTPS request to verify capture. Revert restores the Mac proxy when Streamglass owns it and no other connected simulator needs it; the simulator certificate remains installed.
 
+### Device tools
+
+Turn on **Settings ▸ Appearance ▸ iPhone and Android tools** (or run with `STREAMGLASS_DEVICE_SHELL=1`) to add device sections next to **Network**. With it off, Streamglass shows only network traffic and never polls devices. Pick a device in the title bar switcher (⌃⌘D): it lists every available iOS simulator from `simctl` and every Android emulator and USB or wireless device from `adb`, even before they send traffic. iOS simulators use blue accents and Android devices green, always with a text label as well.
+
+| Section | What it does | iOS simulator | Android emulator | Android phone |
+| --- | --- | --- | --- | --- |
+| **Overview** | Start or turn off the device, take a screenshot, record the screen, light or dark appearance, open a link, and for the chosen app: open or close it, allow, deny or reset a permission, send a test notification, reset its data | All | All | All but start and turn off |
+| **Activity** | Every device action taken in Streamglass, newest first, with whether it worked; filter to problems or one device | All | All | All |
+| **Logs** | The device log, live, with a level filter, search, **Only this app** and follow | `log stream` | `logcat` | `logcat` |
+| **Storage** | Browse an app's data folder and preview text, JSON, property lists, preferences, SQLite tables and images | Any app | Debug builds only | Debug builds only |
+| **Simulate** | Location (a place, coordinates or a drive along a route), network speed through the proxy, airplane mode, cellular speed, text size and increased contrast | Location and route, text size, contrast | Location, airplane mode, cellular speed, text size, contrast | Airplane mode, text size, contrast |
+| **Inspect** | A live picture of the screen with an accessibility check that marks controls without a label and touch targets that are too small, and the element tree with each element's details | Needs Streamglass allowed under **Privacy & Security ▸ Accessibility** | `uiautomator` | `uiautomator` |
+
+**Network speed** in Simulate is the same profile as **Traffic tools ▸ Network**, so it shapes traffic for every device that goes through the proxy unless a device is set there. A section or control that the device can't use is shown with a plain reason instead of a broken button, and a turned-off device offers **Start device**.
+
+Screenshots and recordings go to `device-media/<device>/` under the Streamglass data directory and appear in Overview (click to open, or **Show in Finder**). Links with `file:`, `javascript:`, `data:` or `vbscript:` schemes are refused. A test notification on iOS is an APNs JSON payload with an `aps` object, up to 4 KiB; on Android it posts a notification with the title and text from the same payload. **Reset app data** asks again, then deletes the app's documents, caches and settings and keeps the app installed. The app picker in the title bar (⌃⌘A) also lists apps you installed that have sent no traffic yet.
+
+Every action runs through the same validation as `/api/devices` and the MCP device tools. Streamglass passes fixed `xcrun simctl`, `adb` and `emulator` arguments; values that reach an Android shell are quoted, and no free-form command or path is accepted. Storage paths stay inside the app's own data folder.
+
 ### React Native and Metro
 
 Under **Options**, set React Native / Metro to **Auto**, **Always**, or **Off**. Auto (default) uses `http://127.0.0.1:8081/status` to detect `packager-status:running`. The manual Wi-Fi Metro step appears only while Metro is running. Always can show Metro on automated setup cards while it is stopped. Off hides all Metro steps. A status response does not prove the bundle rendered.

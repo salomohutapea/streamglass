@@ -11,11 +11,13 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use streamglass_core::DEFAULT_MANAGEMENT_PORT;
 use streamglass_core::security;
+use streamglass_platform::device_control::DeviceHub;
 use streamglass_proxy::{ProxyRuntime, SharedProxyState};
 use tokio::net::TcpListener;
 
 use crate::auth;
 use crate::error::ApiError;
+use crate::routes_devices;
 use crate::routes_records;
 use crate::routes_rules;
 use crate::routes_sessions;
@@ -86,6 +88,8 @@ pub struct ApiState {
     pub archive_readers: Arc<Mutex<HashSet<String>>>,
     /// Async lock serializing `POST /api/sessions/import`.
     pub import_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Device catalog and actions; `None` answers device routes with 503.
+    pub devices: Option<Arc<DeviceHub>>,
 }
 
 impl ApiState {
@@ -102,7 +106,15 @@ impl ApiState {
             engine,
             archive_readers: Arc::new(Mutex::new(HashSet::new())),
             import_lock: Arc::new(tokio::sync::Mutex::new(())),
+            devices: None,
         }
+    }
+
+    /// Serve `/api/devices` from `hub`.
+    #[must_use]
+    pub fn with_devices(mut self, hub: Arc<DeviceHub>) -> Self {
+        self.devices = Some(hub);
+        self
     }
 }
 
@@ -318,6 +330,44 @@ pub fn build_router(state: ApiState) -> Router {
         .route(
             "/api/sessions/{session}/records/{record}",
             routing::get(routes_sessions::get_session_record),
+        )
+        // Devices
+        .route("/api/devices", routing::get(routes_devices::list_devices))
+        .route(
+            "/api/devices/activity",
+            routing::get(routes_devices::list_activity),
+        )
+        .route(
+            "/api/devices/{device}/logs",
+            routing::get(routes_devices::read_logs),
+        )
+        .route(
+            "/api/devices/{device}/views",
+            routing::get(routes_devices::view_tree),
+        )
+        .route(
+            "/api/devices/{device}/frame",
+            routing::get(routes_devices::mirror_frame),
+        )
+        .route(
+            "/api/devices/{device}/apps/{bundle}/files",
+            routing::get(routes_devices::list_files),
+        )
+        .route(
+            "/api/devices/{device}/apps/{bundle}/file",
+            routing::get(routes_devices::read_file),
+        )
+        .route(
+            "/api/devices/{device}/apps",
+            routing::get(routes_devices::list_apps),
+        )
+        .route(
+            "/api/devices/{device}/media",
+            routing::get(routes_devices::list_media),
+        )
+        .route(
+            "/api/devices/{device}/actions",
+            routing::post(routes_devices::perform_action),
         )
         // WebSocket
         .route("/api/ws", routing::get(ws::ws_handler))

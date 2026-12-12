@@ -2126,7 +2126,7 @@ impl RuleTree {
                 );
                 let open = *open;
                 items.push(
-                    entry("menu-new-folder", "New folder inside…".into(), None, false)
+                    entry("menu-new-folder", "New folder inside".into(), None, false)
                         .on_click(cx.listener({
                             let id = id.clone();
                             move |this, _: &ClickEvent, window, cx| {
@@ -2151,7 +2151,7 @@ impl RuleTree {
                 );
                 let name = folder.name.clone();
                 items.push(
-                    entry("menu-rename", "Rename…".into(), None, false)
+                    entry("menu-rename", "Rename".into(), None, false)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.open_folder_form(
                                 FolderForm {
@@ -2169,7 +2169,7 @@ impl RuleTree {
             RuleRowItem::Rule(rule) => {
                 let id = rule.id.clone();
                 items.push(
-                    entry("menu-edit", "Edit…".into(), None, false)
+                    entry("menu-edit", "Edit".into(), None, false)
                         .on_click(cx.listener({
                             let id = id.clone();
                             move |this, _: &ClickEvent, _w, cx| {
@@ -2191,7 +2191,7 @@ impl RuleTree {
                         .into_any_element(),
                 );
                 items.push(
-                    entry("menu-share", "Share…".into(), None, false)
+                    entry("menu-share", "Share".into(), None, false)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                             this.close_menu(cx);
                             cx.emit(RuleTreeEvent::ShareRule(id.clone()));
@@ -2311,10 +2311,7 @@ impl RuleTree {
         }
         items.push(divider());
         let (delete_label, event) = match row.kind() {
-            TreeItemKind::Folder => (
-                "Delete folder…",
-                RuleTreeEvent::DeleteFolder(row.id.clone()),
-            ),
+            TreeItemKind::Folder => ("Delete folder", RuleTreeEvent::DeleteFolder(row.id.clone())),
             TreeItemKind::Rule => ("Delete rule", RuleTreeEvent::DeleteRule(row.id.clone())),
         };
         items.push(

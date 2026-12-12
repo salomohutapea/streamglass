@@ -459,7 +459,7 @@ impl BulkProgress {
             BulkAction::ContinueUnmodified => "Continuing",
             BulkAction::DropAll => "Dropping",
         };
-        format!("{verb} {} of {}…", self.current, self.total)
+        format!("{verb} {} of {}", self.current, self.total)
     }
 }
 
@@ -2271,7 +2271,7 @@ impl PausedWindow {
             .child("Read-only");
         let copied = self.is_copied("request-body");
         let body: AnyElement = match self.model.contexts.get(token) {
-            None => div().text_color(muted).child("Loading…").into_any_element(),
+            None => div().text_color(muted).child("Loading").into_any_element(),
             Some(Err(message)) => div()
                 .text_color(muted)
                 .child(message.clone())
@@ -2419,7 +2419,7 @@ impl PausedWindow {
         };
         let list: AnyElement =
             match context {
-                None => div().text_color(muted).child("Loading…").into_any_element(),
+                None => div().text_color(muted).child("Loading").into_any_element(),
                 Some(Err(message)) => div()
                     .text_color(muted)
                     .child(message.clone())
@@ -3488,13 +3488,13 @@ impl PausedWindow {
 
         let dirty = ended.is_none() && draft.is_dirty(gate);
         let drop_label = if self.model.busy && self.pending_action == Some(GateAction::Drop) {
-            "Dropping…"
+            "Dropping"
         } else {
             "Drop connection"
         };
         let continue_label = if self.model.busy && self.pending_action == Some(GateAction::Continue)
         {
-            "Continuing…"
+            "Continuing"
         } else {
             "Continue ⌘↵"
         };
@@ -3914,7 +3914,7 @@ impl Render for PausedWindow {
                 .justify_center()
                 .p(px(space::XXXL))
                 .text_color(Hsla::from(palette.muted))
-                .child("Connecting…")
+                .child("Connecting")
                 .into_any_element()
         } else if let Some((gate, ended)) = current {
             let draft = self
@@ -4557,9 +4557,9 @@ mod tests {
             failed: 0,
             last_error: None,
         };
-        assert_eq!(progress.label(), "Continuing 3 of 10…");
+        assert_eq!(progress.label(), "Continuing 3 of 10");
         progress.action = BulkAction::DropAll;
-        assert_eq!(progress.label(), "Dropping 3 of 10…");
+        assert_eq!(progress.label(), "Dropping 3 of 10");
 
         // Gate disappeared mid-run (stale_gate Conflict or NotFound) keeps going.
         assert!(model.record_bulk_step("a", Ok(()), &mut progress));

@@ -524,6 +524,9 @@ pub fn init_streamglass(bridge: SharedBridge, cx: &mut App) -> Entity<AppStore> 
     let (sink, rx) = crate::bridge::ui_event_channel();
     bridge.subscribe(sink);
     spawn_event_pump(rx, store.clone(), cx);
+    if store.read(cx).device_shell_enabled() {
+        crate::workbench::device_control::refresh_catalog(cx);
+    }
 
     cx.subscribe(&store, |_, event: &StoreEvent, cx| {
         if matches!(event, StoreEvent::MenuStateChanged) {

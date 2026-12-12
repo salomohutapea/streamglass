@@ -191,8 +191,7 @@ impl McpServer {
             })?
             .port();
 
-        let has_workspaces = opts.context.workspaces.is_some();
-        let registry = ToolRegistry::build(has_workspaces);
+        let registry = ToolRegistry::for_context(&opts.context);
         let expected_auth = format!("Bearer {}", opts.auth_token).into_bytes();
 
         let inner = Arc::new(ServerInner {
@@ -295,13 +294,13 @@ impl McpServer {
 /// binding and idle session sweeping, use [`McpServer::start`].
 #[must_use]
 pub fn mcp_router_with_context(port: u16, auth_token: &str, context: McpContext) -> Router {
-    let has_workspaces = context.workspaces.is_some();
+    let registry = ToolRegistry::for_context(&context);
     let expected_auth = format!("Bearer {auth_token}").into_bytes();
     let inner = Arc::new(ServerInner {
         port,
         expected_auth,
         context,
-        registry: ToolRegistry::build(has_workspaces),
+        registry,
         sessions: Mutex::new(HashMap::new()),
         active_requests: AtomicUsize::new(0),
         closing: AtomicBool::new(false),

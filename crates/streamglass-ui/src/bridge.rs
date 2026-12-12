@@ -37,8 +37,15 @@ use streamglass_core::{
     RULE_BUNDLE_VERSION, Rule, RuleFolder, RuleImportSummary, SavedFilter, ScenarioConfig,
     SearchCondition, SettingsUpdate, SseEvent, StateRow, TrafficRulesConfig, TrafficToolsSummary,
 };
+use streamglass_platform::device_control::ProfileSample;
+use streamglass_platform::device_control::{
+    ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    FileContents, FileEntry, InputCommand, InputSupport, LogBatch, LogLine, LogQuery, StoragePath,
+    ViewTree,
+};
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::devices::QuitPrepareResult;
+use streamglass_platform::tooling::{InstallOutcome, InstallPlan, Tool, ToolReport, ToolState};
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::WorkspaceList;
 
@@ -298,6 +305,7 @@ pub enum ApprovalKind {
     Unlock,
     Script,
     Workspace,
+    Device,
     #[serde(other)]
     Other,
 }
@@ -313,6 +321,7 @@ impl ApprovalKind {
             Self::Unlock => "Unlocks HTTPS sites",
             Self::Script => "Runs JavaScript",
             Self::Workspace => "Replaces configuration",
+            Self::Device => "Controls a device",
             Self::Other => "Needs approval",
         }
     }
@@ -795,223 +804,53 @@ pub fn ui_event_channel() -> (UiEventSink, UiEventReceiver) {
 // The bridge trait
 // ---------------------------------------------------------------------------
 
+mod areas;
+pub use areas::*;
+
+/// Every area trait plus the whole-bridge trait, for code that calls a concrete bridge directly.
+pub mod prelude {
+    pub use super::UiBackendBridge;
+    pub use super::areas::*;
+}
+
 /// Every operation the desktop UI performs against the engine.
 ///
 /// Grouped like the Electron preload bridge + `/api` client it replaces. Payloads that are
 /// platform-specific and still evolving in `streamglass-platform` (device actions, replay jobs,
 /// session files) travel as `serde_json::Value` with the same shape as today's IPC payloads.
-pub trait UiBackendBridge: Send + Sync {
-    // --- lifecycle -------------------------------------------------------
-    /// Restore owned proxy settings before the desktop exits.
-    fn prepare_quit(&self) -> BridgeResult<QuitPrepareResult> {
-        Ok(QuitPrepareResult {
-            remaining_proxy_targets: Vec::new(),
-            errors: Vec::new(),
-        })
-    }
-    /// Resume monitoring after the user cancels a quit attempt.
-    fn resume_after_cancelled_quit(&self) -> BridgeResult<()> {
-        Ok(())
-    }
-    /// `<userData>` directory (preferences, zoom, workspaces).
-    fn data_dir(&self) -> PathBuf;
-    /// Register the UI's event sink; the engine pushes [`UiEvent`]s to it.
-    fn subscribe(&self, sink: UiEventSink);
-    /// Full current state (`/api/state`).
-    fn snapshot(&self) -> BridgeResult<EngineSnapshot>;
-    fn about_info(&self) -> BridgeResult<AboutInfo>;
-    fn update_status(&self, force: bool) -> BridgeResult<Option<UpdateInfo>>;
+pub trait UiBackendBridge:
+    LifecycleBridge
+    + CaptureBridge
+    + SettingsBridge
+    + RulesBridge
+    + TrafficToolsBridge
+    + GatesBridge
+    + ReplayBridge
+    + SessionsBridge
+    + WorkspacesBridge
+    + DevicesSetupBridge
+    + DeviceControlBridge
+    + AgentBridge
+    + ExportBridge
+{
+}
 
-    // --- capture -----------------------------------------------------------
-    /// Pause/resume (or start, when the proxy is stopped) capture and rules.
-    fn toggle_capture(&self) -> BridgeResult<SettingsSnapshot>;
-    fn toggle_proxy(&self) -> BridgeResult<SettingsSnapshot>;
-    /// Delete unpinned captures, optionally only one device's. Returns the number removed.
-    fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize>;
-    fn delete_records(&self, ids: Vec<String>) -> BridgeResult<usize>;
-    fn pin_record(&self, id: String, pinned: bool) -> BridgeResult<()>;
-    /// Add a capture to, or remove it from, the sidebar's Saved list.
-    fn set_record_saved(&self, id: String, saved: bool) -> BridgeResult<()>;
-    fn annotate_record(&self, id: String, annotation: CaptureAnnotation) -> BridgeResult<()>;
-    /// Full record with bodies/events for the read-only inspector.
-    fn get_record_detail(&self, id: String) -> BridgeResult<Option<CaptureRecord>>;
-    /// Lazy-load the full decoded body text for a spilled (or in-memory) request/response body.
-    fn load_full_body(&self, id: String, side: BodySide) -> BridgeResult<String>;
-    /// Lazy-load the raw wire bytes for a spilled (or in-memory) request/response body.
-    fn load_full_body_raw(&self, id: String, side: BodySide) -> BridgeResult<Vec<u8>>;
-    /// Lazy-load all SSE events (in-memory plus any spilled NDJSON events) for a capture.
-    fn load_all_events(&self, id: String) -> BridgeResult<Vec<SseEvent>>;
-    fn get_record_analysis(&self, id: String) -> BridgeResult<Value>;
-    fn search(&self, request: SearchRequest) -> BridgeResult<SearchResponse>;
-    /// Reverse-DNS names for LAN client addresses.
-    fn device_names(&self, addresses: Vec<String>) -> BridgeResult<BTreeMap<String, String>>;
-
-    // --- settings & LAN ------------------------------------------------------
-    fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot>;
-    fn settings_resolve_lan_device(&self, address: String, allow: bool) -> BridgeResult<()>;
-    fn settings_forget_lan_device(&self, address: String) -> BridgeResult<()>;
-
-    // --- rules (breakpoints & scripts; validated by the engine) -------------
-    fn save_rules(
-        &self,
-        kind: RuleKind,
-        rules: Vec<Rule>,
-        expected_revision: u64,
-    ) -> BridgeResult<u64>;
-    fn rules_import(&self, bundles: Vec<Value>) -> BridgeResult<RuleImportSummary>;
-    fn rules_create_folder(&self, input: FolderMutation) -> BridgeResult<RuleFolder>;
-    fn rules_update_folder(&self, id: String, input: FolderMutation) -> BridgeResult<RuleFolder>;
-    fn rules_delete_folder(&self, id: String) -> BridgeResult<()>;
-
-    // --- traffic tools, scenarios, codecs, productivity ----------------------
-    fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig>;
-    fn save_traffic_tools(
-        &self,
-        config: TrafficRulesConfig,
-        expected_revision: u64,
-    ) -> BridgeResult<u64>;
-    fn save_scenarios(&self, scenarios: Vec<ScenarioConfig>) -> BridgeResult<()>;
-    fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>>;
-    fn save_codecs(&self, codecs: Vec<CodecProfile>) -> BridgeResult<()>;
-    /// Session-only codec key; never persisted.
-    fn set_codec_key(&self, codec_id: String, key: String) -> BridgeResult<()>;
-    /// Decode a captured record's response body using the engine's codecs and session keys.
-    ///
-    /// Default fallback runs `streamglass_core::decode_message` with empty session keys so
-    /// keyless codecs work on mocks and existing implementors stay compatible.
-    fn decode_record(&self, id: &str, codec_id: Option<&str>) -> BridgeResult<Value> {
-        let record = self
-            .get_record_detail(id.to_string())?
-            .ok_or_else(|| BridgeError::NotFound(format!("Record {id} not found")))?;
-        let response = record.response.as_ref().ok_or_else(|| {
-            BridgeError::Validation("Record has no response body to decode".into())
-        })?;
-        let codecs = self.get_codecs()?;
-        let url = response.url.as_deref().unwrap_or(&record.url);
-        let decoded = streamglass_core::decode_message(
-            &codecs,
-            &HashMap::new(),
-            None,
-            url,
-            response,
-            codec_id,
-            record.request.as_ref(),
-        )
-        .map_err(|e| BridgeError::Validation(e.to_string()))?;
-        serde_json::to_value(decoded).map_err(|e| BridgeError::Internal(e.to_string()))
-    }
-    /// Decode a paused breakpoint gate's response body using the engine's codecs and session keys.
-    ///
-    /// Default fallback runs `streamglass_core::decode_message` with empty session keys so
-    /// keyless codecs work on mocks and existing implementors stay compatible.
-    fn decode_pending_gate(&self, token: &str, codec_id: Option<&str>) -> BridgeResult<Value> {
-        let snapshot = self.snapshot()?;
-        let gate = snapshot
-            .pending
-            .iter()
-            .find(|g| g.token == token)
-            .ok_or_else(|| BridgeError::NotFound(format!("Pending gate {token} not found")))?;
-        let response: HttpMessage = serde_json::from_value(gate.value.clone()).map_err(|e| {
-            BridgeError::Validation(format!("Paused gate is not an HTTP message: {e}"))
-        })?;
-        let codecs = self.get_codecs()?;
-        let record = self
-            .get_record_detail(gate.record_id.clone())
-            .ok()
-            .flatten();
-        let url = response
-            .url
-            .as_deref()
-            .or(gate.url.as_deref())
-            .or_else(|| record.as_ref().map(|r| r.url.as_str()))
-            .unwrap_or_default();
-        let decoded = streamglass_core::decode_message(
-            &codecs,
-            &HashMap::new(),
-            None,
-            url,
-            &response,
-            codec_id,
-            record.as_ref().and_then(|r| r.request.as_ref()),
-        )
-        .map_err(|e| BridgeError::Validation(e.to_string()))?;
-        serde_json::to_value(decoded).map_err(|e| BridgeError::Internal(e.to_string()))
-    }
-    fn get_productivity(&self) -> BridgeResult<ProductivityConfig>;
-    fn save_productivity(
-        &self,
-        config: ProductivityConfig,
-        expected_revision: u64,
-    ) -> BridgeResult<u64>;
-
-    // --- breakpoint gates & approvals ---------------------------------------
-    fn resolve_gate(&self, token: String, resolution: GateResolution) -> BridgeResult<()>;
-    fn approvals(&self) -> BridgeResult<Vec<ApprovalRequest>>;
-    /// Resolve an MCP approval (`AiApprovalPrompt`).
-    fn approve_mcp(&self, id: String, decision: ApprovalDecision) -> BridgeResult<()>;
-    /// Resolve a LAN device prompt (`LanDevicePrompt`).
-    fn approve_lan(&self, address: String, decision: ApprovalDecision) -> BridgeResult<()>;
-
-    // --- replay / repeat ------------------------------------------------------
-    /// Edit-and-resend (Tools > Replay). Returns the new record id.
-    fn replay(&self, request: Value) -> BridgeResult<String>;
-    /// Start a repeated replay job (Tools > Repeat). Returns the job id.
-    fn repeat_start(&self, config: Value) -> BridgeResult<String>;
-    fn repeat_cancel(&self, job_id: String) -> BridgeResult<()>;
-    fn repeat_jobs(&self) -> BridgeResult<Value>;
-
-    // --- capture sessions -----------------------------------------------------
-    fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>>;
-    fn sessions_save(&self, name: String) -> BridgeResult<CaptureSessionMeta>;
-    fn sessions_get(&self, id: String) -> BridgeResult<Value>;
-    fn sessions_delete(&self, id: String) -> BridgeResult<()>;
-    fn sessions_import(&self, bytes: Vec<u8>) -> BridgeResult<CaptureSessionMeta>;
-    fn sessions_export(&self, id: String) -> BridgeResult<ExportPayload>;
-
-    // --- configuration workspaces ---------------------------------------------
-    fn workspaces_list(&self) -> BridgeResult<WorkspaceList>;
-    fn workspaces_save(&self, id: Option<String>, name: String) -> BridgeResult<WorkspaceList>;
-    fn workspaces_load(&self, id: String) -> BridgeResult<WorkspaceList>;
-    fn workspaces_rename(&self, id: String, name: String) -> BridgeResult<WorkspaceList>;
-    fn workspaces_delete(&self, id: String) -> BridgeResult<WorkspaceList>;
-
-    // --- devices & setup ---------------------------------------------------------
-    fn devices_inventory(&self) -> BridgeResult<DeviceInventory>;
-    /// Watch inventory only while the Connect a Device window is open.
-    fn devices_watch(&self, enabled: bool) -> BridgeResult<()>;
-    fn devices_list(&self, options: Value) -> BridgeResult<Value>;
-    fn devices_connect(&self, input: Value) -> BridgeResult<Value>;
-    fn devices_disconnect(&self, input: Value) -> BridgeResult<Value>;
-    fn devices_revert_all(&self, input: Value) -> BridgeResult<Value>;
-    fn devices_set_options(&self, patch: Value) -> BridgeResult<Value>;
-    fn devices_action(&self, action: Value) -> BridgeResult<Value>;
-    fn devices_confirm_user_cert(&self, input: Value) -> BridgeResult<Value>;
-    fn devices_reopen_cert_installer(&self, input: Value) -> BridgeResult<Value>;
-    fn devices_start_adb_pairing(&self, input: Value) -> BridgeResult<Value>;
-    fn devices_cancel_adb_pairing(&self, input: Value) -> BridgeResult<Value>;
-    fn devices_setup_site(&self, input: Value) -> BridgeResult<Value>;
-    fn devices_reboot_simulator(&self, input: Value) -> BridgeResult<Value>;
-
-    // --- agent (MCP) -------------------------------------------------------------
-    fn mcp_status(&self) -> BridgeResult<McpStatus>;
-    fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
-    fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
-    fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
-    /// Client config text for "Copy config" (contains the bearer token).
-    fn mcp_copy_config(&self) -> BridgeResult<String>;
-
-    // --- export --------------------------------------------------------------------
-    fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload>;
-    fn export_all(&self) -> BridgeResult<ExportPayload>;
-    /// One ZIP for the given captures. With `kind` `None` it holds their cURL, request, response
-    /// and (when present) SSE event exports ("Export all"); with a kind, only that format.
-    fn export_bundle(
-        &self,
-        ids: Vec<String>,
-        kind: Option<ExportKind>,
-    ) -> BridgeResult<ExportPayload>;
-    /// cURL command text for Cmd+C / "Export cURL".
-    fn curl_command(&self, id: String) -> BridgeResult<String>;
+impl<
+    T: LifecycleBridge
+        + CaptureBridge
+        + SettingsBridge
+        + RulesBridge
+        + TrafficToolsBridge
+        + GatesBridge
+        + ReplayBridge
+        + SessionsBridge
+        + WorkspacesBridge
+        + DevicesSetupBridge
+        + DeviceControlBridge
+        + AgentBridge
+        + ExportBridge,
+> UiBackendBridge for T
+{
 }
 
 /// Names of every [`UiBackendBridge`] operation, in trait order (documentation and coverage
@@ -1084,6 +923,21 @@ pub const BRIDGE_OPERATIONS: &[&str] = &[
     "devices_cancel_adb_pairing",
     "devices_setup_site",
     "devices_reboot_simulator",
+    "device_catalog",
+    "device_apps",
+    "device_perform",
+    "device_media",
+    "device_activity",
+    "device_logs",
+    "device_files",
+    "device_read_file",
+    "device_view_tree",
+    "device_frame",
+    "device_input_support",
+    "device_profile",
+    "tool_reports",
+    "install_tool",
+    "device_input",
     "mcp_status",
     "mcp_set_enabled",
     "mcp_rotate_token",
@@ -1147,6 +1001,40 @@ struct MockInner {
     approvals: Vec<ApprovalRequest>,
     import_seq: u64,
     fail_next: Option<BridgeError>,
+    device_catalog: DeviceCatalog,
+    device_apps: HashMap<String, Vec<DeviceApp>>,
+    device_actions: Vec<(String, DeviceAction)>,
+    device_features: MockDeviceFeatures,
+    device_inputs: Vec<(String, InputCommand)>,
+    installed_tools: Vec<Tool>,
+    profile_reads: usize,
+}
+
+/// Seeded results for the mock's device feature calls; a missing seed answers like a
+/// device without that feature.
+#[derive(Clone, Default)]
+pub struct MockDeviceFeatures {
+    pub activity: Vec<ActivityEntry>,
+    pub logs: Option<Vec<LogLine>>,
+    /// Folder listings keyed by path, `""` for the top.
+    pub files: HashMap<String, Vec<FileEntry>>,
+    pub previews: HashMap<String, FileContents>,
+    pub view_tree: Option<ViewTree>,
+    pub frame: Option<PathBuf>,
+    /// What the screen allows; `None` answers like a device with no input tools.
+    pub input: Option<InputSupport>,
+    /// Per-device answers that win over `input`.
+    pub input_by_device: HashMap<String, InputSupport>,
+    /// Readings `device_profile` hands out in turn, starting over at the end.
+    pub profile: Vec<ProfileSample>,
+    /// What `tool_reports` answers; installing a tool flips it to ready.
+    pub tools: Vec<ToolReport>,
+    /// Set to make `install_tool` fail with this text.
+    pub install_error: Option<String>,
+}
+
+fn not_supported(what: &str) -> BridgeError {
+    BridgeError::Conflict(format!("This device doesn't support {what}"))
 }
 
 /// In-memory bridge for headless UI tests and previews. Mutating calls update the snapshot
@@ -1173,6 +1061,43 @@ impl MockBridge {
     pub fn with_snapshot(self, snapshot: EngineSnapshot) -> Self {
         self.inner.lock().snapshot = snapshot;
         self
+    }
+
+    /// Seed the catalog returned by [`UiBackendBridge::device_catalog`].
+    #[must_use]
+    pub fn with_device_catalog(self, catalog: DeviceCatalog) -> Self {
+        self.inner.lock().device_catalog = catalog;
+        self
+    }
+
+    /// Seed the installed apps returned by [`UiBackendBridge::device_apps`].
+    pub fn insert_device_apps(&self, device_id: impl Into<String>, apps: Vec<DeviceApp>) {
+        self.inner.lock().device_apps.insert(device_id.into(), apps);
+    }
+
+    /// Seed what device logs, storage, inspection and activity calls return.
+    #[must_use]
+    pub fn with_device_features(self, features: MockDeviceFeatures) -> Self {
+        self.inner.lock().device_features = features;
+        self
+    }
+
+    /// Device actions performed so far, in order.
+    #[must_use]
+    pub fn device_actions(&self) -> Vec<(String, DeviceAction)> {
+        self.inner.lock().device_actions.clone()
+    }
+
+    /// Tools whose install button was pressed, in order.
+    #[must_use]
+    pub fn installed_tools(&self) -> Vec<Tool> {
+        self.inner.lock().installed_tools.clone()
+    }
+
+    /// Touches, drags, typing and keys sent to devices, oldest first.
+    #[must_use]
+    pub fn device_inputs(&self) -> Vec<(String, InputCommand)> {
+        self.inner.lock().device_inputs.clone()
     }
 
     /// Insert a full [`CaptureRecord`] detail returned by `get_record_detail` and `export_record`.
@@ -1262,7 +1187,7 @@ fn not_found(what: &str) -> BridgeError {
     BridgeError::NotFound(format!("{what} not found"))
 }
 
-impl UiBackendBridge for MockBridge {
+impl LifecycleBridge for MockBridge {
     fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
     }
@@ -1285,6 +1210,9 @@ impl UiBackendBridge for MockBridge {
         self.call("update_status")?;
         Ok(None)
     }
+}
+
+impl CaptureBridge for MockBridge {
     fn toggle_capture(&self) -> BridgeResult<SettingsSnapshot> {
         self.mutate("toggle_capture", |s| {
             let settings = Arc::make_mut(&mut s.settings);
@@ -1445,6 +1373,9 @@ impl UiBackendBridge for MockBridge {
         self.call("device_names")?;
         Ok(BTreeMap::new())
     }
+}
+
+impl SettingsBridge for MockBridge {
     fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot> {
         self.mutate("settings_update", |s| {
             let settings = Arc::make_mut(&mut s.settings);
@@ -1489,6 +1420,9 @@ impl UiBackendBridge for MockBridge {
                 .retain(|d| *d != address)
         })
     }
+}
+
+impl RulesBridge for MockBridge {
     fn save_rules(
         &self,
         kind: RuleKind,
@@ -1710,6 +1644,9 @@ impl UiBackendBridge for MockBridge {
             Arc::make_mut(&mut s.folders).retain(|f| f.id != id)
         })
     }
+}
+
+impl TrafficToolsBridge for MockBridge {
     fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
         self.call("get_traffic_tools")?;
         Ok(TrafficRulesConfig::default())
@@ -1755,6 +1692,9 @@ impl UiBackendBridge for MockBridge {
             s.productivity.revision
         })
     }
+}
+
+impl GatesBridge for MockBridge {
     fn resolve_gate(&self, token: String, _resolution: GateResolution) -> BridgeResult<()> {
         self.mutate("resolve_gate", |s| s.pending.retain(|g| g.token != token))?;
         let pending = self.inner.lock().snapshot.pending.clone();
@@ -1780,6 +1720,9 @@ impl UiBackendBridge for MockBridge {
             s.lan_requests.retain(|r| r.address != address)
         })
     }
+}
+
+impl ReplayBridge for MockBridge {
     fn replay(&self, _request: Value) -> BridgeResult<String> {
         self.call("replay")?;
         Ok("replay-1".into())
@@ -1795,6 +1738,9 @@ impl UiBackendBridge for MockBridge {
         self.call("repeat_jobs")?;
         Ok(Value::Array(Vec::new()))
     }
+}
+
+impl SessionsBridge for MockBridge {
     fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>> {
         self.call("sessions_list")?;
         Ok(Vec::new())
@@ -1822,6 +1768,9 @@ impl UiBackendBridge for MockBridge {
         self.call("sessions_export")?;
         Err(not_found("Session"))
     }
+}
+
+impl WorkspacesBridge for MockBridge {
     fn workspaces_list(&self) -> BridgeResult<WorkspaceList> {
         self.call("workspaces_list")?;
         Ok(WorkspaceList {
@@ -1851,6 +1800,9 @@ impl UiBackendBridge for MockBridge {
             workspaces: Vec::new(),
         })
     }
+}
+
+impl DevicesSetupBridge for MockBridge {
     fn devices_inventory(&self) -> BridgeResult<DeviceInventory> {
         self.call("devices_inventory")?;
         Err(BridgeError::Unavailable(
@@ -1908,6 +1860,216 @@ impl UiBackendBridge for MockBridge {
         self.call("devices_reboot_simulator")?;
         Ok(serde_json::json!({ "message": "Simulator rebooted." }))
     }
+}
+
+impl DeviceControlBridge for MockBridge {
+    fn device_catalog(&self) -> BridgeResult<DeviceCatalog> {
+        self.call("device_catalog")?;
+        Ok(self.inner.lock().device_catalog.clone())
+    }
+    fn device_apps(&self, device_id: String) -> BridgeResult<Vec<DeviceApp>> {
+        self.call("device_apps")?;
+        Ok(self
+            .inner
+            .lock()
+            .device_apps
+            .get(&device_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn device_perform(
+        &self,
+        device_id: String,
+        action: DeviceAction,
+    ) -> BridgeResult<ActionOutcome> {
+        self.call("device_perform")?;
+        action
+            .validate()
+            .map_err(|e| BridgeError::Validation(e.to_string()))?;
+        let message = format!("{} done", action.label());
+        self.inner.lock().device_actions.push((device_id, action));
+        Ok(ActionOutcome::message(message))
+    }
+    fn device_media(
+        &self,
+        _device_id: Option<String>,
+        _limit: usize,
+    ) -> BridgeResult<Vec<DeviceMedia>> {
+        self.call("device_media")?;
+        Ok(Vec::new())
+    }
+    fn device_activity(
+        &self,
+        device_id: Option<String>,
+        limit: usize,
+    ) -> BridgeResult<Vec<ActivityEntry>> {
+        self.call("device_activity")?;
+        Ok(self
+            .inner
+            .lock()
+            .device_features
+            .activity
+            .iter()
+            .filter(|e| device_id.as_ref().is_none_or(|id| &e.device_id == id))
+            .take(limit)
+            .cloned()
+            .collect())
+    }
+    fn device_logs(&self, _device_id: String, query: LogQuery) -> BridgeResult<LogBatch> {
+        self.call("device_logs")?;
+        let inner = self.inner.lock();
+        let lines = inner
+            .device_features
+            .logs
+            .as_ref()
+            .ok_or_else(|| not_supported("device logs"))?;
+        let matched: Vec<LogLine> = lines
+            .iter()
+            .filter(|l| query.after.is_none_or(|after| l.seq > after))
+            .filter(|l| l.level >= query.min_level)
+            .filter(|l| {
+                query
+                    .text
+                    .as_ref()
+                    .is_none_or(|t| l.message.to_lowercase().contains(&t.to_lowercase()))
+            })
+            .take(query.limit)
+            .cloned()
+            .collect();
+        let cursor = matched
+            .last()
+            .map(|l| l.seq)
+            .or(query.after)
+            .unwrap_or_default();
+        Ok(LogBatch {
+            lines: matched,
+            cursor,
+            streaming: true,
+        })
+    }
+    fn device_files(
+        &self,
+        _device_id: String,
+        _bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<Vec<FileEntry>> {
+        self.call("device_files")?;
+        let inner = self.inner.lock();
+        if inner.device_features.files.is_empty() {
+            return Err(not_supported("app storage"));
+        }
+        Ok(inner
+            .device_features
+            .files
+            .get(path.as_str())
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn device_read_file(
+        &self,
+        _device_id: String,
+        _bundle_id: String,
+        path: StoragePath,
+    ) -> BridgeResult<FileContents> {
+        self.call("device_read_file")?;
+        self.inner
+            .lock()
+            .device_features
+            .previews
+            .get(path.as_str())
+            .cloned()
+            .ok_or_else(|| BridgeError::NotFound(format!("No file at {}", path.as_str())))
+    }
+    fn device_view_tree(&self, _device_id: String) -> BridgeResult<ViewTree> {
+        self.call("device_view_tree")?;
+        self.inner
+            .lock()
+            .device_features
+            .view_tree
+            .clone()
+            .ok_or_else(|| not_supported("view inspection"))
+    }
+    fn device_frame(&self, _device_id: String) -> BridgeResult<Vec<u8>> {
+        self.call("device_frame")?;
+        let path = self
+            .inner
+            .lock()
+            .device_features
+            .frame
+            .clone()
+            .ok_or_else(|| not_supported("screen mirroring"))?;
+        std::fs::read(path).map_err(|e| BridgeError::Io(e.to_string()))
+    }
+    fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport> {
+        self.call("device_input_support")?;
+        let inner = self.inner.lock();
+        inner
+            .device_features
+            .input_by_device
+            .get(&device_id)
+            .or(inner.device_features.input.as_ref())
+            .cloned()
+            .ok_or_else(|| not_supported("touch and typing"))
+    }
+    fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()> {
+        self.call("device_input")?;
+        let mut inner = self.inner.lock();
+        let support = inner
+            .device_features
+            .input_by_device
+            .get(&device_id)
+            .or(inner.device_features.input.as_ref())
+            .cloned();
+        match support {
+            Some(InputSupport::Ready) => {
+                inner.device_inputs.push((device_id, command));
+                Ok(())
+            }
+            Some(InputSupport::ViewOnly { reason }) => Err(BridgeError::Conflict(reason)),
+            None => Err(not_supported("touch and typing")),
+        }
+    }
+    fn device_profile(&self, _device_id: String, _app_id: String) -> BridgeResult<ProfileSample> {
+        self.call("device_profile")?;
+        let mut inner = self.inner.lock();
+        let samples = &inner.device_features.profile;
+        if samples.is_empty() {
+            return Err(not_supported("app performance"));
+        }
+        let sample = samples[inner.profile_reads % samples.len()];
+        inner.profile_reads += 1;
+        Ok(sample)
+    }
+    fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>> {
+        self.call("tool_reports")?;
+        Ok(self.inner.lock().device_features.tools.clone())
+    }
+    fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome> {
+        self.call("install_tool")?;
+        let mut inner = self.inner.lock();
+        if let Some(error) = inner.device_features.install_error.clone() {
+            return Err(BridgeError::Internal(error));
+        }
+        let report = inner
+            .device_features
+            .tools
+            .iter_mut()
+            .find(|r| r.tool == tool);
+        let outcome = match report.as_ref().and_then(|r| r.plan.clone()) {
+            Some(InstallPlan::Page(url)) => InstallOutcome::OpenPage(url),
+            Some(InstallPlan::SystemDialog(_)) => InstallOutcome::FollowTheWindow,
+            _ => InstallOutcome::Installed,
+        };
+        if let (Some(report), InstallOutcome::Installed) = (report, &outcome) {
+            report.state = ToolState::Ready;
+            report.plan = None;
+        }
+        inner.installed_tools.push(tool);
+        Ok(outcome)
+    }
+}
+
+impl AgentBridge for MockBridge {
     fn mcp_status(&self) -> BridgeResult<McpStatus> {
         self.call("mcp_status")?;
         Ok(self.inner.lock().mcp.clone())
@@ -1937,6 +2099,9 @@ impl UiBackendBridge for MockBridge {
         self.call("mcp_copy_config")?;
         Ok("{}".into())
     }
+}
+
+impl ExportBridge for MockBridge {
     fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload> {
         self.call("export_record")?;
         let inner = self.inner.lock();
@@ -2086,13 +2251,41 @@ mod tests {
         MockBridge::new(std::env::temp_dir()).with_snapshot(snapshot)
     }
 
+    /// Each area can be used on its own, so a section that only needs devices depends on
+    /// `DeviceControlBridge` and nothing else.
+    #[test]
+    fn the_bridge_is_made_of_independent_areas() {
+        fn lifecycle(_: &dyn LifecycleBridge) {}
+        fn capture(_: &dyn CaptureBridge) {}
+        fn rules(_: &dyn RulesBridge) {}
+        fn devices(bridge: &dyn DeviceControlBridge) -> usize {
+            bridge.device_catalog().map_or(0, |c| c.devices.len())
+        }
+        fn whole(_: &dyn UiBackendBridge) {}
+        let mock = MockBridge::new(std::env::temp_dir());
+        lifecycle(&mock);
+        capture(&mock);
+        rules(&mock);
+        whole(&mock);
+        assert_eq!(devices(&mock), 0);
+    }
+
+    #[test]
+    fn every_operation_belongs_to_exactly_one_area() {
+        let areas = include_str!("bridge/areas.rs");
+        for op in BRIDGE_OPERATIONS {
+            let needle = format!("fn {op}(");
+            assert_eq!(areas.matches(&needle).count(), 1, "{op}");
+        }
+    }
+
     #[test]
     fn operations_list_is_unique_and_complete() {
         let mut seen = HashSet::new();
         for op in BRIDGE_OPERATIONS {
             assert!(seen.insert(*op), "duplicate {op}");
         }
-        assert_eq!(BRIDGE_OPERATIONS.len(), 76);
+        assert_eq!(BRIDGE_OPERATIONS.len(), 91);
     }
 
     #[test]
@@ -2283,5 +2476,53 @@ mod tests {
         assert_eq!(Toast::new("SSL inspection enabled").icon, ToastIcon::Shield);
         assert_eq!(ApprovalKind::Response.label(), "Changes responses");
         assert_eq!(ToolId::ALL.len(), 19);
+    }
+
+    #[test]
+    fn pressing_install_marks_the_tool_ready_and_a_page_install_changes_nothing() {
+        use streamglass_platform::tooling::{InstallFacts, install_plan};
+        let facts = |brew: bool| InstallFacts {
+            brew: brew.then(|| "/opt/homebrew/bin/brew".to_string()),
+            command_line_tools: true,
+        };
+        let report = |tool: Tool, brew: bool| ToolReport {
+            tool,
+            state: ToolState::Missing,
+            plan: Some(install_plan(tool, &facts(brew))),
+        };
+        let bridge =
+            MockBridge::new(std::env::temp_dir()).with_device_features(MockDeviceFeatures {
+                tools: vec![
+                    report(Tool::AndroidTools, true),
+                    report(Tool::AppleTools, true),
+                ],
+                ..MockDeviceFeatures::default()
+            });
+        assert_eq!(
+            bridge.install_tool(Tool::AndroidTools).unwrap(),
+            InstallOutcome::Installed
+        );
+        assert!(matches!(
+            bridge.install_tool(Tool::AppleTools).unwrap(),
+            InstallOutcome::OpenPage(_)
+        ));
+        let after = bridge.tool_reports().unwrap();
+        assert_eq!(after[0].state, ToolState::Ready);
+        assert_eq!(after[1].state, ToolState::Missing);
+        assert_eq!(
+            bridge.installed_tools(),
+            [Tool::AndroidTools, Tool::AppleTools]
+        );
+    }
+
+    #[test]
+    fn a_failed_install_surfaces_its_plain_reason() {
+        let bridge =
+            MockBridge::new(std::env::temp_dir()).with_device_features(MockDeviceFeatures {
+                install_error: Some("Installing Android tools did not work.".into()),
+                ..MockDeviceFeatures::default()
+            });
+        let error = bridge.install_tool(Tool::AndroidTools).unwrap_err();
+        assert!(error.to_string().contains("did not work"));
     }
 }

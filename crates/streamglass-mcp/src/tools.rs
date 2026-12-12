@@ -16,6 +16,7 @@ use streamglass_core::{
     ProductivityConfig, Rule, SavedFilter, ScenarioConfig, SearchCondition, SettingsUpdate,
     SseStatus, TrafficRulesConfig, WorkspaceSnapshot,
 };
+use streamglass_platform::device_control::DeviceHub;
 use streamglass_platform::workspaces::{WorkspaceSaveInput, WorkspaceService};
 use streamglass_proxy::{
     ProxyRuntime, ReplayRequestInput, SharedProxyState, StartRepeatJobRequest,
@@ -28,6 +29,7 @@ use crate::approvals::broad_tls_pattern;
 use crate::approvals::{
     self, ApprovalBroker, ApprovalInput, ApprovalKind, DENIED_MESSAGE, MutationLock,
 };
+use crate::device_tools;
 use crate::diagnostics::{CaptureScope, diagnose_connection, matches_capture_scope};
 use crate::traffic_tools::{self, APPROVAL_SENTENCE};
 use streamglass_core::body_store::hydrate_message_from_disk;
@@ -279,6 +281,9 @@ pub struct McpContext {
     pub approvals: Arc<dyn ApprovalBroker>,
     pub mutation_lock: Arc<MutationLock>,
     pub redactions: Vec<String>,
+    pub devices: Option<Arc<DeviceHub>>,
+    /// Devices the user let agents read from, until Streamglass quits.
+    pub device_readers: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl fmt::Debug for McpContext {
@@ -286,6 +291,7 @@ impl fmt::Debug for McpContext {
         f.debug_struct("McpContext")
             .field("has_proxy", &self.proxy.is_some())
             .field("has_workspaces", &self.workspaces.is_some())
+            .field("has_devices", &self.devices.is_some())
             .field("redactions_count", &self.redactions.len())
             .finish()
     }
@@ -307,7 +313,16 @@ impl McpContext {
             approvals,
             mutation_lock: Arc::new(MutationLock::new()),
             redactions: Vec::new(),
+            devices: None,
+            device_readers: Arc::default(),
         }
+    }
+
+    /// Expose device tools backed by `hub`.
+    #[must_use]
+    pub fn with_devices(mut self, hub: Arc<DeviceHub>) -> Self {
+        self.devices = Some(hub);
+        self
     }
 
     /// Configure secret tokens to redact from MCP tool responses and error text.
@@ -373,12 +388,27 @@ impl ToolRegistry {
     /// Build the tool registry, optionally including workspace tools when `has_workspaces` is true.
     #[must_use]
     pub fn build(has_workspaces: bool) -> Self {
+        Self::build_for(has_workspaces, false)
+    }
+
+    /// Build the registry for a context: workspace and device tools only when those exist.
+    #[must_use]
+    pub fn build_for(has_workspaces: bool, has_devices: bool) -> Self {
         let mut reg = Self {
-            order: Vec::with_capacity(75),
-            tools: HashMap::with_capacity(75),
+            order: Vec::with_capacity(90),
+            tools: HashMap::with_capacity(90),
         };
         register_all_tools(&mut reg, has_workspaces);
+        if has_devices {
+            device_tools::register_device_tools(&mut reg);
+        }
         reg
+    }
+
+    /// Registry matching what `ctx` can serve.
+    #[must_use]
+    pub fn for_context(ctx: &McpContext) -> Self {
+        Self::build_for(ctx.workspaces.is_some(), ctx.devices.is_some())
     }
 
     /// Register one MCP tool definition and async handler, appending the untrusted-data warning.

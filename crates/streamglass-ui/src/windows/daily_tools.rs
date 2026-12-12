@@ -1652,7 +1652,7 @@ impl DailyToolsPanel {
                 )
                 .child(
                     Button::new("session-import")
-                        .label("Import session…")
+                        .label("Import session")
                         .px(px(space::LG))
                         .cursor_pointer()
                         .on_click(cx.listener(|_, _, _, cx| {
@@ -1797,7 +1797,7 @@ impl DailyToolsPanel {
                             )
                             .child(
                                 Button::new(SharedString::from(format!("s-export-{}", meta.id)))
-                                    .label("Export…")
+                                    .label("Export")
                                     .small()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |_, _, _, cx| {
@@ -2001,7 +2001,7 @@ impl DailyToolsPanel {
     fn render_journeys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         if !self.journey_hydrated {
             self.journey_hydrated = true;
@@ -2551,7 +2551,7 @@ impl DailyToolsPanel {
     fn render_fields(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let total = config.fields.len();
         let mut col = div().flex().flex_col().gap(px(space::MD)).child(
@@ -3191,7 +3191,7 @@ impl DailyToolsPanel {
     fn render_assertions(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let (mut pass, mut fail, mut pending, mut unknown) = (0, 0, 0, 0);
         for row in crate::store(cx).read(cx).snapshot.records.iter() {
@@ -3909,7 +3909,7 @@ impl DailyToolsPanel {
     fn render_views(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let has_name = !ui::value_of(&self.view_name, cx).trim().is_empty();
         let active_summary = describe_filters(&crate::store(cx).read(cx).filters);
@@ -4515,7 +4515,7 @@ impl Render for DailyToolsPanel {
                                 .primary()
                                 .px(px(space::LG))
                                 .label(if self.busy {
-                                    "Saving…"
+                                    "Saving"
                                 } else {
                                     "Save preferences"
                                 })

@@ -653,7 +653,7 @@ impl SettingsWindow {
     fn render_proxy(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(draft) = self.draft.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let (expiry, lan_addresses, running, listen_port, connected) = {
             let store = crate::store(cx).read(cx);
@@ -842,7 +842,7 @@ impl SettingsWindow {
     fn render_tls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         if self.draft.is_none() {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         }
         let mut rows = div()
             .flex()
@@ -925,7 +925,7 @@ impl SettingsWindow {
                         "Set up devices",
                         Some("Trust the certificate on each device to inspect HTTPS.".into()),
                         Button::new("tls-setup")
-                            .label("Connect a device…")
+                            .label("Connect a device")
                             .cursor_pointer()
                             .on_click(|_, _, cx| {
                                 crate::request_route(
@@ -945,7 +945,7 @@ impl SettingsWindow {
     fn render_storage(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(draft) = self.draft.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let mut choices = div().flex().flex_wrap().gap(px(space::XS));
         for (mib, label) in STORAGE_CHOICES {
@@ -994,7 +994,7 @@ impl SettingsWindow {
                         "Clear all captures",
                         None,
                         Button::new("storage-clear")
-                            .label("Clear all captures…")
+                            .label("Clear all captures")
                             .danger()
                             .cursor_pointer()
                             .on_click(|_, window, cx| {
@@ -1012,7 +1012,7 @@ impl SettingsWindow {
     fn render_export(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(draft) = self.draft.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         div()
             .flex()
@@ -1092,10 +1092,10 @@ impl SettingsWindow {
         let mcp = self.mcp.clone();
         let running = mcp.as_ref().is_some_and(|m| m.running);
         let hint = if self.mcp_busy {
-            "Updating…"
+            "Updating"
         } else {
             match &mcp {
-                None => "Checking…",
+                None => "Checking",
                 Some(m) if m.running => "Running. Agents connect with the URL and token below.",
                 Some(_) => "Stopped. Off until you enable it; runs only while the app is open.",
             }
@@ -1293,7 +1293,7 @@ impl SettingsWindow {
         let glass_chrome = store.prefs.glass_chrome;
         let device_shell = store.device_shell_enabled();
         let mut device_shell_detail = String::from(
-            "Preview: a device and app switcher in the title bar and a section rail, with today's workbench as the Network section.",
+            "Off: Streamglass shows only network traffic. On: adds Overview, Activity, Logs, Storage, Simulate and Inspect for iOS simulators and Android devices.",
         );
         if store.device_shell_override.is_some() {
             device_shell_detail.push_str(&format!(
@@ -1387,7 +1387,7 @@ impl SettingsWindow {
                     .into_any_element(),
                     ui::toggle_row(
                         "device-shell",
-                        "Device-first layout",
+                        "iPhone and Android tools",
                         Some(device_shell_detail.into()),
                         device_shell,
                         |on: &bool, _window: &mut Window, cx: &mut App| {
@@ -1398,6 +1398,9 @@ impl SettingsWindow {
                                 cx.emit(crate::state::StoreEvent::MenuStateChanged);
                                 cx.notify();
                             });
+                            if on {
+                                crate::workbench::device_control::refresh_catalog(cx);
+                            }
                         },
                         &p,
                     )
@@ -1574,11 +1577,7 @@ impl Render for SettingsWindow {
                         ))
                         .child(crate::components::primary_button(
                             "settings-save",
-                            if self.busy {
-                                "Saving…"
-                            } else {
-                                "Save settings"
-                            },
+                            if self.busy { "Saving" } else { "Save settings" },
                             save_disabled,
                             cx.listener(|this, _, _, cx| this.save(cx)),
                         )),

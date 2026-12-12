@@ -19,6 +19,7 @@ pub mod glass;
 pub mod hover_button;
 pub mod motion;
 pub mod primitives;
+pub mod signal;
 pub mod splitter;
 pub mod window_header;
 

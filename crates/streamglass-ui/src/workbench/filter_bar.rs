@@ -1195,7 +1195,7 @@ impl FilterBar {
             .as_ref()
             .and_then(|id| views.iter().find(|v| &v.id == id))
             .map(|v| v.name.clone())
-            .unwrap_or_else(|| "Saved filters…".into())
+            .unwrap_or_else(|| "Saved filters".into())
             .into();
         let menu_views = views.clone();
         let saved = Button::new("saved-view-chooser")
@@ -1235,12 +1235,11 @@ impl FilterBar {
                     menu = menu.separator();
                 }
                 menu.item(
-                    PopupMenuItem::new("Save or manage filters…")
+                    PopupMenuItem::new("Save or manage filters")
                         .on_click(|_, _, cx| common::open_tool(ToolId::SavedFilters, None, cx)),
                 )
             });
 
-        let all_hover = palette.accent.mix(Color::TRANSPARENT, 20.0).to_hsla();
         div()
             .relative()
             .w_full()
@@ -1307,7 +1306,6 @@ impl FilterBar {
                                                 .mix(Color::TRANSPARENT, 12.0)
                                                 .to_hsla())
                                             .text_color(palette.accent.to_hsla())
-                                            .hover(move |s| s.bg(all_hover))
                                     },
                                     |el| el.border_color(Color::TRANSPARENT.to_hsla()),
                                 ),

@@ -25,8 +25,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Modifiers, Render, ScrollDelta,
-    ScrollEvent, VisualTestAppContext, Window, WindowBounds, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers,
+    ParentElement as _, Render, ScrollDelta, ScrollEvent, Styled as _, VisualTestAppContext,
+    Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -36,9 +37,16 @@ use streamglass_core::{
     ProductivityConfig, Rule, RuleFolder, RuleImportSummary, ScenarioConfig, SettingsUpdate,
     SseEvent, SseStatus, StateRow, TimingBreakdown, TlsFailureInfo, TrafficRulesConfig,
 };
+use streamglass_platform::device_control::{
+    ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
+    FileContents, FileEntry, InputCommand, InputSupport, LogBatch, LogLevel, LogLine, LogQuery,
+    ProfileSample, StoragePath, ViewTree,
+};
 use streamglass_platform::device_setup::DeviceInventory;
+use streamglass_platform::tooling::{InstallOutcome, Tool, ToolReport};
 use streamglass_platform::updater::UpdateInfo;
 use streamglass_platform::workspaces::WorkspaceList;
+use streamglass_ui::bridge::prelude::*;
 use streamglass_ui::bridge::{
     AboutInfo, ApprovalDecision, ApprovalKind, ApprovalRequest, BridgeResult, EngineSnapshot,
     ExportKind, ExportPayload, McpStatus, RuleKind, SearchRequest, SearchResponse, SettingsSection,
@@ -48,6 +56,7 @@ use streamglass_ui::editors::{PausedWindow, RuleEditorMode, RuleEditorWindow};
 use streamglass_ui::inspector::{DetachedInspectorWindow, InspectorPanel};
 use streamglass_ui::overlays::OverlayHost;
 use streamglass_ui::prefs::{ColumnId, DeviceIcon, DeviceLabel, InspectorPosition, UiPreferences};
+use streamglass_ui::shell::ShellSection;
 use streamglass_ui::state::{
     ActiveOverlay, AppStore, ExtraCondition, InspectorTab, Joiner, MatchMode, SearchScope,
 };
@@ -55,7 +64,7 @@ use streamglass_ui::theme::{ThemeMode, WindowKind, apply_streamglass_theme};
 use streamglass_ui::windows::{AboutWindow, ConnectDeviceWindow, SettingsWindow, ToolsWindow};
 use streamglass_ui::workbench::sidebar::domain_node_id;
 use streamglass_ui::workbench::{WorkbenchRoot, traffic_table};
-use streamglass_ui::{MockBridge, SharedBridge};
+use streamglass_ui::{MockBridge, MockDeviceFeatures, SharedBridge};
 
 /// Fixed epoch (2026-01-01T00:00:00Z) so every run renders identical data.
 const T0: f64 = 1_767_225_600.0;
@@ -88,10 +97,14 @@ struct HarnessBridge {
 impl HarnessBridge {
     fn new(data_dir: PathBuf) -> Self {
         let populated = fixtures::populated_snapshot();
-        let inner = MockBridge::new(data_dir.clone()).with_snapshot(populated.clone());
+        let inner = MockBridge::new(data_dir.clone())
+            .with_snapshot(populated.clone())
+            .with_device_catalog(fixtures::device_catalog())
+            .with_device_features(fixtures::device_features());
         for record in fixtures::details() {
             inner.insert_detail(record);
         }
+        inner.insert_device_apps(fixtures::IOS_ID, fixtures::device_apps());
         Self {
             inner,
             data_dir,
@@ -113,48 +126,22 @@ impl HarnessBridge {
     }
 }
 
-impl UiBackendBridge for HarnessBridge {
+impl LifecycleBridge for HarnessBridge {
     fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
     }
     fn snapshot(&self) -> BridgeResult<EngineSnapshot> {
         Ok(self.snapshot.lock().clone())
     }
-    fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
-        Ok(self.traffic_tools.clone())
-    }
-    fn get_productivity(&self) -> BridgeResult<ProductivityConfig> {
-        Ok(self.productivity.clone())
-    }
-    fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>> {
-        Ok(self.codecs.clone())
-    }
-    fn repeat_jobs(&self) -> BridgeResult<Value> {
-        Ok(self.jobs.clone())
-    }
-    fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>> {
-        Ok(self.sessions.clone())
-    }
-    fn workspaces_list(&self) -> BridgeResult<WorkspaceList> {
-        Ok(self.workspaces.clone())
-    }
-    fn devices_inventory(&self) -> BridgeResult<DeviceInventory> {
-        Ok(self.inventory.lock().clone())
-    }
-    fn mcp_status(&self) -> BridgeResult<McpStatus> {
-        Ok(self.mcp.clone())
-    }
-    fn approvals(&self) -> BridgeResult<Vec<ApprovalRequest>> {
-        Ok(self.approvals.lock().clone())
-    }
-    fn mcp_copy_config(&self) -> BridgeResult<String> {
-        Ok("{\"mcpServers\":{\"streamglass\":{\"url\":\"http://127.0.0.1:8900/mcp\"}}}".into())
-    }
-
     delegate! {
         fn subscribe(&self, sink: UiEventSink) -> ();
         fn about_info(&self) -> BridgeResult<AboutInfo>;
         fn update_status(&self, force: bool) -> BridgeResult<Option<UpdateInfo>>;
+    }
+}
+
+impl CaptureBridge for HarnessBridge {
+    delegate! {
         fn toggle_capture(&self) -> BridgeResult<SettingsSnapshot>;
         fn toggle_proxy(&self) -> BridgeResult<SettingsSnapshot>;
         fn clear_captures(&self, device: Option<String>) -> BridgeResult<usize>;
@@ -169,34 +156,98 @@ impl UiBackendBridge for HarnessBridge {
         fn load_all_events(&self, id: String) -> BridgeResult<Vec<SseEvent>>;
         fn search(&self, request: SearchRequest) -> BridgeResult<SearchResponse>;
         fn device_names(&self, addresses: Vec<String>) -> BridgeResult<BTreeMap<String, String>>;
+    }
+}
+
+impl SettingsBridge for HarnessBridge {
+    delegate! {
         fn settings_update(&self, update: SettingsUpdate) -> BridgeResult<SettingsSnapshot>;
         fn settings_resolve_lan_device(&self, address: String, allow: bool) -> BridgeResult<()>;
         fn settings_forget_lan_device(&self, address: String) -> BridgeResult<()>;
+    }
+}
+
+impl RulesBridge for HarnessBridge {
+    delegate! {
         fn save_rules(&self, kind: RuleKind, rules: Vec<Rule>, expected_revision: u64) -> BridgeResult<u64>;
         fn rules_import(&self, bundles: Vec<Value>) -> BridgeResult<RuleImportSummary>;
         fn rules_create_folder(&self, input: FolderMutation) -> BridgeResult<RuleFolder>;
         fn rules_update_folder(&self, id: String, input: FolderMutation) -> BridgeResult<RuleFolder>;
         fn rules_delete_folder(&self, id: String) -> BridgeResult<()>;
+    }
+}
+
+impl TrafficToolsBridge for HarnessBridge {
+    fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
+        Ok(self.traffic_tools.clone())
+    }
+    fn get_productivity(&self) -> BridgeResult<ProductivityConfig> {
+        Ok(self.productivity.clone())
+    }
+    fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>> {
+        Ok(self.codecs.clone())
+    }
+    delegate! {
         fn save_traffic_tools(&self, config: TrafficRulesConfig, expected_revision: u64) -> BridgeResult<u64>;
         fn save_scenarios(&self, scenarios: Vec<ScenarioConfig>) -> BridgeResult<()>;
         fn save_codecs(&self, codecs: Vec<CodecProfile>) -> BridgeResult<()>;
         fn set_codec_key(&self, codec_id: String, key: String) -> BridgeResult<()>;
         fn save_productivity(&self, config: ProductivityConfig, expected_revision: u64) -> BridgeResult<u64>;
+    }
+}
+
+impl GatesBridge for HarnessBridge {
+    fn approvals(&self) -> BridgeResult<Vec<ApprovalRequest>> {
+        Ok(self.approvals.lock().clone())
+    }
+    delegate! {
         fn resolve_gate(&self, token: String, resolution: GateResolution) -> BridgeResult<()>;
         fn approve_mcp(&self, id: String, decision: ApprovalDecision) -> BridgeResult<()>;
         fn approve_lan(&self, address: String, decision: ApprovalDecision) -> BridgeResult<()>;
+    }
+}
+
+impl ReplayBridge for HarnessBridge {
+    fn repeat_jobs(&self) -> BridgeResult<Value> {
+        Ok(self.jobs.clone())
+    }
+    delegate! {
         fn replay(&self, request: Value) -> BridgeResult<String>;
         fn repeat_start(&self, config: Value) -> BridgeResult<String>;
         fn repeat_cancel(&self, job_id: String) -> BridgeResult<()>;
+    }
+}
+
+impl SessionsBridge for HarnessBridge {
+    fn sessions_list(&self) -> BridgeResult<Vec<CaptureSessionMeta>> {
+        Ok(self.sessions.clone())
+    }
+    delegate! {
         fn sessions_save(&self, name: String) -> BridgeResult<CaptureSessionMeta>;
         fn sessions_get(&self, id: String) -> BridgeResult<Value>;
         fn sessions_delete(&self, id: String) -> BridgeResult<()>;
         fn sessions_import(&self, bytes: Vec<u8>) -> BridgeResult<CaptureSessionMeta>;
         fn sessions_export(&self, id: String) -> BridgeResult<ExportPayload>;
+    }
+}
+
+impl WorkspacesBridge for HarnessBridge {
+    fn workspaces_list(&self) -> BridgeResult<WorkspaceList> {
+        Ok(self.workspaces.clone())
+    }
+    delegate! {
         fn workspaces_save(&self, id: Option<String>, name: String) -> BridgeResult<WorkspaceList>;
         fn workspaces_load(&self, id: String) -> BridgeResult<WorkspaceList>;
         fn workspaces_rename(&self, id: String, name: String) -> BridgeResult<WorkspaceList>;
         fn workspaces_delete(&self, id: String) -> BridgeResult<WorkspaceList>;
+    }
+}
+
+impl DevicesSetupBridge for HarnessBridge {
+    fn devices_inventory(&self) -> BridgeResult<DeviceInventory> {
+        Ok(self.inventory.lock().clone())
+    }
+    delegate! {
         fn devices_watch(&self, enabled: bool) -> BridgeResult<()>;
         fn devices_list(&self, options: Value) -> BridgeResult<Value>;
         fn devices_connect(&self, input: Value) -> BridgeResult<Value>;
@@ -210,9 +261,45 @@ impl UiBackendBridge for HarnessBridge {
         fn devices_cancel_adb_pairing(&self, input: Value) -> BridgeResult<Value>;
         fn devices_setup_site(&self, input: Value) -> BridgeResult<Value>;
         fn devices_reboot_simulator(&self, input: Value) -> BridgeResult<Value>;
+    }
+}
+
+impl DeviceControlBridge for HarnessBridge {
+    delegate! {
+        fn device_catalog(&self) -> BridgeResult<DeviceCatalog>;
+        fn device_apps(&self, device_id: String) -> BridgeResult<Vec<DeviceApp>>;
+        fn device_perform(&self, device_id: String, action: DeviceAction) -> BridgeResult<ActionOutcome>;
+        fn device_media(&self, device_id: Option<String>, limit: usize) -> BridgeResult<Vec<DeviceMedia>>;
+        fn device_activity(&self, device_id: Option<String>, limit: usize) -> BridgeResult<Vec<ActivityEntry>>;
+        fn device_logs(&self, device_id: String, query: LogQuery) -> BridgeResult<LogBatch>;
+        fn device_files(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<Vec<FileEntry>>;
+        fn device_read_file(&self, device_id: String, bundle_id: String, path: StoragePath) -> BridgeResult<FileContents>;
+        fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
+        fn device_frame(&self, device_id: String) -> BridgeResult<Vec<u8>>;
+        fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport>;
+        fn device_profile(&self, device_id: String, app_id: String) -> BridgeResult<ProfileSample>;
+        fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>>;
+        fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome>;
+        fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()>;
+    }
+}
+
+impl AgentBridge for HarnessBridge {
+    fn mcp_status(&self) -> BridgeResult<McpStatus> {
+        Ok(self.mcp.clone())
+    }
+    fn mcp_copy_config(&self) -> BridgeResult<String> {
+        Ok("{\"mcpServers\":{\"streamglass\":{\"url\":\"http://127.0.0.1:8900/mcp\"}}}".into())
+    }
+    delegate! {
         fn mcp_set_enabled(&self, enabled: bool) -> BridgeResult<McpStatus>;
         fn mcp_rotate_token(&self) -> BridgeResult<McpStatus>;
         fn mcp_forget_redirect(&self, target: String) -> BridgeResult<McpStatus>;
+    }
+}
+
+impl ExportBridge for HarnessBridge {
+    delegate! {
         fn export_record(&self, id: String, kind: ExportKind) -> BridgeResult<ExportPayload>;
         fn export_all(&self) -> BridgeResult<ExportPayload>;
         fn export_bundle(&self, ids: Vec<String>, kind: Option<ExportKind>) -> BridgeResult<ExportPayload>;
@@ -1029,6 +1116,253 @@ mod fixtures {
             .unwrap_or_default()
     }
 
+    /// A booted and a shut-down iOS simulator with every quick action available.
+    pub fn device_catalog() -> DeviceCatalog {
+        let caps = json!([
+            "power",
+            "screenshot",
+            "recording",
+            "openUrl",
+            "push",
+            "appearance",
+            "permissions",
+            "clearData",
+            "appLifecycle",
+            "listApps",
+            "location",
+            "accessibility",
+            "logs",
+            "storage",
+            "viewTree",
+            "mirror",
+            "input",
+            "profiler"
+        ]);
+        let android_caps = json!([
+            "power",
+            "screenshot",
+            "recording",
+            "openUrl",
+            "push",
+            "appearance",
+            "permissions",
+            "clearData",
+            "appLifecycle",
+            "listApps",
+            "location",
+            "locationRoute",
+            "accessibility",
+            "airplaneMode",
+            "emulatorNetwork",
+            "logs",
+            "storage",
+            "viewTree",
+            "mirror",
+            "input",
+            "profiler"
+        ]);
+        serde_json::from_value(json!({
+            "devices": [
+                {
+                    "id": IOS_ID,
+                    "kind": "iosSimulator",
+                    "name": "iPhone 16 Pro",
+                    "osVersion": "iOS 18.2",
+                    "model": "iPhone17,1",
+                    "state": "booted",
+                    "capabilities": caps,
+                    "recording": false
+                },
+                {
+                    "id": "ios-simulator:0A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9",
+                    "kind": "iosSimulator",
+                    "name": "iPad Air 11-inch (M2)",
+                    "osVersion": "iOS 18.2",
+                    "model": "iPad14,8",
+                    "state": "shutdown",
+                    "capabilities": caps,
+                    "recording": false
+                },
+                {
+                    "id": ANDROID_ID,
+                    "kind": "androidEmulator",
+                    "name": "Pixel 9 emulator",
+                    "osVersion": "Android 15",
+                    "model": "sdk_gphone64_arm64",
+                    "state": "booted",
+                    "capabilities": android_caps,
+                    "recording": false
+                }
+            ],
+            "sources": [{ "kind": "iosSimulator", "available": true, "error": null }]
+        }))
+        .expect("device catalog fixture")
+    }
+
+    /// A synthetic phone screen drawn with flat colour blocks; nothing here is a real capture.
+    fn phone_frame() -> PathBuf {
+        let path = std::env::temp_dir().join("streamglass-harness-phone-frame.png");
+        let mut image = image::RgbaImage::from_pixel(402, 874, image::Rgba([244, 246, 250, 255]));
+        let mut block = |x: u32, y: u32, w: u32, h: u32, color: [u8; 4]| {
+            for py in y..(y + h).min(874) {
+                for px in x..(x + w).min(402) {
+                    image.put_pixel(px, py, image::Rgba(color));
+                }
+            }
+        };
+        block(0, 0, 402, 96, [52, 120, 246, 255]);
+        block(24, 120, 260, 34, [225, 230, 240, 255]);
+        block(24, 180, 354, 180, [208, 216, 232, 255]);
+        block(24, 380, 354, 96, [225, 230, 240, 255]);
+        block(24, 640, 354, 52, [52, 120, 246, 255]);
+        image.save(&path).expect("write synthetic frame");
+        path
+    }
+
+    pub fn device_features() -> MockDeviceFeatures {
+        let line = |seq: u64, level: LogLevel, tag: &str, message: &str| LogLine {
+            seq,
+            time: format!("09:41:{:02}.{:03}", seq * 3 % 60, seq * 37 % 1000),
+            level,
+            process: "TravelDemo".into(),
+            pid: Some(4127),
+            tag: tag.into(),
+            message: message.into(),
+        };
+        let logs = vec![
+            line(
+                1,
+                LogLevel::Info,
+                "com.example.travel:app",
+                "Launched with 3 saved trips",
+            ),
+            line(
+                2,
+                LogLevel::Debug,
+                "com.example.travel:net",
+                "GET /v2/me finished in 182 ms",
+            ),
+            line(
+                3,
+                LogLevel::Info,
+                "com.example.travel:search",
+                "Searching Jakarta to Bali, 2 adults",
+            ),
+            line(
+                4,
+                LogLevel::Warning,
+                "com.example.travel:net",
+                "Slow response from api.travelmate.test (2.4 s)",
+            ),
+            line(
+                5,
+                LogLevel::Debug,
+                "com.example.travel:cache",
+                "Loaded 24 fares from the cache",
+            ),
+            line(
+                6,
+                LogLevel::Error,
+                "com.example.travel:pay",
+                "Payment sheet could not open: no saved card",
+            ),
+            line(
+                7,
+                LogLevel::Info,
+                "com.example.travel:app",
+                "Moved to the background",
+            ),
+        ];
+        let entry = |name: &str, path: &str, is_dir: bool, size: Option<u64>| FileEntry {
+            name: name.into(),
+            path: StoragePath::parse(path).expect("fixture path"),
+            is_dir,
+            size,
+            modified: Some("2026-01-01 09:41".into()),
+        };
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            String::new(),
+            vec![
+                entry("Documents", "Documents", true, None),
+                entry("Library", "Library", true, None),
+                entry("tmp", "tmp", true, None),
+            ],
+        );
+        files.insert(
+            "Documents".into(),
+            vec![
+                entry("trips.json", "Documents/trips.json", false, Some(4_812)),
+                entry("profile.plist", "Documents/profile.plist", false, Some(932)),
+                entry(
+                    "receipt-0412.pdf",
+                    "Documents/receipt-0412.pdf",
+                    false,
+                    Some(128_400),
+                ),
+            ],
+        );
+        let view_tree = serde_json::from_value(json!({
+            "root": {
+                "role": "Window", "label": null, "value": null, "identifier": null,
+                "frame": {"x": 0.0, "y": 0.0, "width": 402.0, "height": 874.0},
+                "interactive": false,
+                "children": [
+                    {"role": "Button", "label": "Search flights", "value": null, "identifier": "search",
+                     "frame": {"x": 24.0, "y": 640.0, "width": 354.0, "height": 52.0},
+                     "interactive": true, "children": []},
+                    {"role": "Button", "label": null, "value": null, "identifier": "close",
+                     "frame": {"x": 350.0, "y": 70.0, "width": 28.0, "height": 28.0},
+                     "interactive": true, "children": []},
+                    {"role": "StaticText", "label": "Where to next?", "value": null, "identifier": null,
+                     "frame": {"x": 24.0, "y": 120.0, "width": 260.0, "height": 34.0},
+                     "interactive": false, "children": []}
+                ]
+            },
+            "pointsPerUnit": 1.0, "minTarget": 44.0, "truncated": false,
+            "issues": [
+                {"kind": "missingLabel", "path": [1], "role": "Button", "detail": "This button has no label for screen readers."},
+                {"kind": "smallTarget", "path": [1], "role": "Button", "detail": "28 by 28 points; aim for at least 44."}
+            ],
+            "note": null
+        }))
+        .expect("view tree fixture");
+        MockDeviceFeatures {
+            logs: Some(logs),
+            files,
+            view_tree: Some(view_tree),
+            frame: Some(phone_frame()),
+            input: Some(InputSupport::Ready),
+            input_by_device: std::collections::HashMap::from([(
+                IOS_ID.to_string(),
+                InputSupport::ViewOnly {
+                    reason: "Touching the iPhone screen needs a free helper tool that is not installed yet. Press Install in the box above. You can still watch the screen.".into(),
+                },
+            )]),
+            ..MockDeviceFeatures::default()
+        }
+    }
+
+    pub fn device_apps() -> Vec<DeviceApp> {
+        serde_json::from_value(json!([
+            {
+                "id": "app:ios-simulator:com.example.travel",
+                "bundleId": "com.example.travel",
+                "name": "Travel Demo",
+                "version": "4.12.0",
+                "userInstalled": true
+            },
+            {
+                "id": "app:ios-simulator:com.apple.mobilesafari",
+                "bundleId": "com.apple.mobilesafari",
+                "name": "Safari",
+                "version": "18.2",
+                "userInstalled": false
+            }
+        ]))
+        .expect("device apps fixture")
+    }
+
     /// Device inventory with a connected iOS simulator, a running Android emulator and LAN enabled.
     pub fn inventory() -> DeviceInventory {
         serde_json::from_value(json!({
@@ -1376,6 +1710,7 @@ impl Harness {
         let data_dir = self.data_dir.clone();
         let inventory = self.bridge.inventory.lock().clone();
         let mcp = self.bridge.mcp.clone();
+        let catalog = self.bridge.device_catalog().ok();
         self.cx.update(|cx| {
             apply_streamglass_theme(mode, None, cx);
             let store = streamglass_ui::store(cx);
@@ -1390,6 +1725,7 @@ impl Harness {
                 // Never let a queued route reach the window manager (it would open on-screen windows).
                 fresh.pending_routes.clear();
                 fresh.device_inventory = Some(inventory);
+                fresh.device_catalog = catalog;
                 fresh.mcp_status = Some(mcp);
                 tweak(&mut fresh);
                 *s = fresh;
@@ -1484,6 +1820,9 @@ impl Harness {
                 "image looks blank ({} sampled colors)",
                 colors.len()
             ));
+        }
+        if name.starts_with("snap-") {
+            check_snapshot(name, w, h, image.as_raw())?;
         }
         let path = self.out_dir.join(format!("{name}.png"));
         image
@@ -2221,6 +2560,374 @@ fn run_scenes(h: &mut Harness) {
     );
 }
 
+/// Compare a `snap-*` screenshot with its committed fingerprint (`SG_SNAPSHOT_DIR`), or write
+/// it when `SG_SNAPSHOT_UPDATE` is set. Without `SG_SNAPSHOT_DIR` nothing is checked.
+fn check_snapshot(name: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    use streamglass_ui::snapshot::Fingerprint;
+    let Some(dir) = std::env::var_os("SG_SNAPSHOT_DIR").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let print = Fingerprint::from_rgba(width as usize, height as usize, rgba)
+        .map_err(|error| format!("{error:?}"))?;
+    let path = dir.join(format!("{name}.fp"));
+    if std::env::var_os("SG_SNAPSHOT_UPDATE").is_some() {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        return std::fs::write(&path, print.to_text())
+            .map_err(|e| format!("write {}: {e}", path.display()));
+    }
+    let stored = std::fs::read_to_string(&path).map_err(|_| {
+        format!(
+            "no committed fingerprint at {}; run with SG_SNAPSHOT_UPDATE=1 to create it",
+            path.display()
+        )
+    })?;
+    let expected = Fingerprint::from_text(&stored).map_err(|error| format!("{error:?}"))?;
+    let diff = print.compare(&expected);
+    if diff.is_within_tolerance() {
+        Ok(())
+    } else {
+        Err(format!(
+            "layout changed: average {:.2}, worst cell {} at column {} row {}",
+            diff.mean, diff.worst_cell, diff.worst_at.0, diff.worst_at.1
+        ))
+    }
+}
+
+/// Every device section on iPhone and Android, in light and dark, at a small and a large
+/// window, with the device tools on, plus the Network view with them off.
+fn snapshot_scenes(h: &mut Harness) {
+    use fixtures::{ANDROID_ID, IOS_ID};
+    let platforms = [("ios", IOS_ID), ("android", ANDROID_ID)];
+    let themes = [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)];
+    let sizes = [("small", (860.0, 600.0)), ("large", (1480.0, 940.0))];
+    for (platform, device) in platforms {
+        for (theme, mode) in themes {
+            for (size_name, size) in sizes {
+                for (tools, section) in ShellSection::ALL
+                    .into_iter()
+                    .map(|section| (true, section))
+                    .chain([(false, ShellSection::Network)])
+                {
+                    let tools_tag = if tools { "on" } else { "off" };
+                    let name = format!(
+                        "snap-{platform}-{theme}-{size_name}-{tools_tag}-{}",
+                        section.as_str()
+                    );
+                    h.main_scene(
+                        &name,
+                        size,
+                        mode,
+                        fixtures::populated_snapshot(),
+                        move |s| {
+                            s.device_shell_override = Some(tools);
+                            s.filters.device = Some(device.to_string());
+                            s.prefs.device_shell.section = section;
+                            if matches!(section, ShellSection::Storage | ShellSection::Profiler)
+                                && device == IOS_ID
+                            {
+                                s.filters.application =
+                                    Some("app:ios-simulator:com.example.travel".into());
+                            }
+                            if section == ShellSection::Profiler && device == ANDROID_ID {
+                                s.filters.application =
+                                    Some("app:android:com.example.travel".into());
+                            }
+                        },
+                        |h, main| h.settle(main.handle),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A tools card on the page background, for the install-button scenes.
+struct ToolsFrame(Entity<streamglass_ui::workbench::tools_card::ToolsCard>);
+
+impl Render for ToolsFrame {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = streamglass_ui::theme::ActiveStreamglassTheme::palette(cx);
+        div()
+            .size_full()
+            .p(px(32.))
+            .bg(palette.bg.to_hsla())
+            .child(self.0.clone())
+    }
+}
+
+/// Each state of the tools card, in light and dark at a small and a large width.
+fn tool_scenes(h: &mut Harness) {
+    use std::collections::HashMap;
+    use streamglass_platform::tooling::{
+        InstallFacts, InstallOutcome, Tool, ToolReport, ToolState, install_plan,
+    };
+    use streamglass_ui::workbench::tools_plan::{Progress, finished_message};
+    let facts = |brew: bool, clt: bool| InstallFacts {
+        brew: brew.then(|| "/opt/homebrew/bin/brew".to_string()),
+        command_line_tools: clt,
+    };
+    let missing = |tool: Tool, f: &InstallFacts| ToolReport {
+        tool,
+        state: ToolState::Missing,
+        plan: Some(install_plan(tool, f)),
+    };
+    let ready = |tool: Tool| ToolReport {
+        tool,
+        state: ToolState::Ready,
+        plan: None,
+    };
+    type Case = (
+        &'static str,
+        Vec<Tool>,
+        Vec<ToolReport>,
+        HashMap<Tool, Progress>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "android-missing",
+            vec![Tool::AndroidTools],
+            vec![missing(Tool::AndroidTools, &facts(true, true))],
+            HashMap::new(),
+        ),
+        (
+            "android-no-homebrew",
+            vec![Tool::AndroidTools],
+            vec![missing(Tool::AndroidTools, &facts(false, true))],
+            HashMap::new(),
+        ),
+        (
+            "installing",
+            vec![Tool::AndroidTools],
+            vec![missing(Tool::AndroidTools, &facts(true, true))],
+            HashMap::from([(Tool::AndroidTools, Progress::Installing)]),
+        ),
+        (
+            "installed",
+            vec![Tool::AndroidTools],
+            vec![ready(Tool::AndroidTools)],
+            HashMap::from([(
+                Tool::AndroidTools,
+                Progress::Finished(finished_message(&InstallOutcome::Installed)),
+            )]),
+        ),
+        (
+            "failed",
+            vec![Tool::Idb],
+            vec![missing(Tool::Idb, &facts(true, true))],
+            HashMap::from([(
+                Tool::Idb,
+                Progress::Failed(
+                    "Installing iPhone touch tool did not work. You can press the button to try again, or install it yourself from the download page. Details: Error: no network".into(),
+                ),
+            )]),
+        ),
+        (
+            "apple-dialog",
+            vec![Tool::AppleTools],
+            vec![missing(Tool::AppleTools, &facts(true, false))],
+            HashMap::new(),
+        ),
+        (
+            "apple-xcode",
+            vec![Tool::AppleTools],
+            vec![missing(Tool::AppleTools, &facts(true, true))],
+            HashMap::new(),
+        ),
+    ];
+    let themes = [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)];
+    let sizes = [("small", (860.0, 480.0)), ("large", (1480.0, 400.0))];
+    for (case, wanted, reports, progress) in cases {
+        for (theme, mode) in themes {
+            for (size_name, size) in sizes {
+                let (wanted, reports, progress) =
+                    (wanted.clone(), reports.clone(), progress.clone());
+                let apple = wanted
+                    .iter()
+                    .any(|t| t.family() == streamglass_platform::tooling::ToolFamily::Apple);
+                let device = if apple {
+                    fixtures::IOS_ID
+                } else {
+                    fixtures::ANDROID_ID
+                };
+                h.view_scene(
+                    &format!("snap-tools-{case}-{theme}-{size_name}"),
+                    WindowKind::Main,
+                    size,
+                    mode,
+                    fixtures::populated_snapshot(),
+                    move |s| {
+                        s.device_shell_override = Some(true);
+                        s.filters.device = Some(device.to_string());
+                    },
+                    move |_, cx| {
+                        let card = cx.new(|_| {
+                            streamglass_ui::workbench::tools_card::ToolsCard::with_state(
+                                wanted, reports, progress,
+                            )
+                        });
+                        ToolsFrame(card)
+                    },
+                    |h, handle, _| h.settle(handle),
+                );
+            }
+        }
+    }
+}
+
+/// A profiler page on the page background, holding fixed readings.
+struct ProfilerFrame(Entity<streamglass_ui::workbench::panels::profiler::ProfilerPanel>);
+
+impl Render for ProfilerFrame {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.0.clone())
+    }
+}
+
+/// The profiler with a full history: steady use, growing memory, and an app that can't be read.
+fn profiler_scenes(h: &mut Harness) {
+    use streamglass_platform::device_control::ProfileSample;
+    use streamglass_ui::workbench::profile_plan::{History, Snapshot};
+    const MB: u64 = 1024 * 1024;
+    let readings = |memory: Box<dyn Fn(usize) -> u64>, smooth: Option<f32>| {
+        History::from_samples((0..60).map(|i| ProfileSample {
+            cpu_percent: 8. + ((i * 7) % 23) as f32 + if (20..28).contains(&i) { 40. } else { 0. },
+            memory_bytes: memory(i),
+            smooth_percent: smooth,
+        }))
+    };
+    type Make = Box<dyn Fn() -> (History, Option<Snapshot>, Option<f32>, u32, Option<String>)>;
+    let cases: Vec<(&str, Make)> = vec![
+        (
+            "steady",
+            Box::new(move || {
+                let h = readings(Box::new(|i| (180 + (i as u64 * 5) % 9) * MB), Some(91.3));
+                (h, Some(Snapshot { bytes: 176 * MB }), Some(91.3), 0, None)
+            }),
+        ),
+        (
+            "growing",
+            Box::new(move || {
+                let h = readings(Box::new(|i| (150 + i as u64 * 2) * MB), Some(88.0));
+                (h, None, Some(88.0), 0, None)
+            }),
+        ),
+        (
+            "trouble",
+            Box::new(|| {
+                (
+                    History::default(),
+                    None,
+                    None,
+                    3,
+                    Some(
+                        "com.example.travel is not running. Open the app on the device first."
+                            .into(),
+                    ),
+                )
+            }),
+        ),
+    ];
+    let themes = [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)];
+    let sizes = [("small", (860.0, 640.0)), ("large", (1480.0, 940.0))];
+    for (case, make) in &cases {
+        for (platform, device, prefix) in [
+            (
+                "ios",
+                fixtures::IOS_ID,
+                "app:ios-simulator:com.example.travel",
+            ),
+            (
+                "android",
+                fixtures::ANDROID_ID,
+                "app:android:com.example.travel",
+            ),
+        ] {
+            for (theme, mode) in themes {
+                for (size_name, size) in sizes {
+                    let (history, snapshot, smooth, failures, error) = make();
+                    let smooth = if platform == "ios" { None } else { smooth };
+                    h.view_scene(
+                        &format!("snap-profiler-{case}-{platform}-{theme}-{size_name}"),
+                        WindowKind::Main,
+                        size,
+                        mode,
+                        fixtures::populated_snapshot(),
+                        move |s| {
+                            s.device_shell_override = Some(true);
+                            s.filters.device = Some(device.to_string());
+                            s.filters.application = Some(prefix.to_string());
+                            s.prefs.device_shell.section = ShellSection::Profiler;
+                        },
+                        move |_, cx| {
+                            let panel = cx.new(|_| {
+                                streamglass_ui::workbench::panels::profiler::ProfilerPanel::with_readings(
+                                    history, snapshot, smooth, failures, error,
+                                )
+                            });
+                            ProfilerFrame(panel)
+                        },
+                        |h, handle, _| h.settle(handle),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn shell_scenes(h: &mut Harness) {
+    use fixtures::{ANDROID_ID, IOS_ID};
+    let main_size = (1440.0, 860.0);
+    let contexts: [(&str, Option<&'static str>, ThemeMode); 3] = [
+        ("ios-dark", Some(IOS_ID), ThemeMode::Dark),
+        ("ios-light", Some(IOS_ID), ThemeMode::Light),
+        ("android-dark", Some(ANDROID_ID), ThemeMode::Dark),
+    ];
+    for (tag, device, mode) in contexts {
+        for section in ShellSection::ALL {
+            let name = format!("shell-{tag}-{}", section.as_str());
+            h.main_scene(
+                &name,
+                main_size,
+                mode,
+                fixtures::populated_snapshot(),
+                move |s| {
+                    s.device_shell_override = Some(true);
+                    s.filters.device = device.map(str::to_string);
+                    s.prefs.device_shell.section = section;
+                    if section == ShellSection::Storage && device == Some(IOS_ID) {
+                        s.filters.application = Some("app:ios-simulator:com.example.travel".into());
+                    }
+                },
+                |h, main| h.settle(main.handle),
+            );
+        }
+    }
+    for (name, device, size) in [
+        ("shell-all-devices-overview", None, main_size),
+        ("shell-this-mac-overview", Some("127.0.0.1"), main_size),
+        ("shell-ios-narrow-overview", Some(IOS_ID), (900.0, 700.0)),
+        ("shell-ios-narrow-simulate", Some(IOS_ID), (900.0, 700.0)),
+    ] {
+        let section = if name.ends_with("simulate") {
+            ShellSection::Simulate
+        } else {
+            ShellSection::Overview
+        };
+        h.main_scene(
+            name,
+            size,
+            ThemeMode::Dark,
+            fixtures::populated_snapshot(),
+            move |s| {
+                s.device_shell_override = Some(true);
+                s.filters.device = device.map(str::to_string);
+                s.prefs.device_shell.section = section;
+            },
+            |h, main| h.settle(main.handle),
+        );
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(out_dir) = args.next().map(PathBuf::from) else {
@@ -2247,6 +2954,10 @@ fn main() {
         out_dir.display()
     );
     run_scenes(&mut harness);
+    shell_scenes(&mut harness);
+    snapshot_scenes(&mut harness);
+    tool_scenes(&mut harness);
+    profiler_scenes(&mut harness);
 
     println!(
         "\n{} screenshots, {} failures",

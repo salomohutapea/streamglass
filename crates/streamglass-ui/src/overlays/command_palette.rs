@@ -516,7 +516,7 @@ impl CommandPalette {
     /// Creates and focuses the command palette input with commands for the current store state.
     #[must_use]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = ui::input(window, cx, "Command…", "");
+        let input = ui::input(window, cx, "Command", "");
         input.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe_in(
             &input,

@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::state::is_loopback_device_id;
+use crate::theme::Platform;
 
 /// Environment override: `1` forces the shell on, `0` forces it off, anything else defers to
 /// the saved preference.
@@ -27,11 +28,13 @@ pub enum ShellSection {
     Storage,
     Simulate,
     Inspect,
+    Profiler,
+    Screen,
 }
 
 impl ShellSection {
-    /// Rail order; `⌃1`..`⌃7` follow it.
-    pub const ALL: [Self; 7] = [
+    /// Rail order; `⌃1`..`⌃9` follow it.
+    pub const ALL: [Self; 9] = [
         Self::Overview,
         Self::Activity,
         Self::Network,
@@ -39,6 +42,8 @@ impl ShellSection {
         Self::Storage,
         Self::Simulate,
         Self::Inspect,
+        Self::Profiler,
+        Self::Screen,
     ];
 
     #[must_use]
@@ -51,6 +56,8 @@ impl ShellSection {
             Self::Storage => "Storage",
             Self::Simulate => "Simulate",
             Self::Inspect => "Inspect",
+            Self::Profiler => "Profiler",
+            Self::Screen => "Screen",
         }
     }
 
@@ -64,6 +71,8 @@ impl ShellSection {
             Self::Storage => "storage",
             Self::Simulate => "simulate",
             Self::Inspect => "inspect",
+            Self::Profiler => "profiler",
+            Self::Screen => "screen",
         }
     }
 
@@ -83,6 +92,8 @@ impl ShellSection {
             Self::Storage => "⌃5",
             Self::Simulate => "⌃6",
             Self::Inspect => "⌃7",
+            Self::Profiler => "⌃8",
+            Self::Screen => "⌃9",
         }
     }
 
@@ -91,12 +102,14 @@ impl ShellSection {
     pub fn summary(self) -> &'static str {
         match self {
             Self::Overview => "The device, the app and quick actions at a glance.",
-            Self::Activity => "One timeline of requests, log lines and device actions.",
-            Self::Network => "Captured traffic, breakpoints, scripts and tools.",
-            Self::Logs => "A live log stream with level, tag and text filters.",
-            Self::Storage => "UserDefaults, SharedPreferences, SQLite and files for the app.",
-            Self::Simulate => "Location, routes, offline mode and network conditions.",
-            Self::Inspect => "View hierarchy, accessibility audit and design overlays.",
+            Self::Activity => "Everything that happened on this device, newest first.",
+            Self::Network => "Requests the app made, with tools to pause and change them.",
+            Self::Logs => "Messages the app writes while it runs.",
+            Self::Storage => "Files and saved settings inside the app.",
+            Self::Simulate => "Change location, network speed, text size and contrast.",
+            Self::Inspect => "What is on screen, with an accessibility check.",
+            Self::Profiler => "See how much power and memory an app is using.",
+            Self::Screen => "Watch the device live and tap, swipe and type on it.",
         }
     }
 }
@@ -112,6 +125,17 @@ pub enum DeviceKind {
     AndroidDevice,
     /// Any other client that reaches the proxy by address (a phone on the LAN, another machine).
     NetworkClient,
+}
+
+impl From<streamglass_platform::device_control::DeviceKind> for DeviceKind {
+    fn from(kind: streamglass_platform::device_control::DeviceKind) -> Self {
+        use streamglass_platform::device_control::DeviceKind as Platform;
+        match kind {
+            Platform::IosSimulator => Self::IosSimulator,
+            Platform::AndroidEmulator => Self::AndroidEmulator,
+            Platform::AndroidDevice => Self::AndroidDevice,
+        }
+    }
 }
 
 impl DeviceKind {
@@ -142,6 +166,16 @@ impl DeviceKind {
             Self::AndroidEmulator => "Android emulator",
             Self::AndroidDevice => "Android device",
             Self::NetworkClient => "Network client",
+        }
+    }
+
+    /// Which platform accent colors the chrome for this kind.
+    #[must_use]
+    pub fn platform(self) -> Platform {
+        match self {
+            Self::IosSimulator => Platform::Apple,
+            Self::AndroidEmulator | Self::AndroidDevice => Platform::Android,
+            _ => Platform::Neutral,
         }
     }
 
@@ -271,7 +305,10 @@ mod tests {
         }
         assert_eq!(ShellSection::parse("network-ish"), None);
         let shortcuts: Vec<_> = ShellSection::ALL.iter().map(|s| s.shortcut()).collect();
-        assert_eq!(shortcuts, ["⌃1", "⌃2", "⌃3", "⌃4", "⌃5", "⌃6", "⌃7"]);
+        assert_eq!(
+            shortcuts,
+            ["⌃1", "⌃2", "⌃3", "⌃4", "⌃5", "⌃6", "⌃7", "⌃8", "⌃9"]
+        );
         assert_eq!(ShellSection::default(), ShellSection::Network);
     }
 

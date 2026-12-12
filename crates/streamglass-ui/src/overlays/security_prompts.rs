@@ -599,11 +599,7 @@ impl OverlayHost {
             Button::new("approval-allow")
                 .px(px(14.0))
                 .primary()
-                .label(if !closing && busy {
-                    "Sending…"
-                } else {
-                    "Allow"
-                })
+                .label(if !closing && busy { "Sending" } else { "Allow" })
                 .disabled(busy)
                 .focus_ring(false)
                 .when(!closing, |b| {
@@ -761,7 +757,7 @@ impl OverlayHost {
                 .px(px(14.0))
                 .primary()
                 .label(if !closing && busy {
-                    "Sending…"
+                    "Sending"
                 } else {
                     "Allow device"
                 })

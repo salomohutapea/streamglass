@@ -831,7 +831,7 @@ impl TrafficTable {
                         PopupMenuItem::new(if inspected {
                             "SSL inspection enabled"
                         } else {
-                            "Enable SSL inspection…"
+                            "Enable SSL inspection"
                         })
                         .icon(IconName::ShieldCheck)
                         .disabled(busy || inspected || host.is_empty())
@@ -869,7 +869,7 @@ impl TrafficTable {
                     }),
                 )
                 .item(
-                    PopupMenuItem::new("Edit and resend…")
+                    PopupMenuItem::new("Edit and resend")
                         .icon(IconName::Send)
                         .disabled(!decrypted)
                         .on_click(move |_, _, cx| {
@@ -890,7 +890,7 @@ impl TrafficTable {
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new("Add breakpoint…")
+                    PopupMenuItem::new("Add breakpoint")
                         .icon(IconName::ListFilter)
                         .disabled(!decrypted)
                         .on_click(move |_, _, cx| {
@@ -903,7 +903,7 @@ impl TrafficTable {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("Create JavaScript rule…")
+                    PopupMenuItem::new("Create JavaScript rule")
                         .icon(IconName::CodeXml)
                         .disabled(!decrypted)
                         .on_click(move |_, _, cx| {
@@ -993,7 +993,7 @@ impl TrafficTable {
                             )
                             .separator()
                             .item(
-                                PopupMenuItem::new("Redacted export…")
+                                PopupMenuItem::new("Redacted export")
                                     .icon(IconName::Share2)
                                     .disabled(!decrypted || many)
                                     .on_click(move |_, _, cx| {
@@ -1021,25 +1021,25 @@ impl TrafficTable {
                                 })
                         };
                         sub.item(tool(
-                            "Save as mock…",
+                            "Save as mock",
                             IconName::PackagePlus,
                             ToolId::CreateMock,
                             true,
                         ))
                         .item(tool(
-                            "Note and highlight…",
+                            "Note and highlight",
                             IconName::StickyNote,
                             ToolId::Notes,
                             false,
                         ))
                         .item(tool(
-                            "Add custom field…",
+                            "Add custom field",
                             IconName::Tags,
                             ToolId::CustomFields,
                             true,
                         ))
                         .item(tool(
-                            "Compare captures…",
+                            "Compare captures",
                             IconName::GitCompare,
                             ToolId::Compare,
                             false,
@@ -1999,7 +1999,7 @@ impl TrafficTable {
                                     .color(palette.muted.to_hsla())
                                     .with_size(px(12.)),
                             )
-                            .child(SharedString::from("Searching…")),
+                            .child(SharedString::from("Searching")),
                     )
                 })
                 .into_any_element();
@@ -2037,7 +2037,7 @@ impl TrafficTable {
                         .color(palette.muted.to_hsla())
                         .with_size(px(12.)),
                 )
-                .child(SharedString::from("Searching…"))
+                .child(SharedString::from("Searching"))
         };
         // Keyed only by the empty-state kind so toggling the subtle searching indicator inside
         // `NoMatches` never swaps the block or replays `fade_in`.

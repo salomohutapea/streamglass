@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 streamglass-core.workspace = true
 streamglass-proxy.workspace = true
+streamglass-platform.workspace = true
 axum.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

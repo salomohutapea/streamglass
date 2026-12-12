@@ -305,7 +305,11 @@ pub fn row_preview(event: &SseEvent) -> String {
         }
     }
     match out.char_indices().nth(ROW_PREVIEW) {
-        Some((cut, _)) => format!("{}…", &out[..cut]),
+        Some((cut, _)) => {
+            let mut shortened = out[..cut].to_string();
+            shortened.push('…');
+            shortened
+        }
         None => out,
     }
 }
@@ -476,7 +480,7 @@ impl InspectorPanel {
                         Button::new("sse-load-all-events")
                             .xsmall()
                             .label(if loading {
-                                "Loading…"
+                                "Loading"
                             } else {
                                 "Load all events"
                             })
@@ -535,7 +539,7 @@ impl InspectorPanel {
                                     .text_size(px(typography::BASE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text.to_hsla())
-                                    .child("Waiting for SSE events…"),
+                                    .child("Waiting for SSE events"),
                             ),
                     )
                     .child(
