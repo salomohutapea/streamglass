@@ -195,7 +195,7 @@ impl InspectPanel {
                         .text_size(px(typography::LABEL))
                         .text_color(palette.muted.to_hsla())
                         .child(if self.reading_picture {
-                            "Taking a picture…"
+                            "Taking a picture"
                         } else {
                             "No picture yet"
                         }),
@@ -553,7 +553,7 @@ impl SectionPanel for InspectPanel {
         vec![
             SignalButton::new("inspect-tool-capture")
                 .label(if self.reading_tree {
-                    "Reading…"
+                    "Reading"
                 } else {
                     "Capture"
                 })
@@ -652,7 +652,7 @@ impl Render for InspectPanel {
                         Some(
                             SignalButton::new("inspect-capture")
                                 .label(if self.reading_tree {
-                                    "Reading the screen…"
+                                    "Reading the screen"
                                 } else {
                                     "Capture screen"
                                 })

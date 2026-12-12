@@ -367,11 +367,7 @@ pub fn gate(
                 "gate-boot-{}",
                 section.as_str()
             )))
-            .label(if running {
-                "Starting…"
-            } else {
-                "Start device"
-            })
+            .label(if running { "Starting" } else { "Start device" })
             .icon(IconName::Play)
             .primary()
             .accent(*accent)

@@ -1832,7 +1832,7 @@ impl TestingToolsPanel {
                                     .primary()
                                     .icon(IconName::Send)
                                     .px(px(space::LG))
-                                    .label(if self.busy { "Sending…" } else { "Send request" })
+                                    .label(if self.busy { "Sending" } else { "Send request" })
                                     .disabled(send_disabled)
                                     .when(!send_disabled, |b| b.cursor_pointer())
                                     .on_click(cx.listener(|this, _, _, cx| this.send_single(cx))),
@@ -1857,7 +1857,7 @@ impl TestingToolsPanel {
                                 .icon(IconName::Send)
                                 .px(px(space::LG))
                                 .label(SharedString::from(if self.busy {
-                                    "Sending…".to_string()
+                                    "Sending".to_string()
                                 } else {
                                     format!("Replay all ({n})")
                                 }))
@@ -2476,7 +2476,7 @@ impl TestingToolsPanel {
                             .primary()
                             .px(px(space::LG))
                             .label(if self.busy {
-                                "Saving…"
+                                "Saving"
                             } else {
                                 "Save scenarios"
                             })

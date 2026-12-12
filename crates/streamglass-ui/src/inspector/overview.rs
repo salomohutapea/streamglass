@@ -917,7 +917,7 @@ impl InspectorPanel {
                                 .label(if enabled {
                                     "SSL inspection settings"
                                 } else {
-                                    "Enable SSL inspection…"
+                                    "Enable SSL inspection"
                                 })
                                 .disabled(busy)
                                 .when(!busy, |b| b.cursor_pointer())

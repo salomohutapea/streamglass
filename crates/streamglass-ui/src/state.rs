@@ -211,10 +211,10 @@ impl SearchScope {
     }
     pub fn placeholder(self) -> &'static str {
         match self {
-            Self::Url => "Filter by URL…",
-            Self::Request => "Search request headers and bodies…",
-            Self::Response => "Search response headers and bodies…",
-            Self::Event => "Search SSE event data…",
+            Self::Url => "Filter by URL",
+            Self::Request => "Search request headers and bodies",
+            Self::Response => "Search response headers and bodies",
+            Self::Event => "Search SSE event data",
         }
     }
 }

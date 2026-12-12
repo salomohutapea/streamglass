@@ -1719,6 +1719,9 @@ impl Harness {
                 colors.len()
             ));
         }
+        if name.starts_with("snap-") {
+            check_snapshot(name, w, h, image.as_raw())?;
+        }
         let path = self.out_dir.join(format!("{name}.png"));
         image
             .save(&path)
@@ -2455,6 +2458,81 @@ fn run_scenes(h: &mut Harness) {
     );
 }
 
+/// Compare a `snap-*` screenshot with its committed fingerprint (`SG_SNAPSHOT_DIR`), or write
+/// it when `SG_SNAPSHOT_UPDATE` is set. Without `SG_SNAPSHOT_DIR` nothing is checked.
+fn check_snapshot(name: &str, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    use streamglass_ui::snapshot::Fingerprint;
+    let Some(dir) = std::env::var_os("SG_SNAPSHOT_DIR").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let print = Fingerprint::from_rgba(width as usize, height as usize, rgba)
+        .map_err(|error| format!("{error:?}"))?;
+    let path = dir.join(format!("{name}.fp"));
+    if std::env::var_os("SG_SNAPSHOT_UPDATE").is_some() {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        return std::fs::write(&path, print.to_text())
+            .map_err(|e| format!("write {}: {e}", path.display()));
+    }
+    let stored = std::fs::read_to_string(&path).map_err(|_| {
+        format!(
+            "no committed fingerprint at {}; run with SG_SNAPSHOT_UPDATE=1 to create it",
+            path.display()
+        )
+    })?;
+    let expected = Fingerprint::from_text(&stored).map_err(|error| format!("{error:?}"))?;
+    let diff = print.compare(&expected);
+    if diff.is_within_tolerance() {
+        Ok(())
+    } else {
+        Err(format!(
+            "layout changed: average {:.2}, worst cell {} at column {} row {}",
+            diff.mean, diff.worst_cell, diff.worst_at.0, diff.worst_at.1
+        ))
+    }
+}
+
+/// Every device section on iPhone and Android, in light and dark, at a small and a large
+/// window, with the device tools on, plus the Network view with them off.
+fn snapshot_scenes(h: &mut Harness) {
+    use fixtures::{ANDROID_ID, IOS_ID};
+    let platforms = [("ios", IOS_ID), ("android", ANDROID_ID)];
+    let themes = [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)];
+    let sizes = [("small", (860.0, 600.0)), ("large", (1480.0, 940.0))];
+    for (platform, device) in platforms {
+        for (theme, mode) in themes {
+            for (size_name, size) in sizes {
+                for (tools, section) in ShellSection::ALL
+                    .into_iter()
+                    .map(|section| (true, section))
+                    .chain([(false, ShellSection::Network)])
+                {
+                    let tools_tag = if tools { "on" } else { "off" };
+                    let name = format!(
+                        "snap-{platform}-{theme}-{size_name}-{tools_tag}-{}",
+                        section.as_str()
+                    );
+                    h.main_scene(
+                        &name,
+                        size,
+                        mode,
+                        fixtures::populated_snapshot(),
+                        move |s| {
+                            s.device_shell_override = Some(tools);
+                            s.filters.device = Some(device.to_string());
+                            s.prefs.device_shell.section = section;
+                            if section == ShellSection::Storage && device == IOS_ID {
+                                s.filters.application =
+                                    Some("app:ios-simulator:com.example.travel".into());
+                            }
+                        },
+                        |h, main| h.settle(main.handle),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn shell_scenes(h: &mut Harness) {
     use fixtures::{ANDROID_ID, IOS_ID};
     let main_size = (1440.0, 860.0);
@@ -2536,6 +2614,7 @@ fn main() {
     );
     run_scenes(&mut harness);
     shell_scenes(&mut harness);
+    snapshot_scenes(&mut harness);
 
     println!(
         "\n{} screenshots, {} failures",

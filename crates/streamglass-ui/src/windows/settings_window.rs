@@ -653,7 +653,7 @@ impl SettingsWindow {
     fn render_proxy(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(draft) = self.draft.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let (expiry, lan_addresses, running, listen_port, connected) = {
             let store = crate::store(cx).read(cx);
@@ -842,7 +842,7 @@ impl SettingsWindow {
     fn render_tls(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         if self.draft.is_none() {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         }
         let mut rows = div()
             .flex()
@@ -925,7 +925,7 @@ impl SettingsWindow {
                         "Set up devices",
                         Some("Trust the certificate on each device to inspect HTTPS.".into()),
                         Button::new("tls-setup")
-                            .label("Connect a device…")
+                            .label("Connect a device")
                             .cursor_pointer()
                             .on_click(|_, _, cx| {
                                 crate::request_route(
@@ -945,7 +945,7 @@ impl SettingsWindow {
     fn render_storage(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(draft) = self.draft.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let mut choices = div().flex().flex_wrap().gap(px(space::XS));
         for (mib, label) in STORAGE_CHOICES {
@@ -994,7 +994,7 @@ impl SettingsWindow {
                         "Clear all captures",
                         None,
                         Button::new("storage-clear")
-                            .label("Clear all captures…")
+                            .label("Clear all captures")
                             .danger()
                             .cursor_pointer()
                             .on_click(|_, window, cx| {
@@ -1012,7 +1012,7 @@ impl SettingsWindow {
     fn render_export(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(draft) = self.draft.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         div()
             .flex()
@@ -1092,10 +1092,10 @@ impl SettingsWindow {
         let mcp = self.mcp.clone();
         let running = mcp.as_ref().is_some_and(|m| m.running);
         let hint = if self.mcp_busy {
-            "Updating…"
+            "Updating"
         } else {
             match &mcp {
-                None => "Checking…",
+                None => "Checking",
                 Some(m) if m.running => "Running. Agents connect with the URL and token below.",
                 Some(_) => "Stopped. Off until you enable it; runs only while the app is open.",
             }
@@ -1577,11 +1577,7 @@ impl Render for SettingsWindow {
                         ))
                         .child(crate::components::primary_button(
                             "settings-save",
-                            if self.busy {
-                                "Saving…"
-                            } else {
-                                "Save settings"
-                            },
+                            if self.busy { "Saving" } else { "Save settings" },
                             save_disabled,
                             cx.listener(|this, _, _, cx| this.save(cx)),
                         )),

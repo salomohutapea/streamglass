@@ -223,7 +223,7 @@ impl StoragePanel {
         cx: &Context<Self>,
     ) -> AnyElement {
         let body: AnyElement = match &self.entries {
-            Load::Idle | Load::Loading => muted("Reading this folder…", palette).into_any_element(),
+            Load::Idle | Load::Loading => muted("Reading this folder", palette).into_any_element(),
             Load::Failed(error) => muted(error.clone(), palette).into_any_element(),
             Load::Ready(entries) if entries.is_empty() => {
                 muted("This folder is empty.", palette).into_any_element()
@@ -361,7 +361,7 @@ impl StoragePanel {
         };
         let name = file.path.name().to_string();
         let (detail, body): (Option<SharedString>, AnyElement) = match &self.contents {
-            Load::Idle | Load::Loading => (None, muted("Opening…", palette).into_any_element()),
+            Load::Idle | Load::Loading => (None, muted("Opening", palette).into_any_element()),
             Load::Failed(error) => (None, muted(error.clone(), palette).into_any_element()),
             Load::Ready(contents) => (
                 Some(
@@ -696,11 +696,7 @@ impl Render for StoragePanel {
                     return vec![
                         signal::notice(
                             IconName::AppWindow,
-                            if known {
-                                "Pick an app"
-                            } else {
-                                "Reading apps…"
-                            },
+                            if known { "Pick an app" } else { "Reading apps" },
                             "Choose the app whose files and saved settings you want to see.",
                             None,
                             &accent,

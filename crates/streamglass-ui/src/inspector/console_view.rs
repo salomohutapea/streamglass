@@ -481,7 +481,7 @@ impl InspectorPanel {
                 if self.record.is_some() && self.hydrated_console {
                     self.console.clone().into_any_element()
                 } else {
-                    ui::selectable_muted("con-loading", "Loading…", &palette).into_any_element()
+                    ui::selectable_muted("con-loading", "Loading", &palette).into_any_element()
                 }
             });
             children.push(

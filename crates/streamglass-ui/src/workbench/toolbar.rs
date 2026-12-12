@@ -37,8 +37,8 @@ use crate::components::{
 use crate::overlays::walkthrough::{targets, walkthrough_target};
 use crate::state::{AppStore, CaptureStatus, StoreEvent};
 use crate::theme::{
-    ActiveStreamglassTheme, Color, StreamglassPalette, ThemeMode, alpha, metrics, motion,
-    radii, space, typography,
+    ActiveStreamglassTheme, Color, StreamglassPalette, ThemeMode, alpha, metrics, motion, radii,
+    space, typography,
 };
 
 /// Which toolbar pieces are visible at a window width (`toolbar.css` breakpoints).
@@ -500,7 +500,7 @@ impl Toolbar {
             .child(Self::menu_item(
                 "addr-settings",
                 IconName::Settings,
-                "Open Proxy settings…",
+                "Open Proxy settings",
                 None,
                 None,
                 true,
@@ -713,7 +713,7 @@ impl Toolbar {
                 .child(Self::menu_item(
                     "overflow-proxy-settings",
                     IconName::Settings,
-                    "Open Proxy settings…",
+                    "Open Proxy settings",
                     None,
                     None,
                     true,

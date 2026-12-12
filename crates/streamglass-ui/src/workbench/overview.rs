@@ -276,7 +276,7 @@ impl OverviewPanel {
             .accent(*accent)
         };
         let detail = match (device.running, booted) {
-            (Some(label), _) => format!("{label}…"),
+            (Some(label), _) => label.to_string(),
             (None, true) => "Screenshots, recordings and light or dark mode.".to_string(),
             (None, false) => format!("Start {} to use these controls.", d.name),
         };
@@ -417,7 +417,7 @@ impl OverviewPanel {
             return plain("Start the device to control its apps.");
         }
         if device.apps.is_empty() {
-            return plain("Reading the apps on this device…");
+            return plain("Reading the apps on this device");
         }
         let target = self.target_bundle(device, cx);
         let Some(bundle) = target.clone() else {
@@ -787,7 +787,7 @@ impl OverviewPanel {
         signal::wrap_row()
             .child(
                 SignalButton::new("overview-clear")
-                    .label("Reset app data…")
+                    .label("Reset app data")
                     .icon(IconName::Trash)
                     .danger()
                     .enabled(enabled)
@@ -1109,7 +1109,7 @@ impl Render for OverviewPanel {
         if let Some(d) = controlled.as_ref() {
             let word = d.running.map_or_else(
                 || state_word(d.summary.state).to_string(),
-                |l| format!("{l}…"),
+                |l| l.to_string(),
             );
             header_actions.push(
                 signal::status_chip(word, status_tone(d.summary.state, &palette), &palette)
@@ -1118,7 +1118,7 @@ impl Render for OverviewPanel {
         }
         header_actions.push(
             SignalButton::new("shell-connect-device")
-                .label("Connect a device…")
+                .label("Connect a device")
                 .icon(IconName::Smartphone)
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenConnectDevice), cx))
                 .into_any_element(),

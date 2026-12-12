@@ -198,7 +198,7 @@ impl ToolsWindow {
     /// Creates the Tools window and initializes the panel for `initial_tool` (or Compare).
     #[must_use]
     pub fn new(initial_tool: Option<ToolId>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = ui::input(window, cx, "Search tools…", "");
+        let query = ui::input(window, cx, "Search tools", "");
         let query_sub = cx.subscribe_in(
             &query,
             window,
@@ -532,7 +532,7 @@ impl Render for ToolsWindow {
             ToolPanelKind::Compare => self.compare.clone().map(|e| e.into_any_element()),
             ToolPanelKind::Testing => self.testing.clone().map(|e| e.into_any_element()),
         }
-        .unwrap_or_else(|| ui::muted("Connecting to Streamglass…", &p).into_any_element());
+        .unwrap_or_else(|| ui::muted("Connecting to Streamglass", &p).into_any_element());
         let connected = crate::store(cx).read(cx).connected;
         let tool_key = self.tool.label();
         components::window_drag_root(div())
@@ -567,7 +567,7 @@ impl Render for ToolsWindow {
                             .track_scroll(&self.body_scroll)
                             .p(px(space::XL))
                             .when(!connected, |d| {
-                                d.child(ui::muted("Connecting to Streamglass…", &p))
+                                d.child(ui::muted("Connecting to Streamglass", &p))
                             })
                             // Switching tools restarts a short reduced-motion-safe fade/slide.
                             .child(components::motion::fade_slide_up(

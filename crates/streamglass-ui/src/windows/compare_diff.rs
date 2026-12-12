@@ -864,7 +864,7 @@ impl ComparePanel {
                     .scroll_bounce(false)
                     .scroll_beyond_last_line(Some(0))
                     .context_menu(true)
-                    .placeholder("Paste JSON…")
+                    .placeholder("Paste JSON")
             })
         };
         let left_custom = editor(window, cx);
@@ -1439,11 +1439,7 @@ impl Render for ComparePanel {
                         Button::new("cmp-run")
                             .primary()
                             .px(px(space::LG))
-                            .label(if self.pending {
-                                "Comparing…"
-                            } else {
-                                "Compare"
-                            })
+                            .label(if self.pending { "Comparing" } else { "Compare" })
                             .tooltip(if both_chosen {
                                 "Compare side A and side B"
                             } else {

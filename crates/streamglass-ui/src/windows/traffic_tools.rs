@@ -1011,7 +1011,7 @@ impl TrafficToolsPanel {
     ) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let query = ui::value_of(&self.inputs.query, cx);
         let filtering = !query.trim().is_empty();
@@ -1487,7 +1487,7 @@ impl TrafficToolsPanel {
                             .gap(px(space::MD))
                             .child(
                                 Button::new("map-local-file")
-                                    .label("Choose response file…")
+                                    .label("Choose response file")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| this.choose_file(cx))),
                             )
@@ -1701,7 +1701,7 @@ impl TrafficToolsPanel {
     fn render_network(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(network) = self.config.as_ref().map(|c| c.network.clone()) else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         if !self.network_inputs_loaded {
             self.load_network_inputs(window, cx);
@@ -1974,7 +1974,7 @@ impl Render for TrafficToolsPanel {
                             .primary()
                             .px(px(space::LG))
                             .label(if self.busy {
-                                "Saving…"
+                                "Saving"
                             } else if matches!(
                                 self.tool,
                                 ToolId::MapLocal | ToolId::NetworkConditioner

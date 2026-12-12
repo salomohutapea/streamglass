@@ -210,8 +210,8 @@ impl RuleEditorMode {
 
     pub fn search_placeholder(self) -> &'static str {
         match self {
-            Self::Breakpoints => "Search name, URL, method or stage…",
-            Self::Scripts => "Search name, URL, method or script…",
+            Self::Breakpoints => "Search name, URL, method or stage",
+            Self::Scripts => "Search name, URL, method or script",
         }
     }
 
@@ -3212,7 +3212,7 @@ impl RuleEditorWindow {
                     )
                     .child(primary_button(
                         "share-confirm",
-                        if saving { "Sharing…" } else { "Share" },
+                        if saving { "Sharing" } else { "Share" },
                         saving || selected_empty,
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.confirm_share_picker(window, cx)
@@ -3323,7 +3323,7 @@ impl Render for RuleEditorWindow {
                 .justify_center()
                 .p(px(space::XXXL))
                 .text_color(Hsla::from(palette.muted))
-                .child("Loading captured request…")
+                .child("Loading captured request")
                 .into_any_element()
         } else if !self.model.is_loaded() {
             div()
@@ -3333,7 +3333,7 @@ impl Render for RuleEditorWindow {
                 .justify_center()
                 .p(px(space::XXXL))
                 .text_color(Hsla::from(palette.muted))
-                .child("Connecting…")
+                .child("Connecting")
                 .into_any_element()
         } else if editing && !seeded && wide {
             let this = cx.entity().downgrade();
@@ -3406,7 +3406,7 @@ impl Render for RuleEditorWindow {
                 .child(
                     primary_button(
                         "save-rule",
-                        if busy { "Saving…" } else { "Save rule" },
+                        if busy { "Saving" } else { "Save rule" },
                         busy,
                         cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
                     )
@@ -3424,7 +3424,7 @@ impl Render for RuleEditorWindow {
                         .gap(px(space::SM))
                         .child(
                             Button::new("import-rules")
-                                .label("Import…")
+                                .label("Import")
                                 .icon(Icon::new(IconName::FileInput))
                                 .tooltip("Import .sgrules or .json rule bundles")
                                 .disabled(add_disabled)
@@ -3435,7 +3435,7 @@ impl Render for RuleEditorWindow {
                         )
                         .child(
                             Button::new("share-rules")
-                                .label("Share…")
+                                .label("Share")
                                 .icon(Icon::new(IconName::Share2))
                                 .tooltip("Export selected rules as a .sgrules bundle")
                                 .disabled(share_disabled)

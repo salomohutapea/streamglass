@@ -618,7 +618,7 @@ impl Render for CodeViewer {
                             0.7,
                             |dot, delta| dot.opacity(delta),
                         ))
-                        .child(ui::muted("Formatting large body…", &palette).text_size(px(11.0))),
+                        .child(ui::muted("Formatting large body", &palette).text_size(px(11.0))),
                 )
             })
             .child(editor_box)

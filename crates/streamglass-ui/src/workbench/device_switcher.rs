@@ -254,7 +254,7 @@ impl DeviceSwitcher {
         rows.push(Self::menu_row(
             "shell-device-connect".into(),
             Some(IconName::Plus),
-            "Connect a device…".to_string(),
+            "Connect a device".to_string(),
             None,
             false,
             palette,

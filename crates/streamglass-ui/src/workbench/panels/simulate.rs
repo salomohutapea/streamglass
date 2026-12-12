@@ -406,7 +406,7 @@ impl SimulatePanel {
             let text = self
                 .tools_error
                 .clone()
-                .unwrap_or_else(|| "Reading the current speed…".to_string());
+                .unwrap_or_else(|| "Reading the current speed".to_string());
             return card.child(muted(text, palette)).into_any_element();
         };
         let current = if config.network.enabled {

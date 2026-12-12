@@ -577,7 +577,7 @@ impl Render for LogsPanel {
         } else if self.streaming {
             signal::status_label("Live", palette.q_ok, &palette)
         } else {
-            signal::status_label("Connecting…", palette.muted, &palette)
+            signal::status_label("Connecting", palette.muted, &palette)
         };
         let table = self.render_table(&accent, &palette, cx);
 

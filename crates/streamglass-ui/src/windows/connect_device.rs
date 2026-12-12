@@ -523,18 +523,18 @@ fn qr_card(matrix: QrMatrix, outer: f32, p: &StreamglassPalette) -> Div {
 /// What the window is doing while a device-service call runs (shown under the tabs).
 pub fn busy_label(key: &str) -> &'static str {
     match key {
-        "mac-enable-proxy" => "Turning on Mac capture…",
-        "mac-restore-proxy" => "Restoring the saved proxy settings…",
+        "mac-enable-proxy" => "Turning on Mac capture",
+        "mac-restore-proxy" => "Restoring the saved proxy settings",
         "mac-trust-ca" => "Trusting the certificate… macOS may ask for permission.",
-        "lan-on" => "Turning on local network access…",
-        "site" | "inventory" => "Starting the setup page…",
-        "pair" => "Starting wireless pairing…",
-        "pair-cancel" => "Cancelling pairing…",
-        "revert-all" => "Reverting proxies set by Streamglass…",
-        "connect-all" => "Connecting devices…",
-        "options" => "Saving options…",
-        k if k.starts_with("sim-") || k.starts_with("android-") => "Working with the device…",
-        _ => "Working…",
+        "lan-on" => "Turning on local network access",
+        "site" | "inventory" => "Starting the setup page",
+        "pair" => "Starting wireless pairing",
+        "pair-cancel" => "Cancelling pairing",
+        "revert-all" => "Reverting proxies set by Streamglass",
+        "connect-all" => "Connecting devices",
+        "options" => "Saving options",
+        k if k.starts_with("sim-") || k.starts_with("android-") => "Working with the device",
+        _ => "Working",
     }
 }
 
@@ -1056,7 +1056,7 @@ impl ConnectDeviceWindow {
             Some(c) if c.installed && c.trusted != Some(false) => "Installed and trusted",
             Some(c) if c.installed => "Installed but not trusted",
             Some(_) => "CA certificate missing",
-            None => "Checking certificate…",
+            None => "Checking certificate",
         };
         let trusted = cert
             .as_ref()
@@ -1104,7 +1104,7 @@ impl ConnectDeviceWindow {
                             .primary()
                             .px(px(12.0))
                             .label(if self.is_busy("mac-enable-proxy") {
-                                "Enabling…"
+                                "Enabling"
                             } else {
                                 "Enable capture"
                             })
@@ -1120,7 +1120,7 @@ impl ConnectDeviceWindow {
                         Button::new("mac-disable")
                             .px(px(12.0))
                             .label(if self.is_busy("mac-restore-proxy") {
-                                "Disabling…"
+                                "Disabling"
                             } else {
                                 "Disable capture"
                             })
@@ -1283,7 +1283,7 @@ impl ConnectDeviceWindow {
                     .pb(px(12.0))
                     .child(ui::muted(
                         if network_notice.is_empty() {
-                            "Detecting the active network…".to_string()
+                            "Detecting the active network".to_string()
                         } else {
                             network_notice.clone()
                         },
@@ -1921,9 +1921,9 @@ impl ConnectDeviceWindow {
         let pairing = self.inventory.as_ref().and_then(|i| i.pairing.clone());
         let pairing_text = match &pairing {
             Some(PairingState::Waiting { name }) => {
-                Some(format!("Waiting for the phone to scan ({name})…"))
+                Some(format!("Waiting for the phone to scan ({name})"))
             }
-            Some(PairingState::Paired { name }) => Some(format!("Paired with {name}. Connecting…")),
+            Some(PairingState::Paired { name }) => Some(format!("Paired with {name}. Connecting")),
             Some(PairingState::Connected { name }) => Some(format!("Connected to {name}.")),
             Some(PairingState::Error { message }) => Some(message.clone()),
             Some(PairingState::Cancelled) | None => None,
@@ -2010,7 +2010,7 @@ impl ConnectDeviceWindow {
     fn render_automated(&mut self, android: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(inv) = self.inventory.clone() else {
-            return ui::muted("Checking connected devices…", &p).into_any_element();
+            return ui::muted("Checking connected devices", &p).into_any_element();
         };
         let metro = inv.metro.mode == MetroMode::Always
             || (inv.metro.mode == MetroMode::Auto && inv.metro.running);
@@ -2151,7 +2151,7 @@ impl ConnectDeviceWindow {
                                     .primary()
                                     .px(px(12.0))
                                     .label(if self.is_busy("connect-all") {
-                                        "Connecting…"
+                                        "Connecting"
                                     } else {
                                         "Connect all"
                                     })
@@ -2356,7 +2356,7 @@ impl ConnectDeviceWindow {
                             Button::new(SharedString::from(format!("connect-{key}")))
                                 .primary()
                                 .px(px(12.0))
-                                .label(if busy { "Connecting…" } else { "Connect" })
+                                .label(if busy { "Connecting" } else { "Connect" })
                                 .disabled(any_busy)
                                 .when(!any_busy, |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2424,7 +2424,7 @@ impl ConnectDeviceWindow {
                                 .when(!any_busy, |b| b.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let c = c.clone();
-                                    let msg = format!("Rebooting {sim_name}…");
+                                    let msg = format!("Rebooting {sim_name}");
                                     this.run(k.clone(), move |b| b.devices_reboot_simulator(c), cx);
                                     this.notice = msg;
                                     cx.notify();
