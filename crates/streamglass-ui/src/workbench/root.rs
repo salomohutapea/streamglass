@@ -29,10 +29,10 @@ use crate::actions::{
     InspectResponse, InspectorPositionBelow, InspectorPositionRight, NewBreakpointFromSelection,
     NewScriptFromSelection, OpenAppPicker, OpenCommandPalette, OpenCreateMock, OpenDeviceSwitcher,
     OpenShare, OpenShortcutSheet, PinSelected, ShowActivitySection, ShowInspectSection,
-    ShowLogsSection, ShowNetworkSection, ShowOverviewSection, ShowScreenSection,
-    ShowSimulateSection, ShowStorageSection, ShowWalkthrough, ShowWelcomeTour, SplitterDecrease,
-    SplitterIncrease, ToggleCapture, ToggleInspector, ToggleProxy, ToggleSidebar, UndoDelete,
-    ViewAllRequests, ViewPinnedRequests, ViewSseRequests, contexts,
+    ShowLogsSection, ShowNetworkSection, ShowOverviewSection, ShowProfilerSection,
+    ShowScreenSection, ShowSimulateSection, ShowStorageSection, ShowWalkthrough, ShowWelcomeTour,
+    SplitterDecrease, SplitterIncrease, ToggleCapture, ToggleInspector, ToggleProxy, ToggleSidebar,
+    UndoDelete, ViewAllRequests, ViewPinnedRequests, ViewSseRequests, contexts,
 };
 use crate::bridge::{ExportKind, ToolId, UtilityWindowRoute};
 use crate::components;
@@ -941,6 +941,9 @@ impl Render for WorkbenchRoot {
             }))
             .on_action(cx.listener(|this, _: &ShowInspectSection, _, cx| {
                 this.show_section(ShellSection::Inspect, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ShowProfilerSection, _, cx| {
+                this.show_section(ShellSection::Profiler, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowScreenSection, _, cx| {
                 this.show_section(ShellSection::Screen, cx);

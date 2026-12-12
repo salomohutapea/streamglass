@@ -13,6 +13,7 @@ mod logs;
 mod media;
 mod plist;
 mod process;
+mod profiler;
 mod simulator;
 mod storage;
 
@@ -40,6 +41,8 @@ pub use logs::{
 };
 pub use media::{DeviceMedia, MediaKind, MediaStore};
 pub use process::{LineSink, ProcessSpawner, RunningProcess, TokioProcessSpawner};
+pub use profiler::{AppProfiler, ProfileSample};
+pub use simulator::IDB_MISSING as IDB_MISSING_MESSAGE;
 pub use simulator::SimulatorDriver;
 pub use storage::{
     FileBytes, FileContents, FileEntry, FilePreview, MAX_READ_BYTES, PlistFormatter,
@@ -151,6 +154,7 @@ pub enum Capability {
     ViewTree,
     Mirror,
     Input,
+    Profiler,
 }
 
 impl Capability {
@@ -177,6 +181,7 @@ impl Capability {
             Self::ViewTree => "View hierarchy",
             Self::Mirror => "Screen mirroring",
             Self::Input => "Touch and typing",
+            Self::Profiler => "App performance",
         }
     }
 }

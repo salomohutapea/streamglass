@@ -2,6 +2,8 @@
 //! submodules, each implementing one feature trait.
 
 mod input;
+mod profile;
+pub use input::IDB_MISSING;
 
 use input::IdbSource;
 mod inspect;
@@ -757,15 +759,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_apps_use_is_read_from_the_mac() {
+        let list = list_json();
+        let runner = MockCommandRunner::from_sync(move |program, args, _| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            match (program, args.as_slice()) {
+                (_, ["simctl", "list", ..]) => Ok(CommandOutput::ok(list.clone())),
+                (_, ["simctl", "spawn", _, "launchctl", "list"]) => Ok(CommandOutput::ok(
+                    "321\t0\tUIKitApplication:com.example.app[0af4][rb-legacy]\n",
+                )),
+                ("/usr/bin/top", _) => Ok(CommandOutput::ok("%CPU MEM\n7.5  100M\n")),
+                _ => Ok(CommandOutput::ok("")),
+            }
+        });
+        let (hub, root) = hub_with_idb(runner.clone(), None);
+        let id = format!("ios-simulator:{BOOTED}");
+        let sample = hub.profile(&id, "com.example.app").await.unwrap();
+        assert!((sample.cpu_percent - 7.5).abs() < 0.01);
+        assert_eq!(sample.memory_bytes, 100 * 1024 * 1024);
+        assert_eq!(sample.smooth_percent, None);
+        assert!(
+            runner
+                .argvs()
+                .iter()
+                .any(|a| a.contains(&"321".to_string()))
+        );
+        let error = hub.profile(&id, "com.example.other").await.unwrap_err();
+        assert!(error.to_string().contains("Open the app"));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
     async fn without_idb_the_screen_is_view_only_with_a_plain_reason() {
         let (hub, root) = hub_with_idb(idb_runner(), None);
         let id = format!("ios-simulator:{BOOTED}");
         match hub.input_support(&id).await.unwrap() {
-            InputSupport::ViewOnly { reason } => assert!(reason.contains("idb")),
+            InputSupport::ViewOnly { reason } => assert!(reason.contains("helper tool")),
             InputSupport::Ready => panic!("expected view only"),
         }
         let error = hub.tap(&id, ScreenPoint::new(0.5, 0.5)).await.unwrap_err();
-        assert!(error.to_string().contains("idb"));
+        assert!(error.to_string().contains("helper tool"));
         std::fs::remove_dir_all(root).ok();
     }
 

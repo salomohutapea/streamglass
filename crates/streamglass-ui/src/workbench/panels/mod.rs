@@ -5,6 +5,7 @@
 pub mod activity;
 pub mod inspect;
 pub mod logs;
+pub mod profiler;
 pub mod screen;
 pub mod simulate;
 pub mod storage;
@@ -131,6 +132,7 @@ fn build(
         ShellSection::Storage => erase(cx.new(|cx| storage::StoragePanel::new(window, cx))),
         ShellSection::Simulate => erase(cx.new(|cx| simulate::SimulatePanel::new(window, cx))),
         ShellSection::Inspect => erase(cx.new(|cx| inspect::InspectPanel::new(window, cx))),
+        ShellSection::Profiler => erase(cx.new(|cx| profiler::ProfilerPanel::new(window, cx))),
         ShellSection::Screen => erase(cx.new(|cx| screen::ScreenPanel::new(window, cx))),
     })
 }

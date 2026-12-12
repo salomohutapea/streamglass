@@ -14,6 +14,7 @@ use super::input::{DeviceKey, InputCommand, InputSupport, ScreenPoint};
 use super::inspect::ViewTree;
 use super::logs::{LogBatch, LogHub, LogQuery};
 use super::process::{ProcessSpawner, TokioProcessSpawner};
+use super::profiler::ProfileSample;
 use super::storage::{
     FileBytes, FileContents, FileEntry, PlistFormatter, PlutilFormatter, Previewer, StoragePath,
 };
@@ -285,6 +286,16 @@ impl DeviceHub {
     }
 
     /// Whether the screen can be touched, or only watched, with the reason when it can't.
+    /// One reading of how hard `app_id` is working on the device.
+    pub async fn profile(
+        &self,
+        device_id: &str,
+        app_id: &str,
+    ) -> Result<ProfileSample, PlatformError> {
+        let profiler = self.feature(device_id, |f| f.profiler.clone(), Capability::Profiler)?;
+        profiler.sample(device_id, app_id).await
+    }
+
     pub async fn input_support(&self, device_id: &str) -> Result<InputSupport, PlatformError> {
         let input = self.feature(device_id, |f| f.input.clone(), Capability::Input)?;
         Ok(input.support(device_id).await)

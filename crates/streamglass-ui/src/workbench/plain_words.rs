@@ -19,6 +19,8 @@ pub fn plain_error(raw: &str) -> String {
             .into()
     } else if has(&["unauthorized"]) {
         "The device is asking to trust this computer. Accept the prompt on the device, then try again.".into()
+    } else if has(&["open the app"]) {
+        raw.to_string()
     } else if has(&["boot", "not running", "offline", "no devices", "shutdown"]) {
         "The device is not running. Start it, then try again.".into()
     } else if has(&["timed out", "timeout"]) {
@@ -35,7 +37,7 @@ pub fn plain_error(raw: &str) -> String {
         "The notification text is not valid. Check the title and message, then try again.".into()
     } else if has(&["doesn't support", "does not support", "unsupported"]) {
         "This device can't do that. Pick another device, or another feature.".into()
-    } else if has(&["idb"]) {
+    } else if has(&["free helper tool"]) {
         raw.to_string()
     } else {
         FALLBACK.into()
@@ -95,8 +97,14 @@ mod tests {
     }
 
     #[test]
+    fn an_app_that_is_not_open_keeps_its_own_message() {
+        let raw = "com.example.app is not running. Open the app on the device first.";
+        assert_eq!(plain_error(raw), raw);
+    }
+
+    #[test]
     fn the_touch_tool_message_is_passed_through_because_it_is_already_plain() {
-        let raw = "Touching the iPhone screen needs the free \"idb\" tool, which is not installed. You can still watch the screen.";
+        let raw = streamglass_platform::device_control::IDB_MISSING_MESSAGE;
         assert_eq!(plain_error(raw), raw);
     }
 }

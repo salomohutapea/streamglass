@@ -21,6 +21,7 @@ pub mod panels;
 pub mod picture;
 pub mod plain_words;
 pub mod plan;
+pub mod profile_plan;
 pub mod root;
 pub mod screen_plan;
 pub mod sections;

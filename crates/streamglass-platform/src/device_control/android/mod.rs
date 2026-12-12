@@ -4,6 +4,7 @@
 mod input;
 mod inspect;
 mod logs;
+mod profile;
 mod storage;
 
 use std::collections::HashMap;
@@ -928,6 +929,42 @@ mod tests {
             hub.input_support(EMU).await.unwrap(),
             super::super::InputSupport::Ready
         );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn an_apps_use_is_read_from_the_device() {
+        let runner = MockCommandRunner::from_sync(|_, args, _| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            Ok(CommandOutput::ok(match args.as_slice() {
+                ["devices"] => "List of devices attached\nemulator-5554\tdevice\n",
+                [_, _, "emu", "avd", "name"] => "Pixel_8_API_35\nOK",
+                [_, _, "shell", "pidof com.example.app"] => "4242",
+                [_, _, "shell", "dumpsys meminfo com.example.app"] => {
+                    "        TOTAL    2048    100     0     0    4000    0    0    0\n"
+                }
+                [_, _, "shell", "top -b -n 1 -p 4242"] => {
+                    "  PID USER PR NI VIRT RES SHR S[%CPU] %MEM TIME+ ARGS\n 4242 u0 10 0 1G 1M 1M S 25.0 1.0 0:01 x\n"
+                }
+                [_, _, "shell", "dumpsys gfxinfo com.example.app"] => "Janky frames: 10 (20.00%)\n",
+                [_, _, "shell", line] if line.starts_with("getprop") => "15\nsdk_gphone64",
+                _ => "",
+            }))
+        });
+        let (hub, root) = hub(runner, Arc::new(MockSpawner::default()));
+        let sample = hub.profile(EMU, "com.example.app").await.unwrap();
+        assert_eq!(sample.memory_bytes, 2048 * 1024);
+        assert!((sample.cpu_percent - 25.0).abs() < 0.01);
+        assert_eq!(sample.smooth_percent, Some(80.0));
+        assert!(hub.profile(EMU, "bad id;").await.is_err());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn an_app_that_is_not_running_says_so_in_plain_words() {
+        let (hub, root) = hub(input_runner(), Arc::new(MockSpawner::default()));
+        let error = hub.profile(EMU, "com.example.app").await.unwrap_err();
+        assert!(error.to_string().contains("Open the app"));
         std::fs::remove_dir_all(root).ok();
     }
 

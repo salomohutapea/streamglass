@@ -40,7 +40,7 @@ use streamglass_core::{
 use streamglass_platform::device_control::{
     ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
     FileContents, FileEntry, InputCommand, InputSupport, LogBatch, LogLevel, LogLine, LogQuery,
-    StoragePath, ViewTree,
+    ProfileSample, StoragePath, ViewTree,
 };
 use streamglass_platform::device_setup::DeviceInventory;
 use streamglass_platform::tooling::{InstallOutcome, Tool, ToolReport};
@@ -233,6 +233,7 @@ impl UiBackendBridge for HarnessBridge {
         fn device_view_tree(&self, device_id: String) -> BridgeResult<ViewTree>;
         fn device_frame(&self, device_id: String) -> BridgeResult<PathBuf>;
         fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport>;
+        fn device_profile(&self, device_id: String, app_id: String) -> BridgeResult<ProfileSample>;
         fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>>;
         fn install_tool(&self, tool: Tool) -> BridgeResult<InstallOutcome>;
         fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()>;
@@ -1074,7 +1075,8 @@ mod fixtures {
             "storage",
             "viewTree",
             "mirror",
-            "input"
+            "input",
+            "profiler"
         ]);
         let android_caps = json!([
             "power",
@@ -1096,7 +1098,8 @@ mod fixtures {
             "storage",
             "viewTree",
             "mirror",
-            "input"
+            "input",
+            "profiler"
         ]);
         serde_json::from_value(json!({
             "devices": [
@@ -2559,9 +2562,15 @@ fn snapshot_scenes(h: &mut Harness) {
                             s.device_shell_override = Some(tools);
                             s.filters.device = Some(device.to_string());
                             s.prefs.device_shell.section = section;
-                            if section == ShellSection::Storage && device == IOS_ID {
+                            if matches!(section, ShellSection::Storage | ShellSection::Profiler)
+                                && device == IOS_ID
+                            {
                                 s.filters.application =
                                     Some("app:ios-simulator:com.example.travel".into());
+                            }
+                            if section == ShellSection::Profiler && device == ANDROID_ID {
+                                s.filters.application =
+                                    Some("app:android:com.example.travel".into());
                             }
                         },
                         |h, main| h.settle(main.handle),
@@ -2705,6 +2714,106 @@ fn tool_scenes(h: &mut Harness) {
     }
 }
 
+/// A profiler page on the page background, holding fixed readings.
+struct ProfilerFrame(Entity<streamglass_ui::workbench::panels::profiler::ProfilerPanel>);
+
+impl Render for ProfilerFrame {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().child(self.0.clone())
+    }
+}
+
+/// The profiler with a full history: steady use, growing memory, and an app that can't be read.
+fn profiler_scenes(h: &mut Harness) {
+    use streamglass_platform::device_control::ProfileSample;
+    use streamglass_ui::workbench::profile_plan::{History, Snapshot};
+    const MB: u64 = 1024 * 1024;
+    let readings = |memory: Box<dyn Fn(usize) -> u64>, smooth: Option<f32>| {
+        History::from_samples((0..60).map(|i| ProfileSample {
+            cpu_percent: 8. + ((i * 7) % 23) as f32 + if (20..28).contains(&i) { 40. } else { 0. },
+            memory_bytes: memory(i),
+            smooth_percent: smooth,
+        }))
+    };
+    type Make = Box<dyn Fn() -> (History, Option<Snapshot>, Option<f32>, u32, Option<String>)>;
+    let cases: Vec<(&str, Make)> = vec![
+        (
+            "steady",
+            Box::new(move || {
+                let h = readings(Box::new(|i| (180 + (i as u64 * 5) % 9) * MB), Some(91.3));
+                (h, Some(Snapshot { bytes: 176 * MB }), Some(91.3), 0, None)
+            }),
+        ),
+        (
+            "growing",
+            Box::new(move || {
+                let h = readings(Box::new(|i| (150 + i as u64 * 2) * MB), Some(88.0));
+                (h, None, Some(88.0), 0, None)
+            }),
+        ),
+        (
+            "trouble",
+            Box::new(|| {
+                (
+                    History::default(),
+                    None,
+                    None,
+                    3,
+                    Some(
+                        "com.example.travel is not running. Open the app on the device first."
+                            .into(),
+                    ),
+                )
+            }),
+        ),
+    ];
+    let themes = [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)];
+    let sizes = [("small", (860.0, 640.0)), ("large", (1480.0, 940.0))];
+    for (case, make) in &cases {
+        for (platform, device, prefix) in [
+            (
+                "ios",
+                fixtures::IOS_ID,
+                "app:ios-simulator:com.example.travel",
+            ),
+            (
+                "android",
+                fixtures::ANDROID_ID,
+                "app:android:com.example.travel",
+            ),
+        ] {
+            for (theme, mode) in themes {
+                for (size_name, size) in sizes {
+                    let (history, snapshot, smooth, failures, error) = make();
+                    let smooth = if platform == "ios" { None } else { smooth };
+                    h.view_scene(
+                        &format!("snap-profiler-{case}-{platform}-{theme}-{size_name}"),
+                        WindowKind::Main,
+                        size,
+                        mode,
+                        fixtures::populated_snapshot(),
+                        move |s| {
+                            s.device_shell_override = Some(true);
+                            s.filters.device = Some(device.to_string());
+                            s.filters.application = Some(prefix.to_string());
+                            s.prefs.device_shell.section = ShellSection::Profiler;
+                        },
+                        move |_, cx| {
+                            let panel = cx.new(|_| {
+                                streamglass_ui::workbench::panels::profiler::ProfilerPanel::with_readings(
+                                    history, snapshot, smooth, failures, error,
+                                )
+                            });
+                            ProfilerFrame(panel)
+                        },
+                        |h, handle, _| h.settle(handle),
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn shell_scenes(h: &mut Harness) {
     use fixtures::{ANDROID_ID, IOS_ID};
     let main_size = (1440.0, 860.0);
@@ -2788,6 +2897,7 @@ fn main() {
     shell_scenes(&mut harness);
     snapshot_scenes(&mut harness);
     tool_scenes(&mut harness);
+    profiler_scenes(&mut harness);
 
     println!(
         "\n{} screenshots, {} failures",

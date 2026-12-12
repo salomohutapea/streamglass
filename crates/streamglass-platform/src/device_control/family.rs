@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::input::DeviceInput;
 use super::inspect::{ScreenMirror, ViewInspector};
 use super::logs::LogProvider;
+use super::profiler::AppProfiler;
 use super::storage::StorageProvider;
 use super::{
     ActionOutcome, Capability, DeviceAction, DeviceApp, DeviceKind, DeviceSummary, MediaStore,
@@ -44,6 +45,7 @@ pub struct DeviceFamily {
     pub(super) inspector: Option<Arc<dyn ViewInspector>>,
     pub(super) mirror: Option<Arc<dyn ScreenMirror>>,
     pub(super) input: Option<Arc<dyn DeviceInput>>,
+    pub(super) profiler: Option<Arc<dyn AppProfiler>>,
 }
 
 impl std::fmt::Debug for DeviceFamily {
@@ -65,6 +67,7 @@ impl DeviceFamily {
             inspector: None,
             mirror: None,
             input: None,
+            profiler: None,
         }
     }
 
@@ -78,6 +81,7 @@ impl DeviceFamily {
             + ViewInspector
             + ScreenMirror
             + DeviceInput
+            + AppProfiler
             + 'static,
     {
         Self::new(driver.clone())
@@ -85,7 +89,8 @@ impl DeviceFamily {
             .with_storage(driver.clone())
             .with_inspector(driver.clone())
             .with_mirror(driver.clone())
-            .with_input(driver)
+            .with_input(driver.clone())
+            .with_profiler(driver)
     }
 
     #[must_use]
@@ -119,6 +124,12 @@ impl DeviceFamily {
     }
 
     #[must_use]
+    pub fn with_profiler(mut self, profiler: Arc<dyn AppProfiler>) -> Self {
+        self.profiler = Some(profiler);
+        self
+    }
+
+    #[must_use]
     pub fn kinds(&self) -> &'static [DeviceKind] {
         self.control.kinds()
     }
@@ -132,6 +143,7 @@ impl DeviceFamily {
             (self.inspector.is_some(), Capability::ViewTree),
             (self.mirror.is_some(), Capability::Mirror),
             (self.input.is_some(), Capability::Input),
+            (self.profiler.is_some(), Capability::Profiler),
         ]
         .into_iter()
         .filter_map(|(present, cap)| present.then_some(cap))

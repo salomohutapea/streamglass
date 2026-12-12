@@ -37,6 +37,7 @@ use streamglass_core::{
     RULE_BUNDLE_VERSION, Rule, RuleFolder, RuleImportSummary, SavedFilter, ScenarioConfig,
     SearchCondition, SettingsUpdate, SseEvent, StateRow, TrafficRulesConfig, TrafficToolsSummary,
 };
+use streamglass_platform::device_control::ProfileSample;
 use streamglass_platform::device_control::{
     ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
     FileContents, FileEntry, InputCommand, InputSupport, LogBatch, LogLine, LogQuery, StoragePath,
@@ -1044,6 +1045,8 @@ pub trait UiBackendBridge: Send + Sync {
     fn device_input_support(&self, device_id: String) -> BridgeResult<InputSupport>;
     /// Touch, drag, type or press a key on the device screen.
     fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()>;
+    /// One reading of how hard an app is working on a device.
+    fn device_profile(&self, device_id: String, app_id: String) -> BridgeResult<ProfileSample>;
     /// Which helper programs are installed and what installing each missing one would do.
     fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>>;
     /// Install one helper program. Only called after the person presses its button.
@@ -1152,6 +1155,7 @@ pub const BRIDGE_OPERATIONS: &[&str] = &[
     "device_view_tree",
     "device_frame",
     "device_input_support",
+    "device_profile",
     "tool_reports",
     "install_tool",
     "device_input",
@@ -1224,6 +1228,7 @@ struct MockInner {
     device_features: MockDeviceFeatures,
     device_inputs: Vec<(String, InputCommand)>,
     installed_tools: Vec<Tool>,
+    profile_reads: usize,
 }
 
 /// Seeded results for the mock's device feature calls; a missing seed answers like a
@@ -1241,6 +1246,8 @@ pub struct MockDeviceFeatures {
     pub input: Option<InputSupport>,
     /// Per-device answers that win over `input`.
     pub input_by_device: HashMap<String, InputSupport>,
+    /// Readings `device_profile` hands out in turn, starting over at the end.
+    pub profile: Vec<ProfileSample>,
     /// What `tool_reports` answers; installing a tool flips it to ready.
     pub tools: Vec<ToolReport>,
     /// Set to make `install_tool` fail with this text.
@@ -2211,6 +2218,17 @@ impl UiBackendBridge for MockBridge {
             None => Err(not_supported("touch and typing")),
         }
     }
+    fn device_profile(&self, _device_id: String, _app_id: String) -> BridgeResult<ProfileSample> {
+        self.call("device_profile")?;
+        let mut inner = self.inner.lock();
+        let samples = &inner.device_features.profile;
+        if samples.is_empty() {
+            return Err(not_supported("app performance"));
+        }
+        let sample = samples[inner.profile_reads % samples.len()];
+        inner.profile_reads += 1;
+        Ok(sample)
+    }
     fn tool_reports(&self) -> BridgeResult<Vec<ToolReport>> {
         self.call("tool_reports")?;
         Ok(self.inner.lock().device_features.tools.clone())
@@ -2422,7 +2440,7 @@ mod tests {
         for op in BRIDGE_OPERATIONS {
             assert!(seen.insert(*op), "duplicate {op}");
         }
-        assert_eq!(BRIDGE_OPERATIONS.len(), 90);
+        assert_eq!(BRIDGE_OPERATIONS.len(), 91);
     }
 
     #[test]

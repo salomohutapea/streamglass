@@ -20,7 +20,7 @@ const IDB_PATHS: [&str; 3] = [
     ".local/bin/idb",
 ];
 
-pub const IDB_MISSING: &str = "Touching the iPhone screen needs the free \"idb\" tool, which is not installed. You can still watch the screen.";
+pub const IDB_MISSING: &str = "Touching the iPhone screen needs a free helper tool that is not installed yet. Press Install in the box above. You can still watch the screen.";
 
 /// Where `idb` comes from: searched for, or fixed by a caller such as a test.
 #[derive(Debug, Clone, Default)]

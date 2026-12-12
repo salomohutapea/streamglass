@@ -28,12 +28,13 @@ pub enum ShellSection {
     Storage,
     Simulate,
     Inspect,
+    Profiler,
     Screen,
 }
 
 impl ShellSection {
-    /// Rail order; `⌃1`..`⌃7` follow it.
-    pub const ALL: [Self; 8] = [
+    /// Rail order; `⌃1`..`⌃9` follow it.
+    pub const ALL: [Self; 9] = [
         Self::Overview,
         Self::Activity,
         Self::Network,
@@ -41,6 +42,7 @@ impl ShellSection {
         Self::Storage,
         Self::Simulate,
         Self::Inspect,
+        Self::Profiler,
         Self::Screen,
     ];
 
@@ -54,6 +56,7 @@ impl ShellSection {
             Self::Storage => "Storage",
             Self::Simulate => "Simulate",
             Self::Inspect => "Inspect",
+            Self::Profiler => "Profiler",
             Self::Screen => "Screen",
         }
     }
@@ -68,6 +71,7 @@ impl ShellSection {
             Self::Storage => "storage",
             Self::Simulate => "simulate",
             Self::Inspect => "inspect",
+            Self::Profiler => "profiler",
             Self::Screen => "screen",
         }
     }
@@ -88,7 +92,8 @@ impl ShellSection {
             Self::Storage => "⌃5",
             Self::Simulate => "⌃6",
             Self::Inspect => "⌃7",
-            Self::Screen => "⌃8",
+            Self::Profiler => "⌃8",
+            Self::Screen => "⌃9",
         }
     }
 
@@ -103,6 +108,7 @@ impl ShellSection {
             Self::Storage => "Files and saved settings inside the app.",
             Self::Simulate => "Change location, network speed, text size and contrast.",
             Self::Inspect => "What is on screen, with an accessibility check.",
+            Self::Profiler => "See how much power and memory an app is using.",
             Self::Screen => "Watch the device live and tap, swipe and type on it.",
         }
     }
@@ -299,7 +305,10 @@ mod tests {
         }
         assert_eq!(ShellSection::parse("network-ish"), None);
         let shortcuts: Vec<_> = ShellSection::ALL.iter().map(|s| s.shortcut()).collect();
-        assert_eq!(shortcuts, ["⌃1", "⌃2", "⌃3", "⌃4", "⌃5", "⌃6", "⌃7", "⌃8"]);
+        assert_eq!(
+            shortcuts,
+            ["⌃1", "⌃2", "⌃3", "⌃4", "⌃5", "⌃6", "⌃7", "⌃8", "⌃9"]
+        );
         assert_eq!(ShellSection::default(), ShellSection::Network);
     }
 

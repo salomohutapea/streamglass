@@ -19,8 +19,8 @@ use streamglass_core::{
 };
 use streamglass_platform::device_control::{
     ActionOutcome, ActivityEntry, DeviceAction, DeviceApp, DeviceCatalog, DeviceMedia,
-    FileContents, FileEntry, InputCommand, InputSupport, LogBatch, LogQuery, StoragePath, ViewTree,
-    error_message,
+    FileContents, FileEntry, InputCommand, InputSupport, LogBatch, LogQuery, ProfileSample,
+    StoragePath, ViewTree, error_message,
 };
 use streamglass_platform::device_setup::{
     DeviceConnectRequest, DeviceInventory, DeviceSetupOptionsPatch,
@@ -1077,6 +1077,12 @@ impl UiBackendBridge for RealEngineBridge {
     fn device_input(&self, device_id: String, command: InputCommand) -> BridgeResult<()> {
         self.runtime
             .block_on(self.runtime.device_hub().send_input(&device_id, command))
+            .map_err(map_device_err)
+    }
+
+    fn device_profile(&self, device_id: String, app_id: String) -> BridgeResult<ProfileSample> {
+        self.runtime
+            .block_on(self.runtime.device_hub().profile(&device_id, &app_id))
             .map_err(map_device_err)
     }
 
