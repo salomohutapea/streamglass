@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-14
+
+### Added
+
+- Large request and response bodies and long SSE streams now spill to disk. Load the full body or all events on demand in the inspector.
+
+### Fixed
+
+- Approved LAN devices can reach the active setup site through the proxy. Android connections recover more reliably from stale connections, and the inspector shows interrupted requests.
+- Fixed empty-filter flicker and walkthrough navigation. Disconnected breakpoint text can be copied, and ⌘↵ dismisses the item.
+- Streamglass comes to the foreground when an MCP approval needs attention.
+
+### Security
+
+- Hardened approval prompts, cURL exports, workspace loading, and LAN access revocation.
+
 ## [2.0.2] - 2026-12-08
 
 ### Security
