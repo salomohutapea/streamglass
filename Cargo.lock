@@ -7273,7 +7273,7 @@ checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "streamglass-api"
-version = "2.0.2"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -7302,7 +7302,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-app"
-version = "2.0.2"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -7332,7 +7332,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-core"
-version = "2.0.2"
+version = "2.0.4"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7361,7 +7361,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-mcp"
-version = "2.0.2"
+version = "2.0.4"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7392,7 +7392,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-platform"
-version = "2.0.2"
+version = "2.0.4"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -7420,7 +7420,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-proxy"
-version = "2.0.2"
+version = "2.0.4"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7456,7 +7456,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-scripts"
-version = "2.0.2"
+version = "2.0.4"
 dependencies = [
  "rquickjs",
  "serde",
@@ -7467,7 +7467,7 @@ dependencies = [
 
 [[package]]
 name = "streamglass-ui"
-version = "2.0.2"
+version = "2.0.4"
 dependencies = [
  "anyhow",
  "chrono",
