@@ -11,13 +11,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::zoom::{self, px};
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Bounds, Context, FontWeight, Global,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, BoxShadow, Context, FontWeight, Global,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
-    SharedString, Styled as _, Window, canvas, div, ease_out_quint, pulsating_between,
+    SharedString, Styled as _, Window, canvas, div, ease_out_quint, point, pulsating_between,
 };
 
 use super::OverlayHost;
@@ -145,7 +146,8 @@ pub const STOPS: [WalkthroughStop; 9] = [
         sidebar: false,
         title: "Change traffic",
         text: "Breakpoints pause and edit a request, response or event. Scripts rewrite with \
-               JavaScript. Tools has Map Local, network conditions and the agent (MCP) server.",
+               JavaScript. Tools has Map Local and network conditions. The agent (MCP) server \
+               is in Settings.",
         empty_text: None,
     },
     WalkthroughStop {
@@ -383,18 +385,19 @@ pub fn place_tooltip(target: Rect, tip: (f32, f32), viewport: (f32, f32)) -> (Ti
         TipSide::Right,
         TipSide::Left,
     ];
-    let side = order
-        .into_iter()
-        .find(|s| room(*s) >= need(*s))
-        .unwrap_or_else(|| {
-            order.into_iter().fold(TipSide::Below, |best, next| {
-                if room(next) / need(next) > room(best) / need(best) {
-                    next
-                } else {
-                    best
-                }
-            })
-        });
+    let clamp = |v: f32, max: f32| v.min(max - margin).max(margin).round();
+    let Some(side) = order.into_iter().find(|s| room(*s) >= need(*s)) else {
+        // When no side fits outside the spotlight, place inside the target's bottom-right corner.
+        let left = clamp(
+            target.left + target.width - tip.0 - margin,
+            viewport.0 - tip.0,
+        );
+        let top = clamp(
+            target.top + target.height - tip.1 - margin,
+            viewport.1 - tip.1,
+        );
+        return (TipSide::Below, left, top);
+    };
     let center_x = target.left + target.width / 2.0 - tip.0 / 2.0;
     let center_y = target.top + target.height / 2.0 - tip.1 / 2.0;
     let (left, top) = match side {
@@ -403,7 +406,6 @@ pub fn place_tooltip(target: Rect, tip: (f32, f32), viewport: (f32, f32)) -> (Ti
         TipSide::Right => (target.left + target.width + gap, center_y),
         TipSide::Left => (target.left - gap - tip.0, center_y),
     };
-    let clamp = |v: f32, max: f32| v.min(max - margin).max(margin).round();
     (
         side,
         clamp(left, viewport.0 - tip.0),
@@ -479,7 +481,8 @@ impl OverlayHost {
         let index = self.walkthrough_step.min(count.saturating_sub(1));
         let stop = stops.get(index).copied();
         let spot = stop.and_then(|s| cx.global::<WalkthroughTargets>().spot(&s, vp));
-        let next_hold_sidebar = stop.is_some_and(|s| s.sidebar);
+        let next_hold_sidebar =
+            self.rendering_closing_gen.is_none() && stop.is_some_and(|s| s.sidebar);
         let prev_hold_sidebar = cx.default_global::<WalkthroughTargets>().hold_sidebar;
         if next_hold_sidebar != prev_hold_sidebar {
             cx.default_global::<WalkthroughTargets>().hold_sidebar = next_hold_sidebar;
@@ -490,30 +493,36 @@ impl OverlayHost {
         let has_records = !crate::store(cx).read(cx).snapshot.records.is_empty();
         let last = count > 0 && index + 1 == count;
 
+        let closing = self.rendering_closing_gen.is_some();
         let mut root = div()
             .absolute()
             .inset_0()
+            .overflow_hidden()
             .key_context(crate::actions::contexts::TOUR)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                match event.keystroke.key.as_str() {
-                    "right" => this.go_walkthrough(1, count, cx),
-                    "left" => this.go_walkthrough(-1, count, cx),
-                    "enter" | "return" => {
-                        if last {
-                            end(cx);
-                        } else {
-                            this.go_walkthrough(1, count, cx);
+            .when(!closing, |d| {
+                d.track_focus(&self.focus)
+                    .tab_stop(false)
+                    .tab_group()
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
                         }
-                    }
-                    "escape" => end(cx),
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }));
+                        match event.keystroke.key.as_str() {
+                            "right" => this.go_walkthrough(1, count, cx),
+                            "left" => this.go_walkthrough(-1, count, cx),
+                            "enter" | "return" => {
+                                if last {
+                                    end(cx);
+                                } else {
+                                    this.go_walkthrough(1, count, cx);
+                                }
+                            }
+                            "escape" => end(cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
+                    }))
+            });
         let (Some(stop), Some(spot)) = (stop, spot) else {
             // Nothing measured yet: keep the window inert until targets paint
             // (or Esc / click ends it).
@@ -522,38 +531,47 @@ impl OverlayHost {
                 .into_any_element();
         };
 
-        // Dim around the spotlight; a click anywhere outside the tip ends the tour.
-        let dim = p.walkthrough_dim.to_hsla();
-        let band = |l: f32, t: f32, w: f32, h: f32| {
-            div()
-                .absolute()
-                .left(px(l))
-                .top(px(t))
-                .w(px(w.max(0.0)))
-                .h(px(h.max(0.0)))
-                .bg(dim)
+        // Inflate the spotlight by 4px so the ring has breathing room around the control.
+        let pad = 4.0;
+        let spot_left = (spot.left - pad).max(4.0);
+        let spot_top = (spot.top - pad).max(4.0);
+        let spot_right = (spot.left + spot.width + pad).min(vp.0 - 4.0);
+        let spot_bottom = (spot.top + spot.height + pad).min(vp.1 - 4.0);
+        let spot = Rect {
+            left: spot_left,
+            top: spot_top,
+            width: (spot_right - spot_left).max(0.0),
+            height: (spot_bottom - spot_top).max(0.0),
         };
+
+        // Single rounded hole dim layer using a wide spread shadow so corners match the ring.
+        let dim = p.walkthrough_dim.to_hsla();
+        let spread = vp.0.max(vp.1) * 2.0 + 100.0;
         root = root
             .child(
                 div()
                     .absolute()
                     .inset_0()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| end(cx))
-                    .child(band(0.0, 0.0, vp.0, spot.top))
-                    .child(band(
-                        0.0,
-                        spot.top + spot.height,
-                        vp.0,
-                        vp.1 - spot.top - spot.height,
-                    ))
-                    .child(band(0.0, spot.top, spot.left, spot.height))
-                    .child(band(
-                        spot.left + spot.width,
-                        spot.top,
-                        vp.0 - spot.left - spot.width,
-                        spot.height,
-                    )),
+                    .when(!closing, |d| {
+                        d.occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| end(cx))
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(spot.left))
+                            .top(px(spot.top))
+                            .w(px(spot.width))
+                            .h(px(spot.height))
+                            .rounded(px(radii::SPOTLIGHT))
+                            .shadow(vec![BoxShadow {
+                                color: dim,
+                                offset: point(px(0.0), px(0.0)),
+                                blur_radius: px(0.0),
+                                spread_radius: px(spread),
+                                inset: false,
+                            }]),
+                    ),
             )
             .child(crate::components::motion::pulse(
                 div()
@@ -574,16 +592,21 @@ impl OverlayHost {
             ));
 
         let tip_w = metrics::WALKTHROUGH_TIP_WIDTH.min(vp.0 - metrics::OVERLAY_VIEWPORT_GUTTER);
-        let (_, left, top) = place_tooltip(spot, (tip_w, TIP_HEIGHT_ESTIMATE), vp);
+        let tip_h = self.walkthrough_tip_height.unwrap_or(TIP_HEIGHT_ESTIMATE);
+        let (side, left, top) = place_tooltip(spot, (tip_w, tip_h), vp);
         let text = if has_records {
             stop.text
         } else {
             stop.empty_text.unwrap_or(stop.text)
         };
+        let host_entity = cx.entity().downgrade();
         let tip = div()
             .absolute()
             .left(px(left))
-            .top(px(top))
+            .when(side == TipSide::Above, |d| {
+                d.bottom(px((vp.1 - (spot.top - 12.0)).max(10.0)))
+            })
+            .when(side != TipSide::Above, |d| d.top(px(top)))
             .w(px(tip_w))
             .flex()
             .flex_col()
@@ -597,7 +620,30 @@ impl OverlayHost {
             .border_color(p.line_strong.to_hsla())
             .bg(p.raised.to_hsla())
             .shadow_lg()
-            .occlude()
+            .when(!closing, |d| d.occlude())
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        let measured = zoom::logical(bounds.size.height);
+                        if measured > 1.0
+                            && let Some(entity) = host_entity.upgrade()
+                        {
+                            entity.update(cx, |this, cx| {
+                                if this
+                                    .walkthrough_tip_height
+                                    .is_none_or(|prev| (prev - measured).abs() > 1.0)
+                                {
+                                    this.walkthrough_tip_height = Some(measured);
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(
                 div()
                     .text_size(px(typography::H2))
@@ -622,14 +668,17 @@ impl OverlayHost {
                             .flex_1()
                             .child(ui::muted(format!("{} of {count}", index + 1), &p)),
                     )
-                    .child(
-                        Button::new("walk-skip")
-                            .small()
-                            .ghost()
-                            .label(if last { "Close" } else { "End tour" })
-                            .cursor_pointer()
-                            .on_click(|_, _, cx| end(cx)),
-                    )
+                    .when(!last, |d| {
+                        d.child(
+                            Button::new("walk-skip")
+                                .small()
+                                .ghost()
+                                .h(px(metrics::CONTROL_SM))
+                                .label("End tour")
+                                .cursor_pointer()
+                                .on_click(|_, _, cx| end(cx)),
+                        )
+                    })
                     .when(index > 0, |d| {
                         d.child(
                             Button::new("walk-back")
@@ -661,11 +710,21 @@ impl OverlayHost {
                 Animation::new(Duration::from_millis(motion::CONTENT_SWAP_MS))
                     .with_easing(ease_out_quint()),
                 move |el, d| {
-                    el.opacity(d)
-                        .top(px(top + motion::MENU_SLIDE_PX * (1.0 - d)))
+                    el.opacity(d).when(side != TipSide::Above, |el| {
+                        el.top(px(top + motion::MENU_SLIDE_PX * (1.0 - d)))
+                    })
                 },
             );
-        root.child(tip).into_any_element()
+        let root = root.child(tip);
+        if closing {
+            root.into_any_element()
+        } else {
+            root.focus_trap(
+                SharedString::from(format!("walkthrough-trap-{}", self.overlay_epoch)),
+                &self.focus,
+            )
+            .into_any_element()
+        }
     }
 }
 

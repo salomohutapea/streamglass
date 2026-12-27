@@ -13,8 +13,8 @@ use gpui_kit::{
 use crate::components::{self, aux_window_header_with_right, motion, window_header_frame};
 
 use crate::theme::{
-    BannerTone, BreakpointStage, Color, HttpMethodTone, StreamglassPalette, metrics,
-    motion as theme_motion, radii, space, typography,
+    BannerTone, BreakpointStage, Color, StreamglassPalette, metrics, motion as theme_motion, radii,
+    space, typography,
 };
 
 /// Monospace family for code-like text (URL patterns, flow ids, headers).
@@ -24,13 +24,7 @@ pub fn mono_font(cx: &App) -> SharedString {
 
 /// Method color that maintains contrast on a selected row (`palette.selection`).
 pub(super) fn method_color_selected(palette: &StreamglassPalette, method: &str) -> Color {
-    match HttpMethodTone::from_method(method) {
-        HttpMethodTone::Get => palette.selection_get,
-        HttpMethodTone::Post => palette.selection_post,
-        HttpMethodTone::Put => palette.selection_put,
-        HttpMethodTone::Delete => palette.selection_danger,
-        HttpMethodTone::Other => palette.selection_muted,
-    }
+    palette.method_color_selected(method)
 }
 
 /// Engine stage string (`request` / `response` / `event`) to the themed stage.
@@ -70,7 +64,7 @@ pub fn stage_badge(stage: &str, compact: bool, palette: &StreamglassPalette) -> 
         .items_center()
         .gap(px(space::XS))
         .px(px(if compact { space::XS } else { space::SM }))
-        .h(px(18.0))
+        .h(px(metrics::BADGE_HEIGHT))
         .rounded(px(radii::BADGE))
         .border_1()
         .border_color(Hsla::from(palette.stage_border(kind)))
@@ -79,6 +73,39 @@ pub fn stage_badge(stage: &str, compact: bool, palette: &StreamglassPalette) -> 
         .text_size(px(typography::BADGE))
         .font_weight(FontWeight::SEMIBOLD)
         .child(Icon::new(stage_icon(kind)).size(px(11.0)).text_color(color));
+    if compact {
+        badge
+    } else {
+        badge.child(SharedString::from(stage_label(stage)))
+    }
+}
+
+/// [`stage_badge`] variant with opaque `panel` backing so contrast holds on a selected row.
+#[allow(dead_code)]
+pub fn stage_badge_selected(stage: &str, compact: bool, palette: &StreamglassPalette) -> Div {
+    let kind = stage_of(stage);
+    let color: Hsla = palette.stage_color(kind).into();
+    let badge = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(space::XS))
+        .px(px(if compact { space::XS } else { space::SM }))
+        .h(px(metrics::BADGE_HEIGHT))
+        .rounded(px(radii::BADGE))
+        .border_1()
+        .border_color(Hsla::from(palette.stage_border(kind)))
+        .bg(Hsla::from(
+            palette.stage_color(kind).mix(palette.panel, 12.0),
+        ))
+        .text_color(color)
+        .text_size(px(typography::BADGE))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(
+            Icon::new(stage_icon(kind))
+                .size(px(metrics::ICON_SM))
+                .text_color(color),
+        );
     if compact {
         badge
     } else {
@@ -110,6 +137,8 @@ pub fn window_header_inline(
         .pr(px(space::XL))
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_size(px(typography::WINDOW_HEADER_TITLE))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title.into()),
@@ -197,7 +226,7 @@ pub(super) fn bordered_input_invalid(
     let border = if invalid {
         palette.danger
     } else {
-        palette.line_strong
+        palette.control_border
     };
     input
         .border_color(Hsla::from(border))
@@ -258,7 +287,7 @@ pub fn is_double_click(event: &ClickEvent) -> bool {
 }
 
 /// Muted empty-state block (`.rule-empty`): a framed icon over a semibold title and optional
-/// muted detail line with a gentle entrance (reduced-motion safe through [`motion`]).
+/// muted detail line with a quick fade-in (reduced-motion safe through [`motion`]).
 pub fn empty_state(
     icon: IconName,
     title: impl Into<SharedString>,
@@ -268,7 +297,7 @@ pub fn empty_state(
     let title: SharedString = title.into();
     let muted: Hsla = palette.muted.into();
     let anim_id = SharedString::from(format!("editor-empty-state-{title}"));
-    motion::fade_slide_up(
+    motion::fade_in(
         div()
             .flex()
             .flex_col()
@@ -289,11 +318,7 @@ pub fn empty_state(
                     .bg(Hsla::from(palette.raised))
                     .border_1()
                     .border_color(Hsla::from(palette.line))
-                    .child(
-                        Icon::new(icon)
-                            .size(px(20.0))
-                            .text_color(muted.opacity(0.85)),
-                    ),
+                    .child(Icon::new(icon).size(px(20.0)).text_color(muted)),
             )
             .child(
                 div()
@@ -312,7 +337,6 @@ pub fn empty_state(
                     .child(detail)
             })),
         anim_id,
-        theme_motion::DIALOG_SLIDE_PX,
-        theme_motion::DIALOG_IN_MS,
+        theme_motion::CONTENT_SWAP_MS,
     )
 }

@@ -19,7 +19,7 @@ use hyper_util::server::conn::auto as server_auto;
 use serde_json::{Value, json};
 use streamglass_app::{AppRuntime, AppRuntimeOptions, RealEngineBridge, parse_cli_args};
 use streamglass_core::{
-    BlockRule, CaptureAnnotation, CodecProfile, GateResolution, RULE_BUNDLE_FORMAT,
+    BlockRule, CaptureAnnotation, CaptureRecord, CodecProfile, GateResolution, RULE_BUNDLE_FORMAT,
     RULE_BUNDLE_VERSION, Rule, RuleImportSummary, SettingsUpdate, TrafficRulesConfig,
 };
 use streamglass_platform::instance_lock::InstanceLock;
@@ -1249,4 +1249,146 @@ fn real_engine_bridge_codec_decode_e2e() {
     );
 
     runtime.shutdown();
+}
+
+/// GET `path` on the phone setup page, the way a phone without any proxy configured does.
+async fn get_setup_page(lan_ip: &str, port: u16, path: &str) -> StatusCode {
+    let addr: SocketAddr = format!("{lan_ip}:{port}").parse().expect("setup address");
+    http_call(addr, Method::GET, path, &[], None).await.0
+}
+
+/// The certificate must stay downloadable whether or not the capture proxy is running: a phone
+/// opens this page directly, before it has any proxy configured.
+#[test]
+fn setup_page_serves_certificate_without_the_proxy() {
+    const PATHS: [&str; 5] = [
+        "/",
+        "/cert.pem",
+        "/cert.crt",
+        "/streamglass.mobileconfig",
+        "/proxy.pac",
+    ];
+    let Some(lan_ip) = streamglass_platform::lan_addresses::list()
+        .into_iter()
+        .next()
+    else {
+        eprintln!("skipped: this machine has no LAN address");
+        return;
+    };
+    let client = tokio::runtime::Runtime::new().expect("client runtime");
+    let dir = TempDir::new("setup-page");
+    // A free port, so the run never touches the default proxy ports.
+    let proxy_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("free port")
+        .port();
+    let start = || {
+        let runner = MockCommandRunner::from_sync(|_prog, _args, _env| Ok(CommandOutput::ok("")));
+        AppRuntime::start(AppRuntimeOptions {
+            headless: true,
+            data_dir: Some(dir.path.clone()),
+            proxy_port: Some(proxy_port),
+            api_port: Some(0),
+            mcp_port: Some(0),
+            enable_mcp: false,
+            acquire_instance_lock: true,
+            disable_update_check: true,
+            disable_power_monitor: true,
+            command_runner: Some(Arc::new(runner)),
+        })
+        .expect("start AppRuntime")
+    };
+    let assert_served = |runtime: &AppRuntime, when: &str| {
+        let status = runtime.setup_site().status();
+        let port = status
+            .port
+            .unwrap_or_else(|| panic!("{when}: setup page is not running: {}", status.error));
+        for path in PATHS {
+            let code = client.block_on(get_setup_page(&lan_ip, port, path));
+            assert_eq!(code, StatusCode::OK, "{when}: {path}");
+        }
+    };
+
+    let runtime = start();
+    let bridge = RealEngineBridge::new(runtime.clone());
+    assert!(
+        !runtime.setup_site().status().running,
+        "the setup page must stay off while LAN access is off"
+    );
+    bridge
+        .settings_update(SettingsUpdate {
+            listen_host: Some("0.0.0.0".into()),
+            ..SettingsUpdate::default()
+        })
+        .expect("enable LAN access");
+    assert_served(&runtime, "proxy running");
+
+    bridge
+        .settings_update(SettingsUpdate {
+            proxy_enabled: Some(false),
+            ..SettingsUpdate::default()
+        })
+        .expect("stop the proxy");
+    assert!(!runtime.proxy().is_running());
+    assert_served(&runtime, "proxy stopped");
+    runtime.shutdown();
+    drop(bridge);
+    drop(runtime);
+
+    let runtime = start();
+    assert!(!runtime.proxy().is_running());
+    assert_served(&runtime, "relaunched with the proxy stopped");
+
+    let bridge = RealEngineBridge::new(runtime.clone());
+    bridge
+        .settings_update(SettingsUpdate {
+            listen_host: Some("127.0.0.1".into()),
+            ..SettingsUpdate::default()
+        })
+        .expect("disable LAN access");
+    assert!(!runtime.setup_site().status().running);
+    runtime.shutdown();
+}
+
+/// Quitting clears ordinary captures from disk but never the ones the user pinned or saved.
+#[test]
+fn quitting_keeps_only_pinned_and_saved_captures() {
+    let dir = TempDir::new("quit-captures");
+    let runner = MockCommandRunner::from_sync(|_prog, _args, _env| Ok(CommandOutput::ok("")));
+    let runtime = AppRuntime::start(AppRuntimeOptions {
+        headless: true,
+        data_dir: Some(dir.path.clone()),
+        proxy_port: Some(0),
+        api_port: Some(0),
+        mcp_port: Some(0),
+        enable_mcp: false,
+        acquire_instance_lock: true,
+        disable_update_check: true,
+        disable_power_monitor: true,
+        command_runner: Some(Arc::new(runner)),
+    })
+    .expect("start AppRuntime");
+    {
+        let mut state = runtime.state().lock();
+        for id in ["ordinary", "pinned", "saved"] {
+            state
+                .save_record(CaptureRecord {
+                    id: id.into(),
+                    method: "GET".into(),
+                    url: "https://example.com/".into(),
+                    state: "complete".into(),
+                    pinned: (id == "pinned").then_some(true),
+                    ..Default::default()
+                })
+                .expect("save capture");
+        }
+        state.set_saved("saved", true).expect("mark as saved");
+    }
+    RealEngineBridge::new(runtime.clone()).shutdown();
+    drop(runtime);
+
+    let reopened = streamglass_core::EngineState::open(&dir.path, 47821, None).expect("reopen");
+    let mut left: Vec<&str> = reopened.records.keys().map(String::as_str).collect();
+    left.sort_unstable();
+    assert_eq!(left, ["pinned", "saved"]);
 }

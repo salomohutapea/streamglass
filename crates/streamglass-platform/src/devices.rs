@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -169,51 +168,6 @@ pub async fn find_adb_with_env(runner: &dyn CommandRunner, env: &AdbEnv) -> Opti
         }
     }
     None
-}
-
-/// Discover non-internal IPv4 LAN addresses by parsing `/sbin/ifconfig` (read-only).
-pub async fn list_lan_ipv4_addresses(runner: &dyn CommandRunner) -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = runner;
-        Vec::new()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let Some(output) =
-            runner::run_optional(runner, "/sbin/ifconfig", &[], Duration::from_secs(5)).await
-        else {
-            return Vec::new();
-        };
-        parse_ifconfig_lan_ipv4(&output)
-    }
-}
-
-/// Parse `ifconfig` output for non-loopback IPv4 interface addresses.
-#[must_use]
-pub fn parse_ifconfig_lan_ipv4(output: &str) -> Vec<String> {
-    let mut addrs = Vec::new();
-    let mut seen = HashSet::new();
-    let mut is_loopback = false;
-    for line in output.lines() {
-        if !line.starts_with(char::is_whitespace) && line.contains(':') {
-            is_loopback = line.contains("LOOPBACK");
-            continue;
-        }
-        if is_loopback {
-            continue;
-        }
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("inet ")
-            && let Some(ip) = rest.split_whitespace().next()
-            && !ip.starts_with("127.")
-            && ip.parse::<Ipv4Addr>().is_ok()
-            && seen.insert(ip.to_string())
-        {
-            addrs.push(ip.to_string());
-        }
-    }
-    addrs
 }
 
 /// Build [`LanInfo`] from LAN addresses, proxy/setup ports, and whether LAN access is enabled.
@@ -502,6 +456,22 @@ fn is_streamglass_proxy_enabled(text: &str, proxy_port: u16) -> bool {
     has_enabled && has_server && has_port
 }
 
+/// Whether `endpoint` is a proxy on this Mac that no longer accepts connections, such as one left
+/// behind by an app that has since quit. Turning it back on would leave the Mac offline.
+async fn is_dead_local_proxy(endpoint: &SavedProxyEndpoint) -> bool {
+    if !matches!(endpoint.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return false;
+    }
+    let Ok(port) = endpoint.port.parse::<u16>() else {
+        return false;
+    };
+    let connect = tokio::net::TcpStream::connect((endpoint.host.as_str(), port));
+    !matches!(
+        tokio::time::timeout(Duration::from_secs(1), connect).await,
+        Ok(Ok(_))
+    )
+}
+
 /// Core macOS proxy, Keychain, and journal engine shared with [`DeviceSetupService`].
 pub struct MacProxyCore {
     pub data_dir: PathBuf,
@@ -512,6 +482,7 @@ pub struct MacProxyCore {
     pub runner: Arc<dyn CommandRunner>,
     pub ensure_proxy_listening_fn:
         Arc<dyn Fn() -> BoxFuture<'static, Result<(), PlatformError>> + Send + Sync>,
+    pub proxy_listening_fn: Arc<dyn Fn() -> bool + Send + Sync>,
     pub get_lan_info_fn:
         Arc<dyn Fn() -> BoxFuture<'static, Result<LanInfo, PlatformError>> + Send + Sync>,
     pub action_queue: Arc<tokio::sync::Mutex<()>>,
@@ -652,6 +623,12 @@ impl MacProxyCore {
         Ok(())
     }
 
+    /// Run `networksetup` changes. `networksetup` refuses accounts without permission instead of
+    /// asking for a password, so with `allow_admin` false nothing is ever shown to the user.
+    ///
+    /// Only **Disable capture** may pass `allow_admin`. Turning the proxy on never does: a proxy
+    /// that needed a password to turn on could not be turned off silently on quit, which would
+    /// leave the Mac offline.
     async fn configure_network(
         &self,
         commands: &[Vec<String>],
@@ -685,9 +662,9 @@ impl MacProxyCore {
         }
         if !allow_admin {
             return Err(PlatformError::ProxyPermission(
-                "Mac monitor could not update this network proxy without permission. Open Device \
-                 Setup and enable Mac capture to retry, or ask IT to configure HTTP/HTTPS \
-                 proxies. Monitoring remains enabled."
+                "macOS does not let this account change network proxies without a password, so \
+                 they were left as they are. Ask IT to configure the HTTP/HTTPS proxy, or set \
+                 the proxy inside your app."
                     .to_string(),
             ));
         }
@@ -772,6 +749,8 @@ impl MacProxyCore {
                     .unwrap_or(current_port);
 
                 let mut expected: Vec<(&str, SavedProxyEndpoint)> = Vec::new();
+                // The user or IT pointed the Mac at Streamglass before capture was enabled.
+                let mut set_by_others = true;
                 for proxy_type in ["web", "secureweb"] {
                     let Some(prev_val) = entry.get(proxy_type) else {
                         continue;
@@ -791,10 +770,14 @@ impl MacProxyCore {
                             continue;
                         }
                     }
-                    let adjusted = if automatic
-                        && previous.enabled
+                    set_by_others &= previous.enabled
                         && previous.host == "127.0.0.1"
-                        && previous.port == current_port.to_string()
+                        && previous.port == applied_port.to_string();
+                    let own_listener = automatic
+                        && previous.host == "127.0.0.1"
+                        && previous.port == current_port.to_string();
+                    let adjusted = if previous.enabled
+                        && (own_listener || is_dead_local_proxy(&previous).await)
                     {
                         SavedProxyEndpoint {
                             enabled: false,
@@ -829,8 +812,14 @@ impl MacProxyCore {
                     ]);
                 }
 
-                self.configure_network(&commands, !automatic).await?;
-                self.verify_network(target, &expected).await?;
+                match self.configure_network(&commands, !automatic).await {
+                    Ok(()) => self.verify_network(target, &expected).await?,
+                    // Not our change and not ours to undo, so there is nothing to report.
+                    Err(err) if automatic && set_by_others && err.is_proxy_permission() => {
+                        tracing::info!(%target, "left a proxy configured outside Streamglass");
+                    }
+                    Err(err) => return Err(err),
+                }
                 state.remove(&key);
                 self.save_state_map(state.clone()).await?;
                 Ok(())
@@ -1534,7 +1523,7 @@ impl MacProxyCore {
                             "on".to_string(),
                         ]);
                     }
-                    self.configure_network(&cmds, !restoring).await?;
+                    self.configure_network(&cmds, false).await?;
                 }
                 let expected: Vec<(&str, SavedProxyEndpoint)> = types
                     .iter()
@@ -1694,6 +1683,12 @@ impl MacProxyCore {
         if self.suspended.load(Ordering::SeqCst) {
             return Ok(());
         }
+        // Another app may hold the port. Pointing the Mac at it would take the Mac offline, so
+        // wait; forgetting the network makes a later check apply the proxy once it is running.
+        if !(self.proxy_listening_fn)() {
+            self.state.lock().last_network = None;
+            return Ok(());
+        }
         let Some(intent) = self.read_intent().await? else {
             return Ok(());
         };
@@ -1812,6 +1807,9 @@ pub struct DeviceServiceConfig {
     pub runner: Arc<dyn CommandRunner>,
     pub ensure_proxy_listening:
         Arc<dyn Fn() -> BoxFuture<'static, Result<(), PlatformError>> + Send + Sync>,
+    /// Whether Streamglass itself is listening on the proxy port. Unlike
+    /// [`Self::ensure_proxy_listening`], asking never starts it.
+    pub proxy_listening: Arc<dyn Fn() -> bool + Send + Sync>,
     pub get_lan_info:
         Arc<dyn Fn() -> BoxFuture<'static, Result<LanInfo, PlatformError>> + Send + Sync>,
     pub emit_inventory: Arc<dyn Fn(DeviceInventory) + Send + Sync>,
@@ -1848,6 +1846,7 @@ impl DeviceServiceConfig {
             adb_env: AdbEnv::from_process(),
             runner,
             ensure_proxy_listening: Arc::new(|| Box::pin(async { Ok(()) })),
+            proxy_listening: Arc::new(|| true),
             get_lan_info: Arc::new(|| {
                 Box::pin(async {
                     Ok(LanInfo {
@@ -1902,6 +1901,7 @@ impl DeviceService {
             adb_env: cfg.adb_env,
             runner: Arc::clone(&cfg.runner),
             ensure_proxy_listening_fn: cfg.ensure_proxy_listening,
+            proxy_listening_fn: cfg.proxy_listening,
             get_lan_info_fn: cfg.get_lan_info,
             action_queue: Arc::new(tokio::sync::Mutex::new(())),
             state: Mutex::new(MacCoreState {
@@ -2028,7 +2028,10 @@ impl DeviceService {
         self.core.suspended.store(true, Ordering::SeqCst);
         self.core.stop_timer();
         let _guard = self.core.action_queue.lock().await;
-        let device_result = self.setup.prepare_quit_locked().await?;
+        // Queued work that ran while waiting for the lock may have resumed monitoring.
+        self.core.suspended.store(true, Ordering::SeqCst);
+        self.core.stop_timer();
+        // The Mac goes first: a slow or failing Android device must not leave it offline.
         let mut state = self.core.read_state_map().await?;
         let mac_errors = if is_macos_platform(&self.core.platform) {
             self.core
@@ -2042,8 +2045,15 @@ impl DeviceService {
             Vec::new()
         };
         let mut errors = mac_errors.clone();
-        if !device_result.ok {
-            errors.push(device_result.message);
+        let mut deferred: HashSet<String> = HashSet::new();
+        match self.setup.prepare_quit_locked().await {
+            Ok(result) => {
+                if !result.ok {
+                    errors.push(result.message);
+                }
+                deferred.extend(result.deferred_targets.unwrap_or_default());
+            }
+            Err(err) => errors.push(err.to_string()),
         }
         {
             let mut st = self.core.state.lock();
@@ -2066,11 +2076,6 @@ impl DeviceService {
                 remaining = self.core.read_state_map().await?;
             }
         }
-        let deferred: HashSet<String> = device_result
-            .deferred_targets
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
         let remaining_proxy_targets = remaining
             .keys()
             .filter(|k| !deferred.contains(*k))

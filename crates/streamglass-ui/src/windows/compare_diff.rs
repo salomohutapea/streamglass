@@ -18,7 +18,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
     Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffHunkSeparator, DiffMode, DiffState,
 };
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -28,12 +28,14 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use super::daily_tools::disclosure;
+use std::time::Duration;
+
 use super::ui;
 use crate::components::TooltipText as _;
 use crate::components::editor_support;
 use crate::components::motion::fade_in;
-use crate::theme::{motion, radii, space, typography};
+use crate::components::text_field;
+use crate::theme::{BannerTone, motion, radii, space, typography};
 
 /// Changes kept in the "Changed paths" list.
 pub const MAX_LISTED_CHANGES: usize = 500;
@@ -848,6 +850,8 @@ pub struct ComparePanel {
     list_open: Option<bool>,
     capture_list_scroll: ScrollHandle,
     parent_scroll: Option<ScrollHandle>,
+    copied_patch: bool,
+    copied_path_idx: Option<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -864,7 +868,7 @@ impl ComparePanel {
                     .scroll_bounce(false)
                     .scroll_beyond_last_line(Some(0))
                     .context_menu(true)
-                    .placeholder("Paste JSON…")
+                    .placeholder("Paste JSON")
             })
         };
         let left_custom = editor(window, cx);
@@ -910,6 +914,8 @@ impl ComparePanel {
             list_open: None,
             capture_list_scroll: ScrollHandle::new(),
             parent_scroll: None,
+            copied_patch: false,
+            copied_path_idx: None,
             _subscriptions: subscriptions,
         }
     }
@@ -1180,17 +1186,17 @@ impl ComparePanel {
         let query = ui::value_of(&self.query, cx);
         let filtering = !query.trim().is_empty();
         let store = crate::store(cx);
-        let rows: Vec<(String, String, String, Option<u16>)> = store
+        let matching: Vec<(String, String, String, Option<u16>)> = store
             .read(cx)
             .snapshot
             .records
             .iter()
-            .rev()
             .filter(|r| r.kind != "tunnel")
             .filter(|r| ui::matches_list_search(&query, &[&r.url, &r.method, &r.id]))
-            .take(200)
             .map(|r| (r.id.clone(), r.method.clone(), r.url.clone(), r.status_code))
             .collect();
+        let total_matching = matching.len();
+        let rows: Vec<_> = matching.into_iter().take(200).collect();
         let left_id = match &self.left {
             CompareSource::Capture(id) => Some(id.as_str()),
             _ => None,
@@ -1218,6 +1224,7 @@ impl ComparePanel {
                     .items_center()
                     .justify_center()
                     .gap(px(space::SM))
+                    .text_center()
                     .py(px(space::XL))
                     .px(px(space::LG))
                     .child(ui::icon(IconName::Search, 18.0, p.muted))
@@ -1256,6 +1263,16 @@ impl ComparePanel {
             };
             let row_id = id.clone();
             let tip = format!("{method} {url}");
+            let status_fg = if selected {
+                match status {
+                    Some(500..=599) => p.selection_danger,
+                    Some(400..=499) => p.selection_post,
+                    Some(200..=299) => p.selection_get,
+                    _ => p.selection_muted,
+                }
+            } else {
+                p.status_color(status)
+            };
             list = list.child(
                 div()
                     .id(SharedString::from(format!("cmp-row-{id}")))
@@ -1295,7 +1312,14 @@ impl ComparePanel {
                             .flex_none()
                             .w(px(52.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.method_color(&method).to_hsla())
+                            .text_color(
+                                if selected {
+                                    p.method_color_selected(&method)
+                                } else {
+                                    p.method_color(&method)
+                                }
+                                .to_hsla(),
+                            )
                             .child(SharedString::from(method)),
                     )
                     .child(
@@ -1312,14 +1336,27 @@ impl ComparePanel {
                             .w(px(36.0))
                             .flex()
                             .justify_end()
-                            .text_color(p.status_color(status).to_hsla())
+                            .text_color(status_fg.to_hsla())
                             .child(SharedString::from(
                                 status.map(|s| s.to_string()).unwrap_or_else(|| "—".into()),
                             )),
                     ),
             );
         }
-        ui::nested_scroll_box(self.capture_list_scroll.clone(), list)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(space::XS))
+            .child(ui::nested_scroll_box(
+                self.capture_list_scroll.clone(),
+                list,
+            ))
+            .when(total_matching > 200, |d| {
+                d.child(ui::muted(
+                    format!("Showing 200 of {total_matching} — search to narrow"),
+                    &p,
+                ))
+            })
     }
 }
 
@@ -1350,22 +1387,25 @@ impl Render for ComparePanel {
         let any_chosen = self.left != CompareSource::None || self.right != CompareSource::None;
         let list_open = self.list_open.unwrap_or(!both_chosen);
         let active_side_label = if self.picking_right { "B" } else { "A" };
-        let capture_picker = div().flex().flex_col().gap(px(space::SM)).child(
-            disclosure(
-                "cmp-list-toggle",
-                list_open,
-                if both_chosen {
-                    format!("Choose capture (picking {active_side_label})")
-                } else {
-                    format!("Pick capture for {active_side_label}")
-                },
-                &p,
-            )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.list_open = Some(!list_open);
-                cx.notify();
-            })),
-        );
+        let capture_picker =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(ui::disclosure_header(
+                    "cmp-list-toggle",
+                    if both_chosen {
+                        format!("Choose capture (picking {active_side_label})")
+                    } else {
+                        format!("Pick capture for {active_side_label}")
+                    },
+                    list_open,
+                    &p,
+                    cx.listener(move |this, _, _, cx| {
+                        this.list_open = Some(!list_open);
+                        cx.notify();
+                    }),
+                ));
         let compare_disabled = self.pending || !both_chosen;
         let mut body = div()
             .flex()
@@ -1381,7 +1421,7 @@ impl Render for ComparePanel {
             )
             .child(if list_open {
                 capture_picker
-                    .child(Input::new(&self.query))
+                    .child(text_field(&self.query, &p))
                     .child(self.render_capture_list(cx))
             } else {
                 capture_picker
@@ -1426,8 +1466,9 @@ impl Render for ComparePanel {
                     }),
             )
             .child(ui::grid(vec![
-                ui::field("Ignore fields", Input::new(&self.ignore), &p).into_any_element(),
-                ui::field("Compare only path", Input::new(&self.focus_path), &p).into_any_element(),
+                ui::field("Ignore fields", text_field(&self.ignore, &p), &p).into_any_element(),
+                ui::field("Compare only path", text_field(&self.focus_path, &p), &p)
+                    .into_any_element(),
             ]))
             .child(
                 div()
@@ -1439,11 +1480,7 @@ impl Render for ComparePanel {
                         Button::new("cmp-run")
                             .primary()
                             .px(px(space::LG))
-                            .label(if self.pending {
-                                "Comparing…"
-                            } else {
-                                "Compare"
-                            })
+                            .label(if self.pending { "Comparing" } else { "Compare" })
                             .tooltip(if both_chosen {
                                 "Compare side A and side B"
                             } else {
@@ -1527,55 +1564,55 @@ impl Render for ComparePanel {
         if !self.error.is_empty() {
             body = body.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::MD))
-                    .p(px(space::MD))
                     .rounded(px(radii::CALLOUT))
+                    .overflow_hidden()
                     .border_1()
-                    .border_color(p.danger.mix(p.line, 45.0).to_hsla())
-                    .bg(p.danger.mix(p.bg, 10.0).to_hsla())
-                    .text_size(px(typography::TOOLBAR_LABEL))
-                    .child(ui::icon(IconName::CircleAlert, 14.0, p.danger))
-                    .child(div().flex_1().min_w(px(0.0)).child(self.error.clone()))
-                    .child(
-                        Button::new("cmp-err-dismiss")
-                            .icon(IconName::X)
-                            .small()
-                            .ghost()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.error.clear();
-                                cx.notify();
-                            })),
-                    ),
+                    .border_color(p.banner_border(BannerTone::Error).to_hsla())
+                    .child(ui::banner(
+                        BannerTone::Error,
+                        self.error.clone(),
+                        vec![
+                            Button::new("cmp-err-dismiss")
+                                .icon(IconName::X)
+                                .small()
+                                .ghost()
+                                .tooltip("Dismiss")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.error.clear();
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        ],
+                        &p,
+                    )),
             );
         }
         if !self.notice.is_empty() {
             body = body.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::MD))
-                    .p(px(space::MD))
                     .rounded(px(radii::CALLOUT))
+                    .overflow_hidden()
                     .border_1()
-                    .border_color(p.q_ok.mix(p.line, 45.0).to_hsla())
-                    .bg(p.q_ok.mix(p.bg, 10.0).to_hsla())
-                    .text_size(px(typography::TOOLBAR_LABEL))
-                    .child(ui::icon(IconName::CircleCheck, 14.0, p.q_ok))
-                    .child(div().flex_1().min_w(px(0.0)).child(self.notice.clone()))
-                    .child(
-                        Button::new("cmp-notice-dismiss")
-                            .icon(IconName::X)
-                            .small()
-                            .ghost()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.notice.clear();
-                                cx.notify();
-                            })),
-                    ),
+                    .border_color(p.banner_border(BannerTone::Info).to_hsla())
+                    .child(ui::banner(
+                        BannerTone::Info,
+                        self.notice.clone(),
+                        vec![
+                            Button::new("cmp-notice-dismiss")
+                                .icon(IconName::X)
+                                .small()
+                                .ghost()
+                                .tooltip("Dismiss")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice.clear();
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        ],
+                        &p,
+                    )),
             );
         }
         if let Some(outcome) = outcome.filter(|_| !self.pending) {
@@ -1676,15 +1713,33 @@ impl Render for ComparePanel {
                         .when(has_patch, |d| {
                             d.child(
                                 Button::new("cmp-copy-patch")
-                                    .icon(IconName::Copy)
+                                    .icon(if self.copied_patch {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Copy
+                                    })
                                     .small()
                                     .ghost()
-                                    .label("Copy patch")
+                                    .label(if self.copied_patch {
+                                        "Copied"
+                                    } else {
+                                        "Copy patch"
+                                    })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         ui::copy_text(patch_text.clone(), cx);
-                                        this.notice = "Unified patch copied to clipboard.".into();
+                                        this.copied_patch = true;
                                         cx.notify();
+                                        cx.spawn(async move |this, cx| {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(1500))
+                                                .await;
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.copied_patch = false;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .detach();
                                     })),
                             )
                         }),
@@ -1818,6 +1873,7 @@ impl Render for ComparePanel {
                     };
                     let copy_path = change.path.clone();
                     let has_detail = !detail_text.is_empty();
+                    let copied_this = self.copied_path_idx == Some(idx);
                     paths_list = paths_list.child(
                         div()
                             .id(SharedString::from(format!("cmp-path-{idx}")))
@@ -1836,8 +1892,20 @@ impl Render for ComparePanel {
                             .tooltip_text("Click to copy JSON Pointer")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 ui::copy_text(copy_path.clone(), cx);
-                                this.notice = format!("Copied {copy_path}");
+                                this.copied_path_idx = Some(idx);
                                 cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(1500))
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        if this.copied_path_idx == Some(idx) {
+                                            this.copied_path_idx = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
                             }))
                             .child(
                                 div()
@@ -1861,7 +1929,8 @@ impl Render for ComparePanel {
                                         .text_color(p.muted.to_hsla())
                                         .child(SharedString::from(detail_text)),
                                 )
-                            }),
+                            })
+                            .when(copied_this, |d| d.child(ui::pill("Copied", p.q_ok, &p))),
                     );
                 }
                 let mut paths = div()
@@ -1895,6 +1964,7 @@ impl Render for ComparePanel {
                     .items_center()
                     .justify_center()
                     .gap(px(space::SM))
+                    .text_center()
                     .p(px(space::XXL))
                     .rounded(px(radii::CARD))
                     .border_1()

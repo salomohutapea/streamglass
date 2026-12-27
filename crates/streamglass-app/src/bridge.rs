@@ -185,6 +185,11 @@ impl UiBackendBridge for RealEngineBridge {
             .block_on(self.runtime.device_service().restore_monitor(false))
             .map_err(map_platform_err)
     }
+
+    fn shutdown(&self) {
+        self.runtime.shutdown();
+    }
+
     fn data_dir(&self) -> PathBuf {
         self.runtime.data_dir().to_path_buf()
     }
@@ -228,9 +233,10 @@ impl UiBackendBridge for RealEngineBridge {
     }
 
     fn toggle_proxy(&self) -> BridgeResult<SettingsSnapshot> {
-        let enabled = self.runtime.state().lock().settings.proxy_enabled;
+        // Enabled but not running means the port was taken; turn it on again rather than off.
+        let running = self.runtime.state().lock().proxy_running;
         self.settings_update(SettingsUpdate {
-            proxy_enabled: Some(!enabled),
+            proxy_enabled: Some(!running),
             ..Default::default()
         })
     }

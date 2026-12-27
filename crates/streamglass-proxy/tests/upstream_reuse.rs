@@ -809,3 +809,193 @@ async fn https_inspection_reuses_upstream_tls_and_h2_connections_per_tunnel() {
     );
     proxy.stop(None).await;
 }
+
+#[tokio::test]
+async fn network_change_dials_again_without_interrupting_a_response_in_progress() {
+    let (chunks, chunks_rx) = mpsc::channel::<Bytes>(4);
+    let stream = Arc::new(Mutex::new(Some(chunks_rx)));
+    let (origin, counter) = spawn_origin(move |req: Request<Incoming>| {
+        let body = if req.uri().path() == "/stream" {
+            let rx = stream.lock().take().unwrap();
+            let frames = futures_util::stream::unfold(rx, |mut rx| async move {
+                let chunk = rx.recv().await?;
+                Some((Ok::<_, std::io::Error>(Frame::data(chunk)), rx))
+            });
+            StreamBody::new(frames).boxed()
+        } else {
+            text("ok")
+        };
+        let response = Response::builder().header("content-type", "text/event-stream");
+        std::future::ready(response.body(body).unwrap())
+    })
+    .await;
+    let dir = TempDir::new("network-change");
+    let (proxy, _state) = make_proxy(&dir, vec![]);
+    let proxy_addr = proxy.start().await.unwrap();
+    let url = |path: &str| format!("http://127.0.0.1:{}{path}", origin.port());
+
+    let mut idle = Client::plain(proxy_addr).await;
+    assert_eq!(idle.get(&url("/a")).await.0, 200);
+    let mut busy = Client::plain(proxy_addr).await;
+    chunks
+        .send(Bytes::from_static(b"data: before\n\n"))
+        .await
+        .unwrap();
+    let mut streaming = busy
+        .response(Method::GET, &url("/stream"), None, "")
+        .await
+        .into_body();
+    let first = streaming.frame().await.unwrap().unwrap();
+    assert_eq!(first.into_data().unwrap(), "data: before\n\n");
+    assert_eq!(counter.opened(), 2);
+
+    proxy.network_changed();
+    assert!(
+        wait_until(Duration::from_secs(3), || counter.closed() == 1).await,
+        "the idle upstream connection closes"
+    );
+    assert_eq!(idle.get(&url("/b")).await, (200, "ok".into()));
+    assert_eq!(counter.opened(), 3, "the next request dials again");
+    assert_eq!(idle.get(&url("/c")).await.0, 200);
+    assert_eq!(counter.opened(), 3, "reuse works on the new network");
+
+    chunks
+        .send(Bytes::from_static(b"data: after\n\n"))
+        .await
+        .unwrap();
+    drop(chunks);
+    let rest = streaming.collect().await.unwrap().to_bytes();
+    assert_eq!(
+        rest, "data: after\n\n",
+        "the response in progress is complete"
+    );
+    proxy.stop(None).await;
+}
+
+/// Origin that answers every connection's first request with `reply`, then echoes bytes back.
+async fn spawn_raw_origin(reply: &'static str) -> (SocketAddr, Arc<ConnCounter>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counter = Arc::new(ConnCounter::default());
+    let c = Arc::clone(&counter);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            c.opened.fetch_add(1, Ordering::SeqCst);
+            let c2 = Arc::clone(&c);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                if !reply.is_empty() {
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                c2.closed.fetch_add(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (addr, counter)
+}
+
+/// Ask the proxy for a WebSocket and return the client socket with the response head.
+async fn open_websocket(proxy: SocketAddr, origin: SocketAddr) -> (TcpStream, String) {
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let request = format!(
+        "GET http://{origin}/ws HTTP/1.1\r\nHost: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    client.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut byte))
+            .await
+            .expect("response head")
+            .unwrap();
+        assert_ne!(n, 0, "the proxy closed without answering");
+        head.push(byte[0]);
+    }
+    (client, String::from_utf8(head).unwrap())
+}
+
+const WS_ACCEPT: &str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
+#[tokio::test]
+async fn open_websockets_close_when_the_proxy_stops() {
+    for paused in [false, true] {
+        let (origin, counter) = spawn_raw_origin(WS_ACCEPT).await;
+        let dir = TempDir::new("ws-stop");
+        let (proxy, state) = make_proxy(&dir, vec![]);
+        state.lock().settings.capture_paused = paused;
+        let proxy_addr = proxy.start().await.unwrap();
+
+        let (mut client, head) = open_websocket(proxy_addr, origin).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        let mut buf = [0u8; 16];
+        for message in [b"one", b"two"] {
+            client.write_all(message).await.unwrap();
+            let n = client.read(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], message);
+        }
+
+        proxy.stop(None).await;
+        let end = tokio::time::timeout(Duration::from_secs(3), client.read(&mut buf))
+            .await
+            .expect("the WebSocket closes with the proxy");
+        assert!(matches!(end, Ok(0) | Err(_)), "paused={paused}: {end:?}");
+        assert!(wait_until(Duration::from_secs(3), || counter.closed() == 1).await);
+    }
+}
+
+#[tokio::test]
+async fn failed_websocket_upgrade_answers_bad_gateway() {
+    // The server accepts the connection and hangs up instead of answering.
+    let (origin, _counter) = spawn_raw_origin("").await;
+    let dir = TempDir::new("ws-fail");
+    let (proxy, state) = make_proxy(&dir, vec![]);
+    let proxy_addr = proxy.start().await.unwrap();
+
+    let (_client, head) = open_websocket(proxy_addr, origin).await;
+    assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    assert!(
+        wait_until(Duration::from_secs(2), || state
+            .lock()
+            .records
+            .values()
+            .any(|r| r
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("WebSocket"))))
+        .await,
+        "the capture explains the failure"
+    );
+    proxy.stop(None).await;
+}
+
+#[tokio::test]
+async fn starting_again_retries_a_port_that_was_taken_at_launch() {
+    let other_app = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = other_app.local_addr().unwrap().port();
+    let dir = TempDir::new("port-retry");
+    let (proxy, state) = make_proxy(&dir, vec![]);
+    state.lock().settings.proxy_port = port;
+    let _ = proxy.start().await.unwrap_err();
+    let start = || SettingsUpdate {
+        proxy_enabled: Some(true),
+        ..Default::default()
+    };
+
+    let err = proxy.apply_settings_update(start()).await.unwrap_err();
+    assert!(err.to_string().contains(&port.to_string()), "{err}");
+    assert!(!state.lock().proxy_error.is_empty());
+    assert!(state.lock().settings.proxy_enabled);
+
+    drop(other_app);
+    proxy.apply_settings_update(start()).await.unwrap();
+    assert!(proxy.is_running());
+    assert_eq!(proxy.listen_addr().unwrap().port(), port);
+    assert_eq!(state.lock().proxy_error, "");
+    proxy.stop(None).await;
+}

@@ -21,17 +21,15 @@ use gpui_kit::{
 };
 use streamglass_core::{BodySide, CaptureRecord, HttpMessage};
 
+use super::code_view::CodeViewer;
 use super::http_structure::{self, Pair, RequestStructure, SetCookie, format_size};
 use super::{BodyMode, InspectorPanel, ui};
 use crate::bridge;
 use crate::state::InspectorTab;
-use crate::theme::{ActiveStreamglassTheme, StreamglassPalette, radii, space, typography};
+use crate::theme::{ActiveStreamglassTheme, StreamglassPalette, metrics, radii, space, typography};
 
 /// Longest side of the response image preview.
 const IMAGE_MAX: f32 = 320.0;
-/// Key column width shared across Headers, Query, Cookies and Set-Cookie sticky tables so the
-/// vertical column divider never shifts when switching tabs.
-const KV_KEY_COL_WIDTH: f32 = 190.0;
 /// Comfortable line height for wrapped monospace key/value cells.
 const KV_LINE_HEIGHT: f32 = 17.0;
 /// Comfortable line height for raw HTTP wire lines.
@@ -243,6 +241,19 @@ pub(crate) fn set_cookie_attribute_rows(cookie: &SetCookie) -> Vec<(&'static str
 /// Cap inline selectable raw body rendering so multi-megabyte payloads never stall layout.
 const RAW_BODY_INLINE_CAP: usize = 128 * 1024;
 
+/// Body text for a Raw tab: the full body loaded from disk, else the retained body, else its
+/// preview. The flag is `true` when nothing can be shown because the body was not retained.
+pub(super) fn raw_body_text<'a>(
+    message: &'a HttpMessage,
+    loaded: Option<&'a str>,
+) -> (Option<&'a str>, bool) {
+    let body = loaded
+        .or_else(|| (!message.body.is_empty()).then_some(message.body.as_str()))
+        .or_else(|| message.body_preview.as_deref().filter(|p| !p.is_empty()));
+    let unavailable = message.body_unavailable.unwrap_or(false) && body.is_none();
+    (body, unavailable)
+}
+
 fn missing_response_state<'a>(
     record: &'a CaptureRecord,
     loaded: bool,
@@ -274,9 +285,9 @@ fn missing_response_state<'a>(
                     "The connection was interrupted before a response arrived.",
                 )),
         ),
-        _ if !loaded => (IconName::Clock, "Loading…", None),
+        _ if !loaded => (IconName::Clock, "Loading", None),
         "complete" => (complete_glyph, complete_label, None),
-        _ => (IconName::Clock, "Waiting for response…", None),
+        _ => (IconName::Clock, "Waiting for response", None),
     }
 }
 
@@ -290,31 +301,10 @@ fn empty_pane(
         .flex_1()
         .size_full()
         .min_h(px(96.0))
-        .px(px(space::XL))
-        .py(px(space::XXL))
         .flex()
-        .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(space::SM))
-        .text_center()
-        .child(ui::icon(glyph, 18.0, palette.muted.opacity(0.65)))
-        .child(
-            div()
-                .text_size(px(typography::BASE))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.muted.to_hsla())
-                .child(SharedString::from(label.to_string())),
-        )
-        .when_some(detail, |d, hint| {
-            d.child(
-                div()
-                    .max_w(px(280.0))
-                    .text_size(px(11.0))
-                    .text_color(palette.muted.opacity(0.8).to_hsla())
-                    .child(SharedString::from(hint.to_string())),
-            )
-        })
+        .child(ui::empty_state_opt(glyph, Some(label), detail, palette))
         .into_any_element()
 }
 
@@ -347,12 +337,14 @@ fn decode_callout(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_raw_http_view(
     id_prefix: &'static str,
     start_line: AnyElement,
     headers: &[(String, String)],
     body: Option<&str>,
     body_unavailable: bool,
+    body_viewer: Option<&gpui_kit::Entity<CodeViewer>>,
     raw_copy_text: String,
     cx: &mut Context<InspectorPanel>,
 ) -> AnyElement {
@@ -376,16 +368,23 @@ fn render_raw_http_view(
                     .text_color(key_color),
             )
             .child(
-                ui::selectable_text(format!("{id_prefix}-hv-{i}"), value.clone())
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-hv-scroll-{i}")))
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
-                    .font_family(mono.clone())
-                    .text_size(px(typography::CODE - 0.5))
-                    .text_color(val_color),
+                    .overflow_x_scroll()
+                    .child(
+                        ui::selectable_text(format!("{id_prefix}-hv-{i}"), value.clone())
+                            .font_family(mono.clone())
+                            .text_size(px(typography::CODE - 0.5))
+                            .text_color(val_color),
+                    ),
             )
             .into_any_element()
     });
+
+    let has_body = body.is_some_and(|b| !b.is_empty());
+    let use_viewer = !body_unavailable && has_body && body_viewer.is_some();
 
     let body_el: Option<AnyElement> = if body_unavailable {
         Some(
@@ -406,6 +405,19 @@ fn render_raw_http_view(
                 )
                 .into_any_element(),
         )
+    } else if use_viewer {
+        body_viewer.map(|viewer| {
+            div()
+                .flex_1()
+                .min_h(px(160.0))
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .border_t_1()
+                .border_color(palette.line.to_hsla())
+                .child(viewer.clone())
+                .into_any_element()
+        })
     } else if let Some(text) = body.filter(|b| !b.is_empty()) {
         let display = if text.len() > RAW_BODY_INLINE_CAP {
             let mut end = RAW_BODY_INLINE_CAP;
@@ -422,13 +434,14 @@ fn render_raw_http_view(
         };
         Some(
             div()
+                .id(SharedString::from(format!("{id_prefix}-body-scroll")))
                 .mt(px(space::MD))
                 .pt(px(space::MD))
                 .border_t_1()
                 .border_color(palette.line_subtle.to_hsla())
+                .overflow_x_scroll()
                 .child(
                     ui::selectable_text(format!("{id_prefix}-body"), display)
-                        .overflow_hidden()
                         .font_family(mono.clone())
                         .text_size(px(typography::CODE - 0.5))
                         .line_height(px(RAW_LINE_HEIGHT))
@@ -451,6 +464,41 @@ fn render_raw_http_view(
             cx.write_to_clipboard(ClipboardItem::new_string(raw_copy_text.clone()));
             this.toast("Copied raw HTTP".into(), cx);
         }));
+
+    if use_viewer {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-headers-scroll")))
+                    .flex_none()
+                    .max_h(px(260.0))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .px(px(space::LG))
+                    .py(px(space::MD))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::XXS))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(space::MD))
+                            .pb(px(space::XS))
+                            .child(div().flex_1().min_w_0().child(start_line))
+                            .child(div().flex_shrink_0().child(copy_btn)),
+                    )
+                    .children(header_lines),
+            )
+            .children(body_el)
+            .into_any_element();
+    }
 
     div()
         .relative()
@@ -597,6 +645,7 @@ impl InspectorPanel {
         scroll_id: &'static str,
         prefix: &'static str,
         scroll: &ScrollHandle,
+        key_width: f32,
         columns: (&'static str, &'static str),
         entries: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
         copy_all_text: String,
@@ -617,12 +666,12 @@ impl InspectorPanel {
             .py(px(space::XXS))
             .rounded(px(radii::BADGE))
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(px(typography::INSPECTOR_PILL))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.muted.to_hsla())
             .hover(move |s| s.bg(hover_bg).text_color(palette.text.to_hsla()))
             .tooltip(|window, cx| Tooltip::new("Copy all entries").build(window, cx))
-            .child(ui::icon(IconName::Copy, 10.5, palette.muted))
+            .child(ui::icon(IconName::Copy, metrics::ICON_SM, palette.muted))
             .child("Copy all")
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_all_text.clone()));
@@ -631,6 +680,7 @@ impl InspectorPanel {
 
         let header = div()
             .flex_none()
+            .h(px(metrics::COLUMN_HEADING_HEIGHT))
             .flex()
             .items_stretch()
             .bg(palette.raised.to_hsla())
@@ -641,13 +691,12 @@ impl InspectorPanel {
             .text_color(palette.text_secondary.to_hsla())
             .child(
                 div()
-                    .w(px(KV_KEY_COL_WIDTH))
+                    .w(px(key_width))
                     .flex_shrink_0()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .px(px(space::LG))
-                    .py(px(space::SM))
                     .border_r_1()
                     .border_color(palette.line_subtle.to_hsla())
                     .child(columns.0),
@@ -662,7 +711,6 @@ impl InspectorPanel {
                     .gap(px(space::MD))
                     .pl(px(space::LG))
                     .pr(px(space::MD))
-                    .py(px(space::XS))
                     .child(columns.1)
                     .child(copy_all_btn),
             );
@@ -692,7 +740,7 @@ impl InspectorPanel {
                     ui::hover_copy_button(
                         format!("{prefix}-r{ri}-copy"),
                         value.to_string(),
-                        format!("Copied {name}"),
+                        format!("Copied {name} value"),
                         KV_ROW_GROUP,
                         &palette,
                     )
@@ -710,7 +758,7 @@ impl InspectorPanel {
                     })
                     .child(
                         div()
-                            .w(px(KV_KEY_COL_WIDTH))
+                            .w(px(key_width))
                             .flex_shrink_0()
                             .min_w_0()
                             .overflow_hidden()
@@ -732,12 +780,12 @@ impl InspectorPanel {
                     )
                     .child(
                         div()
+                            .relative()
                             .flex_1()
                             .min_w_0()
                             .overflow_hidden()
                             .flex()
                             .items_start()
-                            .gap(px(space::SM))
                             .pl(px(space::LG))
                             .pr(px(space::MD))
                             .py(px(space::SM))
@@ -824,7 +872,7 @@ impl InspectorPanel {
             None => notice,
         };
         let button_label = if loading {
-            "Loading full body…".to_string()
+            "Loading full body".to_string()
         } else {
             load_full_body_label(message)
         };
@@ -895,7 +943,7 @@ impl InspectorPanel {
             let label = if self.record.is_none() && self.load_error.is_some() {
                 "Unavailable"
             } else if self.record.is_none() {
-                "Loading…"
+                "Loading"
             } else {
                 "No body"
             };
@@ -1134,6 +1182,7 @@ impl InspectorPanel {
             "req-hdr-scroll",
             "req-hdr",
             scroll,
+            ui::kv_key_col_width(self.request_pane_width()),
             ("Key", "Value"),
             headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             copy_all,
@@ -1171,6 +1220,7 @@ impl InspectorPanel {
             "req-query-scroll",
             "req-query-tab",
             scroll,
+            ui::kv_key_col_width(self.request_pane_width()),
             ("Key", "Value"),
             query.iter().map(|p| (p.name.as_str(), p.value.as_str())),
             copy_all,
@@ -1203,6 +1253,7 @@ impl InspectorPanel {
             "req-cookies-scroll",
             "req-cookies-tab",
             scroll,
+            ui::kv_key_col_width(self.request_pane_width()),
             ("Name", "Value"),
             cookies.iter().map(|p| (p.name.as_str(), p.value.as_str())),
             copy_all,
@@ -1221,10 +1272,13 @@ impl InspectorPanel {
         let palette = ActiveStreamglassTheme::palette(cx);
         let custom_fields = self.render_custom_fields(InspectorTab::Request, cx);
         let Some(request) = record.request.as_ref() else {
+            if self.record.is_none() && self.load_error.is_none() && !self.loading_slow {
+                return div().flex_1().size_full().into_any_element();
+            }
             let (glyph, label) = if self.record.is_none() && self.load_error.is_some() {
                 (IconName::CircleAlert, "Unavailable")
             } else if self.record.is_none() {
-                (IconName::Clock, "Loading…")
+                (IconName::Clock, "Loading")
             } else {
                 (IconName::Braces, "Empty Body")
             };
@@ -1240,7 +1294,20 @@ impl InspectorPanel {
             match self.request_mode {
                 BodyMode::Raw => {
                     if self.record.is_some() && self.hydrated_request {
-                        children.push(self.request_body.clone().into_any_element());
+                        children.push(
+                            div()
+                                .min_h(px(200.0))
+                                .flex()
+                                .flex_col()
+                                .rounded(px(radii::CARD))
+                                .border_1()
+                                .border_color(palette.line.to_hsla())
+                                .overflow_hidden()
+                                .child(self.request_body.clone())
+                                .into_any_element(),
+                        );
+                    } else if self.loading_slow || self.record.is_some() {
+                        children.push(empty_pane(IconName::Clock, "Loading", None, &palette));
                     }
                 }
                 BodyMode::Structured => {
@@ -1317,7 +1384,10 @@ impl InspectorPanel {
                 .child(self.request_body.clone())
                 .into_any_element();
         }
-        empty_pane(IconName::Clock, "Loading…", None, &palette)
+        if !self.loading_slow {
+            return div().flex_1().size_full().into_any_element();
+        }
+        empty_pane(IconName::Clock, "Loading", None, &palette)
     }
 
     /// Proxyman-style Request -> Raw tab: syntax-colored HTTP wire view (method/target/proto,
@@ -1329,10 +1399,13 @@ impl InspectorPanel {
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
         let Some(request) = record.request.as_ref() else {
+            if self.record.is_none() && self.load_error.is_none() && !self.loading_slow {
+                return div().flex_1().size_full().into_any_element();
+            }
             let (glyph, label) = if self.record.is_none() && self.load_error.is_some() {
                 (IconName::CircleAlert, "Unavailable")
             } else if self.record.is_none() {
-                (IconName::Clock, "Loading…")
+                (IconName::Clock, "Loading")
             } else {
                 (IconName::CodeXml, "No Request Data")
             };
@@ -1365,20 +1438,17 @@ impl InspectorPanel {
                     .text_color(palette.muted.to_hsla()),
             )
             .into_any_element();
-        let req_raw_body = self
-            .request_full_body
-            .loaded_text
-            .as_deref()
-            .or_else(|| (!request.body.is_empty()).then_some(request.body.as_str()))
-            .or_else(|| request.body_preview.as_deref().filter(|p| !p.is_empty()));
-        let req_raw_unavailable =
-            request.body_unavailable.unwrap_or(false) && req_raw_body.is_none();
+        let (req_raw_body, req_raw_unavailable) =
+            raw_body_text(request, self.request_full_body.loaded_text.as_deref());
+        let viewer =
+            (self.record.is_some() && self.hydrated_request_raw).then_some(&self.request_raw_body);
         render_raw_http_view(
             "req-raw",
             start_line,
             &request.headers,
             req_raw_body,
             req_raw_unavailable,
+            viewer,
             format_raw_request(record),
             cx,
         )
@@ -1391,6 +1461,9 @@ impl InspectorPanel {
         complete_label: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if self.record.is_none() && self.load_error.is_none() && !self.loading_slow {
+            return div().flex_1().size_full().into_any_element();
+        }
         let palette = ActiveStreamglassTheme::palette(cx);
         let (glyph, label, detail) = missing_response_state(
             record,
@@ -1431,6 +1504,7 @@ impl InspectorPanel {
             "res-hdr-scroll",
             "res-hdr",
             scroll,
+            ui::kv_key_col_width(self.response_pane_width()),
             ("Key", "Value"),
             headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             copy_all,
@@ -1466,6 +1540,7 @@ impl InspectorPanel {
         if cookies.is_empty() {
             return empty_pane(IconName::Tags, "No Set-Cookie Headers", None, &palette);
         }
+        let key_w = ui::kv_key_col_width(self.response_pane_width());
         let copy_all_text = raw_values.join("\n");
         let hover_bg = palette.hover.to_hsla();
         let row_hover = palette.hover.opacity(0.55).to_hsla();
@@ -1479,12 +1554,12 @@ impl InspectorPanel {
             .py(px(space::XXS))
             .rounded(px(radii::BADGE))
             .cursor_pointer()
-            .text_size(px(10.5))
+            .text_size(px(typography::INSPECTOR_PILL))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.muted.to_hsla())
             .hover(move |s| s.bg(hover_bg).text_color(palette.text.to_hsla()))
             .tooltip(|window, cx| Tooltip::new("Copy all Set-Cookie headers").build(window, cx))
-            .child(ui::icon(IconName::Copy, 10.5, palette.muted))
+            .child(ui::icon(IconName::Copy, metrics::ICON_SM, palette.muted))
             .child("Copy all")
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(copy_all_text.clone()));
@@ -1493,6 +1568,7 @@ impl InspectorPanel {
 
         let header = div()
             .flex_none()
+            .h(px(metrics::COLUMN_HEADING_HEIGHT))
             .flex()
             .items_stretch()
             .bg(palette.raised.to_hsla())
@@ -1503,13 +1579,12 @@ impl InspectorPanel {
             .text_color(palette.text_secondary.to_hsla())
             .child(
                 div()
-                    .w(px(KV_KEY_COL_WIDTH))
+                    .w(px(key_w))
                     .flex_shrink_0()
                     .min_w_0()
                     .flex()
                     .items_center()
                     .px(px(space::LG))
-                    .py(px(space::SM))
                     .border_r_1()
                     .border_color(palette.line_subtle.to_hsla())
                     .child("Key"),
@@ -1524,7 +1599,6 @@ impl InspectorPanel {
                     .gap(px(space::MD))
                     .pl(px(space::LG))
                     .pr(px(space::MD))
-                    .py(px(space::XS))
                     .child("Value")
                     .child(copy_all_btn),
             );
@@ -1556,7 +1630,7 @@ impl InspectorPanel {
                 ui::hover_copy_button(
                     format!("res-sc-{ci}-copy"),
                     cookie.value.clone(),
-                    format!("Copied {}", cookie.name),
+                    format!("Copied {} value", cookie.name),
                     KV_ROW_GROUP,
                     &palette,
                 )
@@ -1569,7 +1643,7 @@ impl InspectorPanel {
                 .hover(move |s| s.bg(row_hover))
                 .child(
                     div()
-                        .w(px(KV_KEY_COL_WIDTH))
+                        .w(px(key_w))
                         .flex_shrink_0()
                         .min_w_0()
                         .overflow_hidden()
@@ -1591,12 +1665,12 @@ impl InspectorPanel {
                 )
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_w_0()
                         .overflow_hidden()
                         .flex()
                         .items_start()
-                        .gap(px(space::SM))
                         .pl(px(space::LG))
                         .pr(px(space::MD))
                         .py(px(space::SM))
@@ -1610,7 +1684,7 @@ impl InspectorPanel {
                 let attr_copy = ui::hover_copy_button(
                     format!("res-sc-{ci}-acopy-{ai}"),
                     v.clone(),
-                    format!("Copied {k}"),
+                    format!("Copied {k} value"),
                     KV_ROW_GROUP,
                     &palette,
                 );
@@ -1622,7 +1696,7 @@ impl InspectorPanel {
                         .hover(move |s| s.bg(row_hover))
                         .child(
                             div()
-                                .w(px(KV_KEY_COL_WIDTH))
+                                .w(px(key_w))
                                 .flex_shrink_0()
                                 .min_w_0()
                                 .overflow_hidden()
@@ -1639,12 +1713,12 @@ impl InspectorPanel {
                         )
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .flex()
                                 .items_start()
-                                .gap(px(space::SM))
                                 .pl(px(space::LG))
                                 .pr(px(space::MD))
                                 .py(px(space::XS))
@@ -1724,6 +1798,42 @@ impl InspectorPanel {
         let palette = ActiveStreamglassTheme::palette(cx);
         let custom_fields = self.render_custom_fields(InspectorTab::Response, cx);
         let has_image = self.image.as_ref().is_some_and(|i| i.preview.is_some());
+        let decode_busy = self.decode.busy;
+        let decode_record_id = record.id.clone();
+        let decode_toolbar = div()
+            .flex_none()
+            .h(px(30.0))
+            .px(px(space::LG))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::SM))
+            .border_b_1()
+            .border_color(palette.line_subtle.to_hsla())
+            .bg(palette.raised.opacity(0.25).to_hsla())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::SM))
+                    .when(has_image, |d| {
+                        d.child(self.view_toggle(MessageSide::Response, self.response_mode, cx))
+                    }),
+            )
+            .child(
+                Button::new("decode-response")
+                    .label("Decode response")
+                    .icon(IconName::KeyRound)
+                    .ghost()
+                    .xsmall()
+                    .loading(decode_busy)
+                    .disabled(decode_busy)
+                    .tooltip("Decode response body with configured codecs (read-only)")
+                    .when(!decode_busy, |b| b.cursor_pointer())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.decode_response(decode_record_id.clone(), true, window, cx)
+                    })),
+            );
         let decoded_panel =
             (self.decode.shown || self.decode.error.is_some()).then(|| {
                 div()
@@ -1770,12 +1880,24 @@ impl InspectorPanel {
             });
 
         if has_image {
-            let mut children: Vec<AnyElement> =
-                vec![self.view_toggle(MessageSide::Response, self.response_mode, cx)];
+            let mut children: Vec<AnyElement> = Vec::new();
             match self.response_mode {
                 BodyMode::Raw => {
                     if self.record.is_some() && self.hydrated_response {
-                        children.push(self.response_body.clone().into_any_element());
+                        children.push(
+                            div()
+                                .min_h(px(200.0))
+                                .flex()
+                                .flex_col()
+                                .rounded(px(radii::CARD))
+                                .border_1()
+                                .border_color(palette.line.to_hsla())
+                                .overflow_hidden()
+                                .child(self.response_body.clone())
+                                .into_any_element(),
+                        );
+                    } else if self.loading_slow || self.record.is_some() {
+                        children.push(empty_pane(IconName::Clock, "Loading", None, &palette));
                     }
                 }
                 BodyMode::Structured => {
@@ -1785,11 +1907,20 @@ impl InspectorPanel {
             children.extend(decoded_panel.map(IntoElement::into_any_element));
             children.extend(custom_fields);
             return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(space::MD))
-                .p(px(space::LG))
-                .children(children)
+                .child(decode_toolbar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::MD))
+                        .p(px(space::LG))
+                        .children(children),
+                )
                 .into_any_element();
         }
         let unavailable = response.body_unavailable.unwrap_or(false);
@@ -1799,14 +1930,12 @@ impl InspectorPanel {
             .is_some_and(|p| !p.is_empty());
         let has_stored = response.has_stored_body();
         if response.body.is_empty() && !unavailable && !has_stored && !has_preview {
-            if decoded_panel.is_none() && custom_fields.is_none() {
-                return empty_pane(IconName::Braces, "Empty Body", None, &palette);
-            }
             return div()
                 .flex_1()
                 .size_full()
                 .flex()
                 .flex_col()
+                .child(decode_toolbar)
                 .child(empty_pane(IconName::Braces, "Empty Body", None, &palette))
                 .children(decoded_panel)
                 .children(custom_fields.map(|cf| div().p(px(space::LG)).child(cf)))
@@ -1821,8 +1950,16 @@ impl InspectorPanel {
                     .min_h_0()
                     .flex()
                     .flex_col()
+                    .child(decode_toolbar)
                     .children(notice)
-                    .child(self.response_body.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.response_body.clone()),
+                    )
                     .into_any_element();
             }
             return div()
@@ -1831,6 +1968,7 @@ impl InspectorPanel {
                 .min_h_0()
                 .flex()
                 .flex_col()
+                .child(decode_toolbar)
                 .children(notice)
                 .child(
                     div()
@@ -1850,7 +1988,23 @@ impl InspectorPanel {
                 }))
                 .into_any_element();
         }
-        empty_pane(IconName::Clock, "Loading…", None, &palette)
+        if !self.loading_slow {
+            return div()
+                .flex_1()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(decode_toolbar)
+                .into_any_element();
+        }
+        div()
+            .flex_1()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(decode_toolbar)
+            .child(empty_pane(IconName::Clock, "Loading", None, &palette))
+            .into_any_element()
     }
 
     /// Proxyman-style Response -> Raw tab: syntax-colored HTTP wire view (HTTP/1.1 + colored
@@ -1898,20 +2052,17 @@ impl InspectorPanel {
                 )
             })
             .into_any_element();
-        let resp_raw_body = self
-            .response_full_body
-            .loaded_text
-            .as_deref()
-            .or_else(|| (!response.body.is_empty()).then_some(response.body.as_str()))
-            .or_else(|| response.body_preview.as_deref().filter(|p| !p.is_empty()));
-        let resp_raw_unavailable =
-            response.body_unavailable.unwrap_or(false) && resp_raw_body.is_none();
+        let (resp_raw_body, resp_raw_unavailable) =
+            raw_body_text(response, self.response_full_body.loaded_text.as_deref());
+        let viewer = (self.record.is_some() && self.hydrated_response_raw)
+            .then_some(&self.response_raw_body);
         render_raw_http_view(
             "res-raw",
             start_line,
             &response.headers,
             resp_raw_body,
             resp_raw_unavailable,
+            viewer,
             format_raw_response(record),
             cx,
         )
@@ -2294,6 +2445,22 @@ mod tests {
     }
 
     #[test]
+    fn raw_body_text_prefers_loaded_then_retained_then_preview() {
+        let mut message = HttpMessage {
+            body: "retained".into(),
+            body_preview: Some("preview".into()),
+            body_unavailable: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(raw_body_text(&message, Some("full")), (Some("full"), false));
+        assert_eq!(raw_body_text(&message, None), (Some("retained"), false));
+        message.body.clear();
+        assert_eq!(raw_body_text(&message, None), (Some("preview"), false));
+        message.body_preview = None;
+        assert_eq!(raw_body_text(&message, None), (None, true));
+    }
+
+    #[test]
     fn missing_response_state_distinguishes_errors_and_pending() {
         let mut failed = CaptureRecord::default();
         failed.state = "error".to_string();
@@ -2316,7 +2483,7 @@ mod tests {
         pending.state = "pending".to_string();
         let (_, label, detail) =
             missing_response_state(&pending, true, None, IconName::Braces, "Empty Body");
-        assert_eq!(label, "Waiting for response…");
+        assert_eq!(label, "Waiting for response");
         assert_eq!(detail, None);
 
         let mut complete = CaptureRecord::default();

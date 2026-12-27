@@ -2,17 +2,18 @@
 //! `F/TrafficTable.tsx`, `F/table-selection.mjs`).
 //!
 //! - Columns come from [`AppStore::column_config`] (default order
-//!   `method, request, time, ssl, device, fields`), plus a filler and the 62px actions column.
-//! - Header: click sorts (asc first, then toggles), drag reorders with a 2px accent insertion line,
-//!   ⌥←/→ moves the focused header, the 9px resizer drags/±10 keys/double-click resets (48–900).
-//!   Right-click or the filter bar's "Columns" button opens the column chooser.
+//!   `method, request, status, time, ssl, device, fields`), plus a flexible trailing filler.
+//! - Header: click sorts (asc first, then toggles), drag reorders with a 2px accent insertion line
+//!   on the matching edge, ⌥←/→ moves the focused header, the resizer drags/±10 keys/double-click
+//!   resets (48–900). Right-click or the filter bar's "Columns" button opens the column chooser.
 //! - Rows: ID-based selection (click, ⇧click range, ⌘click toggle, ↑↓ Home End, ⇧↑↓, ⌘A, Esc),
 //!   `palette.traffic_selection` fill (§M.10), alternate rows counted from the end, note highlight,
-//!   500ms new-row flash, plain colored method/status text (no pills, like Electron), a 2px left
-//!   accent bar on selected rows, SSE live pulse dot, hover pin/delete actions.
-//! - Row context menu (right-click, ⇧F10) and the selection menu: with ≥2 rows selected, a
-//!   panel in the bottom-left corner offers the multi-row subset of the row menu (Copy as cURL,
-//!   Pin, Save, Export ▸ one ZIP, Delete with undo) plus a clear button.
+//!   350ms new-row flash (30fps cap), plain colored method/status text (high-contrast `selection_*`
+//!   tokens when selected), a 2px left accent bar on selected rows, SSE live pulse dot (shared
+//!   clock), hover pin/delete overlay actions (zero layout width at rest).
+//! - Row context menu (right-click, ⇧F10) and the selection bar: with ≥2 rows selected, a
+//!   one-line bar directly under the table offers the multi-row actions (Copy as cURL, Pin, Save,
+//!   Export ▸ one ZIP, Delete with undo) plus a clear button.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -20,17 +21,18 @@ use std::time::{Duration, Instant};
 
 use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context,
-    DismissEvent, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, Global,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClickEvent,
+    Context, DismissEvent, DragMoveEvent, Entity, FocusHandle, Focusable, FontWeight, Global,
     InteractiveElement as _, IntoElement, Modifiers, MouseButton, MouseDownEvent,
-    ParentElement as _, Pixels, Point, Render, ScrollHandle, ScrollStrategy, SharedString,
+    ParentElement as _, Pixels, Point, Render, Role, ScrollHandle, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, UniformListScrollHandle,
-    Window, anchored, canvas, deferred, div, point, uniform_list,
+    Window, anchored, canvas, deferred, div, point, relative, uniform_list,
 };
 use streamglass_core::{SseStatus, StateRow};
 
@@ -43,7 +45,8 @@ use crate::actions::{
 };
 use crate::bridge::{ExportKind, ToolId, UtilityWindowRoute};
 use crate::components::{
-    fade_in, focus_ring_inset_shadow, focusable_button, glass_scope_begin, glass_scope_sweep,
+    fade_in, focus_ring_inset_shadow, focusable_button, focusable_button_inset, glass_scope_begin,
+    glass_scope_sweep, kbd, menu_button,
 };
 use crate::prefs::ColumnId;
 use crate::state::{
@@ -59,29 +62,22 @@ use gpui_kit::component::tooltip::Tooltip;
 
 /// Electron `th{height:29px}`: the column heading row.
 const HEADER_HEIGHT: f32 = 29.0;
-/// Electron row pitch (`td padding:5px` + 17px line ≈ 28px).
-const ROW_HEIGHT: f32 = 28.0;
 /// Electron `.empty-state{padding-bottom:55px}`: keeps the card slightly above true center.
 const EMPTY_BOTTOM_PAD: f32 = 55.0;
 /// Electron `.empty-state p{max-width:280px}`.
 const EMPTY_TEXT_MAX_WIDTH: f32 = 280.0;
-/// Hit target of the hover pin/delete buttons (2 × 22 + gap + padding fit the 62px actions column).
-const ACTION_BUTTON: f32 = 22.0;
-/// Selection menu width, and the width of its rows (minus padding and 1px border each side).
-const BULK_MENU_W: f32 = 232.0;
-/// Padding of the selection menu panel (plus its 1px border) on each side.
-const BULK_MENU_PAD: f32 = space::XS;
-const BULK_MENU_INNER_W: f32 = BULK_MENU_W - 2.0 * (BULK_MENU_PAD + 1.0);
-/// How long the Export flyout stays open after the pointer leaves it or its item.
-const EXPORT_FLYOUT_CLOSE_MS: u64 = 160;
-/// Space between the selection menu and its Export flyout.
-const BULK_FLYOUT_GAP: f32 = space::SM;
+/// Height of the one-line selection action bar beneath the table.
+const BULK_BAR_HEIGHT: f32 = 36.0;
+/// Fixed outer halo size for pulsing live SSE dots (centered on the 7px dot).
+const SSE_DOT_HALO_SIZE: f32 = 13.0;
 
 /// Empty-state category shown when no traffic rows are visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmptyStateKind {
     /// No filters active and no captured records yet.
     Ready,
+    /// No traffic can arrive: another app holds the proxy port.
+    PortUnavailable,
     /// A brand-new search query has not produced its first settled result yet.
     Pending,
     /// Engine search returned an error.
@@ -94,6 +90,7 @@ impl EmptyStateKind {
     fn enter_id(self) -> &'static str {
         match self {
             Self::Ready => "traffic-empty-in-ready",
+            Self::PortUnavailable => "traffic-empty-in-port",
             Self::Pending => "traffic-empty-in-pending",
             Self::SearchUnavailable => "traffic-empty-in-unavailable",
             Self::NoMatches => "traffic-empty-in-no-matches",
@@ -125,6 +122,8 @@ impl EmptyTableState {
             EmptyStateKind::Pending
         } else if filtered || has_records {
             EmptyStateKind::NoMatches
+        } else if store.unavailable_port().is_some() {
+            EmptyStateKind::PortUnavailable
         } else {
             EmptyStateKind::Ready
         };
@@ -243,6 +242,93 @@ pub fn drop_after(columns: &[ColumnId], dragged: ColumnId, target: ColumnId) -> 
     matches!((at(dragged), at(target)), (Some(from), Some(to)) if from < to)
 }
 
+/// Adjusted scroll Y offset that keeps the anchor row at the same viewport position when new rows
+/// arrive while scrolled away from the top. Returns `None` when at the top or unchanged.
+fn anchor_scroll_delta(
+    offset_y: f32,
+    row_height: f32,
+    old_anchor_ix: Option<usize>,
+    new_anchor_ix: Option<usize>,
+) -> Option<(f32, isize)> {
+    if offset_y >= -1.0 || row_height <= 0.0 {
+        return None;
+    }
+    let (old_ix, new_ix) = (old_anchor_ix?, new_anchor_ix?);
+    if old_ix == new_ix {
+        return None;
+    }
+    let delta = new_ix as isize - old_ix as isize;
+    let new_y = (offset_y - delta as f32 * row_height).min(0.0);
+    Some((new_y, delta))
+}
+
+/// Width past the right edge of a horizontal scroller (`offset` is zero or negative).
+fn hidden_right_width(max_offset: f32, offset: f32) -> f32 {
+    (max_offset + offset).max(0.0)
+}
+
+/// How much of the selection bar fits in a table of this width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkBarDensity {
+    /// Labels and shortcut hints.
+    Full,
+    /// Labels only.
+    Labels,
+    /// Icons only (labels move to tooltips).
+    Icons,
+}
+
+fn bulk_bar_density(width: Option<f32>) -> BulkBarDensity {
+    match width {
+        Some(w) if w < 520.0 => BulkBarDensity::Icons,
+        Some(w) if w < 660.0 => BulkBarDensity::Labels,
+        _ => BulkBarDensity::Full,
+    }
+}
+
+/// Label for the floating jump-to-latest pill shown when new rows arrive above the viewport.
+fn new_requests_label(count: usize) -> String {
+    if count == 1 {
+        "1 new request ↑".to_string()
+    } else {
+        format!("{count} new requests ↑")
+    }
+}
+
+/// Count how many custom-field chips fit inside `available_width` px, reserving room for a `+N`
+/// overflow badge when any chips are hidden. Always shows at least one chip (which may ellipsis).
+fn visible_field_chips(chips: &[String], available_width: f32) -> (usize, usize) {
+    if chips.is_empty() {
+        return (0, 0);
+    }
+    let overflow_reserve = 30.0;
+    let gap = space::XS;
+    let mut used = 0.0;
+    let mut shown = 0;
+    for (ix, chip) in chips.iter().enumerate() {
+        let est_w = chip.chars().count() as f32 * 6.5 + 14.0;
+        let step = if ix == 0 { est_w } else { gap + est_w };
+        let remaining_after = chips.len() - (ix + 1);
+        let limit = if remaining_after > 0 {
+            available_width - overflow_reserve
+        } else {
+            available_width
+        };
+        if ix == 0 || used + step <= limit {
+            used += step;
+            shown += 1;
+        } else {
+            break;
+        }
+    }
+    (shown, chips.len() - shown)
+}
+
+/// Header tooltip summarizing sort and keyboard reorder controls.
+fn header_tooltip(label: &str) -> String {
+    format!("{label} — click to sort · drag or ⌥←/→ to reorder")
+}
+
 /// Horizontal padding shared by header and body cells (narrow columns get less so the sort glyph
 /// and values still fit).
 fn cell_pad(width: f32) -> f32 {
@@ -268,7 +354,7 @@ pub fn column_choices(visible: &[ColumnId]) -> Vec<(ColumnId, bool)> {
 
 /// Total table width for the resolved columns (filler excluded).
 pub fn table_content_width(columns: &[ColumnConfig]) -> f32 {
-    columns.iter().map(|c| c.width).sum::<f32>() + metrics::ACTIONS_COLUMN_WIDTH
+    columns.iter().map(|c| c.width).sum::<f32>()
 }
 
 /// Mouse click → selection input (⇧ range, ⌘/Ctrl toggle).
@@ -366,15 +452,35 @@ pub fn row_decrypted(row: &StateRow) -> bool {
 // Column chooser entry point (filter bar "Columns" button)
 // ---------------------------------------------------------------------------
 
-/// Where the next column chooser should open (`None` = top-right of the table).
-#[derive(Default)]
-struct PendingColumnMenu(Option<Point<Pixels>>);
+/// Where the next column chooser should open (`None` = top-right of the table), plus the
+/// optional trigger button bounds so clicking the button again closes instead of reopening.
+#[derive(Default, Clone, Copy)]
+struct PendingColumnMenu {
+    origin: Option<Point<Pixels>>,
+    trigger: Option<Bounds<Pixels>>,
+}
 
 impl Global for PendingColumnMenu {}
 
 /// Open the "Table columns" chooser; the mounted [`TrafficTable`] renders it.
 pub fn open_column_menu(position: Option<Point<Pixels>>, cx: &mut App) {
-    cx.set_global(PendingColumnMenu(position));
+    cx.set_global(PendingColumnMenu {
+        origin: position,
+        trigger: None,
+    });
+    common::update_store(cx, false, |s, _| s.overlay = ActiveOverlay::ColumnMenu);
+}
+
+/// Open (or close if already open) the "Table columns" chooser anchored below `bounds`.
+pub fn open_column_menu_at(bounds: Bounds<Pixels>, cx: &mut App) {
+    if matches!(crate::store(cx).read(cx).overlay, ActiveOverlay::ColumnMenu) {
+        common::update_store(cx, false, |s, _| s.overlay = ActiveOverlay::None);
+        return;
+    }
+    cx.set_global(PendingColumnMenu {
+        origin: Some(point(bounds.left(), bounds.bottom() + px(space::SM))),
+        trigger: Some(bounds),
+    });
     common::update_store(cx, false, |s, _| s.overlay = ActiveOverlay::ColumnMenu);
 }
 
@@ -461,14 +567,16 @@ pub struct TrafficTable {
     resizer_focus: HashMap<ColumnId, FocusHandle>,
     resize: Option<ResizeState>,
     resize_anchor: Option<(ColumnId, f32, f32)>,
-    reorder_target: Option<ColumnId>,
-    column_menu: Option<Point<Pixels>>,
+    reorder_target: Option<(ColumnId, bool)>,
+    hovered_header: Option<ColumnId>,
+    hovered_row: Option<String>,
+    hovered_pin: Option<String>,
+    unseen_new_count: usize,
+    column_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
+    column_menu_trigger: Option<Bounds<Pixels>>,
+    column_menu_prev_focus: Option<FocusHandle>,
+    column_menu_last_dismiss: Option<(Instant, Bounds<Pixels>)>,
     row_menu: Option<(Entity<PopupMenu>, Point<Pixels>, Subscription)>,
-    /// Export formats expanded inside the selection menu.
-    bulk_export_open: bool,
-    /// Pointer over the Export item / its flyout; the flyout closes shortly after both are left.
-    bulk_export_hover: [bool; 2],
-    bulk_export_gen: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -506,11 +614,15 @@ impl TrafficTable {
             resize: None,
             resize_anchor: None,
             reorder_target: None,
+            hovered_header: None,
+            hovered_row: None,
+            hovered_pin: None,
+            unseen_new_count: 0,
             column_menu: None,
+            column_menu_trigger: None,
+            column_menu_prev_focus: None,
+            column_menu_last_dismiss: None,
             row_menu: None,
-            bulk_export_open: false,
-            bulk_export_hover: [false; 2],
-            bulk_export_gen: 0,
             _subscriptions: subscriptions,
         };
         this.rebuild_rows(cx);
@@ -527,11 +639,55 @@ impl TrafficTable {
     }
 
     fn sync_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.rebuild_rows(cx);
         let (incoming, overlay) = {
             let s = self.store.read(cx);
             (s.incoming_ids.clone(), s.overlay.clone())
         };
+        let anchor = if !incoming.is_empty() {
+            let offset = self.scroll.0.borrow().base_handle.offset();
+            let offset_y = f32::from(offset.y);
+            let row_h = f32::from(
+                self.scroll
+                    .0
+                    .borrow()
+                    .last_item_size
+                    .map(|s| s.item.height)
+                    .unwrap_or_else(|| px(metrics::ROW_HEIGHT)),
+            );
+            if offset_y < -1.0 && row_h > 0.0 {
+                let old_ix = ((-offset_y) / row_h)
+                    .floor()
+                    .min(self.rows.len().saturating_sub(1) as f32)
+                    as usize;
+                self.rows
+                    .get(old_ix)
+                    .map(|r| (r.id.clone(), old_ix, offset, row_h))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.rebuild_rows(cx);
+        if let Some((anchor_id, old_ix, offset, row_h)) = anchor {
+            let new_ix = self.rows.iter().position(|r| r.id == anchor_id);
+            if let Some((new_y, _)) =
+                anchor_scroll_delta(f32::from(offset.y), row_h, Some(old_ix), new_ix)
+            {
+                self.scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(offset.x, gpui_kit::px(new_y)));
+            }
+            if let Some(ix) = new_ix {
+                let added_above = self.rows[..ix]
+                    .iter()
+                    .filter(|r| incoming.contains(&r.id))
+                    .count();
+                self.unseen_new_count = self.unseen_new_count.saturating_add(added_above);
+            }
+        }
         let now = Instant::now();
         let mut added = false;
         for id in incoming {
@@ -542,12 +698,37 @@ impl TrafficTable {
         }
         match overlay {
             ActiveOverlay::ColumnMenu if self.column_menu.is_none() => {
-                let pending = cx.try_global::<PendingColumnMenu>().and_then(|p| p.0);
-                self.column_menu =
-                    Some(pending.unwrap_or_else(|| self.default_menu_origin(window)));
+                let pending = cx
+                    .try_global::<PendingColumnMenu>()
+                    .copied()
+                    .unwrap_or_default();
+                let just_dismissed_trigger = pending
+                    .trigger
+                    .zip(self.column_menu_last_dismiss)
+                    .is_some_and(|(trigger, (at, prev))| {
+                        trigger == prev && at.elapsed() < Duration::from_millis(300)
+                    });
+                if just_dismissed_trigger {
+                    self.column_menu_last_dismiss = None;
+                    cx.defer(|cx| {
+                        common::update_store(cx, false, |s, _| {
+                            if matches!(s.overlay, ActiveOverlay::ColumnMenu) {
+                                s.overlay = ActiveOverlay::None;
+                            }
+                        });
+                    });
+                } else {
+                    let origin = pending
+                        .origin
+                        .unwrap_or_else(|| self.default_menu_origin(window));
+                    self.open_column_menu_popup(origin, pending.trigger, window, cx);
+                }
             }
             ActiveOverlay::ColumnMenu => {}
-            _ => self.column_menu = None,
+            _ => {
+                self.column_menu = None;
+                self.column_menu_trigger = None;
+            }
         }
     }
 
@@ -576,34 +757,11 @@ impl TrafficTable {
         }));
     }
 
-    /// Hover-open the selection menu's Export flyout. Leaving waits briefly so the pointer can
-    /// cross from the item to the flyout (index 0 = item, 1 = flyout).
-    fn set_export_hover(&mut self, part: usize, hovered: bool, cx: &mut Context<Self>) {
-        self.bulk_export_hover[part] = hovered;
-        self.bulk_export_gen = self.bulk_export_gen.wrapping_add(1);
-        if hovered {
-            if !self.bulk_export_open {
-                self.bulk_export_open = true;
-                cx.notify();
-            }
-            return;
-        }
-        let generation = self.bulk_export_gen;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(EXPORT_FLYOUT_CLOSE_MS))
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.bulk_export_gen == generation
-                    && !this.bulk_export_hover.iter().any(|h| *h)
-                    && this.bulk_export_open
-                {
-                    this.bulk_export_open = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+    fn jump_to_latest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unseen_new_count = 0;
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     fn default_menu_origin(&self, window: &Window) -> Point<Pixels> {
@@ -689,14 +847,14 @@ impl TrafficTable {
     fn header_handle(&mut self, column: ColumnId, cx: &mut Context<Self>) -> FocusHandle {
         self.header_focus
             .entry(column)
-            .or_insert_with(|| cx.focus_handle())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
             .clone()
     }
 
     fn resizer_handle(&mut self, column: ColumnId, cx: &mut Context<Self>) -> FocusHandle {
         self.resizer_focus
             .entry(column)
-            .or_insert_with(|| cx.focus_handle())
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
             .clone()
     }
 
@@ -734,13 +892,69 @@ impl TrafficTable {
         }
     }
 
-    fn close_column_menu(&mut self, cx: &mut Context<Self>) {
-        self.column_menu = None;
-        common::update_store(cx, false, |s, _| {
-            if matches!(s.overlay, ActiveOverlay::ColumnMenu) {
-                s.overlay = ActiveOverlay::None;
+    fn open_column_menu_popup(
+        &mut self,
+        origin: Point<Pixels>,
+        trigger: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self.store.read(cx).prefs.columns.clone();
+        let only_one = visible.len() == 1;
+        let menu = PopupMenu::build(window, cx, move |menu, _, _| {
+            let mut menu = menu
+                .min_w(px(metrics::COLUMN_MENU_WIDTH))
+                .max_w(px(metrics::COLUMN_MENU_WIDTH))
+                .item(PopupMenuItem::label("Table columns"));
+            for (column, on) in column_choices(&visible) {
+                let locked = on && only_one;
+                menu = menu.item(
+                    PopupMenuItem::new(column.label())
+                        .checked(on)
+                        .disabled(locked)
+                        .on_click(move |_, _, cx| {
+                            if !locked {
+                                common::update_store(cx, false, |s, _| s.toggle_column(column));
+                            }
+                        }),
+                );
             }
+            menu.separator().item(
+                PopupMenuItem::new("Reset column widths").on_click(|_, _, cx| {
+                    common::update_store(cx, false, |s, _| {
+                        for column in ColumnId::ALL {
+                            s.prefs.reset_column_width(column);
+                        }
+                        s.save_prefs();
+                    })
+                }),
+            )
         });
+        let prev_focus = window.focused(cx);
+        let subscription =
+            cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, window, cx| {
+                let dismissed_trigger = this
+                    .column_menu_trigger
+                    .filter(|b| b.contains(&window.mouse_position()));
+                this.column_menu_last_dismiss = dismissed_trigger.map(|b| (Instant::now(), b));
+                this.column_menu = None;
+                this.column_menu_trigger = None;
+                let restore = this
+                    .column_menu_prev_focus
+                    .take()
+                    .unwrap_or_else(|| this.focus.clone());
+                common::update_store(cx, false, |s, _| {
+                    if matches!(s.overlay, ActiveOverlay::ColumnMenu) {
+                        s.overlay = ActiveOverlay::None;
+                    }
+                });
+                restore.focus(window, cx);
+                cx.notify();
+            });
+        menu.focus_handle(cx).focus(window, cx);
+        self.column_menu_prev_focus = prev_focus;
+        self.column_menu_trigger = trigger;
+        self.column_menu = Some((menu, origin, subscription));
     }
 
     // --- row context menu ---------------------------------------------------------------
@@ -831,7 +1045,7 @@ impl TrafficTable {
                         PopupMenuItem::new(if inspected {
                             "SSL inspection enabled"
                         } else {
-                            "Enable SSL inspection…"
+                            "Enable SSL inspection"
                         })
                         .icon(IconName::ShieldCheck)
                         .disabled(busy || inspected || host.is_empty())
@@ -869,7 +1083,7 @@ impl TrafficTable {
                     }),
                 )
                 .item(
-                    PopupMenuItem::new("Edit and resend…")
+                    PopupMenuItem::new("Edit and resend")
                         .icon(IconName::Send)
                         .disabled(!decrypted)
                         .on_click(move |_, _, cx| {
@@ -890,7 +1104,7 @@ impl TrafficTable {
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new("Add breakpoint…")
+                    PopupMenuItem::new("Add breakpoint")
                         .icon(IconName::ListFilter)
                         .disabled(!decrypted)
                         .on_click(move |_, _, cx| {
@@ -903,7 +1117,7 @@ impl TrafficTable {
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("Create JavaScript rule…")
+                    PopupMenuItem::new("Create JavaScript rule")
                         .icon(IconName::CodeXml)
                         .disabled(!decrypted)
                         .on_click(move |_, _, cx| {
@@ -993,7 +1207,7 @@ impl TrafficTable {
                             )
                             .separator()
                             .item(
-                                PopupMenuItem::new("Redacted export…")
+                                PopupMenuItem::new("Redacted export")
                                     .icon(IconName::Share2)
                                     .disabled(!decrypted || many)
                                     .on_click(move |_, _, cx| {
@@ -1021,25 +1235,25 @@ impl TrafficTable {
                                 })
                         };
                         sub.item(tool(
-                            "Save as mock…",
+                            "Save as mock",
                             IconName::PackagePlus,
                             ToolId::CreateMock,
                             true,
                         ))
                         .item(tool(
-                            "Note and highlight…",
+                            "Note and highlight",
                             IconName::StickyNote,
                             ToolId::Notes,
                             false,
                         ))
                         .item(tool(
-                            "Add custom field…",
+                            "Add custom field",
                             IconName::Tags,
                             ToolId::CustomFields,
                             true,
                         ))
                         .item(tool(
-                            "Compare captures…",
+                            "Compare captures",
                             IconName::GitCompare,
                             ToolId::Compare,
                             false,
@@ -1083,7 +1297,7 @@ impl TrafficTable {
         let origin = self.bounds.map(|b| b.origin).unwrap_or_default();
         let position = point(
             origin.x + px(120.),
-            origin.y + px(HEADER_HEIGHT + ROW_HEIGHT * (ix as f32 + 1.0)),
+            origin.y + px(HEADER_HEIGHT + metrics::ROW_HEIGHT * (ix as f32 + 1.0)),
         );
         self.open_row_menu(id, position, window, cx);
     }
@@ -1104,16 +1318,22 @@ impl TrafficTable {
             let header_focus = self.header_handle(id, cx);
             let resizer_focus = self.resizer_handle(id, cx);
             let sorted = column.sort.is_some();
-            let insertion = self.reorder_target == Some(id);
+            let insertion = self
+                .reorder_target
+                .filter(|(c, _)| *c == id)
+                .map(|(_, after)| after);
+            let header_hovered = self.hovered_header == Some(id);
             let resizing = self.resize.as_ref().is_some_and(|r| r.column == id);
             let resize_group = SharedString::from(format!("resize-{}", id.as_str()));
-            let header_group = SharedString::from(format!("hdr-{}", id.as_str()));
+            let order_move = order.clone();
             let order_drop = order.clone();
             let header_palette = *palette;
             let resizer_palette = *palette;
             cells.push(
                 div()
                     .id(SharedString::from(format!("col-{}", id.as_str())))
+                    .role(Role::Button)
+                    .aria_label(column.label)
                     .key_context(contexts::COLUMN_HEADER)
                     .track_focus(&header_focus)
                     .focus_visible(move |s| s.shadow(focus_ring_inset_shadow(&header_palette)))
@@ -1123,14 +1343,25 @@ impl TrafficTable {
                     .h_full()
                     .flex()
                     .items_center()
-                    .group(header_group.clone())
                     .gap(px(if width <= 60.0 { space::XXS } else { space::XS }))
                     .pl(px(cell_pad(width)))
                     .pr(px(cell_pad(width)))
                     .overflow_hidden()
                     .cursor_pointer()
+                    .tooltip_text(header_tooltip(column.label))
                     .when(sorted, |el| el.bg(palette.selection.to_hsla()))
                     .hover(|s| s.bg(palette.hover.to_hsla()))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            if this.hovered_header != Some(id) {
+                                this.hovered_header = Some(id);
+                                cx.notify();
+                            }
+                        } else if this.hovered_header == Some(id) {
+                            this.hovered_header = None;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
                         if event.standard_click() {
                             common::update_store(cx, false, |s, _| s.sort_by(id));
@@ -1150,8 +1381,12 @@ impl TrafficTable {
                     })
                     .on_drag_move(cx.listener(
                         move |this, event: &DragMoveEvent<ReorderDrag>, _, cx| {
-                            let target = event.bounds.contains(&event.event.position).then_some(id);
-                            if target.is_some() && this.reorder_target != target {
+                            let dragged = event.drag(cx).0;
+                            if dragged == id || !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            let target = Some((id, drop_after(&order_move, dragged, id)));
+                            if this.reorder_target != target {
                                 this.reorder_target = target;
                                 cx.notify();
                             }
@@ -1162,13 +1397,14 @@ impl TrafficTable {
                         let after = drop_after(&order_drop, drag.0, id);
                         common::update_store(cx, false, |s, _| s.move_column(drag.0, id, after));
                     }))
-                    .when(insertion, |el| {
+                    .when_some(insertion, |el, after| {
                         el.child(
                             div()
                                 .absolute()
                                 .top_0()
                                 .bottom_0()
-                                .left_0()
+                                .when(after, |d| d.right_0())
+                                .when(!after, |d| d.left_0())
                                 .w(px(2.))
                                 .bg(palette.accent.to_hsla()),
                         )
@@ -1182,7 +1418,7 @@ impl TrafficTable {
                             .text_ellipsis()
                             .text_color(
                                 if sorted {
-                                    palette.text_secondary
+                                    palette.selection_text
                                 } else {
                                     palette.muted
                                 }
@@ -1190,29 +1426,36 @@ impl TrafficTable {
                             )
                             .child(SharedString::from(column.label)),
                     )
-                    .child(
-                        // The neutral `↕` only shows while the header is hovered, so the idle
-                        // header reads as plain labels; a sorted column keeps its accent arrow.
-                        div()
-                            .flex_none()
-                            .text_color(
-                                if sorted {
-                                    palette.accent
-                                } else {
-                                    palette.muted
-                                }
-                                .to_hsla(),
-                            )
-                            .when(!sorted, |el| {
-                                el.opacity(0.0)
-                                    .group_hover(header_group, |s| s.opacity(1.0))
-                            })
-                            .child(SharedString::from(sort_glyph(column.sort))),
-                    )
+                    .when(sorted, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_color(palette.selection_icon.to_hsla())
+                                .child(SharedString::from(sort_glyph(column.sort))),
+                        )
+                    })
+                    .when(!sorted && header_hovered, |el| {
+                        // Overlay `↕` only while hovered so idle labels keep the full column width.
+                        el.child(
+                            div()
+                                .absolute()
+                                .right(px(cell_pad(width)))
+                                .top_0()
+                                .bottom_0()
+                                .flex()
+                                .items_center()
+                                .pl(px(space::XXS))
+                                .bg(palette.hover.to_hsla())
+                                .text_color(palette.muted.to_hsla())
+                                .child(SharedString::from(sort_glyph(None))),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("resize-{}", id.as_str())))
                             .group(resize_group.clone())
+                            .role(Role::Button)
+                            .aria_label(format!("Resize {} column", column.label))
                             .key_context(contexts::COLUMN_RESIZER)
                             .track_focus(&resizer_focus)
                             .focus_visible(move |s| {
@@ -1222,7 +1465,7 @@ impl TrafficTable {
                             .top_0()
                             .bottom_0()
                             .right(px(0.0))
-                            .w(px(9.0))
+                            .w(px(metrics::COLUMN_RESIZER_WIDTH))
                             .flex()
                             .items_center()
                             .justify_end()
@@ -1273,12 +1516,6 @@ impl TrafficTable {
             );
         }
         cells.push(div().flex_1().into_any_element());
-        cells.push(
-            div()
-                .flex_none()
-                .w(px(metrics::ACTIONS_COLUMN_WIDTH))
-                .into_any_element(),
-        );
         div()
             .id("traffic-header")
             .flex()
@@ -1288,8 +1525,7 @@ impl TrafficTable {
             .border_b_1()
             .border_color(palette.line.to_hsla())
             .bg(palette.panel.to_hsla())
-            // `th{font-size:10px;font-weight:500;color:var(--muted)}`
-            .text_size(px(10.))
+            .text_size(px(typography::COLUMN_HEADING))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.muted.to_hsla())
             .children(cells)
@@ -1300,6 +1536,15 @@ impl TrafficTable {
             Some(state) if state.column == column.id => state.live as f32,
             _ => column.width,
         }
+    }
+
+    /// How much of the row is scrolled out of view on the right, so row actions stay in view when
+    /// the columns are wider than the table.
+    fn hidden_right(&self) -> gpui_kit::Pixels {
+        fixed_px(hidden_right_width(
+            f32::from(self.hscroll.max_offset().x),
+            f32::from(self.hscroll.offset().x),
+        ))
     }
 
     fn has_row_focus(&self, window: &Window, cx: &App) -> bool {
@@ -1383,6 +1628,10 @@ impl TrafficTable {
         let id = row.id.clone();
         let click_id = row.id.clone();
         let menu_id = row.id.clone();
+        let pinned = row.pinned;
+        let row_hovered = self.hovered_row.as_deref() == Some(row.id.as_str());
+        let pin_hovered = self.hovered_pin.as_deref() == Some(row.id.as_str());
+        let note_ref = note.as_deref();
         let cells = columns.iter().map(|c| {
             let width = self.live_width(c);
             let device_name = (c.id == ColumnId::Device)
@@ -1399,35 +1648,155 @@ impl TrafficTable {
                 .child(render_cell(
                     row,
                     c.id,
+                    width,
                     palette,
                     mono,
                     active_selected,
                     device_name.as_deref().unwrap_or(""),
+                    note_ref,
                 ))
                 .into_any_element()
         });
-        let pinned = row.pinned;
+        let hover_id = row.id.clone();
         let pin_id = row.id.clone();
         let delete_id = row.id.clone();
+        let overlay_bg = if !selected && highlight.is_none() && row_hovered {
+            palette.row_hover
+        } else {
+            background
+        };
+        let press_bg = palette.selection.opacity(0.6).to_hsla();
         let drag_ids = common::drag_capture_ids(&row.id, selection, &self.rows);
         let drag_label = common::drag_capture_label(row, drag_ids.len());
         let drag_payload = common::DraggedCaptures {
             ids: drag_ids,
             label: drag_label,
         };
+        let actions_overlay = (row_hovered || pinned).then(|| {
+            let pin_icon = if pinned && !pin_hovered {
+                IconName::Pin
+            } else if pinned {
+                IconName::PinOff
+            } else {
+                IconName::Pin
+            };
+            let pin_label = if pinned {
+                "Unpin request"
+            } else {
+                "Pin request"
+            };
+            let pin_btn = focusable_button_inset(
+                div()
+                    .id(SharedString::from(format!("pin-{pin_id}")))
+                    .aria_label(pin_label)
+                    .size(px(metrics::CONTROL_SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(radii::BUTTON))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.hover.to_hsla()))
+                    .active(move |s| s.bg(press_bg))
+                    .tooltip_text(pin_label)
+                    .when(pinned, |el| {
+                        let pin_hover_id = pin_id.clone();
+                        el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                if this.hovered_pin.as_deref() != Some(pin_hover_id.as_str()) {
+                                    this.hovered_pin = Some(pin_hover_id.clone());
+                                    cx.notify();
+                                }
+                            } else if this.hovered_pin.as_deref() == Some(pin_hover_id.as_str()) {
+                                this.hovered_pin = None;
+                                cx.notify();
+                            }
+                        }))
+                    })
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        common::set_pinned(vec![pin_id.clone()], !pinned, cx);
+                    })
+                    .child(icon(
+                        pin_icon,
+                        metrics::ICON_MD,
+                        match (pinned, active_selected) {
+                            (true, true) => palette.selection_icon,
+                            (true, false) => palette.accent,
+                            (false, true) => palette.selection_muted,
+                            (false, false) => palette.muted,
+                        },
+                    )),
+                palette,
+            );
+            div()
+                .absolute()
+                .right(self.hidden_right())
+                .top_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .gap(px(space::XXS))
+                .pl(px(space::XS))
+                .pr(px(space::SM))
+                .bg(overlay_bg.to_hsla())
+                .child(pin_btn)
+                .when(row_hovered, |el| {
+                    el.child(focusable_button_inset(
+                        div()
+                            .id(SharedString::from(format!("delete-{delete_id}")))
+                            .aria_label("Delete request")
+                            .size(px(metrics::CONTROL_SM))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(radii::BUTTON))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.hover.to_hsla()))
+                            .active(move |s| s.bg(press_bg))
+                            .tooltip_text("Delete request")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                common::request_delete(vec![delete_id.clone()], cx);
+                            })
+                            .child(icon(
+                                IconName::Trash,
+                                metrics::ICON_MD,
+                                if active_selected {
+                                    palette.selection_muted
+                                } else {
+                                    palette.muted
+                                },
+                            )),
+                        palette,
+                    ))
+                })
+        });
         div()
             .id(SharedString::from(format!("row-{id}")))
-            .group("traffic-row")
             .relative()
             .flex()
             .w_full()
-            .h(px(ROW_HEIGHT))
+            .h(px(metrics::ROW_HEIGHT))
             .items_center()
             .cursor_pointer()
             .bg(background.to_hsla())
             .when(!selected && highlight.is_none(), |el| {
                 el.hover(|s| s.bg(palette.row_hover.to_hsla()))
             })
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    if this.hovered_row.as_deref() != Some(hover_id.as_str()) {
+                        this.hovered_row = Some(hover_id.clone());
+                        cx.notify();
+                    }
+                } else if this.hovered_row.as_deref() == Some(hover_id.as_str()) {
+                    this.hovered_row = None;
+                    if this.hovered_pin.as_deref() == Some(hover_id.as_str()) {
+                        this.hovered_pin = None;
+                    }
+                    cx.notify();
+                }
+            }))
             .on_drag(drag_payload, |drag, cursor_offset, _, cx| {
                 cx.new(|_| DragGhost::labeled(drag.label.clone(), cursor_offset))
             })
@@ -1457,7 +1826,6 @@ impl TrafficTable {
                 }
                 .to_hsla(),
             )
-            .when_some(note, |el, note| el.tooltip_text(note))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.focus.focus(window, cx);
                 this.select(click_input(click_id.clone(), event.modifiers()), cx);
@@ -1477,95 +1845,23 @@ impl TrafficTable {
                         .bg(palette.incoming_flash().to_hsla())
                         .with_animation(
                             SharedString::from(format!("flash-{id}")),
-                            Animation::new(Duration::from_millis(motion::ROW_FLASH_MS)),
+                            Animation::new(Duration::from_millis(motion::ROW_FLASH_MS))
+                                .with_max_fps(motion::ROW_FLASH_MAX_FPS),
                             // Quadratic ease-out: the flash is bright at once, then settles.
                             |el, delta| el.opacity((1.0 - delta).powi(2)),
                         ),
                 )
             })
             .children(cells)
+            .when_some(note, |el, note| el.tooltip_text(note))
             .child(div().flex_1())
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(metrics::ACTIONS_COLUMN_WIDTH))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(space::XS))
-                    .pr(px(space::MD))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("pin-{pin_id}")))
-                            .size(px(ACTION_BUTTON))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(radii::BUTTON))
-                            .cursor_pointer()
-                            .when(!pinned, |el| {
-                                el.invisible().group_hover("traffic-row", |s| s.visible())
-                            })
-                            .hover(|s| s.bg(palette.hover.to_hsla()))
-                            .tooltip_text(if pinned {
-                                "Unpin request"
-                            } else {
-                                "Pin request"
-                            })
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                common::set_pinned(vec![pin_id.clone()], !pinned, cx);
-                            })
-                            .child(icon(
-                                if pinned {
-                                    IconName::PinOff
-                                } else {
-                                    IconName::Pin
-                                },
-                                13.,
-                                match (pinned, active_selected) {
-                                    (true, true) => palette.selection_icon,
-                                    (true, false) => palette.accent,
-                                    (false, true) => palette.selection_muted,
-                                    (false, false) => palette.muted,
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("delete-{delete_id}")))
-                            .size(px(ACTION_BUTTON))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(radii::BUTTON))
-                            .cursor_pointer()
-                            .invisible()
-                            .group_hover("traffic-row", |s| s.visible())
-                            .hover(|s| s.bg(palette.hover.to_hsla()))
-                            .tooltip_text("Delete request")
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                common::request_delete(vec![delete_id.clone()], cx);
-                            })
-                            .child(icon(
-                                IconName::Trash,
-                                13.,
-                                if active_selected {
-                                    palette.selection_muted
-                                } else {
-                                    palette.muted
-                                },
-                            )),
-                    ),
-            )
+            .children(actions_overlay)
             .into_any_element()
     }
 
-    /// Selection menu: the multi-row subset of the row context menu, docked in the bottom-right
-    /// corner while two or more rows are selected.
-    fn render_bulk_menu(
+    /// One-line selection bar rendered directly below the table when two or more rows are
+    /// selected so no traffic rows are covered.
+    fn render_bulk_bar(
         &self,
         count: usize,
         palette: &StreamglassPalette,
@@ -1577,379 +1873,237 @@ impl TrafficTable {
         let save = !rows.iter().all(|r| r.saved);
         let decrypted = rows.iter().any(|r| row_decrypted(r));
         let has_events = rows.iter().any(|r| r.is_sse || r.event_count > 0);
-        let export_open = self.bulk_export_open;
-        let item = |id: &'static str,
-                    glyph: IconName,
-                    label: SharedString,
-                    hint: Option<&'static str>,
-                    tone: Color,
-                    enabled: bool| {
+        let press_bg = palette.selection.opacity(0.6).to_hsla();
+        let density = bulk_bar_density(self.bounds.map(|b| zoom::logical(b.size.width)));
+        let bar_button = |id: &'static str,
+                          glyph: IconName,
+                          label: SharedString,
+                          hint: Option<&'static str>,
+                          tone: Color,
+                          enabled: bool| {
             let fg = if enabled { tone } else { palette.muted };
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(space::MD))
-                .h(px(26.))
-                .px(px(space::MD))
-                .rounded(px(radii::COLUMN_MENU_ITEM))
-                .text_color(fg.to_hsla())
-                .when(enabled, |d| {
-                    d.cursor_pointer().hover(|s| s.bg(palette.hover.to_hsla()))
-                })
-                .child(icon(glyph, 13., fg))
-                .child(div().flex_1().min_w_0().child(label))
-                .children(hint.map(|h| {
-                    div()
-                        .flex_none()
-                        .text_size(px(10.5))
-                        .text_color(palette.muted.to_hsla())
-                        .child(h)
-                }))
-        };
-        let export_item =
-            |id: &'static str, glyph: IconName, label: &'static str, kind, on: bool| {
-                let ids = targets.clone();
-                item(id, glyph, label.into(), None, palette.text, on && decrypted)
-                    .when(on && decrypted, |d| {
-                        d.on_click(move |_, _, cx| common::export_targets(ids.clone(), kind, cx))
+            focusable_button(
+                div()
+                    .id(id)
+                    .aria_label(label.clone())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::XS))
+                    .h(px(metrics::CONTROL_SM))
+                    .px(px(space::MD))
+                    .rounded(px(radii::BUTTON))
+                    .text_size(px(typography::BASE))
+                    .text_color(fg.to_hsla())
+                    .when(enabled, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(palette.hover.to_hsla()))
+                            .active(move |s| s.bg(press_bg))
                     })
-            };
-        let separator = || {
-            div()
-                .my(px(space::XS))
-                .mx(px(space::XXS))
-                .h(px(1.))
-                .bg(palette.line_subtle.to_hsla())
+                    .when(!enabled, |d| d.opacity(0.45))
+                    .child(icon(glyph, metrics::ICON_MD, fg))
+                    .when(density != BulkBarDensity::Icons, |d| d.child(label))
+                    .when(density == BulkBarDensity::Full, |d| {
+                        d.children(hint.map(|h| kbd(h, palette)))
+                    }),
+                palette,
+            )
         };
-        let (pin_ids, save_ids, bundle_ids) = (targets.clone(), targets.clone(), targets.clone());
-        let panel = div()
+        let (pin_ids, save_ids, bundle_ids, export_ids) = (
+            targets.clone(),
+            targets.clone(),
+            targets.clone(),
+            targets.clone(),
+        );
+        let export_btn = if density == BulkBarDensity::Icons {
+            Button::new("bulk-export")
+                .icon(IconName::Download)
+                .tooltip("Export")
+                .small()
+                .ghost()
+        } else {
+            menu_button("bulk-export", "Export", palette)
+        };
+        let export_btn = export_btn.disabled(!decrypted).dropdown_menu_with_anchor(
+            Anchor::BottomLeft,
+            move |menu, _, _| {
+                let bundle_ids = bundle_ids.clone();
+                let export_item = |label: &'static str, glyph: IconName, kind, on: bool| {
+                    let ids = export_ids.clone();
+                    PopupMenuItem::new(label)
+                        .icon(glyph)
+                        .disabled(!on || !decrypted)
+                        .on_click(move |_, _, cx| common::export_targets(ids.clone(), kind, cx))
+                };
+                menu.item(
+                    PopupMenuItem::new("Everything (.zip)")
+                        .icon(IconName::FileArchive)
+                        .disabled(!decrypted)
+                        .on_click(move |_, _, cx| common::export_bundle(bundle_ids.clone(), cx)),
+                )
+                .separator()
+                .item(export_item(
+                    "cURL",
+                    IconName::Terminal,
+                    ExportKind::Curl,
+                    true,
+                ))
+                .item(export_item(
+                    "Requests",
+                    IconName::ArrowUpFromLine,
+                    ExportKind::Request,
+                    true,
+                ))
+                .item(export_item(
+                    "Responses",
+                    IconName::ArrowDownToLine,
+                    ExportKind::Response,
+                    true,
+                ))
+                .item(export_item(
+                    "SSE streams",
+                    IconName::Radio,
+                    ExportKind::SseEvents,
+                    has_events,
+                ))
+            },
+        );
+        let bar = div()
             .id("bulk-menu")
             .key_context(contexts::TRAFFIC_TABLE)
-            .occlude()
-            .w(px(BULK_MENU_W))
-            .p(px(BULK_MENU_PAD))
+            .flex_none()
+            .w_full()
+            .h(px(BULK_BAR_HEIGHT))
+            .px(px(space::LG))
             .flex()
-            .flex_col()
-            .rounded(px(radii::POPUP_MENU + 2.))
-            .border_1()
+            .items_center()
+            .gap(px(space::XS))
+            .border_t_1()
             .border_color(palette.line.to_hsla())
             .bg(palette.raised.to_hsla())
-            .shadow(common::menu_shadow(palette.menu_shadow))
             .text_size(px(typography::BASE))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(space::SM))
-                    .h(px(28.))
-                    .pl(px(space::MD))
-                    .pr(px(space::XXS))
+                    .gap(px(space::XS))
+                    .pr(px(space::SM))
                     .child(
                         div()
-                            .flex_1()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text.to_hsla())
-                            .child(SharedString::from(format!("{count} selected"))),
+                            .child(SharedString::from(if density == BulkBarDensity::Icons {
+                                count.to_string()
+                            } else {
+                                format!("{count} selected")
+                            })),
                     )
                     .child(focusable_button(
                         div()
                             .id("bulk-clear")
-                            .size(px(ACTION_BUTTON))
+                            .aria_label("Clear selection")
+                            .size(px(metrics::CONTROL_SM))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(radii::COLUMN_MENU_ITEM))
+                            .rounded(px(radii::BUTTON))
                             .cursor_pointer()
                             .hover(|s| s.bg(palette.hover.to_hsla()))
+                            .active(move |s| s.bg(press_bg))
                             .tooltip(|window, cx| {
                                 Tooltip::new("Clear selection (Esc)").build(window, cx)
                             })
-                            .child(icon(IconName::X, 12., palette.text_secondary))
+                            .child(icon(IconName::X, metrics::ICON_SM, palette.text_secondary))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.select(SelectionInput::ClearMulti, cx);
                             })),
                         palette,
                     )),
             )
-            .child(separator())
             .child(
-                item(
-                    "bulk-curl",
-                    IconName::Copy,
-                    "Copy as cURL".into(),
-                    Some("⌘C"),
-                    palette.text,
-                    decrypted,
-                )
-                .when(decrypted, |d| {
-                    d.on_click(cx.listener(|this, _, _, cx| this.copy_curl_targets(cx)))
-                }),
-            )
-            .child(
-                item(
-                    "bulk-pin",
-                    if pin { IconName::Pin } else { IconName::PinOff },
-                    if pin {
-                        "Pin requests"
-                    } else {
-                        "Unpin requests"
-                    }
-                    .into(),
-                    None,
-                    palette.text,
-                    true,
-                )
-                .on_click(move |_, _, cx| common::set_pinned(pin_ids.clone(), pin, cx)),
-            )
-            .child(
-                item(
-                    "bulk-save",
-                    if save {
-                        IconName::BookmarkPlus
-                    } else {
-                        IconName::BookmarkMinus
-                    },
-                    if save {
-                        "Save to sidebar"
-                    } else {
-                        "Remove from Saved"
-                    }
-                    .into(),
-                    None,
-                    palette.text,
-                    true,
-                )
-                .on_click(move |_, _, cx| common::set_saved(save_ids.clone(), save, cx)),
-            )
-            .child({
-                let flyout = (export_open && decrypted)
-                    .then(|| {
-                        div()
-                            .id("bulk-export-flyout")
-                            .occlude()
-                            .absolute()
-                            // Past the menu's padding and border, plus a small gap; the close
-                            // delay covers the pointer crossing it.
-                            .left(px(BULK_MENU_INNER_W + BULK_MENU_PAD + 1. + BULK_FLYOUT_GAP))
-                            .bottom(px(-(BULK_MENU_PAD + 1.)))
-                            .w(px(180.))
-                            .p(px(BULK_MENU_PAD))
-                            .flex()
-                            .flex_col()
-                            .rounded(px(radii::POPUP_MENU + 2.))
-                            .border_1()
-                            .border_color(palette.line.to_hsla())
-                            .bg(palette.raised.to_hsla())
-                            .shadow(common::menu_shadow(palette.menu_shadow))
-                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.set_export_hover(1, *hovered, cx);
-                            }))
-                            .child(
-                                item(
-                                    "bulk-export-all",
-                                    IconName::FileArchive,
-                                    "Everything (.zip)".into(),
-                                    None,
-                                    palette.text,
-                                    true,
-                                )
-                                .on_click(move |_, _, cx| {
-                                    common::export_bundle(bundle_ids.clone(), cx)
-                                }),
-                            )
-                            .child(separator())
-                            .child(export_item(
-                                "bulk-export-curl",
-                                IconName::Terminal,
-                                "cURL",
-                                ExportKind::Curl,
-                                true,
-                            ))
-                            .child(export_item(
-                                "bulk-export-request",
-                                IconName::ArrowUpFromLine,
-                                "Requests",
-                                ExportKind::Request,
-                                true,
-                            ))
-                            .child(export_item(
-                                "bulk-export-response",
-                                IconName::ArrowDownToLine,
-                                "Responses",
-                                ExportKind::Response,
-                                true,
-                            ))
-                            .child(export_item(
-                                "bulk-export-sse",
-                                IconName::Radio,
-                                "SSE streams",
-                                ExportKind::SseEvents,
-                                has_events,
-                            ))
-                    })
-                    .map(|flyout| fade_in(flyout, "bulk-export-flyout-in", motion::FAST_MS));
                 div()
-                    .relative()
+                    .flex_none()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .mr(px(space::XS))
+                    .bg(palette.line.to_hsla()),
+            )
+            // Delete stays in view; the other actions scroll if even the icons don't fit.
+            .child(
+                div()
+                    .id("bulk-actions")
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::XS))
                     .child(
-                        item(
-                            "bulk-export",
-                            IconName::ArrowDownToLine,
-                            "Export".into(),
-                            None,
+                        bar_button(
+                            "bulk-curl",
+                            IconName::Copy,
+                            "cURL".into(),
+                            Some("⌘C"),
                             palette.text,
                             decrypted,
                         )
-                        .when(export_open && decrypted, |d| d.bg(palette.hover.to_hsla()))
-                        .child(icon(IconName::ChevronRight, 12., palette.muted))
+                        .tooltip_text("Copy as cURL (⌘C)")
                         .when(decrypted, |d| {
-                            d.on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                this.set_export_hover(0, *hovered, cx);
-                            }))
-                            .on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.bulk_export_open = !this.bulk_export_open;
-                                    cx.notify();
-                                },
-                            ))
+                            d.on_click(cx.listener(|this, _, _, cx| this.copy_curl_targets(cx)))
                         }),
                     )
-                    .children(flyout)
-            })
-            .child(separator())
+                    .child(
+                        bar_button(
+                            "bulk-pin",
+                            if pin { IconName::Pin } else { IconName::PinOff },
+                            if pin { "Pin" } else { "Unpin" }.into(),
+                            Some("⌘D"),
+                            palette.text,
+                            true,
+                        )
+                        .tooltip_text(if pin {
+                            "Pin selected (⌘D)"
+                        } else {
+                            "Unpin selected (⌘D)"
+                        })
+                        .on_click(move |_, _, cx| common::set_pinned(pin_ids.clone(), pin, cx)),
+                    )
+                    .child(
+                        bar_button(
+                            "bulk-save",
+                            if save {
+                                IconName::BookmarkPlus
+                            } else {
+                                IconName::BookmarkMinus
+                            },
+                            if save { "Save" } else { "Unsave" }.into(),
+                            None,
+                            palette.text,
+                            true,
+                        )
+                        .tooltip_text(if save {
+                            "Save to sidebar"
+                        } else {
+                            "Remove from Saved"
+                        })
+                        .on_click(move |_, _, cx| common::set_saved(save_ids.clone(), save, cx)),
+                    )
+                    .child(div().flex_none().child(export_btn)),
+            )
             .child(
-                item(
+                bar_button(
                     "bulk-delete",
                     IconName::Trash,
-                    format!("Delete {count} requests").into(),
-                    Some("⌫"),
+                    format!("Delete {count}").into(),
+                    Some("⌘⌫"),
                     palette.danger,
                     true,
                 )
+                .tooltip_text("Delete selected requests (⌘⌫, with undo)")
                 .on_click(cx.listener(|this, _, _, cx| this.delete_targets(cx))),
             );
-        // Docked bottom-left; the Export flyout opens to its right, over the table. The panel
-        // fades in when the second row is added to the selection (it unmounts below two rows,
-        // so each new multi-selection replays the entrance).
-        div()
-            .absolute()
-            .left(px(space::XL))
-            .bottom(px(space::XL))
-            .child(fade_in(panel, "bulk-menu-in", motion::MENU_IN_MS))
-            .into_any_element()
-    }
-
-    fn render_column_menu(
-        &self,
-        origin: Point<Pixels>,
-        palette: &StreamglassPalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let visible = self.store.read(cx).prefs.columns.clone();
-        let only_one = visible.len() == 1;
-        let items = column_choices(&visible).into_iter().map(|(column, on)| {
-            let locked = on && only_one;
-            div()
-                .id(SharedString::from(format!("colmenu-{}", column.as_str())))
-                .flex()
-                .items_center()
-                .gap(px(space::MD))
-                .px(px(space::MD))
-                .py(px(space::SM))
-                .rounded(px(radii::COLUMN_MENU_ITEM))
-                .text_color(
-                    if on {
-                        palette.text
-                    } else {
-                        palette.text_secondary
-                    }
-                    .to_hsla(),
-                )
-                .when(!locked, |el| {
-                    el.cursor_pointer().hover(|s| s.bg(palette.hover.to_hsla()))
-                })
-                .when(locked, |el| {
-                    el.opacity(0.5)
-                        .tooltip_text("At least one column must stay visible")
-                })
-                .on_click(move |_, _, cx| {
-                    if !locked {
-                        common::update_store(cx, false, |s, _| s.toggle_column(column));
-                    }
-                })
-                // macOS-style checkmark column: hidden columns keep the slot empty so labels align.
-                .child(
-                    div()
-                        .size(px(14.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .when(on, |el| {
-                            el.child(icon(IconName::Check, 14., palette.accent))
-                        }),
-                )
-                .child(div().flex_1().child(SharedString::from(column.label())))
-        });
-        deferred(
-            anchored()
-                .position(origin)
-                .snap_to_window_with_margin(px(metrics::CONTEXT_MENU_VIEWPORT_MARGIN))
-                .child(fade_in(
-                    div()
-                        .id("column-menu")
-                        .occlude()
-                        .w(px(metrics::COLUMN_MENU_WIDTH))
-                        .p(px(space::XS))
-                        .flex()
-                        .flex_col()
-                        .rounded(px(radii::POPUP_MENU))
-                        .border_1()
-                        .border_color(palette.line.to_hsla())
-                        .bg(palette.raised.to_hsla())
-                        .shadow(common::menu_shadow(palette.menu_shadow))
-                        .text_size(px(typography::CONTEXT_MENU))
-                        .text_color(palette.text.to_hsla())
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_column_menu(cx)))
-                        .child(
-                            div()
-                                .px(px(space::MD))
-                                .py(px(space::XS))
-                                .text_color(palette.muted.to_hsla())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(SharedString::from("Table columns")),
-                        )
-                        .children(items)
-                        .child(
-                            div()
-                                .my(px(space::XS))
-                                .h(px(1.))
-                                .bg(palette.line_subtle.to_hsla()),
-                        )
-                        .child(
-                            div()
-                                .id("colmenu-reset-widths")
-                                .px(px(space::MD))
-                                .py(px(space::SM))
-                                .rounded(px(radii::COLUMN_MENU_ITEM))
-                                .cursor_pointer()
-                                .text_color(palette.text_secondary.to_hsla())
-                                .hover(|s| s.bg(palette.hover.to_hsla()))
-                                .on_click(|_, _, cx| {
-                                    common::update_store(cx, false, |s, _| {
-                                        for column in ColumnId::ALL {
-                                            s.prefs.reset_column_width(column);
-                                        }
-                                        s.save_prefs();
-                                    })
-                                })
-                                .child(SharedString::from("Reset column widths")),
-                        ),
-                    "column-menu-in",
-                    motion::MENU_IN_MS,
-                )),
-        )
-        .with_priority(2)
+        fade_in(bar, "bulk-menu-in", motion::FAST_MS).into_any_element()
     }
 
     /// The empty-state card. It is NOT part of the horizontally scrolling content: the caller
@@ -1999,25 +2153,34 @@ impl TrafficTable {
                                     .color(palette.muted.to_hsla())
                                     .with_size(px(12.)),
                             )
-                            .child(SharedString::from("Searching…")),
+                            .child(SharedString::from("Searching")),
                     )
                 })
                 .into_any_element();
         }
 
+        let port = self.store.read(cx).unavailable_port();
         let (title, body, glyph) = match state.kind {
+            EmptyStateKind::PortUnavailable => (
+                port.map_or_else(
+                    || SharedString::from("The proxy port is in use"),
+                    |port| SharedString::from(format!("Port {port} is in use")),
+                ),
+                "Another app, such as Proxyman or Charles, is probably using it. Quit that app and try again, or use a different port.",
+                IconName::Activity,
+            ),
             EmptyStateKind::SearchUnavailable => (
-                "Search unavailable",
+                "Search unavailable".into(),
                 "The engine could not run this search.",
                 IconName::Activity,
             ),
             EmptyStateKind::NoMatches => (
-                "No matching requests",
+                "No matching requests".into(),
                 "Adjust or clear the filters to see more traffic.",
                 IconName::SearchX,
             ),
             EmptyStateKind::Ready | EmptyStateKind::Pending => (
-                "Ready when you are",
+                "Ready when you are".into(),
                 "Connect a device to see HTTP requests, HTTPS connections, and live event streams.",
                 IconName::Activity,
             ),
@@ -2037,7 +2200,50 @@ impl TrafficTable {
                         .color(palette.muted.to_hsla())
                         .with_size(px(12.)),
                 )
-                .child(SharedString::from("Searching…"))
+                .child(SharedString::from("Searching"))
+        };
+        let primary = |id: &'static str, label: &'static str, run: fn(&mut Window, &mut App)| {
+            focusable_button(
+                div()
+                    .id(id)
+                    .h(px(metrics::TOOL_BUTTON_HEIGHT))
+                    .flex_none()
+                    .px(px(space::XL))
+                    .flex()
+                    .items_center()
+                    .rounded(px(radii::BUTTON))
+                    .cursor_pointer()
+                    .bg(palette.accent.to_hsla())
+                    .hover(|s| s.bg(palette.primary_hover().to_hsla()))
+                    .active(|s| s.bg(palette.accent.opacity(0.85).to_hsla()))
+                    .text_color(palette.q_on_accent.to_hsla())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .on_click(move |_, window, cx| run(window, cx))
+                    .child(SharedString::from(label)),
+                palette,
+            )
+        };
+        let secondary = |id: &'static str, label: &'static str, run: fn(&mut App)| {
+            focusable_button(
+                div()
+                    .id(id)
+                    .h(px(metrics::TOOL_BUTTON_HEIGHT))
+                    .flex_none()
+                    .px(px(space::XL))
+                    .flex()
+                    .items_center()
+                    .rounded(px(radii::BUTTON))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(palette.line.to_hsla())
+                    .text_color(palette.text_secondary.to_hsla())
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(|s| s.bg(palette.hover.to_hsla()))
+                    .active(|s| s.bg(palette.selection.opacity(0.6).to_hsla()))
+                    .on_click(move |_, _, cx| run(cx))
+                    .child(SharedString::from(label)),
+                palette,
+            )
         };
         // Keyed only by the empty-state kind so toggling the subtle searching indicator inside
         // `NoMatches` never swaps the block or replays `fade_in`.
@@ -2075,7 +2281,7 @@ impl TrafficTable {
                                 }))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text.to_hsla())
-                                .child(SharedString::from(title)),
+                                .child(title),
                         )
                         .when(
                             density == EmptyDensity::Minimal
@@ -2109,51 +2315,37 @@ impl TrafficTable {
                     },
                 )
                 .when(state.can_connect_device, |el| {
-                    el.child(focusable_button(
-                        div()
-                            .id("empty-connect-device")
-                            .when(full, |d| d.mt(px(space::MD)))
-                            .h(px(metrics::TOOL_BUTTON_HEIGHT))
-                            .flex_none()
-                            .px(px(space::XL))
-                            .flex()
-                            .items_center()
-                            .rounded(px(radii::BUTTON))
-                            .cursor_pointer()
-                            .bg(palette.accent.to_hsla())
-                            .hover(|s| s.bg(palette.primary_hover().to_hsla()))
-                            .text_color(palette.q_on_accent.to_hsla())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .on_click(|_, window, cx| {
-                                window.dispatch_action(Box::new(OpenConnectDevice), cx)
-                            })
-                            .child(SharedString::from("Connect a device")),
-                        palette,
-                    ))
+                    el.child(
+                        primary("empty-connect-device", "Connect a device", |window, cx| {
+                            window.dispatch_action(Box::new(OpenConnectDevice), cx)
+                        })
+                        .when(full, |d| d.mt(px(space::MD))),
+                    )
                 })
                 .when(state.can_clear, |el| {
-                    el.child(focusable_button(
+                    el.child(
+                        secondary("empty-clear-filters", "Clear filters", |cx| {
+                            common::update_store(cx, true, |s, _| s.clear_all_filters())
+                        })
+                        .when(full, |d| d.mt(px(space::MD))),
+                    )
+                })
+                .when(state.kind == EmptyStateKind::PortUnavailable, |el| {
+                    el.child(
                         div()
-                            .id("empty-clear-filters")
                             .when(full, |d| d.mt(px(space::MD)))
-                            .h(px(metrics::TOOL_BUTTON_HEIGHT))
-                            .flex_none()
-                            .px(px(space::XL))
                             .flex()
-                            .items_center()
-                            .rounded(px(radii::BUTTON))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(palette.line.to_hsla())
-                            .text_color(palette.text_secondary.to_hsla())
-                            .font_weight(FontWeight::MEDIUM)
-                            .hover(|s| s.bg(palette.hover.to_hsla()))
-                            .on_click(|_, _, cx| {
-                                common::update_store(cx, true, |s, _| s.clear_all_filters())
-                            })
-                            .child(SharedString::from("Clear filters")),
-                        palette,
-                    ))
+                            .flex_none()
+                            .gap(px(space::MD))
+                            .child(primary("empty-retry-port", "Try again", |_, cx| {
+                                common::toggle_capture(cx)
+                            }))
+                            .child(secondary(
+                                "empty-change-port",
+                                "Change port",
+                                common::open_proxy_settings,
+                            )),
+                    )
                 }),
             enter_id,
             motion::CONTENT_SWAP_MS,
@@ -2193,13 +2385,16 @@ fn copy_curl_rows(rows: Vec<StateRow>, cx: &mut App) {
 }
 
 /// One cell's content.
+#[allow(clippy::too_many_arguments)]
 fn render_cell(
     row: &StateRow,
     column: ColumnId,
+    width: f32,
     palette: &StreamglassPalette,
     mono: &SharedString,
     selected: bool,
     device_name: &str,
+    note: Option<&str>,
 ) -> AnyElement {
     let muted = if selected {
         palette.selection_muted
@@ -2207,10 +2402,17 @@ fn render_cell(
         palette.muted
     };
     let text = |value: String| {
+        let tip = (!value.is_empty()).then(|| SharedString::from(value.clone()));
         div()
+            .id(SharedString::from(format!(
+                "cell-{}-{}",
+                column.as_str(),
+                row.id
+            )))
             .min_w_0()
             .overflow_hidden()
             .text_ellipsis()
+            .when_some(tip, |el, t| el.tooltip_text(t))
             .child(SharedString::from(value))
             .into_any_element()
     };
@@ -2229,9 +2431,12 @@ fn render_cell(
     };
     match column {
         ColumnId::Method => {
-            // Plain colored mono text (`.method{font-weight:600;font-size:10px}`), no pill; the
-            // selected row keeps its method color.
-            let tone = palette.method_color(&row.method);
+            // Plain colored mono text, no pill; selected rows switch to `selection_*` tokens.
+            let tone = if selected {
+                palette.method_color_selected(&row.method)
+            } else {
+                palette.method_color(&row.method)
+            };
             let sse = is_sse(row);
             div()
                 .flex()
@@ -2240,6 +2445,10 @@ fn render_cell(
                 .gap(px(space::SM))
                 .child(
                     div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_color(tone.to_hsla())
                         .text_size(px(typography::CELL_METHOD))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -2257,31 +2466,106 @@ fn render_cell(
         }
         ColumnId::Request => {
             let (primary, secondary) = request_cell_text(row);
-            let markers = request_markers(row);
+            let has_note = row
+                .annotation
+                .as_ref()
+                .is_some_and(|a| !a.note.trim().is_empty());
+            let has_tls = row.tls_failure.is_some();
+            let failed_checks = row
+                .assertion_summary
+                .as_ref()
+                .map(|a| a.fail)
+                .filter(|f| *f > 0);
+            let has_markers = has_note || has_tls || failed_checks.is_some();
+            let markers = if has_markers {
+                request_markers(row)
+            } else {
+                String::new()
+            };
+            let tip = match note {
+                Some(n) => format!("{n}\n\n{}{}", row.url, markers),
+                None => format!("{}{}", row.url, markers),
+            };
+            let has_secondary = !secondary.is_empty();
+            let warn_color = if selected {
+                palette.selection_post
+            } else {
+                palette.q_warn
+            };
+            let danger_color = if selected {
+                palette.selection_danger
+            } else {
+                palette.danger
+            };
             div()
+                .id(SharedString::from(format!("req-{}", row.id)))
                 .flex()
                 .items_baseline()
                 .min_w_0()
+                .w_full()
                 .overflow_hidden()
+                .tooltip_text(tip)
                 .child(
                     div()
-                        .flex_none()
-                        .max_w_full()
+                        .min_w_0()
+                        // Keeps its own width up to the cap, so the host shrinks before the path.
+                        .when(has_secondary, |el| el.flex_none().max_w(relative(0.65)))
+                        .when(!has_secondary, |el| el.flex_1())
                         .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_ellipsis()
                         .text_size(px(typography::CELL_PATH))
                         .child(SharedString::from(primary)),
                 )
-                .child(
-                    div()
-                        .ml(px(space::MD))
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .text_size(px(typography::CELL_HOST))
-                        .text_color(muted.to_hsla())
-                        .child(SharedString::from(format!("{secondary}{markers}"))),
-                )
+                .when(has_secondary, |el| {
+                    el.child(
+                        div()
+                            .ml(px(space::MD))
+                            .flex_shrink_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(typography::CELL_HOST))
+                            .text_color(muted.to_hsla())
+                            .child(SharedString::from(secondary)),
+                    )
+                })
+                .when(has_note, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(typography::CELL_HOST))
+                            .text_color(muted.to_hsla())
+                            .child(" · Note"),
+                    )
+                })
+                .when(has_tls, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(typography::CELL_HOST))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(warn_color.to_hsla())
+                            .child(" ⚠ TLS"),
+                    )
+                })
+                .when_some(failed_checks, |el, failed| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(typography::CELL_HOST))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(danger_color.to_hsla())
+                            .child(SharedString::from(format!(
+                                " · {failed} failed check{}",
+                                if failed == 1 { "" } else { "s" }
+                            ))),
+                    )
+                })
                 .into_any_element()
         }
         ColumnId::Id => div()
@@ -2302,7 +2586,13 @@ fn render_cell(
         ColumnId::Status => match row.status_code {
             Some(code) => {
                 // `.status{mono 11px muted}` / `.status.bad{color:var(--danger)}`: no pill.
-                let tone = if code >= 400 {
+                let tone = if selected {
+                    match code / 100 {
+                        4 => palette.selection_post,
+                        5 => palette.selection_danger,
+                        _ => muted,
+                    }
+                } else if code >= 400 {
                     palette.status_color(Some(code))
                 } else {
                     muted
@@ -2330,7 +2620,16 @@ fn render_cell(
         ColumnId::Device => text(device_name.to_string()),
         ColumnId::Ssl => match ssl_state(row) {
             SslState::Encrypted => icon(IconName::Lock, 13., muted).into_any_element(),
-            SslState::Inspected => icon(IconName::LockOpen, 13., palette.accent).into_any_element(),
+            SslState::Inspected => icon(
+                IconName::LockOpen,
+                13.,
+                if selected {
+                    palette.selection_icon
+                } else {
+                    palette.accent
+                },
+            )
+            .into_any_element(),
             SslState::Plain => mono_text("—".into()),
         },
         ColumnId::Fields => {
@@ -2338,19 +2637,49 @@ fn render_cell(
             if chips.is_empty() {
                 div().into_any_element()
             } else {
+                let tooltip = SharedString::from(chips.join(" · "));
+                let avail = (width - 2.0 * cell_pad(width)).max(0.0);
+                let (shown, hidden) = visible_field_chips(&chips, avail);
+                let chip_bg = palette.accent.mix(Color::TRANSPARENT, 12.0).to_hsla();
                 div()
+                    .id(SharedString::from(format!("fields-{}", row.id)))
                     .flex()
+                    .items_center()
+                    .min_w_0()
                     .gap(px(space::XS))
                     .overflow_hidden()
-                    .children(chips.into_iter().map(|chip| {
+                    .tooltip_text(tooltip)
+                    .children(chips.into_iter().take(shown).map(|chip| {
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .max_w_full()
+                            .h(px(metrics::BADGE_HEIGHT))
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .px(px(space::SM))
                             .rounded(px(radii::BADGE))
-                            .bg(palette.accent.mix(Color::TRANSPARENT, 12.0).to_hsla())
+                            .bg(chip_bg)
                             .text_size(px(typography::BADGE))
                             .child(SharedString::from(chip))
                     }))
+                    .when(hidden > 0, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .h(px(metrics::BADGE_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .px(px(space::XS))
+                                .rounded(px(radii::BADGE))
+                                .bg(palette.raised.to_hsla())
+                                .text_size(px(typography::BADGE))
+                                .text_color(muted.to_hsla())
+                                .child(SharedString::from(format!("+{hidden}"))),
+                        )
+                    })
                     .into_any_element()
             }
         }
@@ -2371,26 +2700,27 @@ fn field_chips(row: &StateRow) -> Vec<String> {
         .collect()
 }
 
-/// SSE status dot (7px); live streams pulse (1.6s, opacity 1→0, scale 1→2.43).
+/// SSE status dot (7px); live streams pulse on the shared clock with a fixed-size opacity halo
+/// (no per-frame layout offset mutation).
 fn sse_dot(id: &str, tone: SseDotTone, palette: &StreamglassPalette) -> AnyElement {
     let color = palette.sse_dot_color(tone).to_hsla();
     let base = div().relative().flex_none().size(px(7.));
+    let halo_offset = (SSE_DOT_HALO_SIZE - 7.0) * 0.5;
     match tone {
         SseDotTone::Live => base
             .child(div().absolute().inset_0().rounded_full().bg(color))
             .child(crate::components::motion::pulse(
-                div().absolute().inset_0().rounded_full().bg(color),
+                div()
+                    .absolute()
+                    .top(px(-halo_offset))
+                    .left(px(-halo_offset))
+                    .size(px(SSE_DOT_HALO_SIZE))
+                    .rounded_full()
+                    .bg(color),
                 SharedString::from(format!("sse-{id}")),
                 Animation::new(Duration::from_millis(motion::SSE_PULSE_MS)),
-                0.0,
-                |el, delta| {
-                    let grow = px(7.0 * 0.715 * delta);
-                    el.opacity(1.0 - delta)
-                        .top(-grow)
-                        .left(-grow)
-                        .right(-grow)
-                        .bottom(-grow)
-                },
+                0.25,
+                |el, delta| el.opacity(0.45 * (1.0 - delta)),
             ))
             .into_any_element(),
         SseDotTone::Pending | SseDotTone::Done => base
@@ -2436,18 +2766,48 @@ impl Render for TrafficTable {
                 .border_2()
                 .border_color(color.to_hsla())
         });
-        if bulk < 2 {
-            self.bulk_export_open = false;
-            self.bulk_export_hover = [false; 2];
+        if f32::from(self.scroll.0.borrow().base_handle.offset().y) >= -1.0 {
+            self.unseen_new_count = 0;
         }
-        let bulk_menu = (bulk >= 2).then(|| self.render_bulk_menu(bulk, &palette, cx));
-        let content_width =
-            columns.iter().map(|c| self.live_width(c)).sum::<f32>() + metrics::ACTIONS_COLUMN_WIDTH;
+        let bulk_bar = (bulk >= 2).then(|| self.render_bulk_bar(bulk, &palette, cx));
+        let content_width = columns.iter().map(|c| self.live_width(c)).sum::<f32>();
         let header = self
             .render_header(&columns, &palette, cx)
             .into_any_element();
         let empty = self.rows.is_empty();
         let count = self.rows.len();
+        let jump_pill = (self.unseen_new_count > 0 && !empty).then(|| {
+            let label = new_requests_label(self.unseen_new_count);
+            let pill_btn = focusable_button(
+                div()
+                    .id("jump-to-latest")
+                    .aria_label(label.clone())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(metrics::CONTROL_SM))
+                    .px(px(space::LG))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(palette.accent.to_hsla())
+                    .hover(|s| s.bg(palette.primary_hover().to_hsla()))
+                    .text_size(px(typography::BADGE))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.q_on_accent.to_hsla())
+                    .shadow(common::menu_shadow(palette.menu_shadow))
+                    .on_click(cx.listener(|this, _, window, cx| this.jump_to_latest(window, cx)))
+                    .child(SharedString::from(label)),
+                &palette,
+            );
+            div()
+                .absolute()
+                .top(px(HEADER_HEIGHT + space::MD))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(fade_in(pill_btn, "jump-to-latest-in", motion::FAST_MS))
+        });
         let menu = self.row_menu.as_ref().map(|(menu, position, _)| {
             deferred(
                 anchored()
@@ -2457,9 +2817,14 @@ impl Render for TrafficTable {
             )
             .with_priority(2)
         });
-        let column_menu = self.column_menu.map(|origin| {
-            self.render_column_menu(origin, &palette, cx)
-                .into_any_element()
+        let column_menu = self.column_menu.as_ref().map(|(menu, origin, _)| {
+            deferred(
+                anchored()
+                    .position(*origin)
+                    .snap_to_window_with_margin(px(metrics::CONTEXT_MENU_VIEWPORT_MARGIN))
+                    .child(menu.clone()),
+            )
+            .with_priority(2)
         });
         // Mounted outside the horizontally scrolling content (see `render_empty`).
         let empty_state = empty.then(|| self.render_empty(&palette, cx));
@@ -2679,8 +3044,9 @@ impl Render for TrafficTable {
                     .children(empty_state)
                     .children(empty_focus_ring)
                     .children(hthumb)
-                    .children(bulk_menu),
+                    .children(jump_pill),
             )
+            .children(bulk_bar)
             .children(menu)
             .children(column_menu)
             .child(glass_scope_sweep("tbl"))
@@ -2788,6 +3154,7 @@ mod tests {
 
     #[test]
     fn flash_set_expires_each_highlight_on_schedule_and_stays_bounded() {
+        let flash_ms = motion::ROW_FLASH_MS;
         let t0 = Instant::now();
         let mut flash = FlashSet::default();
         assert!(flash.next_expiry(t0).is_none());
@@ -2795,14 +3162,17 @@ mod tests {
         assert!(!flash.add("a".into(), t0), "an id flashes once");
         let later = t0 + Duration::from_millis(300);
         assert!(flash.add("b".into(), later));
-        assert_eq!(flash.next_expiry(later), Some(Duration::from_millis(200)));
+        assert_eq!(
+            flash.next_expiry(later),
+            Some(Duration::from_millis(flash_ms - 300))
+        );
         // Not yet expired.
-        assert!(!flash.prune(t0 + Duration::from_millis(499)));
+        assert!(!flash.prune(t0 + Duration::from_millis(flash_ms - 1)));
         assert!(flash.contains("a") && flash.contains("b"));
         // `a` expires on its own schedule even though `b` arrived later.
-        assert!(flash.prune(t0 + Duration::from_millis(500)));
+        assert!(flash.prune(t0 + Duration::from_millis(flash_ms)));
         assert!(!flash.contains("a") && flash.contains("b"));
-        assert!(flash.prune(t0 + Duration::from_millis(800)));
+        assert!(flash.prune(t0 + Duration::from_millis(flash_ms + 300)));
         assert_eq!(flash.len(), 0);
         assert!(flash.next_expiry(t0).is_none());
 
@@ -2815,7 +3185,7 @@ mod tests {
             flash.add(format!("r{n}"), now);
             peak = peak.max(flash.len());
         }
-        assert!(peak <= 6, "peak {peak}");
+        assert!(peak <= 5, "peak {peak}");
         // A burst past the cap is trimmed oldest first.
         let mut flash = FlashSet::default();
         for n in 0..(FLASH_MAX + 50) {
@@ -2823,6 +3193,40 @@ mod tests {
         }
         assert_eq!(flash.len(), FLASH_MAX);
         assert!(!flash.contains("b0") && flash.contains(&format!("b{}", FLASH_MAX + 49)));
+    }
+
+    #[test]
+    fn scroll_anchor_preserves_viewport_only_when_scrolled_down() {
+        assert_eq!(anchor_scroll_delta(0.0, 28.0, Some(0), Some(3)), None);
+        assert_eq!(anchor_scroll_delta(-0.5, 28.0, Some(0), Some(3)), None);
+        assert_eq!(anchor_scroll_delta(-280.0, 28.0, Some(10), Some(10)), None);
+        assert_eq!(
+            anchor_scroll_delta(-280.0, 28.0, Some(10), Some(13)),
+            Some((-364.0, 3))
+        );
+        assert_eq!(anchor_scroll_delta(-280.0, 28.0, Some(10), None), None);
+        assert_eq!(new_requests_label(1), "1 new request ↑");
+        assert_eq!(hidden_right_width(300.0, 0.0), 300.0);
+        assert_eq!(hidden_right_width(300.0, -120.0), 180.0);
+        assert_eq!(hidden_right_width(0.0, 0.0), 0.0);
+        assert_eq!(bulk_bar_density(None), BulkBarDensity::Full);
+        assert_eq!(bulk_bar_density(Some(600.0)), BulkBarDensity::Labels);
+        assert_eq!(bulk_bar_density(Some(360.0)), BulkBarDensity::Icons);
+        assert_eq!(new_requests_label(12), "12 new requests ↑");
+    }
+
+    #[test]
+    fn visible_field_chips_reserves_overflow_badge() {
+        assert_eq!(visible_field_chips(&[], 200.0), (0, 0));
+        let chips = vec![
+            "env=prod".to_string(),
+            "user=12345".to_string(),
+            "region=ap-southeast-1".to_string(),
+        ];
+        assert_eq!(visible_field_chips(&chips, 400.0), (3, 0));
+        assert_eq!(visible_field_chips(&chips, 160.0), (1, 2));
+        // Always keeps at least the first chip (which truncates with an ellipsis).
+        assert_eq!(visible_field_chips(&chips, 40.0), (1, 2));
     }
 
     #[test]
@@ -2916,13 +3320,23 @@ mod tests {
             drop_after(&cols, ColumnId::Method, ColumnId::Time)
         ));
         assert_eq!(
-            &store.prefs.columns[..3],
-            &[ColumnId::Request, ColumnId::Time, ColumnId::Method]
+            &store.prefs.columns[..4],
+            &[
+                ColumnId::Request,
+                ColumnId::Status,
+                ColumnId::Time,
+                ColumnId::Method
+            ]
         );
         assert!(store.move_column_by(ColumnId::Method, -1));
         assert_eq!(
-            &store.prefs.columns[..3],
-            &[ColumnId::Request, ColumnId::Method, ColumnId::Time]
+            &store.prefs.columns[..4],
+            &[
+                ColumnId::Request,
+                ColumnId::Status,
+                ColumnId::Method,
+                ColumnId::Time
+            ]
         );
         assert!(
             !store.move_column_by(ColumnId::Request, -1),
@@ -2932,7 +3346,8 @@ mod tests {
         let choices = column_choices(&store.prefs.columns);
         assert_eq!(choices.len(), ColumnId::ALL.len());
         assert!(
-            choices.contains(&(ColumnId::Status, false))
+            choices.contains(&(ColumnId::Status, true))
+                && choices.contains(&(ColumnId::Duration, false))
                 && choices.contains(&(ColumnId::Ssl, true))
         );
         assert_eq!(sort_glyph(None), "↕");
@@ -3089,6 +3504,17 @@ mod tests {
                 can_connect_device: true,
             }
         );
+
+        // Another app holds the port: say so instead of asking for a device.
+        store.connected = true;
+        std::sync::Arc::make_mut(&mut store.snapshot.settings).proxy_error = "taken".into();
+        std::sync::Arc::make_mut(&mut store.snapshot.settings).proxy_running = false;
+        let blocked = EmptyTableState::from_store(&store);
+        assert_eq!(blocked.kind, EmptyStateKind::PortUnavailable);
+        assert!(!blocked.can_connect_device && !blocked.can_clear);
+        std::sync::Arc::make_mut(&mut store.snapshot.settings)
+            .proxy_error
+            .clear();
 
         // Add records, start a brand-new query before first result arrives -> Pending.
         let mut snap = store.snapshot.clone();

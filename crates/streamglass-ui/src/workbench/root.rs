@@ -4,16 +4,14 @@ use std::time::Duration;
 
 use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AnyView, App, AppContext as _, Context, DragMoveEvent, Entity, ExternalPaths,
-    FocusHandle, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    Window, deferred, div,
+    FocusHandle, InteractiveElement as _, IntoElement, MouseExitEvent, MouseMoveEvent,
+    ParentElement as _, Render, Styled as _, Subscription, Task, Window, deferred, div,
 };
 
-use super::common::{self, TooltipText as _};
+use super::common;
 use super::filter_bar::FilterBar;
 use super::footer;
 use super::sidebar::{self, Sidebar};
@@ -30,12 +28,10 @@ use crate::actions::{
     ViewPinnedRequests, ViewSseRequests, contexts,
 };
 use crate::bridge::{ExportKind, ToolId, UtilityWindowRoute};
-use crate::components;
+use crate::components::{self, Splitter, SplitterAxis};
 use crate::prefs::{self, InspectorPosition};
 use crate::state::{ActiveOverlay, AppStore, InspectorLayout, InspectorTab, Library, StoreEvent};
-use crate::theme::{
-    ActiveStreamglassTheme, Color, StreamglassPalette, metrics, motion, typography,
-};
+use crate::theme::{ActiveStreamglassTheme, StreamglassPalette, metrics, motion, typography};
 
 /// How often the root expires toasts (undo-delete commits when its toast closes).
 const TOAST_TICK: Duration = Duration::from_millis(250);
@@ -110,14 +106,6 @@ enum Split {
 #[derive(Clone, Copy)]
 struct SplitDrag(Split);
 
-struct EmptyGhost;
-
-impl Render for EmptyGhost {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
 /// Live splitter value while dragging (committed to prefs once on release).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct LiveSplit {
@@ -159,6 +147,17 @@ fn live_inspector_height_preview(raw: f32, window_height: f32) -> (f32, bool) {
     } else {
         (prefs::clamp_inspector_height(raw, window_height), false)
     }
+}
+
+/// Whether workbench keyboard shortcuts must be ignored because a modal overlay or security prompt
+/// owns the main window.
+#[must_use]
+pub fn shortcuts_blocked_state(
+    overlay: &ActiveOverlay,
+    has_pending_approval: bool,
+    has_pending_lan: bool,
+) -> bool {
+    overlay.is_modal() || has_pending_approval || has_pending_lan
 }
 
 /// Root of the main window.
@@ -448,15 +447,46 @@ impl WorkbenchRoot {
         }
     }
 
+    fn shortcuts_blocked(&self, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        shortcuts_blocked_state(
+            &s.overlay,
+            !s.approvals.is_empty(),
+            crate::overlays::security_prompts::pending_lan(s).is_some(),
+        )
+    }
+
+    fn toggle_modal_overlay(&mut self, target: ActiveOverlay, cx: &mut Context<Self>) {
+        let current = self.store.read(cx).overlay.clone();
+        if current == target {
+            crate::overlays::host::dismiss(cx);
+            return;
+        }
+        if self.shortcuts_blocked(cx) {
+            return;
+        }
+        self.set_overlay(target, cx);
+    }
+
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.store.read(cx).prefs.sidebar_pinned {
+        let (pinned, saved_width) = {
+            let s = self.store.read(cx);
+            (s.prefs.sidebar_pinned, s.prefs.sidebar_width)
+        };
+        if pinned {
             self.rail_hover_intent.cancel();
             self.rail_hover_task = None;
             return;
         }
-        let hovered = self.sidebar.read(cx).rail_hovered();
+        let sidebar = self.sidebar.read(cx);
+        let hovered = sidebar.rail_hovered();
+        if hovered && sidebar.has_active_popover() {
+            self.rail_hover_intent.cancel();
+            self.rail_hover_task = None;
+            return;
+        }
         let edge = if hovered {
-            metrics::SIDEBAR_HOVER_WIDTH
+            sidebar::hover_panel_width(saved_width)
         } else {
             metrics::SIDEBAR_RAIL_WIDTH
         };
@@ -492,6 +522,19 @@ impl WorkbenchRoot {
         }
     }
 
+    fn on_mouse_exit(&mut self, _: &MouseExitEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.rail_hover_intent.cancel();
+        self.rail_hover_task = None;
+        if self.store.read(cx).prefs.sidebar_pinned {
+            return;
+        }
+        let sidebar = self.sidebar.read(cx);
+        if sidebar.rail_hovered() && !sidebar.has_active_popover() {
+            self.sidebar
+                .update(cx, |s, cx| s.set_rail_hovered(false, cx));
+        }
+    }
+
     // --- rendering ---------------------------------------------------------------------
 
     fn splitter(
@@ -501,16 +544,14 @@ impl WorkbenchRoot {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let vertical = split != Split::InspectorHeight;
-        let palette_copy = *palette;
+        let axis = if split == Split::InspectorHeight {
+            SplitterAxis::Horizontal
+        } else {
+            SplitterAxis::Vertical
+        };
         let handle = &self.split_focus[split as usize];
         let dragging = self.live_split.is_some_and(|l| l.split == split);
-        let focused = handle.is_focused(window);
-        let active = dragging || (focused && window.last_input_was_keyboard());
-        let thickness = match split {
-            Split::Sidebar | Split::InspectorWidth => metrics::SIDEBAR_SPLITTER,
-            Split::InspectorHeight => metrics::INSPECTOR_BELOW_SPLITTER,
-        };
+        let keyboard_focused = handle.is_focused(window) && window.last_input_was_keyboard();
         let (id, tooltip) = match split {
             Split::Sidebar => (
                 "sidebar-splitter",
@@ -525,66 +566,22 @@ impl WorkbenchRoot {
                 "Drag to resize inspector · Double-click to reset",
             ),
         };
-        let accent = palette.accent.to_hsla();
-        let focus_wash = palette.accent.opacity(0.12).to_hsla();
-        let line_color = if active {
-            accent
-        } else {
-            palette.line.to_hsla()
-        };
-        let hairline = if vertical {
-            div()
-                .w(px(if active { 2. } else { 1. }))
-                .h_full()
-                .bg(line_color)
-                .group_hover(id, move |s| s.w(px(2.)).bg(accent))
-        } else {
-            div()
-                .h(px(if active { 2. } else { 1. }))
-                .w_full()
-                .bg(line_color)
-                .group_hover(id, move |s| s.h(px(2.)).bg(accent))
-        };
-        div()
-            .id(id)
-            .group(id)
-            .key_context(if vertical {
+        let weak = cx.entity().downgrade();
+        Splitter::new(id, axis)
+            .hairline()
+            .dragging(dragging)
+            .keyboard_focused(keyboard_focused)
+            .focus_handle(handle)
+            .key_context(if axis == SplitterAxis::Vertical {
                 contexts::SPLITTER_VERTICAL
             } else {
                 contexts::SPLITTER_HORIZONTAL
             })
-            .track_focus(handle)
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(vertical, |el| {
-                el.w(px(thickness)).h_full().cursor_col_resize()
-            })
-            .when(!vertical, |el| {
-                el.h(px(thickness)).w_full().cursor_row_resize()
-            })
-            .bg(if active {
-                focus_wash
-            } else {
-                Color::TRANSPARENT.to_hsla()
-            })
-            .focus_visible(move |s| {
-                s.bg(focus_wash)
-                    .shadow(components::focus_ring_shadow(&palette_copy))
-            })
             .tooltip_text(tooltip)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.split_focus[split as usize].focus(window, cx);
-                }),
-            )
-            .on_double_click(cx.listener(move |this, _, window, cx| {
-                this.reset_split(split, window, cx);
-            }))
-            .on_drag(SplitDrag(split), |_, _, _, cx| cx.new(|_| EmptyGhost))
-            .child(hairline)
+            .on_reset(move |window, cx| {
+                let _ = weak.update(cx, |this, cx| this.reset_split(split, window, cx));
+            })
+            .render(SplitDrag(split), palette)
             .into_any_element()
     }
 
@@ -644,7 +641,7 @@ impl Render for WorkbenchRoot {
                     .min_h_0()
                     .child(traffic)
                     .child(self.splitter(Split::InspectorWidth, &palette, window, cx))
-                    .child(components::fade_in(
+                    .child(components::fade_slide_right(
                         div().flex_none().h_full().w(px(layout.width)).child(
                             div()
                                 .size_full()
@@ -652,6 +649,7 @@ impl Render for WorkbenchRoot {
                                 .child(self.inspector_slot(&palette)),
                         ),
                         "inspector-dock-right",
+                        motion::DIALOG_SLIDE_PX,
                         motion::CONTENT_SWAP_MS,
                     ))
                     .into_any_element(),
@@ -663,7 +661,7 @@ impl Render for WorkbenchRoot {
                     .min_h_0()
                     .child(traffic)
                     .child(self.splitter(Split::InspectorHeight, &palette, window, cx))
-                    .child(components::fade_in(
+                    .child(components::fade_slide_up(
                         div().flex_none().w_full().h(px(layout.height)).child(
                             div()
                                 .size_full()
@@ -671,6 +669,7 @@ impl Render for WorkbenchRoot {
                                 .child(self.inspector_slot(&palette)),
                         ),
                         "inspector-dock-below",
+                        motion::DIALOG_SLIDE_PX,
                         motion::CONTENT_SWAP_MS,
                     ))
                     .into_any_element(),
@@ -708,130 +707,214 @@ impl Render for WorkbenchRoot {
                 common::import_rule_paths(paths.paths().to_vec(), cx);
             }))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_exit(cx.listener(Self::on_mouse_exit))
             .on_drag_move(cx.listener(Self::on_split_move))
             .on_drop(cx.listener(|this, _: &SplitDrag, window, cx| this.commit_split(window, cx)))
             // Capture / proxy / exports
-            .on_action(cx.listener(|_, _: &ToggleCapture, _, cx| common::toggle_capture(cx)))
-            .on_action(cx.listener(|_, _: &ToggleProxy, _, cx| common::toggle_proxy(cx)))
-            .on_action(cx.listener(|_, _: &ExportAll, _, cx| common::export_all(cx)))
+            .on_action(cx.listener(|this, _: &ToggleCapture, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::toggle_capture(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleProxy, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::toggle_proxy(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExportAll, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::export_all(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ExportCurl, _, cx| {
-                this.export_focused(ExportKind::Curl, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.export_focused(ExportKind::Curl, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportRequest, _, cx| {
-                this.export_focused(ExportKind::Request, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.export_focused(ExportKind::Request, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportResponse, _, cx| {
-                this.export_focused(ExportKind::Response, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.export_focused(ExportKind::Response, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ExportSseEvents, _, cx| {
-                this.export_focused(ExportKind::SseEvents, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.export_focused(ExportKind::SseEvents, cx);
+                }
             }))
-            .on_action(cx.listener(|_, _: &ClearCaptures, window, cx| {
-                common::confirm_clear_captures(None, window, cx);
+            .on_action(cx.listener(|this, _: &ClearCaptures, window, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::confirm_clear_captures(None, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ClearDeviceCaptures, window, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 let device = this.store.read(cx).filters.device.clone();
                 if device.is_some() {
                     common::confirm_clear_captures(device, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &DeleteSelected, _, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 let targets = {
                     let s = this.store.read(cx);
                     s.selection.targets(&s.visible_ids())
                 };
                 common::request_delete(targets, cx);
             }))
-            .on_action(cx.listener(|_, _: &UndoDelete, _, cx| {
-                common::undo_delete(cx);
+            .on_action(cx.listener(|this, _: &UndoDelete, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::undo_delete(cx);
+                }
             }))
             // Menu fallbacks: the table handles these first when it has focus; these keep
             // Edit ▸ Copy as cURL / Pin working when focus is elsewhere in the workbench.
             .on_action(cx.listener(|this, _: &CopyAsCurl, _, cx| {
-                this.table
-                    .update(cx, |table, cx| table.copy_curl_targets(cx));
+                if !this.shortcuts_blocked(cx) {
+                    this.table
+                        .update(cx, |table, cx| table.copy_curl_targets(cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &PinSelected, _, cx| {
-                this.table.update(cx, |table, cx| table.pin_targets(cx));
+                if !this.shortcuts_blocked(cx) {
+                    this.table.update(cx, |table, cx| table.pin_targets(cx));
+                }
             }))
             // Inspector
             .on_action(cx.listener(|this, _: &InspectOverview, _, cx| {
-                this.set_tab(InspectorTab::Overview, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.set_tab(InspectorTab::Overview, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &InspectRequest, _, cx| {
-                this.set_tab(InspectorTab::Request, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.set_tab(InspectorTab::Request, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &InspectResponse, _, cx| {
-                this.set_tab(InspectorTab::Response, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.set_tab(InspectorTab::Response, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &InspectEvents, _, cx| {
-                this.set_tab(InspectorTab::Events, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.set_tab(InspectorTab::Events, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &InspectConsole, _, cx| {
-                this.set_tab(InspectorTab::Console, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.set_tab(InspectorTab::Console, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &InspectPrevTab, _, cx| {
-                this.cycle_tab(-1, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.cycle_tab(-1, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &InspectNextTab, _, cx| {
-                this.cycle_tab(1, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.cycle_tab(1, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &DetachInspector, _, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 if let Some(record_id) = this.focused_record(cx) {
                     common::route(UtilityWindowRoute::DetachedInspector { record_id }, cx);
                 }
             }))
-            .on_action(cx.listener(|_, _: &InspectorPositionRight, _, cx| {
-                common::update_store(cx, true, |s, _| {
-                    s.choose_inspector_position(InspectorPosition::Right);
-                });
+            .on_action(cx.listener(|this, _: &InspectorPositionRight, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::update_store(cx, true, |s, _| {
+                        s.choose_inspector_position(InspectorPosition::Right);
+                    });
+                }
             }))
-            .on_action(cx.listener(|_, _: &InspectorPositionBelow, _, cx| {
-                common::update_store(cx, true, |s, _| {
-                    s.choose_inspector_position(InspectorPosition::Below);
-                });
+            .on_action(cx.listener(|this, _: &InspectorPositionBelow, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::update_store(cx, true, |s, _| {
+                        s.choose_inspector_position(InspectorPosition::Below);
+                    });
+                }
             }))
-            .on_action(cx.listener(|_, _: &ToggleInspector, _, cx| {
-                common::update_store(cx, true, |s, _| {
-                    let hidden = !s.prefs.inspector_hidden;
-                    s.set_inspector_hidden(hidden);
-                });
+            .on_action(cx.listener(|this, _: &ToggleInspector, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::update_store(cx, true, |s, _| {
+                        let hidden = !s.prefs.inspector_hidden;
+                        s.set_inspector_hidden(hidden);
+                    });
+                }
             }))
             // Rules / tools with the focused record
             .on_action(cx.listener(|this, _: &NewBreakpointFromSelection, _, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 let record_id = this.focused_record(cx);
                 common::route(UtilityWindowRoute::Breakpoints { record_id }, cx);
             }))
             .on_action(cx.listener(|this, _: &NewScriptFromSelection, _, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 let record_id = this.focused_record(cx);
                 common::route(UtilityWindowRoute::Scripts { record_id }, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenCreateMock, _, cx| {
-                this.tool_for_focused(ToolId::CreateMock, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.tool_for_focused(ToolId::CreateMock, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenShare, _, cx| {
-                this.tool_for_focused(ToolId::Share, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.tool_for_focused(ToolId::Share, cx);
+                }
             }))
             // View
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 this.rail_hover_intent.cancel();
                 this.rail_hover_task = None;
                 common::update_store(cx, true, |s, _| s.toggle_sidebar_pinned());
             }))
-            .on_action(cx.listener(|_, _: &ViewAllRequests, _, cx| {
-                common::update_store(cx, true, |s, _| sidebar::select_library(s, Library::All));
+            .on_action(cx.listener(|this, _: &ViewAllRequests, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::update_store(cx, true, |s, _| sidebar::select_library(s, Library::All));
+                }
             }))
-            .on_action(cx.listener(|_, _: &ViewSseRequests, _, cx| {
-                common::update_store(cx, true, |s, _| sidebar::select_library(s, Library::Sse));
+            .on_action(cx.listener(|this, _: &ViewSseRequests, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::update_store(cx, true, |s, _| sidebar::select_library(s, Library::Sse));
+                }
             }))
-            .on_action(cx.listener(|_, _: &ViewPinnedRequests, _, cx| {
-                common::update_store(cx, true, |s, _| sidebar::select_library(s, Library::Pinned));
+            .on_action(cx.listener(|this, _: &ViewPinnedRequests, _, cx| {
+                if !this.shortcuts_blocked(cx) {
+                    common::update_store(cx, true, |s, _| {
+                        sidebar::select_library(s, Library::Pinned)
+                    });
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.filter_bar
-                    .update(cx, |f, cx| f.open_and_focus(window, cx));
+                if !this.shortcuts_blocked(cx) {
+                    this.filter_bar
+                        .update(cx, |f, cx| f.open_and_focus(window, cx));
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusSidebarFilter, window, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 common::update_store(cx, true, |s, _| {
                     if !s.prefs.sidebar_pinned {
                         s.toggle_sidebar_pinned();
@@ -841,19 +924,26 @@ impl Render for WorkbenchRoot {
             }))
             // Overlays (rendered by the Phase 3.3 overlay host)
             .on_action(cx.listener(|this, _: &OpenCommandPalette, _, cx| {
-                this.set_overlay(ActiveOverlay::CommandPalette, cx);
+                this.toggle_modal_overlay(ActiveOverlay::CommandPalette, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenShortcutSheet, _, cx| {
-                this.set_overlay(ActiveOverlay::ShortcutSheet, cx);
+                this.toggle_modal_overlay(ActiveOverlay::ShortcutSheet, cx);
             }))
             .on_action(cx.listener(|this, _: &ShowWelcomeTour, _, cx| {
-                this.set_overlay(ActiveOverlay::Onboarding, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.set_overlay(ActiveOverlay::Onboarding, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ShowWalkthrough, _, cx| {
-                this.set_overlay(ActiveOverlay::Walkthrough, cx);
+                if !this.shortcuts_blocked(cx) {
+                    this.set_overlay(ActiveOverlay::Walkthrough, cx);
+                }
             }))
             // Splitters (±10)
             .on_action(cx.listener(|this, _: &SplitterDecrease, window, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 if let Some(split) = this.focused_split(window) {
                     // Right inspector grows leftward: ← widens it.
                     let delta = if split == Split::InspectorWidth {
@@ -865,6 +955,9 @@ impl Render for WorkbenchRoot {
                 }
             }))
             .on_action(cx.listener(|this, _: &SplitterIncrease, window, cx| {
+                if this.shortcuts_blocked(cx) {
+                    return;
+                }
                 if let Some(split) = this.focused_split(window) {
                     let delta = if split == Split::InspectorWidth {
                         -metrics::SPLITTER_KEY_STEP
@@ -957,5 +1050,22 @@ mod tests {
         // Once expanded, leaving the expanded region collapses immediately.
         assert_eq!(intent.on_move(true, true), RailHoverAction::None);
         assert_eq!(intent.on_move(true, false), RailHoverAction::Collapse);
+    }
+
+    #[test]
+    fn shortcuts_are_blocked_by_modals_and_security_prompts() {
+        assert!(!shortcuts_blocked_state(&ActiveOverlay::None, false, false));
+        assert!(shortcuts_blocked_state(
+            &ActiveOverlay::CommandPalette,
+            false,
+            false
+        ));
+        assert!(shortcuts_blocked_state(
+            &ActiveOverlay::Onboarding,
+            false,
+            false
+        ));
+        assert!(shortcuts_blocked_state(&ActiveOverlay::None, true, false));
+        assert!(shortcuts_blocked_state(&ActiveOverlay::None, false, true));
     }
 }

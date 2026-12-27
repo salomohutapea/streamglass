@@ -37,6 +37,36 @@ pub fn grouped() -> Vec<(ShortcutGroup, Vec<&'static ShortcutSpec>)> {
         .collect()
 }
 
+/// Tokenize a shortcut spec string into kbd glyphs and muted separators (`"or"` / `"/"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyToken<'a> {
+    Key(&'a str),
+    Separator(&'a str),
+}
+
+/// Split shortcut text while marking `"or"` and `"/"` as muted prose rather than keycaps.
+#[must_use]
+pub fn tokenize_keys(keys: &str) -> Vec<KeyToken<'_>> {
+    keys.split_whitespace()
+        .map(|part| match part {
+            "or" | "/" => KeyToken::Separator(part),
+            key => KeyToken::Key(key),
+        })
+        .collect()
+}
+
+/// Column index (0 or 1) for a shortcut group so both columns stay visually balanced.
+#[must_use]
+pub fn column_for_group(group: ShortcutGroup) -> usize {
+    match group {
+        ShortcutGroup::General | ShortcutGroup::Capture | ShortcutGroup::Inspector => 0,
+        ShortcutGroup::Table
+        | ShortcutGroup::Rules
+        | ShortcutGroup::Tools
+        | ShortcutGroup::Editor => 1,
+    }
+}
+
 impl OverlayHost {
     pub(super) fn render_shortcut_sheet(
         &mut self,
@@ -50,35 +80,6 @@ impl OverlayHost {
         } else {
             1
         };
-        let groups: Vec<_> = grouped()
-            .into_iter()
-            .map(|(group, rows)| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(ui::h3(group.label(), &p).mt(px(0.0)))
-                    .children(rows.into_iter().map(|s| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::LG))
-                            // `dl > div`: 4px 0 with a subtle hairline.
-                            .py(px(space::XS))
-                            .border_b_1()
-                            .border_color(p.line_subtle.to_hsla())
-                            .text_size(px(12.0))
-                            .child(div().min_w(px(0.0)).child(s.label))
-                            .child(
-                                div().flex().flex_none().gap(px(space::XS)).children(
-                                    s.keys
-                                        .split(' ')
-                                        .map(|k| ui::kbd(SharedString::from(k), &p)),
-                                ),
-                            )
-                    }))
-            })
-            .collect();
         let mut grid = div().flex().gap(px(space::XXXL)).p(px(space::XL));
         let mut cols: Vec<Div> = (0..columns)
             .map(|_| {
@@ -90,9 +91,50 @@ impl OverlayHost {
                     .gap(px(space::XXL))
             })
             .collect();
-        for (i, g) in groups.into_iter().enumerate() {
-            let c = &mut cols[i % columns];
-            *c = std::mem::replace(c, div()).child(g);
+        for (group, rows) in grouped() {
+            let group_el = div()
+                .flex()
+                .flex_col()
+                .child(ui::h3(group.label(), &p).mt(px(0.0)))
+                .children(rows.into_iter().map(|s| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::LG))
+                        // `dl > div`: 4px 0 with a subtle hairline.
+                        .py(px(space::XS))
+                        .border_b_1()
+                        .border_color(p.line_subtle.to_hsla())
+                        .text_size(px(12.0))
+                        .child(div().min_w(px(0.0)).child(s.label))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(space::XS))
+                                .children(tokenize_keys(s.keys).into_iter().map(|tok| {
+                                    match tok {
+                                        KeyToken::Key(k) => {
+                                            ui::kbd(SharedString::from(k), &p).into_any_element()
+                                        }
+                                        KeyToken::Separator(sep) => div()
+                                            .text_size(px(11.0))
+                                            .text_color(p.muted.to_hsla())
+                                            .child(SharedString::from(sep))
+                                            .into_any_element(),
+                                    }
+                                })),
+                        )
+                }));
+            let col_idx = if columns == 1 {
+                0
+            } else {
+                column_for_group(group)
+            };
+            let c = &mut cols[col_idx];
+            *c = std::mem::replace(c, div()).child(group_el);
         }
         for c in cols {
             grid = grid.child(c);
@@ -206,5 +248,42 @@ mod tests {
             SHORTCUTS.len()
         );
         assert_eq!(groups[0].1[0].keys, "⌘K");
+    }
+
+    #[test]
+    fn key_tokens_separate_alternatives_from_keycaps() {
+        assert_eq!(
+            tokenize_keys("⌘⌫ or ⌫"),
+            vec![
+                KeyToken::Key("⌘⌫"),
+                KeyToken::Separator("or"),
+                KeyToken::Key("⌫"),
+            ]
+        );
+        assert_eq!(
+            tokenize_keys("⌘↑ / ⌘↓"),
+            vec![
+                KeyToken::Key("⌘↑"),
+                KeyToken::Separator("/"),
+                KeyToken::Key("⌘↓"),
+            ]
+        );
+    }
+
+    #[test]
+    fn shortcut_sheet_columns_are_balanced() {
+        let groups = grouped();
+        let col0: usize = groups
+            .iter()
+            .filter(|(g, _)| column_for_group(*g) == 0)
+            .map(|(_, r)| r.len())
+            .sum();
+        let col1: usize = groups
+            .iter()
+            .filter(|(g, _)| column_for_group(*g) == 1)
+            .map(|(_, r)| r.len())
+            .sum();
+        assert!(col0 > 0 && col1 > 0);
+        assert!(col0.abs_diff(col1) <= 10, "{col0} vs {col1}");
     }
 }

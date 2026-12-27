@@ -488,15 +488,20 @@ fn default_columns_and_widths_match_the_electron_defaults() {
     let names: Vec<_> = defaults.columns.iter().map(|c| c.as_str()).collect();
     assert_eq!(
         names,
-        ["method", "request", "time", "ssl", "device", "fields"]
+        [
+            "method", "request", "status", "time", "ssl", "device", "fields"
+        ]
     );
     assert_eq!(ColumnId::ALL.len(), 15);
     assert_eq!(ColumnId::parse("id"), Some(ColumnId::Id));
     assert_eq!(ColumnId::Id.label(), "#");
     assert_eq!(
         ColumnId::DEFAULT_VISIBLE.map(|c| c.as_str()),
-        ["method", "request", "time", "ssl", "device", "fields"]
+        [
+            "method", "request", "status", "time", "ssl", "device", "fields"
+        ]
     );
+    assert_eq!(ColumnId::Status.default_width(), Some(56));
     assert_eq!(ColumnId::parse("serverTime"), Some(ColumnId::ServerTime));
     assert_eq!(ColumnId::parse("nope"), None);
 }
@@ -540,8 +545,7 @@ fn request_column_fills_the_remaining_width_with_a_320_floor() {
         .iter()
         .find(|c| c.id == ColumnId::Request)
         .expect("request column");
-    let expected =
-        (1200.0 - fixed - metrics::ACTIONS_COLUMN_WIDTH).max(metrics::REQUEST_COLUMN_MIN);
+    let expected = (1200.0 - fixed).max(metrics::REQUEST_COLUMN_MIN);
     assert!(
         (request.width - expected).abs() < 0.01,
         "{} vs {expected}",
@@ -553,7 +557,8 @@ fn request_column_fills_the_remaining_width_with_a_320_floor() {
         .find(|c| c.id == ColumnId::Request)
         .expect("request column");
     assert_eq!(request.width, metrics::REQUEST_COLUMN_MIN);
-    assert!(table_content_width(&narrow) >= metrics::ACTIONS_COLUMN_WIDTH);
+    let total: f32 = narrow.iter().map(|c| c.width).sum();
+    assert!((table_content_width(&narrow) - total).abs() < 0.01);
 }
 
 #[test]
@@ -563,7 +568,9 @@ fn column_reorder_toggle_and_header_drop_side() {
     let names: Vec<_> = store.prefs.columns.iter().map(|c| c.as_str()).collect();
     assert_eq!(
         names,
-        ["fields", "method", "request", "time", "ssl", "device"]
+        [
+            "fields", "method", "request", "status", "time", "ssl", "device"
+        ]
     );
     assert!(
         store.move_column_by(ColumnId::Fields, 1),
@@ -575,7 +582,7 @@ fn column_reorder_toggle_and_header_drop_side() {
         "self-drop refused"
     );
     assert!(
-        !store.move_column(ColumnId::Method, ColumnId::Status, true),
+        !store.move_column(ColumnId::Method, ColumnId::Duration, true),
         "hidden target refused"
     );
 
@@ -589,8 +596,8 @@ fn column_reorder_toggle_and_header_drop_side() {
         "moving left lands before it"
     );
 
-    assert!(store.toggle_column(ColumnId::Status));
-    assert_eq!(store.prefs.columns.last(), Some(&ColumnId::Status));
+    assert!(store.toggle_column(ColumnId::Duration));
+    assert_eq!(store.prefs.columns.last(), Some(&ColumnId::Duration));
     store.prefs.columns = vec![ColumnId::Method];
     assert!(
         !store.toggle_column(ColumnId::Method),
@@ -1770,8 +1777,8 @@ fn window_specs_match_the_electron_window_table() {
     );
     assert_eq!(main.traffic_light, metrics::TRAFFIC_LIGHT_MAIN);
     let cases = [
-        (WindowKind::Breakpoints, 1040.0, 760.0),
-        (WindowKind::Scripts, 1040.0, 820.0),
+        (WindowKind::Breakpoints, 1100.0, 760.0),
+        (WindowKind::Scripts, 1100.0, 820.0),
         (WindowKind::Paused, 1400.0, 900.0),
         (WindowKind::Settings, 860.0, 700.0),
         (WindowKind::ConnectDevice, 860.0, 760.0),
@@ -2304,7 +2311,7 @@ fn overlay_and_tour_constants_match_the_reference() {
 
 #[test]
 fn shortcuts_and_key_bindings_are_complete_and_parse() {
-    assert_eq!(ShortcutGroup::ALL.len(), 6);
+    assert_eq!(ShortcutGroup::ALL.len(), 7);
     assert!(!actions::SHORTCUTS.is_empty());
     // Building the bindings panics on an invalid keystroke, so this also validates every key string.
     assert!(!actions::key_bindings().is_empty());

@@ -63,10 +63,25 @@ impl Global for QuitInProgress {}
 
 /// Restore owned proxies before quitting, keeping the app open if restoration fails.
 pub fn request_quit(cx: &mut App) {
-    if cx
-        .try_global::<QuitInProgress>()
+    if quit_in_progress(cx) {
+        return;
+    }
+    window_manager::cancel_quit(cx);
+    continue_quit(cx);
+}
+
+fn quit_in_progress(cx: &App) -> bool {
+    cx.try_global::<QuitInProgress>()
         .is_some_and(|state| state.0)
-    {
+}
+
+/// Carry on with a quit after a window settled its unsaved-changes prompt, keeping the answers
+/// other windows already gave.
+pub fn continue_quit(cx: &mut App) {
+    if quit_in_progress(cx) {
+        return;
+    }
+    if !window_manager::check_all_close_guards(cx) {
         return;
     }
     cx.set_global(QuitInProgress(true));
@@ -91,7 +106,12 @@ pub fn request_quit(cx: &mut App) {
             } else {
                 "Proxy restoration could not be confirmed"
             };
-            let detail = format!("Your proxy settings may still point to Streamglass. Keep the app open and restore them in Device Setup or system settings.\n{}", errors.join("\n"));
+            let advice = if targets.iter().any(|target| target.starts_with("mac:")) {
+                "Your Mac may have no internet after Streamglass quits. To fix it, open System Settings › Network, choose your network, then Details › Proxies, and turn off Web proxy and Secure web proxy."
+            } else {
+                "Your proxy settings may still point to Streamglass. Keep the app open and restore them in Connect a device or system settings."
+            };
+            let detail = format!("{advice}\n{}", errors.join("\n"));
             let prompt = cx.update(|cx| {
                 window_manager::activate_main_window(cx);
                 cx.active_window().and_then(|handle| handle.update(cx, |_, window, cx| {
@@ -109,7 +129,10 @@ pub fn request_quit(cx: &mut App) {
             if let Err(error) = executor.spawn(async move { bridge.resume_after_cancelled_quit() }).await {
                 tracing::warn!(%error, "failed to resume monitoring after cancelled quit");
             }
-            let _ = cx.update(|cx| cx.set_global(QuitInProgress(false)));
+            let _ = cx.update(|cx| {
+                window_manager::cancel_quit(cx);
+                cx.set_global(QuitInProgress(false));
+            });
         }
     }).detach();
 }
@@ -558,6 +581,17 @@ pub fn launch_desktop(bridge: Arc<dyn UiBackendBridge>) {
         .with_assets(AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Quitting from the Dock, AppleScript, logging out or restarting never reaches
+            // `request_quit`, and on macOS the process exits without returning from `run`, so the
+            // Mac's proxy settings and stored captures are cleaned up here. The work runs in the
+            // closure itself because GPUI waits only briefly for the returned future.
+            let quitting = bridge.clone();
+            cx.on_app_quit(move |cx| {
+                flush_window_bounds(cx);
+                quitting.shutdown();
+                async {}
+            })
+            .detach();
             init_streamglass(bridge, cx);
             if let Err(error) = open_main_window(cx) {
                 tracing::error!(%error, "failed to open the Streamglass window");

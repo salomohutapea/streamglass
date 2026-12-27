@@ -7,7 +7,8 @@
 //! held, and raises the main workbench window when an unsuppressed LAN approval or a new MCP
 //! approval request arrives.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -15,11 +16,13 @@ use std::time::Duration;
 use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Context, Entity, Global, Render, WeakEntity, Window,
+    WindowId,
 };
 
 use crate::app;
-use crate::bridge::{Toast, UtilityWindowRoute};
+use crate::bridge::{Toast, ToastIcon, UtilityWindowRoute};
 use crate::editors::{PausedWindow, RuleEditorMode, RuleEditorWindow};
+use crate::focus_return;
 use crate::inspector::DetachedInspectorWindow;
 use crate::menu::MenuWindowRole;
 use crate::overlays::security_prompts;
@@ -116,6 +119,148 @@ impl McpApprovalActivationTracker {
     }
 }
 
+/// Why a close guard is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    /// Only this window is closing.
+    Window,
+    /// The whole app is quitting.
+    Quit,
+}
+
+type CloseGuard = Rc<dyn Fn(CloseReason, &mut Window, &mut App) -> bool>;
+
+/// Per-window close guards consulted by Cmd+W, red close button, dialog close helpers,
+/// `CloseAuxWindow`, and Quit.
+#[derive(Default)]
+struct CloseGuards {
+    guards: HashMap<WindowId, CloseGuard>,
+}
+
+impl Global for CloseGuards {}
+
+/// Windows whose unsaved edits the user agreed to drop for the quit in progress. The edits stay
+/// in the window until the app really exits, because another window (or a failed proxy
+/// restoration) can still cancel the quit.
+#[derive(Default)]
+struct QuitDiscards(HashSet<WindowId>);
+
+impl Global for QuitDiscards {}
+
+/// Whether settling a prompt raised for `reason` ends the app (closing the last window quits).
+#[must_use]
+pub fn quits_app(reason: CloseReason, cx: &App) -> bool {
+    reason == CloseReason::Quit || cx.windows().len() == 1
+}
+
+/// Let `window` pass its close guard for the current quit without touching its unsaved edits.
+pub fn approve_quit_discard(window: &Window, cx: &mut App) {
+    cx.default_global::<QuitDiscards>()
+        .0
+        .insert(window.window_handle().window_id());
+}
+
+/// Forget every [`approve_quit_discard`]: the quit was cancelled, so edits are protected again.
+pub fn cancel_quit(cx: &mut App) {
+    cx.default_global::<QuitDiscards>().0.clear();
+}
+
+/// Register a close guard for `handle`. Return `true` to allow the close immediately, or `false`
+/// to veto it while showing the window's own confirmation prompt.
+///
+/// A guard may run again for a quit that is later cancelled, so it must not change state when it
+/// returns `true`. After the user picks Save or Discard, make the guard pass and call
+/// [`resume_close`] with the same reason. For Discard that means dropping the edits when only the
+/// window closes, or [`approve_quit_discard`] when [`quits_app`]. On Cancel during a quit, call
+/// [`cancel_quit`].
+pub fn register_close_guard(
+    handle: AnyWindowHandle,
+    guard: impl Fn(CloseReason, &mut Window, &mut App) -> bool + 'static,
+    cx: &mut App,
+) {
+    cx.default_global::<CloseGuards>()
+        .guards
+        .insert(handle.window_id(), Rc::new(guard));
+}
+
+/// Remove any close guard registered for `id`.
+pub fn unregister_close_guard(id: WindowId, cx: &mut App) {
+    if cx.has_global::<CloseGuards>() {
+        cx.global_mut::<CloseGuards>().guards.remove(&id);
+    }
+}
+
+/// Run the registered close guard for `window`, returning `true` when closing may proceed.
+pub fn can_close_window(reason: CloseReason, window: &mut Window, cx: &mut App) -> bool {
+    if reason == CloseReason::Quit
+        && cx
+            .try_global::<QuitDiscards>()
+            .is_some_and(|d| d.0.contains(&window.window_handle().window_id()))
+    {
+        return true;
+    }
+    let guard = cx
+        .try_global::<CloseGuards>()
+        .and_then(|g| g.guards.get(&window.window_handle().window_id()).cloned());
+    match guard {
+        Some(guard) => guard(reason, window, cx),
+        None => true,
+    }
+}
+
+/// Run any close guard on `window`; if it allows closing, unregister and remove the window.
+/// Closing the last window quits, so proxies are restored first.
+pub fn try_close_window(window: &mut Window, cx: &mut App) -> bool {
+    if cx.windows().len() == 1 {
+        cx.defer(app::request_quit);
+        return false;
+    }
+    if !can_close_window(CloseReason::Window, window, cx) {
+        return false;
+    }
+    unregister_window(window.window_handle(), cx);
+    window.remove_window();
+    true
+}
+
+/// Finish a close that a guard vetoed, once the user has settled its prompt. A window close goes
+/// through quit when this is the last window, so proxies are restored first.
+///
+/// Both paths are deferred: callers are inside an update of the view the guard needs to read.
+pub fn resume_close(reason: CloseReason, window: &mut Window, cx: &mut App) {
+    if quits_app(reason, cx) {
+        cx.defer(app::continue_quit);
+    } else {
+        crate::components::close_window(window.window_handle(), cx);
+    }
+}
+
+/// Check every open window's close guard before quitting. Returns `false` (leaving the app open)
+/// if any window vetoes close and shows its own prompt.
+pub fn check_all_close_guards(cx: &mut App) -> bool {
+    let handles: Vec<AnyWindowHandle> = cx.windows();
+    let mut allowed = true;
+    for handle in handles {
+        let has_guard = cx
+            .try_global::<CloseGuards>()
+            .is_some_and(|g| g.guards.contains_key(&handle.window_id()));
+        if !has_guard {
+            continue;
+        }
+        let ok = handle
+            .update(cx, |_, window, cx| {
+                can_close_window(CloseReason::Quit, window, cx)
+            })
+            .unwrap_or(true);
+        if !ok {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            allowed = false;
+            break;
+        }
+    }
+    allowed
+}
+
 /// Weak references to open singleton views (windows wrap views in a gpui-component `Root`, so
 /// handles cannot be downcast directly to the inner view entity).
 #[derive(Default)]
@@ -171,7 +316,7 @@ pub fn install(cx: &mut App) {
                 security_prompts::arm_auto_activation_guard(cx);
                 activate_main_window_for_attention(cx);
             } else if raise_lan {
-                activate_main_window(cx);
+                activate_or_reopen_main_window(cx);
             }
             if approval_ids.is_empty() {
                 security_prompts::clear_auto_activation_guard(cx);
@@ -206,7 +351,7 @@ pub fn activate_main_window(cx: &mut App) {
 }
 
 /// Bring Streamglass to the front for a newly arrived MCP approval: unhide/unminimize and focus
-/// the main window, and request user attention (macOS Dock bounce) if activation is not possible.
+/// the main window (reopening it if it was closed), and request user attention (macOS Dock bounce) if activation is not possible.
 pub fn activate_main_window_for_attention(cx: &mut App) {
     let handle = cx
         .try_global::<GlobalAppStore>()
@@ -221,6 +366,9 @@ pub fn activate_main_window_for_attention(cx: &mut App) {
             }
         });
     } else {
+        if let Err(error) = app::open_main_window(cx) {
+            tracing::error!(%error, "failed to reopen main window for approval prompt");
+        }
         macos_activation::request_user_attention_if_inactive();
     }
     // AppKit processes `activateIgnoringOtherApps:` and `makeKeyAndOrderFront:` asynchronously.
@@ -338,6 +486,21 @@ mod macos_activation {
     pub(super) fn request_user_attention_if_inactive() {}
 }
 
+/// Raise and activate the main workbench window, reopening it if the user had closed it.
+pub fn activate_or_reopen_main_window(cx: &mut App) {
+    let has_main = cx
+        .try_global::<GlobalAppStore>()
+        .is_some_and(|g| g.0.read(cx).windows.handle(&WindowKey::Main).is_some());
+    if has_main {
+        activate_main_window(cx);
+        return;
+    }
+    cx.activate(true);
+    if let Err(error) = app::open_main_window(cx) {
+        tracing::error!(%error, "failed to reopen main window for approval prompt");
+    }
+}
+
 /// Drain every queued route from [`AppStore::take_routes`] and dispatch it.
 pub fn drain_routes(cx: &mut App) {
     let Some(store) = cx.try_global::<GlobalAppStore>().map(|g| g.0.clone()) else {
@@ -364,6 +527,7 @@ pub fn open_route(route: UtilityWindowRoute, cx: &mut App) {
                 | WindowOpenDecision::OpenNew { focus: true }
         )
     {
+        focus_return::remember(cx);
         cx.activate(true);
     }
     match decision {
@@ -375,7 +539,10 @@ pub fn open_route(route: UtilityWindowRoute, cx: &mut App) {
         }
         WindowOpenDecision::LimitReached => {
             store.update(cx, |s, cx| {
-                s.push_toast(Toast::new(WINDOW_LIMIT_MESSAGE), None);
+                s.push_toast(
+                    Toast::new(WINDOW_LIMIT_MESSAGE).with_icon(ToastIcon::Warning),
+                    None,
+                );
                 cx.notify();
             });
         }
@@ -383,7 +550,7 @@ pub fn open_route(route: UtilityWindowRoute, cx: &mut App) {
     }
 }
 
-/// Close the currently active window (Cmd+W), honoring the live Breakpoints close guard.
+/// Close the currently active window (Cmd+W), honoring any registered close guard.
 pub fn close_active_window(cx: &mut App) {
     let Some(handle) = cx.active_window() else {
         return;
@@ -392,20 +559,8 @@ pub fn close_active_window(cx: &mut App) {
         app::request_quit(cx);
         return;
     }
-    let is_paused = cx
-        .try_global::<GlobalAppStore>()
-        .is_some_and(|g| g.0.read(cx).windows.key_of(handle) == Some(&WindowKey::Paused));
-    if is_paused {
-        let _ = handle.update(cx, |_, window, cx| {
-            if try_close_paused(window, cx) {
-                window.remove_window();
-            }
-        });
-        return;
-    }
     let _ = handle.update(cx, |_, window, cx| {
-        unregister_window(window.window_handle(), cx);
-        window.remove_window();
+        try_close_window(window, cx);
     });
 }
 
@@ -475,17 +630,12 @@ fn open_new(route: UtilityWindowRoute, focus: bool, cx: &mut App) -> anyhow::Res
             })?;
             let allow_close = Arc::new(AtomicBool::new(false));
             cx.default_global::<ManagedViews>().paused = Some((view.downgrade(), allow_close));
-            // Override the default close hook with the pending-gate guard.
-            let _ = handle.update(cx, |_, window, cx| {
-                window.on_window_should_close(cx, |window, cx| {
-                    if cx.windows().len() == 1 {
-                        app::request_quit(cx);
-                        false
-                    } else {
-                        try_close_paused(window, cx)
-                    }
-                });
-            });
+            // Quitting releases held traffic, so only closing the window asks.
+            register_close_guard(
+                handle,
+                |reason, window, cx| reason == CloseReason::Quit || try_close_paused(window, cx),
+                cx,
+            );
         }
         UtilityWindowRoute::Breakpoints { record_id } => {
             open_managed_window(key, focus, cx, move |window, cx| {
@@ -563,12 +713,14 @@ fn attach_lifecycle<V: Render + 'static>(
     let view_for_activation = view.clone();
     let _ = handle.update(cx, |_, window, cx| {
         view_for_activation.update(cx, |_, cx| {
+            crate::components::motion::track_window_activity(window, cx);
             cx.observe_window_activation(window, move |_, window, cx| {
                 if window.is_window_active() {
                     app::set_focused_menu_role(role, cx);
                 } else if cx.active_window().is_none() {
                     app::set_focused_menu_role(MenuWindowRole::None, cx);
                 }
+                focus_return::note_activation_change(cx);
             })
             .detach();
             // Remember size and position so the window reopens where the user left it.
@@ -580,6 +732,9 @@ fn attach_lifecycle<V: Render + 'static>(
         window.on_window_should_close(cx, |window, cx| {
             if cx.windows().len() == 1 {
                 app::request_quit(cx);
+                return false;
+            }
+            if !can_close_window(CloseReason::Window, window, cx) {
                 return false;
             }
             unregister_window(window.window_handle(), cx);
@@ -609,7 +764,6 @@ fn try_close_paused(window: &mut Window, cx: &mut App) -> bool {
         .as_ref()
         .is_some_and(|flag| flag.load(Ordering::SeqCst))
     {
-        unregister_window(window.window_handle(), cx);
         return true;
     }
     let can_close = match (view, cx.try_global::<GlobalAppStore>()) {
@@ -617,7 +771,6 @@ fn try_close_paused(window: &mut Window, cx: &mut App) -> bool {
         _ => true,
     };
     if can_close {
-        unregister_window(window.window_handle(), cx);
         return true;
     }
     if window.has_active_dialog(cx) {
@@ -648,7 +801,10 @@ fn try_close_paused(window: &mut Window, cx: &mut App) -> bool {
 /// Remove a closing/closed window handle from [`crate::state::WindowRegistry`] and refresh the
 /// focused menu role. Idempotent if the handle was already unregistered.
 pub fn unregister_window(handle: AnyWindowHandle, cx: &mut App) {
-    crate::components::glass::unregister_window(handle.window_id(), cx);
+    let window_id = handle.window_id();
+    crate::components::glass::unregister_window(window_id, cx);
+    crate::components::motion::untrack_window_activity(window_id, cx);
+    unregister_close_guard(window_id, cx);
     let Some(store) = cx.try_global::<GlobalAppStore>().map(|g| g.0.clone()) else {
         return;
     };
@@ -661,6 +817,9 @@ pub fn unregister_window(handle: AnyWindowHandle, cx: &mut App) {
         removed
     });
     if let Some(key) = removed {
+        if key == WindowKey::Paused {
+            focus_return::paused_window_closing(cx.active_window() == Some(handle), cx);
+        }
         if cx.has_global::<ManagedViews>() {
             let views = cx.global_mut::<ManagedViews>();
             match key {

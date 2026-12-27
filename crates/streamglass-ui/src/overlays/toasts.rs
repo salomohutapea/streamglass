@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, Context, FontWeight, InteractiveElement as _,
@@ -23,8 +24,8 @@ use gpui_kit::{
 use super::OverlayHost;
 use crate::bridge::ToastIcon;
 use crate::components::{
-    GlassLayer, GlassRadius, GlassSpec, GlassStyle, glass, glass_capsule, glass_scope_begin,
-    glass_scope_sweep, motion,
+    GlassLayer, GlassRadius, GlassSpec, GlassStyle, focusable_button, glass, glass_capsule,
+    glass_scope_begin, glass_scope_sweep, motion,
 };
 use crate::theme::motion as motion_theme;
 use crate::theme::{BannerTone, metrics, radii, space, typography};
@@ -45,6 +46,8 @@ pub fn toast_glyph(icon: ToastIcon) -> &'static str {
         ToastIcon::Deleted => "🗑",
         ToastIcon::Copied => "✓",
         ToastIcon::Shield => "⛨",
+        ToastIcon::Info => "i",
+        ToastIcon::Warning => "!",
     }
 }
 
@@ -86,7 +89,9 @@ pub fn update_banner(id: &'static str, cx: &App) -> Option<AnyElement> {
     let (version, url) = (update.version.clone(), update.url.clone());
     Some(
         div()
+            .id(id)
             .flex()
+            .flex_none()
             .items_center()
             .gap(px(space::LG))
             .py(px(metrics::BANNER_PADDING.0))
@@ -97,16 +102,19 @@ pub fn update_banner(id: &'static str, cx: &App) -> Option<AnyElement> {
             .border_color(p.banner_border(BannerTone::Info).to_hsla())
             .child(ui::icon(
                 IconName::ArrowUp,
-                14.0,
+                metrics::ICON_MD,
                 p.banner_tone(BannerTone::Info),
             ))
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
                     .child(SharedString::from(update_banner_text(&update.version))),
             )
             .child(
                 Button::new(SharedString::from(format!("{id}-download")))
+                    .small()
                     .px(px(space::LG))
                     .primary()
                     .label("Download")
@@ -115,6 +123,7 @@ pub fn update_banner(id: &'static str, cx: &App) -> Option<AnyElement> {
             )
             .child(
                 Button::new(SharedString::from(format!("{id}-dismiss")))
+                    .small()
                     .ghost()
                     .label("Dismiss")
                     .cursor_pointer()
@@ -169,6 +178,8 @@ impl OverlayHost {
                 ToastIcon::Deleted => (IconName::Trash, p.danger),
                 ToastIcon::Copied => (IconName::Check, p.q_ok),
                 ToastIcon::Shield => (IconName::ShieldCheck, p.accent),
+                ToastIcon::Info => (IconName::Info, p.accent),
+                ToastIcon::Warning => (IconName::TriangleAlert, p.q_warn),
             };
             let use_glass_slot = idx < 4;
             let toast = div()
@@ -211,64 +222,89 @@ impl OverlayHost {
                         .child(SharedString::from(entry.toast.message.clone())),
                 )
                 .when_some(entry.toast.action.clone(), |d, action| {
-                    d.child(
-                        div()
-                            .id(SharedString::from(format!("toast-action-{id}")))
-                            .px(px(space::MD))
-                            .py(px(space::XS))
-                            .rounded(px(radii::BADGE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.accent.to_hsla())
-                            .child(SharedString::from(action))
-                            .when(!closing, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(p.hover.to_hsla()))
-                                    .active(|s| s.bg(p.accent.mix(p.bg, 18.0).to_hsla()))
-                                    .on_click(move |_, _, cx| {
-                                        let reduce = cx.reduce_motion();
-                                        let store = crate::store(cx);
-                                        store.update(cx, |s, cx| {
-                                            if delete_tick.is_some() {
-                                                s.undo_delete();
-                                            } else {
-                                                s.dismiss_toast(id);
-                                            }
-                                            if reduce {
-                                                s.clear_closing_toasts();
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                            }),
-                    )
-                })
-                .child(
-                    div()
-                        .id(SharedString::from(format!("toast-x-{id}")))
-                        .p(px(space::XS))
+                    let action_label = SharedString::from(action);
+                    let btn = div()
+                        .id(SharedString::from(format!("toast-action-{id}")))
+                        .h(px(metrics::CONTROL_SM))
+                        .px(px(space::MD))
+                        .flex()
+                        .items_center()
+                        .gap(px(space::XS))
                         .rounded(px(radii::BADGE))
-                        .text_color(p.muted.to_hsla())
-                        .child(ui::icon(IconName::X, 13.0, p.muted))
-                        .when(!closing, |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(p.hover.to_hsla()).text_color(p.text.to_hsla()))
-                                .on_click(move |_, _, cx| {
-                                    let reduce = cx.reduce_motion();
-                                    let store = crate::store(cx);
-                                    let commit = store.update(cx, |s, cx| {
-                                        let commit = s.dismiss_toast(id);
-                                        if reduce {
-                                            s.clear_closing_toasts();
-                                        }
-                                        cx.notify();
-                                        commit
-                                    });
-                                    if let Some(ids) = commit {
-                                        common::commit_delete(ids, cx);
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.accent.to_hsla())
+                        .child(action_label.clone())
+                        .when(delete_tick.is_some(), |d| d.child(ui::kbd("⌘Z", &p)));
+                    d.child(if closing {
+                        btn
+                    } else {
+                        focusable_button(btn, &p)
+                            .aria_label(action_label)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover.to_hsla()))
+                            .active(|s| s.bg(p.accent.mix(p.bg, 18.0).to_hsla()))
+                            .on_click(move |_, _, cx| {
+                                let reduce = cx.reduce_motion();
+                                let store = crate::store(cx);
+                                store.update(cx, |s, cx| {
+                                    if delete_tick.is_some() {
+                                        s.undo_delete();
+                                    } else {
+                                        s.dismiss_toast(id);
                                     }
-                                })
-                        }),
-                );
+                                    if reduce {
+                                        s.clear_closing_toasts();
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                    })
+                })
+                .child({
+                    let group_name = SharedString::from(format!("toast-x-group-{id}"));
+                    let btn = div()
+                        .id(SharedString::from(format!("toast-x-{id}")))
+                        .group(group_name.clone())
+                        .size(px(metrics::CONTROL_SM))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(radii::BADGE))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(p.muted.to_hsla())
+                                .group_hover(group_name, |s| s.text_color(p.text.to_hsla()))
+                                .child(Icon::new(IconName::X).with_size(px(metrics::ICON_SM))),
+                        );
+                    if closing {
+                        btn
+                    } else {
+                        focusable_button(btn, &p)
+                            .aria_label("Dismiss notification")
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover.to_hsla()))
+                            .active(|s| s.bg(p.line.to_hsla()))
+                            .on_click(move |_, _, cx| {
+                                let reduce = cx.reduce_motion();
+                                let store = crate::store(cx);
+                                let commit = store.update(cx, |s, cx| {
+                                    let commit = s.dismiss_toast(id);
+                                    if reduce {
+                                        s.clear_closing_toasts();
+                                    }
+                                    cx.notify();
+                                    commit
+                                });
+                                if let Some(ids) = commit {
+                                    common::commit_delete(ids, cx);
+                                }
+                            })
+                    }
+                });
             let toast: AnyElement = if use_glass_slot {
                 glass_capsule(
                     SharedString::from(format!("ov-toast-{idx}")),
@@ -288,18 +324,12 @@ impl OverlayHost {
             };
             if let Some(exit_gen) = closing_gen {
                 stack = stack.child(
-                    div()
-                        .with_animation(
-                            SharedString::from(format!("toast-slide-out-{id}-{exit_gen}")),
-                            Animation::new(Duration::from_millis(motion_theme::EXIT_MS))
-                                .with_easing(ease_out_quint()),
-                            |el, d| el.mt(px(motion_theme::DIALOG_SLIDE_PX * d)),
-                        )
-                        .child(motion::fade_out(
-                            div().child(toast),
-                            SharedString::from(format!("toast-out-{id}-{exit_gen}")),
-                            motion_theme::EXIT_MS,
-                        )),
+                    div().relative().child(toast).with_animation(
+                        SharedString::from(format!("toast-out-{id}-{exit_gen}")),
+                        Animation::new(Duration::from_millis(motion_theme::EXIT_MS))
+                            .with_easing(ease_out_quint()),
+                        |el, d| el.opacity(1.0 - d).top(px(motion_theme::MENU_SLIDE_PX * d)),
+                    ),
                 );
             } else {
                 // Reduced-motion-safe entrance (final frame only when the OS asks for less motion).

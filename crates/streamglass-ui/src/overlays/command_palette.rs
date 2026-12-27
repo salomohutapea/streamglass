@@ -21,8 +21,8 @@ use gpui_kit::{
 use crate::actions::{self, contexts};
 use crate::bridge::{SettingsSection, SetupPage, ToolId, UtilityWindowRoute};
 use crate::components::{
-    GlassLayer, GlassRadius, GlassSpec, GlassStyle, glass, glass_capsule, glass_scope_begin,
-    glass_scope_sweep, motion as component_motion,
+    GlassLayer, GlassRadius, GlassSpec, GlassStyle, TooltipText as _, glass, glass_capsule,
+    glass_scope_begin, glass_scope_sweep,
 };
 use crate::state::ActiveOverlay;
 use crate::theme::{ThemeMode, metrics, motion, radii, space, typography};
@@ -96,10 +96,16 @@ pub fn tool_command_id(tool: ToolId) -> &'static str {
 fn shortcut_for(id: &str) -> Option<&'static str> {
     Some(match id {
         "settings" => "⌘,",
-        "connect-device" => "⌘⇧D",
-        "daily-sessions" => "⌘⇧S",
-        "proxy-toggle" => "⌘⇧K",
-        "capture-toggle" => "⌘⇧P",
+        "connect-device" => "⇧⌘D",
+        "daily-sessions" => "⇧⌘S",
+        "breakpoints" => "⇧⌘B",
+        "proxy-toggle" => "⇧⌘K",
+        "capture-toggle" => "⇧⌘P",
+        "clear-all" => "⌘L",
+        "lab-replay" => "⌘R",
+        "toggle-inspector" => "⌥⌘I",
+        "detach-inspector" => "⇧⌘I",
+        "sidebar-pin" => "⌥⌘S",
         "focus-search" => "⌘F",
         "shortcut-sheet" => "⌘/",
         _ => return None,
@@ -172,7 +178,7 @@ pub fn build_commands(context: &PaletteContext) -> Vec<PaletteCommand> {
                 tool_command_id(*t),
                 format!("Tools: {}", t.label()),
                 "Tools",
-                "open tab",
+                "tools open tab",
                 route(UtilityWindowRoute::Tools {
                     tool: Some(*t),
                     record_id: None,
@@ -187,6 +193,16 @@ pub fn build_commands(context: &PaletteContext) -> Vec<PaletteCommand> {
             "Rules",
             "intercept pause",
             route(UtilityWindowRoute::Breakpoints { record_id: None }),
+        ),
+        cmd(
+            "paused-breakpoints",
+            "Paused breakpoints".into(),
+            "Rules",
+            "held queue pending",
+            route(UtilityWindowRoute::Paused {
+                token: None,
+                automatic: false,
+            }),
         ),
         cmd(
             "scripts",
@@ -279,6 +295,13 @@ pub fn build_commands(context: &PaletteContext) -> Vec<PaletteCommand> {
             CommandRun::Action(Box::new(actions::ClearCaptures)),
         ),
         cmd(
+            "export-all",
+            "Export all captures".into(),
+            "Capture",
+            "save archive zip har",
+            CommandRun::Action(Box::new(actions::ExportAll)),
+        ),
+        cmd(
             "toggle-theme",
             format!(
                 "Switch to {} theme",
@@ -287,6 +310,20 @@ pub fn build_commands(context: &PaletteContext) -> Vec<PaletteCommand> {
             "View",
             "appearance dark light",
             CommandRun::ToggleTheme,
+        ),
+        cmd(
+            "toggle-inspector",
+            "Toggle inspector".into(),
+            "View",
+            "panel show hide",
+            CommandRun::Action(Box::new(actions::ToggleInspector)),
+        ),
+        cmd(
+            "detach-inspector",
+            "Detach inspector".into(),
+            "View",
+            "window popout open",
+            CommandRun::Action(Box::new(actions::DetachInspector)),
         ),
         cmd(
             "inspector-right",
@@ -330,9 +367,9 @@ pub fn build_commands(context: &PaletteContext) -> Vec<PaletteCommand> {
         ),
         cmd(
             "walkthrough",
-            "Show walkthrough".into(),
+            "Walkthrough".into(),
             "Help",
-            "tour guide tooltips where help",
+            "tour guide tooltips where help show",
             CommandRun::Overlay(ActiveOverlay::Walkthrough),
         ),
         cmd(
@@ -513,10 +550,15 @@ pub struct CommandPalette {
 }
 
 impl CommandPalette {
+    /// Returns keyboard focus to the search field after another prompt covered the palette.
+    pub(super) fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
     /// Creates and focuses the command palette input with commands for the current store state.
     #[must_use]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = ui::input(window, cx, "Command…", "");
+        let input = ui::input(window, cx, "Command", "");
         input.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe_in(
             &input,
@@ -552,10 +594,18 @@ impl CommandPalette {
     }
 
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let n = self.results(cx).len();
+        let results = self.results(cx);
+        let n = results.len();
         if n > 0 {
             self.active = (self.active as isize + delta).rem_euclid(n as isize) as usize;
-            self.scroll.scroll_to_item(self.active);
+            let query_empty = ui::value_of(&self.input, cx).trim().is_empty();
+            let scroll_idx = if query_empty {
+                let recent = crate::store(cx).read(cx).prefs.palette_recent.clone();
+                item_child_index(&self.commands, &results, &recent, self.active)
+            } else {
+                self.active
+            };
+            self.scroll.scroll_to_item(scroll_idx);
         }
         cx.notify();
     }
@@ -581,9 +631,54 @@ impl CommandPalette {
     }
 }
 
+/// Drop `"Tools: "` from visible rows inside the Tools section; search still uses the full title.
+fn display_title<'a>(title: &'a str, query_empty: bool) -> &'a str {
+    if query_empty {
+        title.strip_prefix("Tools: ").unwrap_or(title)
+    } else {
+        title
+    }
+}
+
+/// Compute the child element index (accounting for section headers) of `active_row`.
+fn item_child_index(
+    commands: &[PaletteCommand],
+    results: &[(usize, Vec<usize>)],
+    recent: &[String],
+    active_row: usize,
+) -> usize {
+    let mut last_section: Option<&'static str> = None;
+    let mut child_idx = 0usize;
+    for (row, (index, _)) in results.iter().enumerate() {
+        let c = &commands[*index];
+        let section = if recent.contains(&c.id) {
+            "Recent"
+        } else {
+            c.group
+        };
+        if last_section != Some(section) {
+            last_section = Some(section);
+            child_idx += 1;
+        }
+        if row == active_row {
+            return child_idx;
+        }
+        child_idx += 1;
+    }
+    child_idx
+}
+
 /// Title with the fuzzy-matched characters emphasised. On the selected row the accent colour has
 /// no contrast against the selection fill, so matches are underlined in the selection text colour.
 fn highlighted(title: &str, indexes: &[usize], accent: Hsla, selected: bool) -> AnyElement {
+    if indexes.is_empty() {
+        return div()
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .child(SharedString::from(title.to_string()))
+            .into_any_element();
+    }
     let mut row = div()
         .flex()
         .flex_1()
@@ -599,12 +694,13 @@ fn highlighted(title: &str, indexes: &[usize], accent: Hsla, selected: bool) -> 
         let text = SharedString::from(std::mem::take(run));
         row.child(if marked {
             div()
+                .flex_none()
                 .text_color(accent)
                 .font_weight(FontWeight::SEMIBOLD)
                 .when(selected, |d| d.underline())
                 .child(text)
         } else {
-            div().child(text)
+            div().min_w(px(0.0)).truncate().child(text)
         })
     };
     for (i, ch) in title.chars().enumerate() {
@@ -657,6 +753,7 @@ impl Render for CommandPalette {
                     .flex()
                     .flex_col()
                     .items_center()
+                    .text_center()
                     .gap(px(space::XS))
                     .child(
                         div()
@@ -671,18 +768,38 @@ impl Render for CommandPalette {
                     )),
             );
         }
+        let mut last_section: Option<&'static str> = None;
         for (row, (index, marks)) in results.into_iter().enumerate() {
             let c = &self.commands[index];
             let selected = row == self.active;
-            let group = if query_empty && recent.contains(&c.id) {
+            let section = if query_empty && recent.contains(&c.id) {
                 "Recent"
             } else {
                 c.group
+            };
+            if query_empty && last_section != Some(section) {
+                let first = last_section.is_none();
+                last_section = Some(section);
+                list = list.child(
+                    div()
+                        .flex_none()
+                        .px(px(space::LG))
+                        .pt(px(if first { space::XS } else { space::MD }))
+                        .pb(px(space::XXS))
+                        .child(ui::h3(section, &p).mt(px(0.0)).mb(px(0.0))),
+                );
+            }
+            let shown_title = display_title(&c.title, query_empty);
+            let shown_marks = if query_empty {
+                &[][..]
+            } else {
+                marks.as_slice()
             };
             list = list.child(
                 div()
                     .id(SharedString::from(format!("palette-{}", c.id)))
                     .h(px(metrics::PALETTE_ITEM_HEIGHT))
+                    .flex_none()
                     .px(px(space::LG))
                     .flex()
                     .items_center()
@@ -694,6 +811,7 @@ impl Render for CommandPalette {
                     })
                     .when(!closing, |d| {
                         d.cursor_pointer()
+                            .tooltip_text(c.title.clone())
                             .on_mouse_move(cx.listener(move |this, _, _, cx| {
                                 if this.active != row {
                                     this.active = row;
@@ -705,8 +823,8 @@ impl Render for CommandPalette {
                             }))
                     })
                     .child(highlighted(
-                        &c.title,
-                        &marks,
+                        shown_title,
+                        shown_marks,
                         if selected {
                             p.selection_text.to_hsla()
                         } else {
@@ -714,21 +832,23 @@ impl Render for CommandPalette {
                         },
                         selected,
                     ))
-                    // Group label: fixed column so the shortcut glyphs line up across rows.
-                    .child(
-                        div()
-                            .w(px(72.0))
-                            .flex_none()
-                            .text_right()
-                            .truncate()
-                            .text_size(px(10.5))
-                            .text_color(if selected {
-                                p.selection_muted.to_hsla()
-                            } else {
-                                p.muted.to_hsla()
-                            })
-                            .child(group),
-                    )
+                    // Group label: shown only while searching so the browsed list stays uncluttered.
+                    .when(!query_empty, |d| {
+                        d.child(
+                            div()
+                                .w(px(80.0))
+                                .flex_none()
+                                .text_right()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(if selected {
+                                    p.selection_muted.to_hsla()
+                                } else {
+                                    p.muted.to_hsla()
+                                })
+                                .child(section),
+                        )
+                    })
                     .child(
                         div()
                             .min_w(px(40.0))
@@ -756,8 +876,8 @@ impl Render for CommandPalette {
             .child(
                 div()
                     .h(px(metrics::PALETTE_INPUT_HEIGHT))
-                    // Aligns the query with row titles (list padding 4 + row padding 12).
-                    .px(px(space::XL))
+                    // Input adds its own inner horizontal padding; 6px aligns text with rows (16px).
+                    .px(px(6.0))
                     .flex()
                     .items_center()
                     .border_b_1()
@@ -767,17 +887,17 @@ impl Render for CommandPalette {
             )
             .child(list)
             .child(
-                // Footer hint bar: result count on the left, key hints on the right.
+                // Footer hint bar: result count on the left, grouped key hints on the right.
                 div()
                     .h(px(metrics::FOOTER_HEIGHT))
                     .flex_none()
                     .px(px(space::LG))
                     .flex()
                     .items_center()
-                    .gap(px(space::MD))
+                    .gap(px(space::LG))
                     .border_t_1()
                     .border_color(p.line.to_hsla())
-                    .text_size(px(10.5))
+                    .text_size(px(11.0))
                     .text_color(p.muted.to_hsla())
                     .child(div().flex_1().child(SharedString::from(match result_count {
                         0 => "No results".to_string(),
@@ -785,12 +905,30 @@ impl Render for CommandPalette {
                         n if query_empty => format!("{n} commands"),
                         n => format!("{n} results"),
                     })))
-                    .child(ui::kbd("↑↓", &p))
-                    .child(div().child("navigate"))
-                    .child(ui::kbd("↵", &p))
-                    .child(div().child("run"))
-                    .child(ui::kbd("esc", &p))
-                    .child(div().child("close")),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .child(ui::kbd("↑↓", &p))
+                            .child("navigate"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .child(ui::kbd("↵", &p))
+                            .child("run"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .child(ui::kbd("esc", &p))
+                            .child("close"),
+                    ),
             );
         let surface = div()
             .w_full()
@@ -816,16 +954,15 @@ impl Render for CommandPalette {
                 .top(top)
                 .left((viewport.width - width) / 2.0)
                 .w(width)
-                .child(component_motion::fade_out(
-                    surface,
-                    SharedString::from(format!("palette-fade-out-{}-{}", self.id, exit_gen)),
-                    motion::EXIT_MS,
-                ))
+                .child(surface)
                 .with_animation(
-                    SharedString::from(format!("palette-slide-out-{}-{}", self.id, exit_gen)),
+                    SharedString::from(format!("palette-out-{}-{}", self.id, exit_gen)),
                     Animation::new(Duration::from_millis(motion::EXIT_MS))
                         .with_easing(ease_out_quint()),
-                    move |el, d| el.top(top - px(motion::DIALOG_SLIDE_PX * d)),
+                    move |el, d| {
+                        el.opacity(1.0 - d)
+                            .top(top - px(motion::DIALOG_SLIDE_PX * d))
+                    },
                 )
                 .into_any_element();
         }

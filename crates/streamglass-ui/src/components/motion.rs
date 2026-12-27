@@ -4,16 +4,24 @@
 //! [`App::reduce_motion`](gpui_kit::App::reduce_motion) is set, so every helper here degrades to
 //! the end state with no extra branching. Durations come from [`crate::theme::motion`].
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::zoom::px;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::motion::{Transition, TransitionId, transition};
+use gpui_kit::component::Icon;
 use gpui_kit::{
-    Animation, AnimationElement, AnimationExt as _, AnyElement, Context, ElementId, IntoElement,
-    Styled, Window, div, ease_out_quint,
+    Animation, AnimationElement, AnimationExt as _, AnyElement, App, Context, ElementId, Global,
+    IntoElement, Styled, Window, WindowId, div, ease_out_quint, radians,
 };
 
 use crate::theme::{Color, motion};
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
 
 fn entrance(ms: u64) -> Animation {
     Animation::new(Duration::from_millis(ms)).with_easing(ease_out_quint())
@@ -29,7 +37,8 @@ pub fn fade_in<E: IntoElement + Styled + 'static>(
     element.with_animation(id, entrance(ms), |el, d| el.opacity(d))
 }
 
-/// Opacity 0 → 1 while sliding up `distance` px (the element starts lower).
+/// Opacity 0 → 1 while sliding up `distance` px (the element starts lower). Uses `relative` +
+/// `top` so siblings do not shift during the animation.
 #[must_use]
 pub fn fade_slide_up<E: IntoElement + Styled + 'static>(
     element: E,
@@ -38,11 +47,12 @@ pub fn fade_slide_up<E: IntoElement + Styled + 'static>(
     ms: u64,
 ) -> AnimationElement<E> {
     element.with_animation(id, entrance(ms), move |el, d| {
-        el.opacity(d).mt(px(distance * (1.0 - d)))
+        el.relative().opacity(d).top(px(distance * (1.0 - d)))
     })
 }
 
-/// Opacity 0 → 1 while sliding down `distance` px (the element starts higher).
+/// Opacity 0 → 1 while sliding down `distance` px (the element starts higher). Uses `relative` +
+/// `top` so siblings do not shift during the animation.
 #[must_use]
 pub fn fade_slide_down<E: IntoElement + Styled + 'static>(
     element: E,
@@ -51,11 +61,12 @@ pub fn fade_slide_down<E: IntoElement + Styled + 'static>(
     ms: u64,
 ) -> AnimationElement<E> {
     element.with_animation(id, entrance(ms), move |el, d| {
-        el.opacity(d).mt(px(-distance * (1.0 - d)))
+        el.relative().opacity(d).top(px(-distance * (1.0 - d)))
     })
 }
 
-/// Opacity 0 → 1 while sliding right `distance` px (the element starts further left).
+/// Opacity 0 → 1 while sliding right `distance` px (the element starts further left). Uses
+/// `relative` + `left` so siblings do not shift during the animation.
 #[must_use]
 pub fn fade_slide_right<E: IntoElement + Styled + 'static>(
     element: E,
@@ -64,7 +75,7 @@ pub fn fade_slide_right<E: IntoElement + Styled + 'static>(
     ms: u64,
 ) -> AnimationElement<E> {
     element.with_animation(id, entrance(ms), move |el, d| {
-        el.opacity(d).ml(px(-distance * (1.0 - d)))
+        el.relative().opacity(d).left(px(-distance * (1.0 - d)))
     })
 }
 
@@ -80,26 +91,33 @@ pub fn fade_out<E: IntoElement + Styled + 'static>(
     element.with_animation(id, entrance(ms), |el, d| el.opacity(1.0 - d))
 }
 
-/// [`fade_slide_up`] delayed by `index` stagger steps ([`motion::STAGGER_MS`] each, capped at
-/// [`motion::STAGGER_MAX_ITEMS`]) so list rows cascade in instead of popping together.
+/// ChevronRight that rotates smoothly between 0° (closed) and 90° (open) with an interruptible
+/// transition over [`motion::FAST_MS`] (120ms), respecting reduced motion.
 #[must_use]
-pub fn stagger_fade_slide_up<E: IntoElement + Styled + 'static>(
-    element: E,
-    id: impl Into<ElementId>,
-    distance: f32,
-    ms: u64,
-    index: usize,
-) -> AnimationElement<E> {
-    let delay = index.min(motion::STAGGER_MAX_ITEMS) as u64 * motion::STAGGER_MS;
-    let total = (ms + delay).max(1) as f32;
-    let (delay_f, ms_f) = (delay as f32, ms.max(1) as f32);
-    let ease = ease_out_quint();
-    element.with_animation(
+pub fn rotating_chevron(
+    id: impl Into<TransitionId>,
+    open: bool,
+    size: f32,
+    color: Color,
+    window: &mut Window,
+    cx: &mut App,
+) -> Icon {
+    let target = if open {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    };
+    let angle = transition(
         id,
-        Animation::new(Duration::from_millis(ms + delay))
-            .with_easing(move |t| ease(((t * total - delay_f) / ms_f).clamp(0.0, 1.0))),
-        move |el, d| el.opacity(d).mt(px(distance * (1.0 - d))),
-    )
+        target,
+        Transition::new(Duration::from_millis(motion::FAST_MS)).ease(ease_out_quint()),
+        window,
+        cx,
+    );
+    Icon::new(IconName::ChevronRight)
+        .size(px(size))
+        .text_color(color.to_hsla())
+        .rotate(radians(angle))
 }
 
 /// Repeating attention ring (`ob-toggle-pulse`): an absolutely positioned 2px ring that grows by
@@ -166,20 +184,41 @@ pub fn set_app_active(active: bool) -> bool {
     APP_ACTIVE.swap(active, Ordering::Relaxed) != active
 }
 
-/// Keep [`pulses_enabled`] in step with window focus. Call once from each window's root view
-/// constructor; when the app moves between foreground and background every window re-renders once
-/// so its pulses start or stop. The app counts as inactive only when no window is key.
+/// Windows that already have an activation observer registered by [`track_window_activity`].
+#[derive(Default)]
+struct TrackedWindows(HashSet<WindowId>);
+
+impl Global for TrackedWindows {}
+
+/// Remove a closed window from the activity-observer guard set.
+pub fn untrack_window_activity(id: WindowId, cx: &mut App) {
+    if cx.has_global::<TrackedWindows>() {
+        cx.global_mut::<TrackedWindows>().0.remove(&id);
+    }
+}
+
+/// Keep [`pulses_enabled`] and the system reduced-motion flag in step with window focus.
+/// Idempotent per window: safe to call from both shared window setup and view constructors.
 pub fn track_window_activity<V: 'static>(window: &mut Window, cx: &mut Context<V>) {
+    let id = window.window_handle().window_id();
+    if !cx.default_global::<TrackedWindows>().0.insert(id) {
+        return;
+    }
     set_app_active(window.is_window_active() || cx.active_window().is_some());
     cx.observe_window_activation(window, |_, window, cx| {
-        let changed = if window.is_window_active() {
+        let mut needs_refresh = if window.is_window_active() {
             set_app_active(true)
         } else if cx.active_window().is_none() {
             set_app_active(false)
         } else {
             false
         };
-        if changed {
+        let prev_reduce = cx.reduce_motion();
+        gpui_kit::base::apply_system_reduce_motion(cx);
+        if cx.reduce_motion() != prev_reduce {
+            needs_refresh = true;
+        }
+        if needs_refresh {
             cx.refresh_windows();
         }
     })
@@ -212,7 +251,11 @@ pub fn pulse_if<E: IntoElement + Styled + 'static>(
 ) -> AnyElement {
     if enabled {
         element
-            .with_animation(id, animation.repeat().with_max_fps(PULSE_MAX_FPS), animator)
+            .with_animation(
+                id,
+                animation.repeat_synced().with_max_fps(PULSE_MAX_FPS),
+                animator,
+            )
             .into_any_element()
     } else {
         animator(element, rest).into_any_element()

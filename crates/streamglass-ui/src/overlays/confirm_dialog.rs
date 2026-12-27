@@ -13,19 +13,17 @@ use std::collections::VecDeque;
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{FocusTrapElement as _, FocusableExt as _};
-use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, Global, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div,
+    KeyDownEvent, ParentElement as _, SharedString, Styled as _, Window, div,
 };
 
 use super::OverlayHost;
 use crate::components::{DialogFooter, focus_ring_shadow};
 use crate::state::{ActiveOverlay, ClosingConfirm};
-use crate::theme::{metrics, radii, space, typography};
+use crate::theme::{metrics, space, typography};
 use crate::windows::ui;
 
 /// Horizontal padding of the footer buttons: an optical value tied to the 30px button height.
@@ -162,6 +160,14 @@ impl<F> ConfirmQueue<F> {
 struct ConfirmState(ConfirmQueue);
 impl Global for ConfirmState {}
 
+/// Returns whether the queued confirm dialog `id` is destructive.
+#[must_use]
+pub(super) fn is_confirm_danger(id: &str, cx: &App) -> Option<bool> {
+    cx.try_global::<ConfirmState>()
+        .and_then(|s| s.0.get(id))
+        .map(|r| r.danger)
+}
+
 /// Ask for confirmation in the main window; `on_result` runs once with the answer.
 /// Returns the request id (`ActiveOverlay::Confirm { id }`).
 pub fn confirm(
@@ -264,7 +270,6 @@ impl OverlayHost {
         let cancel_btn = Button::new("confirm-cancel")
             .px(px(BUTTON_PX))
             .label(SharedString::from(request.cancel_label.clone()))
-            .disabled(closing)
             .focus_ring(false)
             .when(!closing, |b| {
                 b.track_focus(&self.confirm_cancel_focus)
@@ -274,59 +279,20 @@ impl OverlayHost {
                         resolve(&cancel_id, ConfirmOutcome::Cancelled, window, cx);
                     })
             });
-        let ok_btn: AnyElement = if request.danger {
-            // `.danger-button` (`confirm-dialog.css`): danger text, 45% tinted
-            // border and a 10% (18% on hover) danger fill.
-            let (text, border, fill, hover) = (
-                p.danger.to_hsla(),
-                p.danger.mix(p.line_strong, 45.0).to_hsla(),
-                p.danger.mix(p.bg, 10.0).to_hsla(),
-                p.danger.mix(p.bg, 18.0).to_hsla(),
-            );
-            let pressed = p.danger.mix(p.bg, 28.0).to_hsla();
-            div()
-                .id("confirm-ok")
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(30.0))
-                .px(px(BUTTON_PX))
-                .rounded(px(radii::BUTTON))
-                .border_1()
-                .border_color(border)
-                .bg(fill)
-                .text_color(text)
-                .text_size(px(typography::BASE))
-                .child(SharedString::from(request.confirm_label.clone()))
-                .when(!closing, |d| {
-                    d.track_focus(&self.confirm_ok_focus)
-                        .tab_index(0)
-                        .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .active(move |s| s.bg(pressed))
-                        .on_click(move |_, window, cx| {
-                            resolve(&ok_id, ConfirmOutcome::Confirmed, window, cx);
-                        })
-                })
-                .into_any_element()
-        } else {
-            Button::new("confirm-ok")
-                .px(px(BUTTON_PX))
-                .label(SharedString::from(request.confirm_label.clone()))
-                .primary()
-                .disabled(closing)
-                .focus_ring(false)
-                .when(!closing, |b| {
-                    b.track_focus(&self.confirm_ok_focus)
-                        .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
-                        .cursor_pointer()
-                        .on_click(move |_, window, cx| {
-                            resolve(&ok_id, ConfirmOutcome::Confirmed, window, cx);
-                        })
-                })
-                .into_any_element()
-        };
+        let ok_btn = Button::new("confirm-ok")
+            .px(px(BUTTON_PX))
+            .label(SharedString::from(request.confirm_label.clone()))
+            .when(request.danger, Button::danger)
+            .when(!request.danger, Button::primary)
+            .focus_ring(false)
+            .when(!closing, |b| {
+                b.track_focus(&self.confirm_ok_focus)
+                    .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        resolve(&ok_id, ConfirmOutcome::Confirmed, window, cx);
+                    })
+            });
         let dialog = Self::dialog_card(metrics::CONFIRM_WIDTH, !closing, window, cx)
             .child(
                 div()
@@ -344,7 +310,7 @@ impl OverlayHost {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(ui::icon(IconName::TriangleAlert, 17.0, p.danger)),
+                                .child(ui::icon(IconName::TriangleAlert, 16.0, p.danger)),
                         )
                     })
                     .child(

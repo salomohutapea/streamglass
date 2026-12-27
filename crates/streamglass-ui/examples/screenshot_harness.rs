@@ -15,13 +15,15 @@
 //!   directory that is removed on exit.
 //! - Windows are built directly (never through `window_manager::open_route`), so nothing can open
 //!   on the user's display, and a running `Streamglass.app` is never touched.
-//! - The only library changes the harness needs are four `#[cfg(feature = "screenshot-harness")]`
+//! - The only library changes the harness needs are five `#[cfg(feature = "screenshot-harness")]`
 //!   accessors: `WorkbenchRoot::harness_sidebar`, `Sidebar::harness_open_editor`,
-//!   `Sidebar::harness_toggle_expanded` and `RuleEditorWindow::harness_begin_edit`. Behavior is unchanged.
+//!   `Sidebar::harness_toggle_expanded`, `RuleEditorWindow::harness_begin_edit` and
+//!   `RuleEditorWindow::harness_cancel_edit`. Behavior is unchanged.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{
@@ -50,6 +52,7 @@ use streamglass_ui::overlays::OverlayHost;
 use streamglass_ui::prefs::{ColumnId, DeviceIcon, DeviceLabel, InspectorPosition, UiPreferences};
 use streamglass_ui::state::{
     ActiveOverlay, AppStore, ExtraCondition, InspectorTab, Joiner, MatchMode, SearchScope,
+    SelectionInput,
 };
 use streamglass_ui::theme::{ThemeMode, WindowKind, apply_streamglass_theme};
 use streamglass_ui::windows::{AboutWindow, ConnectDeviceWindow, SettingsWindow, ToolsWindow};
@@ -83,6 +86,8 @@ struct HarnessBridge {
     sessions: Vec<CaptureSessionMeta>,
     workspaces: WorkspaceList,
     jobs: Value,
+    /// Return empty rule, field and session lists, for the Tools empty states.
+    empty_tools: AtomicBool,
 }
 
 impl HarnessBridge {
@@ -105,6 +110,7 @@ impl HarnessBridge {
             sessions: fixtures::sessions(),
             workspaces: fixtures::workspaces(),
             jobs: fixtures::repeat_jobs(),
+            empty_tools: AtomicBool::new(false),
         }
     }
 
@@ -121,9 +127,15 @@ impl UiBackendBridge for HarnessBridge {
         Ok(self.snapshot.lock().clone())
     }
     fn get_traffic_tools(&self) -> BridgeResult<TrafficRulesConfig> {
+        if self.empty_tools.load(Ordering::Relaxed) {
+            return Ok(TrafficRulesConfig::default());
+        }
         Ok(self.traffic_tools.clone())
     }
     fn get_productivity(&self) -> BridgeResult<ProductivityConfig> {
+        if self.empty_tools.load(Ordering::Relaxed) {
+            return Ok(ProductivityConfig::default());
+        }
         Ok(self.productivity.clone())
     }
     fn get_codecs(&self) -> BridgeResult<Vec<CodecProfile>> {
@@ -1351,6 +1363,8 @@ impl Harness {
         );
         cx.update(|cx| {
             gpui_kit::init(cx);
+            // Entrance animations render their end state, so panes never capture mid-fade.
+            cx.set_reduce_motion(true);
             let shared: SharedBridge = bridge.clone();
             streamglass_ui::init_streamglass(shared, cx);
         });
@@ -1452,6 +1466,16 @@ impl Harness {
             .update_window(handle, |_, window, cx| window.draw(cx).clear(cx));
     }
 
+    /// Advance time and draw as the display's frame callback would. Offscreen windows get no such
+    /// callback, so a running transition needs its next frame requested here.
+    fn animation_frame(&mut self, handle: AnyWindowHandle, step: Duration) {
+        self.cx.advance_clock(step);
+        let _ = self
+            .cx
+            .update_window(handle, |_, window, _| window.refresh());
+        self.draw(handle);
+    }
+
     fn close(&mut self, handle: AnyWindowHandle) {
         let _ = self
             .cx
@@ -1461,6 +1485,11 @@ impl Harness {
 
     fn shoot(&mut self, name: &str, handle: AnyWindowHandle) -> Result<(), String> {
         self.settle(handle);
+        self.capture(name, handle)
+    }
+
+    /// Save the window as it is now, without letting running animations finish.
+    fn capture(&mut self, name: &str, handle: AnyWindowHandle) -> Result<(), String> {
         let image = self
             .cx
             .update_window(handle, |_, window, cx| {
@@ -1583,6 +1612,20 @@ fn run_scenes(h: &mut Harness) {
         main_size,
         dark,
         empty(),
+        |_| {},
+        |_, _| {},
+    );
+    let mut port_taken = empty();
+    {
+        let settings = Arc::make_mut(&mut port_taken.settings);
+        settings.proxy_running = false;
+        settings.proxy_error = "Could not listen on port 9090.".into();
+    }
+    h.main_scene(
+        "01b-main-port-in-use",
+        main_size,
+        dark,
+        port_taken,
         |_| {},
         |_, _| {},
     );
@@ -1717,8 +1760,8 @@ fn run_scenes(h: &mut Harness) {
             move |s| {
                 select(s, &[REC_BOOKING], REC_BOOKING);
                 s.prefs.sidebar_width = width;
-                // The Devices section is collapsed by default; open it so the row editor is visible.
-                s.prefs.sidebar_sections.devices = true;
+                // `true` means collapsed; keep Devices open so the row and its editor are visible.
+                s.prefs.sidebar_sections.devices = false;
                 s.prefs.device_labels.insert(
                     IOS_ID.into(),
                     DeviceLabel {
@@ -1740,6 +1783,64 @@ fn run_scenes(h: &mut Harness) {
             },
         );
     }
+    // Names use the full row at rest; the hovered row alone makes room for its actions.
+    for (name, y) in [
+        ("11c-main-sidebar-hover-device", 489.0_f32),
+        ("11d-main-sidebar-hover-domain", 720.0),
+    ] {
+        h.main_scene(
+            name,
+            main_size,
+            dark,
+            pop(),
+            |s| {
+                select(s, &[REC_BOOKING], REC_BOOKING);
+                for (id, label) in [
+                    (IOS_ID, "QA iPhone 16 Pro with a long name"),
+                    ("192.168.1.42", "Shared Android tablet, meeting room"),
+                ] {
+                    s.prefs.device_labels.insert(
+                        id.into(),
+                        DeviceLabel {
+                            name: label.into(),
+                            color: "#4f9cff".into(),
+                            icon: DeviceIcon::Ios,
+                        },
+                    );
+                }
+            },
+            move |h, main| {
+                h.settle(main.handle);
+                h.cx.simulate_mouse_move(
+                    main.handle,
+                    point(px(80.0), px(y)),
+                    None,
+                    Modifiers::default(),
+                );
+                h.cx.run_until_parked();
+            },
+        );
+    }
+    // Scrolled to its end, the sidebar must show the whole last row.
+    h.main_scene(
+        "11e-main-sidebar-scrolled-end",
+        (1100.0, 560.0),
+        dark,
+        pop(),
+        |s| select(s, &[REC_BOOKING], REC_BOOKING),
+        |h, main| {
+            h.settle(main.handle);
+            h.cx.simulate_event(
+                main.handle,
+                ScrollEvent {
+                    position: point(px(80.0), px(300.0)),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-5000.0))),
+                    ..Default::default()
+                },
+            );
+            h.cx.run_until_parked();
+        },
+    );
     h.main_scene(
         "12-main-bulk-and-columns",
         main_size,
@@ -1754,6 +1855,19 @@ fn run_scenes(h: &mut Harness) {
             h.cx.run_until_parked();
             let _ = main;
         },
+    );
+    // Selection bar in a narrow table (icons only), with columns wider than the table.
+    h.main_scene(
+        "12b-main-bulk-narrow",
+        (900.0, 700.0),
+        dark,
+        pop(),
+        |s| {
+            s.prefs.inspector_position = InspectorPosition::Right;
+            let ids = ["rec-0001", "rec-0002", "rec-0003"];
+            select(s, &ids, "rec-0003");
+        },
+        |_, _| {},
     );
     h.main_scene(
         "13-main-domain-expanded",
@@ -1829,7 +1943,7 @@ fn run_scenes(h: &mut Harness) {
     h.view_scene(
         "22-breakpoints-list",
         WindowKind::Breakpoints,
-        (1040.0, 760.0),
+        (1100.0, 760.0),
         dark,
         pop(),
         |_| {},
@@ -1839,7 +1953,7 @@ fn run_scenes(h: &mut Harness) {
     h.view_scene(
         "23-breakpoints-split-detail",
         WindowKind::Breakpoints,
-        (1040.0, 760.0),
+        (1100.0, 760.0),
         dark,
         pop(),
         |_| {},
@@ -1852,10 +1966,117 @@ fn run_scenes(h: &mut Harness) {
             h.cx.run_until_parked();
         },
     );
+    // The Cancel / Save bar appears once there is something to save.
+    h.view_scene(
+        "23f-breakpoints-unsaved",
+        WindowKind::Breakpoints,
+        (1100.0, 760.0),
+        dark,
+        pop(),
+        |_| {},
+        |window, cx| RuleEditorWindow::new(RuleEditorMode::Breakpoints, None, window, cx),
+        |h, handle, view| {
+            let view = view.clone();
+            let _ = h.cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.harness_begin_edit("bp-1", window, cx);
+                    v.harness_edit_draft(|rule| rule.enabled = Some(false), cx);
+                })
+            });
+            h.cx.run_until_parked();
+        },
+    );
+    // Several rules selected, with the detail pane open and closed.
+    for (name, width, editing) in [
+        ("23g-breakpoints-multi-select", 1100.0_f32, false),
+        ("23h-breakpoints-multi-select-split", 1100.0, true),
+        ("23i-breakpoints-multi-select-narrow", 900.0, true),
+    ] {
+        h.view_scene(
+            name,
+            WindowKind::Breakpoints,
+            (width, 760.0),
+            dark,
+            pop(),
+            |_| {},
+            |window, cx| RuleEditorWindow::new(RuleEditorMode::Breakpoints, None, window, cx),
+            move |h, handle, view| {
+                let view = view.clone();
+                let _ = h.cx.update_window(handle, |_, window, cx| {
+                    view.update(cx, |v, cx| {
+                        if editing {
+                            v.harness_begin_edit("bp-1", window, cx);
+                        }
+                        v.harness_select(SelectionInput::SelectAll, cx);
+                    })
+                });
+                h.cx.run_until_parked();
+            },
+        );
+    }
+    // Cancel slides the detail pane out; afterwards the list is back on its wide columns.
+    h.scene("23d-breakpoints-pane-closing", |h| {
+        h.reset(dark, pop(), Box::new(|_| {}));
+        let (handle, view) = h.open_view(WindowKind::Breakpoints, 1000.0, 760.0, |window, cx| {
+            RuleEditorWindow::new(RuleEditorMode::Breakpoints, None, window, cx)
+        });
+        h.settle(handle);
+        let _ = h.cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| v.harness_begin_edit("bp-1", window, cx))
+        });
+        h.settle(handle);
+        // Motion is off for every other scene; this one shows the slide itself.
+        h.cx.update(|cx| cx.set_reduce_motion(false));
+        h.draw(handle);
+        let _ = h.cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| v.harness_cancel_edit(window, cx))
+        });
+        let frame = Duration::from_millis(8);
+        h.animation_frame(handle, Duration::ZERO);
+        let mut result = Ok(());
+        for step in 1..=3 {
+            for _ in 0..2 {
+                h.animation_frame(handle, frame);
+            }
+            result = result.and(h.capture(&format!("23d-breakpoints-pane-closing-{step}"), handle));
+        }
+        // 400 ms covers the slide (140 ms) and the column glide it triggers (120 ms).
+        for _ in 0..50 {
+            h.animation_frame(handle, frame);
+        }
+        result = result.and(h.capture("23e-breakpoints-pane-closed", handle));
+        h.cx.update(|cx| cx.set_reduce_motion(true));
+        h.close(handle);
+        result
+    });
+    // Pickers in the rule form must float over the form instead of pushing it down.
+    for (name, x, y) in [
+        ("23b-breakpoints-method-open", 790.0_f32, 277.0_f32),
+        ("23c-breakpoints-folder-open", 880.0, 214.0),
+    ] {
+        h.view_scene(
+            name,
+            WindowKind::Breakpoints,
+            (1100.0, 760.0),
+            dark,
+            pop(),
+            |_| {},
+            |window, cx| RuleEditorWindow::new(RuleEditorMode::Breakpoints, None, window, cx),
+            move |h, handle, view| {
+                let view = view.clone();
+                let _ = h.cx.update_window(handle, |_, window, cx| {
+                    view.update(cx, |v, cx| v.harness_begin_edit("bp-1", window, cx))
+                });
+                h.settle(handle);
+                h.cx.simulate_click(handle, point(px(x), px(y)), Modifiers::default());
+                h.cx.run_until_parked();
+            },
+        );
+    }
     h.view_scene(
         "24-breakpoints-seeded",
         WindowKind::Breakpoints,
-        (1040.0, 760.0),
+        (1100.0, 760.0),
         dark,
         pop(),
         |_| {},
@@ -1872,7 +2093,7 @@ fn run_scenes(h: &mut Harness) {
     h.view_scene(
         "25-scripts-list",
         WindowKind::Scripts,
-        (1040.0, 820.0),
+        (1100.0, 820.0),
         dark,
         pop(),
         |_| {},
@@ -1882,7 +2103,7 @@ fn run_scenes(h: &mut Harness) {
     h.view_scene(
         "26-scripts-split-detail",
         WindowKind::Scripts,
-        (1040.0, 820.0),
+        (1100.0, 820.0),
         dark,
         pop(),
         |_| {},
@@ -2061,6 +2282,41 @@ fn run_scenes(h: &mut Harness) {
         |window, cx| ToolsWindow::new(Some(ToolId::MapLocal), window, cx),
         |_, _, _| {},
     );
+    // Empty states in a narrow window, where the explanation wraps to two centered lines.
+    h.bridge.empty_tools.store(true, Ordering::Relaxed);
+    for (name, tool) in [
+        ("59c-tools-rewrite-empty", ToolId::Rewrite),
+        ("59d-tools-custom-fields-empty", ToolId::CustomFields),
+        ("59e-tools-assertions-empty", ToolId::Assertions),
+    ] {
+        h.view_scene(
+            name,
+            WindowKind::Tools,
+            (720.0, 700.0),
+            dark,
+            pop(),
+            |_| {},
+            move |window, cx| ToolsWindow::new(Some(tool), window, cx),
+            |_, _, _| {},
+        );
+    }
+    h.bridge.empty_tools.store(false, Ordering::Relaxed);
+    // The update banner must sit below the header, clear of the window buttons.
+    h.view_scene(
+        "59b-tools-update-banner",
+        WindowKind::Tools,
+        (1100.0, 780.0),
+        dark,
+        pop(),
+        |s| {
+            s.update = Some(UpdateInfo {
+                version: "9.9.9".to_string(),
+                url: "https://example.com/release".to_string(),
+            });
+        },
+        |window, cx| ToolsWindow::new(Some(ToolId::Compare), window, cx),
+        |_, _, _| {},
+    );
 
     // --- overlays (main window) -------------------------------------------------------------
     let overlay = |h: &mut Harness,
@@ -2127,7 +2383,7 @@ fn run_scenes(h: &mut Harness) {
             h.cx.update(|cx| {
                 streamglass_ui::overlays::confirm(
                     streamglass_ui::overlays::ConfirmRequest::new(
-                        "Delete all captured requests?",
+                        "Delete captured requests?",
                         "Delete",
                     )
                     .message("This cannot be undone.")
@@ -2218,6 +2474,57 @@ fn run_scenes(h: &mut Harness) {
             h.cx.advance_clock(Duration::from_millis(700));
             h.cx.run_until_parked();
         },
+    );
+
+    // --- deck additions ---------------------------------------------------------------------
+    // `18-inspector-events-sse` only sets the store tab; the panel applies it on `select_tab`,
+    // so this variant sends the real shortcut (Cmd-4) to show the SSE event list.
+    h.main_scene(
+        "18b-inspector-sse-tab",
+        main_size,
+        dark,
+        pop(),
+        |s| select(s, &[REC_SSE], REC_SSE),
+        |h, main| {
+            h.settle(main.handle);
+            h.cx.simulate_keystrokes(main.handle, "cmd-4");
+            h.settle(main.handle);
+        },
+    );
+    // Custom fields column filled with synthetic extracted values (same shape the engine emits).
+    let mut with_fields = pop();
+    {
+        let mut rows = (*with_fields.records).clone();
+        for row in &mut rows {
+            let fields = if row.url.contains("/v2/bookings") {
+                Some(vec![json!({"name": "Booking ref", "values": ["BK-20481"]})])
+            } else if row.url.contains("/flights/") {
+                Some(vec![json!({"name": "Search ID", "values": ["sr-7f3a91"]})])
+            } else if row.url.contains("/v2/cart") {
+                Some(vec![json!({"name": "Cart ID", "values": ["ct-5521"]})])
+            } else if row.url.contains("/v2/promotions") {
+                Some(vec![json!({"name": "Search ID", "values": ["sr-7f3a91"]})])
+            } else {
+                None
+            };
+            if fields.is_some() {
+                let mut updated = (**row).clone();
+                updated.fields = fields;
+                *row = Arc::new(updated);
+            }
+        }
+        with_fields.records = Arc::new(rows);
+    }
+    h.main_scene(
+        "69-main-custom-fields",
+        main_size,
+        dark,
+        with_fields,
+        |s| {
+            select(s, &[REC_BOOKING], REC_BOOKING);
+            s.prefs.fields_column_shown = true;
+        },
+        |_, _| {},
     );
 }
 

@@ -27,6 +27,8 @@ use crate::runner::PlatformError;
 pub use crate::cert::{PublicCertificate, certificate_fingerprint, parse_public_certificate};
 
 const MAX_URL: usize = 256;
+/// How long open setup-page connections may take to finish when the page stops.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Ports commonly used by local dev servers (Metro, Expo, Vite, webpack, Rails, Flask, Jupyter).
 pub const DEV_SERVER_PORTS: [u16; 14] = [
@@ -795,7 +797,15 @@ impl SetupSite {
             if let Some(tx) = srv.shutdown_tx.take() {
                 let _ = tx.send(());
             }
-            let _ = srv.task.await;
+            // A phone that keeps its connection open must not hold up quitting or a settings
+            // change, so the page gets a moment to finish and is then closed.
+            if tokio::time::timeout(STOP_TIMEOUT, &mut srv.task)
+                .await
+                .is_err()
+            {
+                srv.task.abort();
+                let _ = srv.task.await;
+            }
         }
     }
 

@@ -371,3 +371,33 @@ fn qr_matrix_and_svg_generation() {
     assert!(svg.starts_with("<svg "));
     assert!(svg.contains("</svg>"));
 }
+
+#[tokio::test]
+async fn a_phone_holding_a_connection_open_does_not_delay_closing() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let handler = Arc::new(SetupHandler::new(
+        Arc::new(|| Box::pin(async { Ok(sample_pem()) })),
+        Arc::new(|| vec!["127.0.0.1".into()]),
+        Arc::new(|| 9090),
+        Arc::new(move || port),
+    ));
+    let site = SetupSite::new(handler, "127.0.0.1");
+    site.sync(true, port).await;
+    let mut phone = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    // Half a request: the server keeps waiting for the rest.
+    phone
+        .write_all(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 10\r\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), site.close())
+        .await
+        .expect("closing is bounded");
+    assert!(!site.status().running);
+    assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+}

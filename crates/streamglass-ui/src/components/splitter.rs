@@ -11,12 +11,12 @@ use crate::zoom::{self, px};
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::{
     App, AppContext as _, Context, Div, ElementId, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, MouseButton, Pixels, Point, Render, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Window, div,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Point, Render, Role, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
-use super::primitives::focus_ring_shadow;
-use crate::theme::{StreamglassPalette, metrics};
+use super::primitives::{TooltipText as _, focus_ring_shadow};
+use crate::theme::{Color, StreamglassPalette, metrics};
 
 /// Which way the handle resizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +166,9 @@ pub struct Splitter {
     axis: SplitterAxis,
     thickness: f32,
     dragging: bool,
+    hairline: bool,
+    keyboard_focused: bool,
+    tooltip: Option<SharedString>,
     focus: Option<FocusHandle>,
     key_context: Option<&'static str>,
     on_reset: Option<ResetHandler>,
@@ -180,6 +183,9 @@ impl Splitter {
             axis,
             thickness: axis.default_thickness(),
             dragging: false,
+            hairline: false,
+            keyboard_focused: false,
+            tooltip: None,
             focus: None,
             key_context: None,
             on_reset: None,
@@ -193,10 +199,32 @@ impl Splitter {
         self
     }
 
+    /// Render a centered 1px hairline inside an expanded hit box (at least 8px wide/tall),
+    /// thickening to 2px accent on hover, press, drag, or keyboard focus.
+    #[must_use]
+    pub fn hairline(mut self) -> Self {
+        self.hairline = true;
+        self
+    }
+
     /// Paint the accent highlight while a drag is in flight.
     #[must_use]
     pub fn dragging(mut self, dragging: bool) -> Self {
         self.dragging = dragging;
+        self
+    }
+
+    /// Paint the focused hairline/wash when the handle holds keyboard focus.
+    #[must_use]
+    pub fn keyboard_focused(mut self, focused: bool) -> Self {
+        self.keyboard_focused = focused;
+        self
+    }
+
+    /// Attach a tooltip to the splitter handle.
+    #[must_use]
+    pub fn tooltip_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
         self
     }
 
@@ -235,18 +263,80 @@ impl Splitter {
         // Pressed / dragging reads stronger than hover so the grab is acknowledged immediately.
         let pressed = palette.splitter_active().to_hsla();
         let focus_bg = palette.splitter_hover().to_hsla();
-        let idle = if self.dragging {
-            palette.splitter_active()
+        let group_name: SharedString = format!("splitter-group-{}", self.id).into();
+        let active = self.dragging || self.keyboard_focused;
+        let thickness = if self.hairline {
+            self.thickness.max(metrics::COLUMN_RESIZER_WIDTH)
         } else {
-            palette.line
-        }
-        .to_hsla();
-        let mut handle = div().id(self.id).flex_none().bg(idle);
-        handle = if vertical {
-            handle.w(px(self.thickness)).h_full().cursor_col_resize()
-        } else {
-            handle.h(px(self.thickness)).w_full().cursor_row_resize()
+            self.thickness
         };
+        let mut handle = div().id(self.id.clone()).role(Role::Splitter).flex_none();
+        if self.hairline {
+            let accent = palette.accent.to_hsla();
+            let focus_wash = palette.accent.opacity(0.12).to_hsla();
+            let idle_line = if active {
+                accent
+            } else {
+                palette.line.to_hsla()
+            };
+            let line_id = (self.id, "hairline");
+            let line_el = if vertical {
+                div()
+                    .id(line_id)
+                    .w(px(if active { 2.0 } else { 1.0 }))
+                    .h_full()
+                    .bg(idle_line)
+                    .group_hover(group_name.clone(), move |s| s.w(px(2.0)).bg(accent))
+            } else {
+                div()
+                    .id(line_id)
+                    .h(px(if active { 2.0 } else { 1.0 }))
+                    .w_full()
+                    .bg(idle_line)
+                    .group_hover(group_name.clone(), move |s| s.h(px(2.0)).bg(accent))
+            };
+            handle = handle
+                .group(group_name)
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if active {
+                    focus_wash
+                } else {
+                    Color::TRANSPARENT.to_hsla()
+                })
+                .child(line_el)
+                .hover(move |style| style.bg(focus_wash))
+                .active(move |style| style.bg(pressed.opacity(0.28)))
+                .focus_visible(move |style| {
+                    style
+                        .bg(focus_wash)
+                        .shadow(focus_ring_shadow(&palette_copy))
+                });
+        } else {
+            let idle = if active {
+                palette.splitter_active()
+            } else {
+                palette.line
+            }
+            .to_hsla();
+            handle = handle
+                .bg(idle)
+                .hover(move |style| style.bg(hover))
+                .active(move |style| style.bg(pressed))
+                // Keyboard focus (arrow keys resize) must be visible, not only on hover.
+                .focus_visible(move |style| {
+                    style.bg(focus_bg).shadow(focus_ring_shadow(&palette_copy))
+                });
+        }
+        handle = if vertical {
+            handle.w(px(thickness)).h_full().cursor_col_resize()
+        } else {
+            handle.h(px(thickness)).w_full().cursor_row_resize()
+        };
+        if let Some(tooltip) = self.tooltip {
+            handle = handle.tooltip_text(tooltip);
+        }
         if let Some(context) = self.key_context {
             handle = handle.key_context(context);
         }
@@ -262,14 +352,9 @@ impl Splitter {
         if let Some(reset) = self.on_reset {
             handle = handle.on_double_click(move |_, window, cx| reset(window, cx));
         }
-        handle
-            .hover(move |style| style.bg(hover))
-            .active(move |style| style.bg(pressed))
-            // Keyboard focus (arrow keys resize) must be visible, not only on hover.
-            .focus_visible(move |style| style.bg(focus_bg).shadow(focus_ring_shadow(&palette_copy)))
-            .on_drag(payload, |_, _, _, cx: &mut App| -> Entity<SplitterGhost> {
-                cx.new(|_| SplitterGhost)
-            })
+        handle.on_drag(payload, |_, _, _, cx: &mut App| -> Entity<SplitterGhost> {
+            cx.new(|_| SplitterGhost)
+        })
     }
 }
 

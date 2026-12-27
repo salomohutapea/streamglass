@@ -9,7 +9,9 @@
 //!    the extra AND/OR condition rows. Engine search runs 250ms after typing.
 //! 4. "Showing N of M · …" summary with "Clear all", plus the incomplete-retained-content warning.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,10 +24,10 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    linear_color_stop, linear_gradient, point,
+    App, AppContext as _, Bounds, Context, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    Toggled, Window, div, linear_color_stop, linear_gradient, point,
 };
 use streamglass_core::{SavedFilter, StateRow};
 
@@ -34,7 +36,8 @@ use super::toolbar::{close_filter, search_filter_active};
 use crate::actions::{AddFilterCondition, DismissFilter, contexts};
 use crate::bridge::ToolId;
 use crate::components::{
-    GlassSpec, fade_slide_down, glass, glass_capsule, glass_scope_begin, glass_scope_sweep,
+    GlassSpec, fade_slide_down, focusable_button, focusable_button_inset, glass, glass_capsule,
+    glass_scope_begin, glass_scope_sweep,
 };
 use crate::prefs::InspectorPosition;
 use crate::state::{
@@ -43,7 +46,8 @@ use crate::state::{
     TrafficFilters,
 };
 use crate::theme::{
-    ActiveStreamglassTheme, Color, StreamglassPalette, metrics, motion, radii, space, typography,
+    ActiveStreamglassTheme, Color, StreamglassPalette, alpha, metrics, motion, radii, space,
+    typography,
 };
 
 /// Filter text limit (`maxLength={1024}`).
@@ -630,6 +634,7 @@ pub struct FilterBar {
     quick_scroll: ScrollHandle,
     last_quick_max_x: f32,
     hover: common::HoverExpandTracker,
+    columns_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     search_task: Option<Task<()>>,
     search_indicator_task: Option<Task<()>>,
     schedule: SearchScheduleState,
@@ -676,6 +681,7 @@ impl FilterBar {
             quick_scroll: ScrollHandle::new(),
             last_quick_max_x: 0.0,
             hover: common::HoverExpandTracker::calm(),
+            columns_bounds: Rc::new(Cell::new(None)),
             search_task: None,
             search_indicator_task: None,
             schedule: SearchScheduleState::new(last_revision),
@@ -947,26 +953,28 @@ impl FilterBar {
                                 .truncate()
                                 .child(SharedString::from(format!("Domain: {domain_label}"))),
                         )
-                        .child(
+                        .child(focusable_button_inset(
                             div()
                                 .id("domain-chip-clear")
-                                .size(px(18.))
+                                .size(px(metrics::ROW_ACTION_SIZE))
                                 .flex()
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
                                 .cursor_pointer()
+                                .aria_label("Clear domain filter")
                                 .hover(move |s| s.bg(hover_bg))
                                 .active(move |s| s.bg(press_bg))
                                 .tooltip_text("Clear domain filter")
                                 .on_click(|_, _, cx| {
                                     common::update_store(cx, false, |s, _| s.filters.domain = None)
                                 })
-                                .child(icon(IconName::X, 12., palette.text_secondary)),
-                        ),
+                                .child(icon(IconName::X, metrics::ICON_SM, palette.text_secondary)),
+                            palette,
+                        )),
                 ),
-            "domain-chip-in",
+            SharedString::from(format!("domain-chip-in-{domain_label}")),
             motion::MENU_SLIDE_PX,
             motion::FAST_MS,
         ))
@@ -980,52 +988,80 @@ impl FilterBar {
         palette: &StreamglassPalette,
         on_click: impl Fn(&mut gpui_kit::App) + 'static,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let sel_hover = palette.selection_hover.to_hsla();
+        let pressed_hover = palette.selection_hover;
+        Self::pill_with_hover(id, label, count, pressed, pressed_hover, palette, on_click)
+    }
+
+    /// [`Self::pill`] with its own fill for hovering a pressed pill. An element takes one hover
+    /// style (GPUI asserts on a second), so callers cannot add theirs afterwards.
+    fn pill_with_hover(
+        id: impl Into<gpui_kit::ElementId>,
+        label: SharedString,
+        count: Option<usize>,
+        pressed: bool,
+        pressed_hover: Color,
+        palette: &StreamglassPalette,
+        on_click: impl Fn(&mut gpui_kit::App) + 'static,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let sel_hover = pressed_hover.to_hsla();
         let hover_bg = palette.hover.to_hsla();
         let hover_text = palette.text.to_hsla();
         let press_bg = palette.selection.opacity(0.45).to_hsla();
         let count = count.filter(|&n| n > 0);
-        div()
-            .id(id)
-            .flex_none()
-            .h(px(22.))
-            .px(px(space::MD))
-            .flex()
-            .items_center()
-            .gap(px(space::XS))
-            .rounded_full()
-            .text_size(px(typography::BADGE))
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .whitespace_nowrap()
-            .when_else(
-                pressed,
-                |el| {
-                    el.bg(palette.selection.to_hsla())
-                        .text_color(palette.selection_text.to_hsla())
-                        .hover(move |s| s.bg(sel_hover))
-                        .active(move |s| s.bg(sel_hover))
-                },
-                |el| {
-                    el.text_color(palette.text_secondary.to_hsla())
-                        .hover(move |s| s.bg(hover_bg).text_color(hover_text))
-                        .active(move |s| s.bg(press_bg))
-                },
-            )
-            .on_click(move |_, _, cx| on_click(cx))
-            .child(label)
-            .when_some(count, |el, n| {
-                el.child(
-                    div()
-                        .text_size(px(typography::FOOTER_CHIP))
-                        .when_else(
-                            pressed,
-                            |d| d.opacity(0.78),
-                            |d| d.text_color(palette.muted.to_hsla()),
-                        )
-                        .child(SharedString::from(n.to_string())),
+        let aria = match count {
+            Some(n) => format!("{label} ({n})"),
+            None => label.to_string(),
+        };
+        focusable_button_inset(
+            div()
+                .id(id)
+                .flex_none()
+                .h(px(metrics::CONTROL_SM))
+                .px(px(space::MD))
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .rounded_full()
+                .text_size(px(typography::BADGE))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .aria_label(aria)
+                .aria_toggled(if pressed {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .when_else(
+                    pressed,
+                    |el| {
+                        el.bg(palette.selection.to_hsla())
+                            .text_color(palette.selection_text.to_hsla())
+                            .hover(move |s| s.bg(sel_hover))
+                            .active(move |s| s.bg(sel_hover))
+                    },
+                    |el| {
+                        el.text_color(palette.text_secondary.to_hsla())
+                            .hover(move |s| s.bg(hover_bg).text_color(hover_text))
+                            .active(move |s| s.bg(press_bg))
+                    },
                 )
-            })
+                .on_click(move |_, _, cx| on_click(cx)),
+            palette,
+        )
+        .child(label)
+        .when_some(count, |el, n| {
+            el.child(
+                div()
+                    .text_size(px(typography::FOOTER_CHIP))
+                    .when_else(
+                        pressed,
+                        |d| d.opacity(0.78),
+                        |d| d.text_color(palette.muted.to_hsla()),
+                    )
+                    .child(SharedString::from(n.to_string())),
+            )
+        })
     }
 
     fn render_quick_filters(
@@ -1111,12 +1147,13 @@ impl FilterBar {
                 .into_any_element()
             })
             .collect();
-        let tls_warn_hover = palette.q_warn.mix(Color::TRANSPARENT, 26.0).to_hsla();
-        let tls = Self::pill(
+        let tls_warn_hover = palette.q_warn.mix(Color::TRANSPARENT, 26.0);
+        let tls = Self::pill_with_hover(
             "qf-tls",
             "TLS errors".into(),
             counts.map(QuickFilterCounts::tls_errors),
             quick.tls_errors_only,
+            tls_warn_hover,
             palette,
             set_quick(|q| q.tls_errors_only = !q.tls_errors_only),
         )
@@ -1128,7 +1165,6 @@ impl FilterBar {
                 el.border_color(palette.q_warn.mix(Color::TRANSPARENT, 45.0).to_hsla())
                     .bg(palette.q_warn.mix(Color::TRANSPARENT, 18.0).to_hsla())
                     .text_color(palette.q_warn.to_hsla())
-                    .hover(move |s| s.bg(tls_warn_hover))
             },
             |el| el.border_color(Color::TRANSPARENT.to_hsla()),
         )
@@ -1155,37 +1191,41 @@ impl FilterBar {
                 .id(id)
                 .flex_none()
                 .w(px(metrics::QUICK_FILTER_SCROLL_WIDTH))
-                .h(px(22.))
+                .h(px(metrics::CONTROL_SM))
                 .rounded(px(radii::BUTTON))
                 .flex()
                 .items_center()
                 .justify_center()
                 .tooltip_text(label)
                 .when(enabled, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(chevron_hover_bg))
-                        .active(move |s| s.bg(chevron_press_bg))
-                        .on_click(move |_, window, cx| {
-                            let width = f32::from(scroll.bounds().size.width);
-                            let target = quick_scroll_target(
-                                f32::from(scroll.offset().x),
-                                width,
-                                f32::from(scroll.max_offset().x),
-                                direction,
-                            );
-                            // Scroll offsets are screen pixels.
-                            scroll.set_offset(point(fixed_px(target), scroll.offset().y));
-                            window.refresh();
-                            let _ = entity.update(cx, |_, cx| cx.notify());
-                        })
+                    focusable_button_inset(
+                        el.cursor_pointer()
+                            .aria_label(label)
+                            .hover(move |s| s.bg(chevron_hover_bg))
+                            .active(move |s| s.bg(chevron_press_bg))
+                            .on_click(move |_, window, cx| {
+                                let width = f32::from(scroll.bounds().size.width);
+                                let target = quick_scroll_target(
+                                    f32::from(scroll.offset().x),
+                                    width,
+                                    f32::from(scroll.max_offset().x),
+                                    direction,
+                                );
+                                // Scroll offsets are screen pixels.
+                                scroll.set_offset(point(fixed_px(target), scroll.offset().y));
+                                window.refresh();
+                                let _ = entity.update(cx, |_, cx| cx.notify());
+                            }),
+                        palette,
+                    )
                 })
                 .child(icon(
                     glyph,
-                    13.,
+                    metrics::ICON_SM,
                     if enabled {
                         palette.text_secondary
                     } else {
-                        palette.muted.opacity(0.4)
+                        palette.muted.opacity(alpha::DISABLED)
                     },
                 ))
         };
@@ -1195,8 +1235,13 @@ impl FilterBar {
             .as_ref()
             .and_then(|id| views.iter().find(|v| &v.id == id))
             .map(|v| v.name.clone())
-            .unwrap_or_else(|| "Saved filters…".into())
+            .unwrap_or_else(|| "Saved filters".into())
             .into();
+        let saved_tooltip = if has_matching_view {
+            format!("{saved_label} — apply or manage saved filters")
+        } else {
+            "Apply or manage saved filters".to_string()
+        };
         let menu_views = views.clone();
         let saved = Button::new("saved-view-chooser")
             .label(saved_label)
@@ -1204,11 +1249,11 @@ impl FilterBar {
             .small()
             .dropdown_caret(true)
             .cursor_pointer()
-            .h(px(26.))
+            .h(px(metrics::CONTROL_SM))
             .rounded(px(radii::BUTTON))
             .max_w(px(metrics::SAVED_FILTER_MAX_WIDTH))
             .text_size(px(typography::BADGE))
-            .tooltip("Apply or manage saved filters")
+            .tooltip(saved_tooltip)
             .when_else(
                 has_matching_view,
                 |b| {
@@ -1235,12 +1280,12 @@ impl FilterBar {
                     menu = menu.separator();
                 }
                 menu.item(
-                    PopupMenuItem::new("Save or manage filters…")
+                    PopupMenuItem::new("Save or manage filters")
                         .on_click(|_, _, cx| common::open_tool(ToolId::SavedFilters, None, cx)),
                 )
             });
 
-        let all_hover = palette.accent.mix(Color::TRANSPARENT, 20.0).to_hsla();
+        let all_hover = palette.accent.mix(Color::TRANSPARENT, 20.0);
         div()
             .relative()
             .w_full()
@@ -1284,11 +1329,12 @@ impl FilterBar {
                             .track_scroll(&self.quick_scroll)
                             // `All` is an outlined accent ring with a faint fill, not a solid selection pill.
                             .child(
-                                Self::pill(
+                                Self::pill_with_hover(
                                     "qf-all",
                                     "All".into(),
                                     None,
                                     quick_all_pressed(&quick),
+                                    all_hover,
                                     palette,
                                     |cx| {
                                         common::update_store(cx, false, |s, _| {
@@ -1307,7 +1353,6 @@ impl FilterBar {
                                                 .mix(Color::TRANSPARENT, 12.0)
                                                 .to_hsla())
                                             .text_color(palette.accent.to_hsla())
-                                            .hover(move |s| s.bg(all_hover))
                                     },
                                     |el| el.border_color(Color::TRANSPARENT.to_hsla()),
                                 ),
@@ -1361,6 +1406,8 @@ impl FilterBar {
                         } else {
                             palette.selection.opacity(0.6).to_hsla()
                         };
+                        let columns_bounds = self.columns_bounds.clone();
+                        let columns_click_bounds = self.columns_bounds.clone();
                         let tools_group = div()
                             .flex()
                             .flex_none()
@@ -1369,78 +1416,112 @@ impl FilterBar {
                             .p(px(space::XXS))
                             .rounded_full()
                             .child(
-                                div()
-                                    .id("columns-button")
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(26.))
-                                    .min_w(px(26.))
-                                    .px(px(space::SM))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .text_color(columns_fg.to_hsla())
-                                    .when(self.hover.is_hovered("columns"), |el| el.bg(hover_bg))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .active(move |s| s.bg(active_bg))
-                                    .tooltip_text("Choose table columns")
-                                    .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
-                                        // Pointer position feeds the stationary-cursor reflow guard.
-                                        crate::components::apply_hover(
-                                            this,
-                                            cx,
-                                            |this: &mut FilterBar| &mut this.hover,
-                                            "columns",
-                                            *hovered,
-                                            Some(window.mouse_position()),
-                                        );
-                                    }))
-                                    .on_click(|_, _, cx| {
-                                        super::traffic_table::open_column_menu(None, cx)
-                                    })
-                                    .child(icon(IconName::Columns3, 14., columns_fg))
-                                    .children(self.hover.render_label(
-                                        "columns",
-                                        "Columns",
-                                        space::SM,
-                                        typography::BADGE,
-                                        FontWeight::MEDIUM,
-                                    )),
-                            )
-                            .when(inspector_hidden, |el| {
-                                el.child(
+                                focusable_button(
                                     div()
-                                        .id("show-inspector")
-                                        .size(px(26.))
+                                        .id("columns-button")
+                                        .relative()
                                         .flex()
                                         .flex_none()
                                         .items_center()
                                         .justify_center()
+                                        .h(px(metrics::CONTROL_SM))
+                                        .min_w(px(metrics::CONTROL_SM))
+                                        .px(px(space::SM))
                                         .rounded_full()
                                         .cursor_pointer()
+                                        .aria_label("Choose table columns")
+                                        .text_color(columns_fg.to_hsla())
+                                        .when(self.hover.is_hovered("columns"), |el| {
+                                            el.bg(hover_bg)
+                                        })
                                         .hover(move |s| s.bg(hover_bg))
                                         .active(move |s| s.bg(active_bg))
-                                        .tooltip_text("Show inspector")
-                                        .on_click(|_, _, cx| {
-                                            common::update_store(cx, true, |s, _| {
-                                                s.set_inspector_hidden(false)
-                                            })
-                                        })
-                                        .child(icon(
-                                            if inspector_position == InspectorPosition::Below {
-                                                IconName::PanelBottom
-                                            } else {
-                                                IconName::PanelRight
+                                        .tooltip_text("Choose table columns")
+                                        .on_hover(cx.listener(
+                                            |this, hovered: &bool, window, cx| {
+                                                // Pointer position feeds the stationary-cursor reflow guard.
+                                                crate::components::apply_hover(
+                                                    this,
+                                                    cx,
+                                                    |this: &mut FilterBar| &mut this.hover,
+                                                    "columns",
+                                                    *hovered,
+                                                    Some(window.mouse_position()),
+                                                );
                                             },
-                                            14.,
-                                            columns_fg,
-                                        )),
+                                        ))
+                                        .on_click(move |_, _, cx| {
+                                            match columns_click_bounds.get() {
+                                                Some(bounds) => {
+                                                    super::traffic_table::open_column_menu_at(
+                                                        bounds, cx,
+                                                    );
+                                                }
+                                                None => {
+                                                    super::traffic_table::open_column_menu(
+                                                        None, cx,
+                                                    );
+                                                }
+                                            }
+                                        }),
+                                    palette,
+                                )
+                                .child(icon(IconName::Columns3, metrics::ICON_MD, columns_fg))
+                                .children(self.hover.render_label(
+                                    "columns",
+                                    "Columns",
+                                    space::SM,
+                                    typography::BADGE,
+                                    FontWeight::MEDIUM,
+                                ))
+                                .child(
+                                    gpui_kit::canvas(
+                                        move |bounds, _, _| {
+                                            columns_bounds.set(Some(bounds));
+                                        },
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                ),
+                            )
+                            .when(inspector_hidden, |el| {
+                                el.child(
+                                    focusable_button(
+                                        div()
+                                            .id("show-inspector")
+                                            .size(px(metrics::CONTROL_SM))
+                                            .flex()
+                                            .flex_none()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .aria_label("Show inspector")
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .active(move |s| s.bg(active_bg))
+                                            .tooltip_text("Show inspector")
+                                            .on_click(|_, _, cx| {
+                                                common::update_store(cx, true, |s, _| {
+                                                    s.set_inspector_hidden(false)
+                                                })
+                                            }),
+                                        palette,
+                                    )
+                                    .child(icon(
+                                        if inspector_position == InspectorPosition::Below {
+                                            IconName::PanelBottom
+                                        } else {
+                                            IconName::PanelRight
+                                        },
+                                        metrics::ICON_MD,
+                                        columns_fg,
+                                    )),
                                 )
                             });
                         glass_capsule(
                             "fb-cap-tools",
-                            GlassSpec::chrome_pill("fb", Color::TRANSPARENT, None),
+                            GlassSpec::chrome_pill("fb", palette.raised, Some(palette.line)),
                             tools_group,
                         )
                     }),
@@ -1588,20 +1669,28 @@ impl FilterBar {
             )
             .when(show_clear, |el| {
                 el.child(
-                    div()
-                        .id(clear_id)
-                        .size(px(18.))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(radii::BUTTON))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .active(move |s| s.bg(press_bg))
-                        .tooltip_text("Clear")
-                        .on_click(move |_, window, cx| on_clear(window, cx))
-                        .child(icon(IconName::X, 12., palette.text_secondary)),
+                    focusable_button(
+                        div()
+                            .id(clear_id)
+                            .size(px(metrics::CONTROL_SM))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(radii::BUTTON))
+                            .cursor_pointer()
+                            .aria_label("Clear filter text")
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(press_bg))
+                            .tooltip_text("Clear")
+                            .on_click(move |_, window, cx| on_clear(window, cx)),
+                        palette,
+                    )
+                    .child(icon(
+                        IconName::X,
+                        metrics::ICON_SM,
+                        palette.text_secondary,
+                    )),
                 )
             })
     }
@@ -1626,18 +1715,22 @@ impl FilterBar {
             .rounded(px(radii::BUTTON))
             .tooltip_text(label)
             .when(enabled, |el| {
-                el.cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(press_bg))
-                    .on_click(move |_, window, cx| on_click(window, cx))
+                focusable_button(
+                    el.cursor_pointer()
+                        .aria_label(label)
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(press_bg))
+                        .on_click(move |_, window, cx| on_click(window, cx)),
+                    palette,
+                )
             })
             .child(icon(
                 glyph,
-                14.,
+                metrics::ICON_MD,
                 if enabled {
                     palette.text_secondary
                 } else {
-                    palette.muted.opacity(0.4)
+                    palette.muted.opacity(alpha::DISABLED)
                 },
             ))
     }
@@ -1822,22 +1915,28 @@ impl FilterBar {
                         palette,
                     ))
                     .child(
-                        div()
-                            .id(("cond-remove", index))
-                            .size(px(metrics::FILTER_CONTROL_HEIGHT))
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(radii::BUTTON))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(cond_hover_bg))
-                            .active(move |s| s.bg(cond_press_bg))
-                            .tooltip_text("Remove condition")
-                            .on_click(move |_, window, cx| {
-                                entity.update(cx, |this, cx| this.remove_condition(index, window, cx)).ok();
-                            })
-                            .child(icon(IconName::X, 13., palette.text_secondary)),
+                        focusable_button(
+                            div()
+                                .id(("cond-remove", index))
+                                .size(px(metrics::FILTER_CONTROL_HEIGHT))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(radii::BUTTON))
+                                .cursor_pointer()
+                                .aria_label("Remove condition")
+                                .hover(move |s| s.bg(cond_hover_bg))
+                                .active(move |s| s.bg(cond_press_bg))
+                                .tooltip_text("Remove condition")
+                                .on_click(move |_, window, cx| {
+                                    entity
+                                        .update(cx, |this, cx| this.remove_condition(index, window, cx))
+                                        .ok();
+                                }),
+                            palette,
+                        )
+                        .child(icon(IconName::X, metrics::ICON_MD, palette.text_secondary)),
                     ),
                 ("cond-row", index),
                 motion::MENU_SLIDE_PX,
@@ -1868,15 +1967,17 @@ impl FilterBar {
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
         let s = self.store.read(cx);
-        let warning = s.filters.search.warning.clone();
         let error = s.filters.search.error.clone();
-        if !s.has_active_filters() && warning.is_none() && error.is_none() {
+        let has_filters = s.has_active_filters();
+        if !has_filters && error.is_none() {
             return None;
         }
         let shown = s.displayed_filtered_count();
         let total = s.snapshot.records.len();
         let parts = s.filter_summary_parts();
-        let has_filters = s.has_active_filters();
+        let suffix: String = parts.iter().map(|p| format!(" · {p}")).collect();
+        let shown_label = shown.map_or_else(|| "—".to_string(), |count| count.to_string());
+        let full_summary = format!("Showing {shown_label} of {total}{suffix}");
         let clear_hover = palette.accent.mix(Color::TRANSPARENT, 14.0).to_hsla();
         let clear_active = palette.accent.mix(Color::TRANSPARENT, 22.0).to_hsla();
         Some(
@@ -1899,11 +2000,13 @@ impl FilterBar {
                             .text_color(palette.muted.to_hsla())
                             .child(
                                 div()
+                                    .id("filter-summary-text")
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
                                     .flex()
                                     .gap(px(space::XS))
+                                    .tooltip_text(full_summary)
                                     .child(SharedString::from("Showing"))
                                     .child(match shown {
                                         Some(count) => div()
@@ -1914,47 +2017,32 @@ impl FilterBar {
                                             .text_color(palette.muted.to_hsla())
                                             .child(SharedString::from("—")),
                                     })
-                                    .child(SharedString::from(format!(
-                                        "of {total}{}",
-                                        parts.iter().map(|p| format!(" · {p}")).collect::<String>()
-                                    ))),
+                                    .child(SharedString::from(format!("of {total}{suffix}"))),
                             )
                             .child(
-                                div()
-                                    .id("clear-all-filters")
-                                    .flex_none()
-                                    .px(px(space::SM))
-                                    .py(px(space::XXS))
-                                    .rounded(px(radii::BADGE))
-                                    .cursor_pointer()
-                                    .text_color(palette.accent.to_hsla())
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .hover(move |s| s.bg(clear_hover))
-                                    .active(move |s| s.bg(clear_active))
-                                    .tooltip_text("Reset all active filters")
-                                    .on_click(|_, _, cx| {
-                                        common::update_store(cx, true, |s, _| s.clear_all_filters())
-                                    })
-                                    .child(SharedString::from("Clear all")),
+                                focusable_button_inset(
+                                    div()
+                                        .id("clear-all-filters")
+                                        .flex_none()
+                                        .px(px(space::SM))
+                                        .py(px(space::XXS))
+                                        .rounded(px(radii::BADGE))
+                                        .cursor_pointer()
+                                        .aria_label("Clear all filters")
+                                        .text_color(palette.accent.to_hsla())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .hover(move |s| s.bg(clear_hover))
+                                        .active(move |s| s.bg(clear_active))
+                                        .tooltip_text("Reset all active filters")
+                                        .on_click(|_, _, cx| {
+                                            common::update_store(cx, true, |s, _| {
+                                                s.clear_all_filters()
+                                            })
+                                        }),
+                                    palette,
+                                )
+                                .child(SharedString::from("Clear all")),
                             ),
-                    )
-                })
-                .when_some(warning, |el, warning| {
-                    el.child(
-                        div()
-                            .id("search-warning")
-                            .flex()
-                            .items_center()
-                            .gap(px(space::SM))
-                            .px(px(space::LG))
-                            .py(px(space::XS))
-                            .border_b_1()
-                            .border_color(palette.q_warn.mix(palette.line, 25.0).to_hsla())
-                            .text_size(px(typography::BADGE))
-                            .text_color(palette.q_warn.to_hsla())
-                            .bg(palette.q_warn.mix(Color::TRANSPARENT, 8.0).to_hsla())
-                            .child(icon(IconName::TriangleAlert, 12., palette.q_warn))
-                            .child(div().flex_1().min_w_0().child(SharedString::from(warning))),
                     )
                 })
                 .when_some(error, |el, error| {

@@ -6,23 +6,29 @@
 //! the engine validates JSONPath, the 16384-character field-script limit and stale revisions.
 //! Sessions, repeat jobs and notes act on the engine directly.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Duration;
+
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState,
+    Editor, EditorState, InputEvent, InputState, Textarea, TextareaState,
 };
+use gpui_kit::component::list::ListState;
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, PromptLevel,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, div,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, EventEmitter, FontWeight,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _,
+    PathPromptOptions, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, Window, anchored, canvas, deferred, div,
 };
-use std::collections::HashMap;
 
 use serde_json::{Value, json};
 use streamglass_core::{
@@ -31,16 +37,22 @@ use streamglass_core::{
 };
 
 use super::compare_diff::path_segments;
-use super::tools_window::tool_empty;
+use super::tools_window::{tool_empty, tool_empty_card};
 use super::ui;
 use crate::bridge::ToolId;
 use crate::components::TooltipText as _;
+use crate::components::confirm_in_window;
+use crate::components::dropdown::{
+    METHOD_ANY_LABEL, MethodListDelegate, SelectOption, method_input, method_list_state,
+    method_value_from_label, select_field, select_state,
+};
 use crate::components::editor_support;
-use crate::components::motion::fade_slide_down;
+use crate::components::motion::{fade_in, rotating_chevron};
+use crate::components::text_field;
 use crate::state::{
     ContentType, Joiner, Library, MatchMode, Protocol, SearchScope, TrafficFilters,
 };
-use crate::theme::{RowHighlight, StreamglassPalette, motion, radii, space, typography};
+use crate::theme::{BannerTone, RowHighlight, metrics, motion, radii, space, typography};
 
 /// `FIELD_SCRIPT_LIMIT` (`custom-fields.mjs:22`).
 pub const FIELD_SCRIPT_LIMIT: usize = 16384;
@@ -441,34 +453,44 @@ enum PickTarget {
     Assertion,
 }
 
-/// Small disclosure header (`<details><summary>`).
-pub(super) fn disclosure(
-    id: &'static str,
-    open: bool,
-    label: impl Into<SharedString>,
-    p: &StreamglassPalette,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let text_hover = p.text.to_hsla();
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(space::SM))
-        .py(px(space::XXS))
-        .cursor_pointer()
-        .text_size(px(typography::TOOLBAR_LABEL))
-        .text_color(p.text_secondary.to_hsla())
-        .hover(move |s| s.text_color(text_hover))
-        .child(ui::icon(
-            if open {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            },
-            13.0,
-            p.muted,
-        ))
-        .child(label.into())
+/// Which capture dropdown is being synced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CapturePick {
+    Preview,
+    Repeat,
+    Note,
+}
+
+type CaptureSelectSig = (Vec<(String, Option<u16>)>, Option<String>, bool);
+
+/// Engine-matching range validation for numeric Daily Tools fields.
+#[must_use]
+pub fn validate_u32_range(raw: &str, min: u32, max: u32) -> Result<u32, String> {
+    match raw.trim().parse::<u32>() {
+        Ok(v) if (min..=max).contains(&v) => Ok(v),
+        _ => Err(format!("Enter a number from {min} to {max}.")),
+    }
+}
+
+/// Format a capture row for searchable capture dropdowns.
+#[must_use]
+pub fn capture_dropdown_label(method: &str, status: Option<u16>, url: &str) -> SharedString {
+    match status {
+        Some(code) => format!("{method} {code} {}", short_path(url)).into(),
+        None => format!("{method} {}", short_path(url)).into(),
+    }
+}
+
+/// Shorten a correlation id to 12 chars with an ellipsis when truncated.
+#[must_use]
+pub fn short_correlation_id(id: &str) -> String {
+    let mut chars = id.chars();
+    let head: String = chars.by_ref().take(12).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
 }
 
 fn describe_saved_view(view: &SavedFilter) -> String {
@@ -687,9 +709,12 @@ pub fn repeat_config(
 
 struct LocationRow {
     source: String,
+    source_state: Entity<SelectState<SearchableVec<SelectOption>>>,
     path: Entity<InputState>,
     pattern: Entity<InputState>,
     method: Entity<InputState>,
+    method_list: Entity<ListState<MethodListDelegate>>,
+    _sub: Subscription,
 }
 
 pub struct DailyToolsPanel {
@@ -697,6 +722,8 @@ pub struct DailyToolsPanel {
     config: Option<ProductivityConfig>,
     baseline: Option<ProductivityConfig>,
     revision: u64,
+    external_footer: bool,
+    hydrating: bool,
     busy: bool,
     error: String,
     notice: String,
@@ -704,6 +731,7 @@ pub struct DailyToolsPanel {
     sessions: Vec<CaptureSessionMeta>,
     session_name: Entity<InputState>,
     browsing: Option<(String, String, Vec<Value>)>,
+    browsing_loading: Option<String>,
     // journeys
     journey_paths: Entity<EditorState>,
     journey_headers: Entity<EditorState>,
@@ -712,50 +740,72 @@ pub struct DailyToolsPanel {
     journey_value: Entity<InputState>,
     journeys: Vec<JourneyView>,
     uncorrelated: Vec<JourneyRow>,
+    journeys_loading: bool,
+    detecting_keys: bool,
     updated_at: String,
     settings_open: bool,
     uncorrelated_open: bool,
     suggestions: Option<Vec<KeySuggestion>>,
     suggestion_source: String,
-    // shared capture picker (Custom Fields preview, Repeat, Notes, path picking)
-    pick_query: Entity<InputState>,
+    copied_journey_id: Option<String>,
+    filtered_journey_id: Option<String>,
+    // shared capture dropdowns (Custom Fields preview, Repeat, Notes)
     pick_errors: bool,
     preview_id: Option<String>,
     repeat_id: Option<String>,
     note_id: Option<String>,
     note_hydrated_id: Option<String>,
+    note_loaded_text: String,
+    note_dirty: bool,
+    preview_capture_state: Entity<SelectState<SearchableVec<SelectOption>>>,
+    repeat_capture_state: Entity<SelectState<SearchableVec<SelectOption>>>,
+    note_capture_state: Entity<SelectState<SearchableVec<SelectOption>>>,
+    preview_capture_sig: Option<CaptureSelectSig>,
+    repeat_capture_sig: Option<CaptureSelectSig>,
+    note_capture_sig: Option<CaptureSelectSig>,
+    // floating JSON path picker
     path_picker: Option<PickTarget>,
+    path_search: Entity<InputState>,
     // fields
     open_field: Option<String>,
-    confirm_delete_field: Option<String>,
+    creating_field: bool,
     field_name: Entity<InputState>,
     field_locations: Vec<LocationRow>,
     field_script: Entity<EditorState>,
     field_script_on: bool,
     // assertions
     open_assertion: Option<String>,
-    confirm_delete_assertion: Option<String>,
+    creating_assertion: bool,
+    a_kind: String,
+    a_kind_state: Entity<SelectState<SearchableVec<SelectOption>>>,
+    a_source: String,
     a_name: Entity<InputState>,
     a_pattern: Entity<InputState>,
     a_method: Entity<InputState>,
+    a_method_list: Entity<ListState<MethodListDelegate>>,
     a_path: Entity<InputState>,
     a_event: Entity<InputState>,
     a_timeout: Entity<InputState>,
+    a_timeout_error: Option<String>,
     // repeat
     repeat_count: Entity<InputState>,
     repeat_interval: Entity<InputState>,
     repeat_timeout: Entity<InputState>,
+    repeat_error: Option<String>,
     stop_on_error: bool,
     jobs: Vec<Value>,
+    repeat_poll_task: Option<Task<()>>,
     // saved filters
     view_name: Entity<InputState>,
     renaming: Option<String>,
     rename: Entity<InputState>,
+    applied_view_id: Option<String>,
     // notes
     notes_query: Entity<InputState>,
     note_text: Entity<TextareaState>,
-    capture_picker_scroll: ScrollHandle,
     path_picker_scroll: ScrollHandle,
+    /// Bounds of the "Pick from capture" button that opened the picker.
+    path_picker_trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
     parent_scroll: Option<ScrollHandle>,
     _subscriptions: Vec<Subscription>,
 }
@@ -768,8 +818,8 @@ impl DailyToolsPanel {
         let rerender = cx.subscribe(&notes_query, |_: &mut Self, _, _: &InputEvent, cx| {
             cx.notify()
         });
-        let pick_query = ui::input(window, cx, "Search captures", "");
-        let pick_sub = cx.subscribe(&pick_query, |_: &mut Self, _, _: &InputEvent, cx| {
+        let path_search = ui::input(window, cx, "Search paths or values", "");
+        let path_search_sub = cx.subscribe(&path_search, |_: &mut Self, _, _: &InputEvent, cx| {
             cx.notify()
         });
         let session_name = ui::input(window, cx, "Session name", "");
@@ -788,9 +838,24 @@ impl DailyToolsPanel {
             },
         );
         let repeat_count = ui::input(window, cx, "5", "5");
-        let repeat_count_sub = cx
-            .subscribe(&repeat_count, |_: &mut Self, _, _: &InputEvent, cx| {
-                cx.notify()
+        let repeat_interval = ui::input(window, cx, "1000", "1000");
+        let repeat_timeout = ui::input(window, cx, "30000", "30000");
+        let repeat_count_sub =
+            cx.subscribe(&repeat_count, |this: &mut Self, _, _: &InputEvent, cx| {
+                this.validate_repeat_inputs(cx);
+                cx.notify();
+            });
+        let repeat_interval_sub = cx.subscribe(
+            &repeat_interval,
+            |this: &mut Self, _, _: &InputEvent, cx| {
+                this.validate_repeat_inputs(cx);
+                cx.notify();
+            },
+        );
+        let repeat_timeout_sub =
+            cx.subscribe(&repeat_timeout, |this: &mut Self, _, _: &InputEvent, cx| {
+                this.validate_repeat_inputs(cx);
+                cx.notify();
             });
         let view_name = ui::input(window, cx, "Filter name", "");
         let view_name_sub = cx.subscribe_in(
@@ -804,18 +869,105 @@ impl DailyToolsPanel {
                 }
             },
         );
+        let preview_capture_state = select_state(Vec::new(), None, true, window, cx);
+        let repeat_capture_state = select_state(Vec::new(), None, true, window, cx);
+        let note_capture_state = select_state(Vec::new(), None, true, window, cx);
+        let preview_cap_sub = cx.subscribe_in(
+            &preview_capture_state,
+            window,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<SelectOption>>, window, cx| {
+                if this.hydrating {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    this.set_preview(id.clone(), window, cx);
+                }
+            },
+        );
+        let repeat_cap_sub = cx.subscribe_in(
+            &repeat_capture_state,
+            window,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<SelectOption>>, window, cx| {
+                if this.hydrating {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    this.set_repeat_target(id.clone(), window, cx);
+                }
+            },
+        );
+        let note_cap_sub = cx.subscribe_in(
+            &note_capture_state,
+            window,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<SelectOption>>, window, cx| {
+                if this.hydrating {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(id)) = event {
+                    this.set_note_target(id.clone(), window, cx);
+                }
+            },
+        );
+        let a_kind_options: Vec<SelectOption> = ASSERTION_KINDS
+            .iter()
+            .map(|(k, l)| SelectOption::new(*l, *k))
+            .collect();
+        let a_kind_state = select_state(a_kind_options, None, false, window, cx);
+        let a_kind_sub = cx.subscribe_in(
+            &a_kind_state,
+            window,
+            |this: &mut Self, _, event: &SelectEvent<SearchableVec<SelectOption>>, _, cx| {
+                if this.hydrating {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(kind)) = event {
+                    this.a_kind = kind.clone();
+                    if let Some(id) = this.open_assertion.as_deref()
+                        && let Some(a) = this
+                            .config
+                            .as_mut()
+                            .and_then(|c| c.assertions.iter_mut().find(|a| a.id == id))
+                    {
+                        a.kind = kind.clone();
+                    }
+                    this.a_timeout_error = None;
+                    cx.notify();
+                }
+            },
+        );
+        let a_method = ui::input(window, cx, METHOD_ANY_LABEL, "");
+        let a_method_list = method_list_state(&a_method, window, cx);
+        let a_timeout = ui::input(window, cx, "5000", "5000");
+        let a_timeout_sub = cx.subscribe(&a_timeout, |this: &mut Self, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.a_timeout_error =
+                    validate_u32_range(&ui::value_of(&this.a_timeout, cx), 1, 3_600_000).err();
+                cx.notify();
+            }
+        });
+        let note_text = cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("Note"));
+        let note_text_sub = cx.subscribe(&note_text, |this: &mut Self, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.note_dirty =
+                    this.note_text.read(cx).value().as_ref() != this.note_loaded_text.as_str();
+                cx.notify();
+            }
+        });
         let store_sub = cx.observe(&crate::store(cx), |_: &mut Self, _, cx| cx.notify());
         let mut this = Self {
             tool,
             config: None,
             baseline: None,
             revision: 0,
+            external_footer: false,
+            hydrating: false,
             busy: false,
             error: String::new(),
             notice: String::new(),
             sessions: Vec::new(),
             session_name,
             browsing: None,
+            browsing_loading: None,
             journey_paths: cx.new(|cx| {
                 EditorState::new(window, cx)
                     .line_number(true)
@@ -843,66 +995,91 @@ impl DailyToolsPanel {
             journey_value,
             journeys: Vec::new(),
             uncorrelated: Vec::new(),
+            journeys_loading: false,
+            detecting_keys: false,
             updated_at: String::new(),
             settings_open: false,
             uncorrelated_open: false,
             suggestions: None,
             suggestion_source: String::new(),
-            pick_query,
+            copied_journey_id: None,
+            filtered_journey_id: None,
             pick_errors: false,
             preview_id: None,
             repeat_id: None,
             note_id: None,
             note_hydrated_id: None,
+            note_loaded_text: String::new(),
+            note_dirty: false,
+            preview_capture_state,
+            repeat_capture_state,
+            note_capture_state,
+            preview_capture_sig: None,
+            repeat_capture_sig: None,
+            note_capture_sig: None,
             path_picker: None,
+            path_search,
             open_field: None,
-            confirm_delete_field: None,
+            creating_field: false,
             field_name: ui::input(window, cx, "Field name", ""),
             field_locations: Vec::new(),
-            field_script: {
-                let ed = cx.new(|cx| {
-                    EditorState::new(window, cx)
-                        .language("javascript")
-                        .line_number(true)
-                        .searchable(true)
-                        .replaceable(true)
-                        .soft_wrap(true)
-                        .scroll_bounce(false)
-                        .scroll_beyond_last_line(Some(0))
-                        .context_menu(true)
-                        .default_value(FIELD_SCRIPT_TEMPLATE)
-                });
-                ed
-            },
+            field_script: cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language("javascript")
+                    .line_number(true)
+                    .searchable(true)
+                    .replaceable(true)
+                    .soft_wrap(true)
+                    .scroll_bounce(false)
+                    .scroll_beyond_last_line(Some(0))
+                    .context_menu(true)
+                    .default_value(FIELD_SCRIPT_TEMPLATE)
+            }),
             field_script_on: false,
             open_assertion: None,
-            confirm_delete_assertion: None,
+            creating_assertion: false,
+            a_kind: "required-field".into(),
+            a_kind_state,
+            a_source: "response".into(),
             a_name: ui::input(window, cx, "Name", ""),
             a_pattern: ui::input(window, cx, "*", ""),
-            a_method: ui::input(window, cx, "*", ""),
+            a_method,
+            a_method_list,
             a_path: ui::input(window, cx, "$.data.id", ""),
             a_event: ui::input(window, cx, "Event name", ""),
-            a_timeout: ui::input(window, cx, "5000", ""),
+            a_timeout,
+            a_timeout_error: None,
             repeat_count,
-            repeat_interval: ui::input(window, cx, "1000", "1000"),
-            repeat_timeout: ui::input(window, cx, "30000", "30000"),
+            repeat_interval,
+            repeat_timeout,
+            repeat_error: None,
             stop_on_error: true,
             jobs: Vec::new(),
+            repeat_poll_task: None,
             view_name,
             renaming: None,
             rename: ui::input(window, cx, "New name", ""),
+            applied_view_id: None,
             notes_query,
-            note_text: cx.new(|cx| TextareaState::new(window, cx).rows(3).placeholder("Note")),
-            capture_picker_scroll: ScrollHandle::new(),
+            note_text,
             path_picker_scroll: ScrollHandle::new(),
+            path_picker_trigger: Rc::new(Cell::new(None)),
             parent_scroll: None,
             _subscriptions: vec![
                 rerender,
-                pick_sub,
+                path_search_sub,
                 session_sub,
                 journey_val_sub,
                 repeat_count_sub,
+                repeat_interval_sub,
+                repeat_timeout_sub,
                 view_name_sub,
+                preview_cap_sub,
+                repeat_cap_sub,
+                note_cap_sub,
+                a_kind_sub,
+                a_timeout_sub,
+                note_text_sub,
                 store_sub,
             ],
         };
@@ -922,14 +1099,20 @@ impl DailyToolsPanel {
         self.parent_scroll = Some(scroll);
     }
 
+    /// Tell the panel that `ToolsWindow` renders [`Self::render_footer`] outside the scroll area.
+    pub fn set_external_footer(&mut self, external: bool) {
+        self.external_footer = external;
+    }
+
     pub fn set_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
         self.tool = tool;
-        self.confirm_delete_field = None;
-        self.confirm_delete_assertion = None;
         self.error.clear();
         self.notice.clear();
+        self.path_picker = None;
         if tool == ToolId::Repeat {
             self.refresh_jobs(cx);
+        } else {
+            self.repeat_poll_task = None;
         }
         if tool == ToolId::Sessions {
             self.refresh_sessions(cx);
@@ -937,8 +1120,60 @@ impl DailyToolsPanel {
         if tool == ToolId::Journeys {
             self.refresh_journeys(cx);
         }
-        self.path_picker = None;
         cx.notify();
+    }
+
+    fn has_running_job(&self) -> bool {
+        self.jobs
+            .iter()
+            .any(|j| j.get("state").and_then(Value::as_str) == Some("running"))
+    }
+
+    fn ensure_repeat_polling(&mut self, cx: &mut Context<Self>) {
+        if self.tool != ToolId::Repeat || !self.has_running_job() {
+            self.repeat_poll_task = None;
+            return;
+        }
+        if self.repeat_poll_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        if this.tool != ToolId::Repeat || !this.has_running_job() {
+                            this.repeat_poll_task = None;
+                            return false;
+                        }
+                        this.refresh_jobs(cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        });
+        self.repeat_poll_task = Some(task);
+    }
+
+    fn validate_repeat_inputs(&mut self, cx: &App) {
+        self.repeat_error = validate_u32_range(&ui::value_of(&self.repeat_count, cx), 1, 1000)
+            .err()
+            .map(|e| format!("Count: {e}"))
+            .or_else(|| {
+                validate_u32_range(&ui::value_of(&self.repeat_interval, cx), 0, 300_000)
+                    .err()
+                    .map(|e| format!("Interval: {e}"))
+            })
+            .or_else(|| {
+                validate_u32_range(&ui::value_of(&self.repeat_timeout, cx), 1, 300_000)
+                    .err()
+                    .map(|e| format!("Timeout: {e}"))
+            });
     }
 
     fn filter_journey_id(&mut self, id: String, cx: &mut Context<Self>) {
@@ -951,12 +1186,24 @@ impl DailyToolsPanel {
             s.filters.search.open = true;
             s.filters.search.scope = SearchScope::Response;
             s.filters.search.mode = MatchMode::default();
-            s.filters.search.text = value;
+            s.filters.search.text = value.clone();
             cx.emit(crate::state::StoreEvent::Changed);
             cx.notify();
         });
-        self.notice = "Filtered the traffic table to this journey.".into();
+        self.filtered_journey_id = Some(value.clone());
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.filtered_journey_id.as_deref() == Some(value.as_str()) {
+                    this.filtered_journey_id = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn apply_journey_filter(&mut self, cx: &mut Context<Self>) {
@@ -981,7 +1228,155 @@ impl DailyToolsPanel {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.config.is_some() && self.config != self.baseline
+        (self.config.is_some() && self.config != self.baseline)
+            || self.creating_field
+            || self.creating_assertion
+            || self.note_dirty
+    }
+
+    /// Whether a specific daily tool has unsaved changes.
+    #[must_use]
+    pub fn is_tool_dirty(&self, tool: ToolId) -> bool {
+        match (self.config.as_ref(), self.baseline.as_ref(), tool) {
+            (Some(c), Some(b), ToolId::Journeys) => c.journey != b.journey,
+            (Some(c), Some(b), ToolId::CustomFields) => c.fields != b.fields || self.creating_field,
+            (Some(c), Some(b), ToolId::Assertions) => {
+                c.assertions != b.assertions || self.creating_assertion
+            }
+            (_, _, ToolId::Notes) => self.note_dirty,
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub(super) fn has_unsaved_note(&self) -> bool {
+        self.note_dirty
+    }
+
+    /// Edits typed in an open field or assertion editor that are not in the draft config yet.
+    fn open_editor_tool(&self, cx: &App) -> Option<ToolId> {
+        let config = self.config.as_ref()?;
+        let field_changed = self.creating_field
+            || self.editor_field(cx).is_some_and(|edited| {
+                config
+                    .fields
+                    .iter()
+                    .any(|f| f.id == edited.id && *f != edited)
+            });
+        if field_changed {
+            return Some(ToolId::CustomFields);
+        }
+        let assertion_changed = self.creating_assertion
+            || self.editor_assertion(cx).is_some_and(|edited| {
+                config
+                    .assertions
+                    .iter()
+                    .any(|a| a.id == edited.id && *a != edited)
+            });
+        assertion_changed.then_some(ToolId::Assertions)
+    }
+
+    /// The first tool whose journey, field or assertion settings are unsaved.
+    pub(super) fn unsaved_config_tool(&self, cx: &App) -> Option<ToolId> {
+        [ToolId::Journeys, ToolId::CustomFields, ToolId::Assertions]
+            .into_iter()
+            .find(|t| self.is_tool_dirty(*t))
+            .or_else(|| self.open_editor_tool(cx))
+            .or_else(|| {
+                (self.config.is_some() && self.config != self.baseline).then_some(ToolId::Journeys)
+            })
+    }
+
+    /// Save journeys, fields and assertions before the window closes, including an editor that is
+    /// still open. Returns `false` when an invalid value blocks saving.
+    pub(super) fn save_config_on_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.a_timeout_error.is_some() && self.a_kind == "first-data" {
+            return false;
+        }
+        self.commit_field(cx);
+        self.commit_assertion(cx);
+        self.open_assertion = None;
+        self.creating_assertion = false;
+        self.path_picker = None;
+        self.save_config(cx);
+        true
+    }
+
+    /// Save the unsaved note before the window closes, keeping the capture's highlight.
+    pub(super) fn save_note_on_close(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.note_hydrated_id.clone() else {
+            return false;
+        };
+        let color = crate::store(cx)
+            .read(cx)
+            .row_by_id(&id)
+            .and_then(|r| r.annotation.as_ref())
+            .map(|a| a.color.clone())
+            .unwrap_or_default();
+        let note = self.note_text.read(cx).value().to_string();
+        let annotation = CaptureAnnotation {
+            note: note.clone(),
+            color,
+        };
+        self.busy = true;
+        self.error.clear();
+        ui::spawn_bridge(
+            cx,
+            move |b| b.annotate_record(id, annotation),
+            move |this: &mut Self, r, _| {
+                this.busy = false;
+                match r {
+                    Ok(()) => {
+                        this.note_loaded_text = note;
+                        this.note_dirty = false;
+                    }
+                    Err(e) => this.error = e,
+                }
+            },
+        );
+        true
+    }
+
+    /// Put the open custom-field editor into the draft config and close the editor.
+    fn commit_field(&mut self, cx: &mut Context<Self>) {
+        if let Some(field) = self.editor_field(cx)
+            && let Some(c) = self.config.as_mut()
+        {
+            if let Some(slot) = c.fields.iter_mut().find(|f| f.id == field.id) {
+                *slot = field;
+            } else {
+                c.fields.push(field);
+            }
+            self.notice.clear();
+        }
+        self.open_field = None;
+        self.creating_field = false;
+        self.path_picker = None;
+        cx.notify();
+    }
+
+    /// Discard unsaved drafts across Daily Tools.
+    pub fn discard_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(baseline) = self.baseline.clone() {
+            self.config = Some(baseline);
+            self.journey_hydrated = false;
+        }
+        self.open_field = None;
+        self.creating_field = false;
+        self.open_assertion = None;
+        self.creating_assertion = false;
+        self.a_timeout_error = None;
+        self.path_picker = None;
+        self.note_dirty = false;
+        let loaded = self.note_loaded_text.clone();
+        self.note_text
+            .update(cx, |s, cx| s.set_value(loaded, window, cx));
+        self.error.clear();
+        self.notice.clear();
+        cx.notify();
     }
 
     fn reload(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1022,7 +1417,7 @@ impl DailyToolsPanel {
         ui::spawn_bridge(
             cx,
             |b| b.repeat_jobs(),
-            |this: &mut Self, r, _| {
+            |this: &mut Self, r, cx| {
                 if let Ok(value) = r {
                     this.jobs = value
                         .get("jobs")
@@ -1031,6 +1426,7 @@ impl DailyToolsPanel {
                         .or_else(|| value.as_array().cloned())
                         .unwrap_or_default();
                 }
+                this.ensure_repeat_polling(cx);
             },
         );
     }
@@ -1106,6 +1502,8 @@ impl DailyToolsPanel {
             .and_then(|r| r.annotation.as_ref())
             .map(|a| a.note.clone())
             .unwrap_or_default();
+        self.note_loaded_text = note.clone();
+        self.note_dirty = false;
         self.note_text
             .update(cx, |s, cx| s.set_value(note, window, cx));
         self.note_hydrated_id = Some(id.clone());
@@ -1132,199 +1530,161 @@ impl DailyToolsPanel {
         cx.notify();
     }
 
-    /// Electron's `CapturePicker`: Search + Errors + Use selected, then the most recent matches.
-    /// `selected` is the currently chosen capture; `on_pick` stores a choice.
-    fn render_capture_picker(
-        &self,
-        id_prefix: &'static str,
-        selected: Option<String>,
-        on_pick: fn(&mut Self, String, &mut Window, &mut Context<Self>),
+    fn sync_capture_dropdown(
+        &mut self,
+        pick: CapturePick,
+        selected_id: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = ui::palette(cx);
-        let query = ui::value_of(&self.pick_query, cx);
-        let filtering = !query.trim().is_empty() || self.pick_errors;
-        let (focused, rows) = {
+    ) {
+        let errors_only = self.pick_errors;
+        let (state, sig_slot) = match pick {
+            CapturePick::Preview => (
+                self.preview_capture_state.clone(),
+                self.preview_capture_sig.as_ref(),
+            ),
+            CapturePick::Repeat => (
+                self.repeat_capture_state.clone(),
+                self.repeat_capture_sig.as_ref(),
+            ),
+            CapturePick::Note => (
+                self.note_capture_state.clone(),
+                self.note_capture_sig.as_ref(),
+            ),
+        };
+        let (sig_rows, options) = {
             let store = crate::store(cx).read(cx);
-            let mut rows: Vec<(String, String, String, Option<u16>, f64)> = store
+            let mut sig_rows = Vec::new();
+            let mut options = Vec::new();
+            for r in store
                 .snapshot
                 .records
                 .iter()
                 .filter(|r| r.kind != "tunnel")
                 .filter(|r| {
-                    !self.pick_errors
-                        || r.error.is_some()
-                        || r.status_code.is_some_and(|s| s >= 400)
+                    !errors_only || r.error.is_some() || r.status_code.is_some_and(|s| s >= 400)
                 })
-                .filter(|r| ui::matches_list_search(&query, &[&r.url, &r.method]))
-                .map(|r| {
-                    (
+                .take(200)
+            {
+                sig_rows.push((r.id.clone(), r.status_code));
+                options.push(SelectOption::new(
+                    capture_dropdown_label(&r.method, r.status_code, &r.url),
+                    r.id.clone(),
+                ));
+            }
+            if let Some(ref sel) = selected_id
+                && !sig_rows.iter().any(|(id, _)| id == sel)
+                && let Some(r) = store.snapshot.records.iter().find(|r| &r.id == sel)
+            {
+                sig_rows.insert(0, (r.id.clone(), r.status_code));
+                options.insert(
+                    0,
+                    SelectOption::new(
+                        capture_dropdown_label(&r.method, r.status_code, &r.url),
                         r.id.clone(),
-                        r.method.clone(),
-                        r.url.clone(),
-                        r.status_code,
-                        r.started_at,
-                    )
-                })
-                .collect();
-            rows.sort_by(|a, b| b.4.total_cmp(&a.4));
-            rows.truncate(12);
-            (store.selection.focused_id.clone(), rows)
+                    ),
+                );
+            }
+            (sig_rows, options)
         };
-        let mut list = div()
-            .id(SharedString::from(format!("{id_prefix}-list")))
-            .flex()
-            .flex_col()
-            .max_h(px(190.0))
-            // `overflow_hidden` sets both axes, so it must come before the scroll axis override.
-            .overflow_hidden()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .track_scroll(&self.capture_picker_scroll)
-            .rounded(px(radii::CARD))
-            .border_1()
-            .border_color(p.line.to_hsla());
-        if rows.is_empty() {
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::SM))
-                    .py(px(space::XL))
-                    .px(px(space::LG))
-                    .child(ui::icon(IconName::Search, 16.0, p.muted))
-                    .child(ui::muted(
-                        if filtering {
-                            "No matching captures"
-                        } else {
-                            "No captures yet"
-                        },
-                        &p,
-                    ))
-                    .when(filtering, |d| {
-                        d.child(
-                            Button::new(SharedString::from(format!("{id_prefix}-clear")))
-                                .small()
-                                .label("Reset filter")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    ui::set_input(&this.pick_query, "", window, cx);
-                                    this.pick_errors = false;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            );
+        let next_sig = (sig_rows, selected_id.clone(), errors_only);
+        if sig_slot == Some(&next_sig) {
+            return;
         }
-        for (index, (id, method, url, status, _)) in rows.into_iter().enumerate() {
-            let is_selected = selected.as_deref() == Some(id.as_str());
-            let pick = id.clone();
-            let tip = format!("{method} {url}");
-            list = list.child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-{id}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(space::MD))
-                    .px(px(space::MD))
-                    .h(px(26.0))
-                    .flex_none()
-                    .text_size(px(typography::TOOLBAR_LABEL))
-                    .cursor_pointer()
-                    .tooltip_text(tip)
-                    .bg(if is_selected {
-                        p.selection.to_hsla()
-                    } else if index % 2 == 1 {
-                        p.row_b.to_hsla()
-                    } else {
-                        p.row_a.to_hsla()
-                    })
-                    .when(is_selected, |d| {
-                        d.text_color(p.selection_text.to_hsla())
-                            .hover(|s| s.bg(p.selection_hover.to_hsla()))
-                    })
-                    .when(!is_selected, |d| d.hover(|s| s.bg(p.row_hover.to_hsla())))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(46.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.method_color(&method).to_hsla())
-                            .child(SharedString::from(method)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .child(SharedString::from(short_path(&url))),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(36.0))
-                            .flex()
-                            .justify_end()
-                            .text_color(p.status_color(status).to_hsla())
-                            .child(SharedString::from(
-                                status.map(|s| s.to_string()).unwrap_or_else(|| "—".into()),
-                            )),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_pick(this, pick.clone(), window, cx)
-                    })),
-            );
+        match pick {
+            CapturePick::Preview => self.preview_capture_sig = Some(next_sig),
+            CapturePick::Repeat => self.repeat_capture_sig = Some(next_sig),
+            CapturePick::Note => self.note_capture_sig = Some(next_sig),
         }
+        self.hydrating = true;
+        state.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(options), window, cx);
+            if let Some(ref id) = selected_id {
+                s.set_selected_value(id, window, cx);
+            } else {
+                s.set_selected_index(None, window, cx);
+            }
+        });
+        self.hydrating = false;
+    }
+
+    /// Searchable capture dropdown showing the chosen capture (with Errors filter + Use selected).
+    fn render_capture_dropdown(
+        &mut self,
+        id_prefix: &'static str,
+        pick: CapturePick,
+        selected: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.sync_capture_dropdown(pick, selected, window, cx);
+        let state = match pick {
+            CapturePick::Preview => self.preview_capture_state.clone(),
+            CapturePick::Repeat => self.repeat_capture_state.clone(),
+            CapturePick::Note => self.note_capture_state.clone(),
+        };
+        let focused = crate::store(cx).read(cx).selection.focused_id.clone();
         let use_selected = focused.clone();
         div()
             .flex()
-            .flex_col()
+            .items_center()
             .gap(px(space::SM))
+            .min_w(px(0.0))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::SM))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Input::new(&self.pick_query)),
+                div().flex_1().min_w(px(0.0)).child(
+                    select_field(
+                        SharedString::from(format!("{id_prefix}-select")),
+                        &state,
+                        "Pick a capture",
+                        None,
+                        &ui::palette(cx),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!("{id_prefix}-errors")))
-                            .label("Errors")
-                            .small()
-                            .selected(self.pick_errors)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pick_errors = !this.pick_errors;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{id_prefix}-use")))
-                            .label("Use selected")
-                            .small()
-                            .disabled(focused.is_none())
-                            .when(focused.is_some(), |b| b.cursor_pointer())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(id) = use_selected.clone() {
-                                    on_pick(this, id, window, cx);
-                                }
-                            })),
-                    ),
+                    .with_size(Size::Medium)
+                    .accessibility_label("Capture"),
+                ),
             )
-            .child(ui::nested_scroll_box(
-                self.capture_picker_scroll.clone(),
-                list,
-            ))
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-errors")))
+                    .label("Errors")
+                    .small()
+                    .selected(self.pick_errors)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_errors = !this.pick_errors;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("{id_prefix}-use")))
+                    .label("Use selected")
+                    .small()
+                    .disabled(focused.is_none())
+                    .when(focused.is_some(), |b| b.cursor_pointer())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(id) = use_selected.clone() {
+                            match pick {
+                                CapturePick::Preview => this.set_preview(id, window, cx),
+                                CapturePick::Repeat => this.set_repeat_target(id, window, cx),
+                                CapturePick::Note => this.set_note_target(id, window, cx),
+                            }
+                        }
+                    })),
+            )
             .into_any_element()
     }
 
-    /// Electron's `PathPicker`: the leaves of the chosen capture, click one to fill the path.
+    /// Records where the open picker's trigger button is.
+    fn path_picker_trigger_probe(&self) -> impl IntoElement + use<> {
+        let bounds_cell = self.path_picker_trigger.clone();
+        canvas(
+            move |bounds, _, _| bounds_cell.set(Some(bounds)),
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    /// Floating ~420px searchable JSONPath/header picker with no nested capture list.
     fn render_path_picker(
         &self,
         source: &str,
@@ -1332,8 +1692,18 @@ impl DailyToolsPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = ui::palette(cx);
-        let record = self.record_value(self.preview_id.clone(), cx);
-        let leaves: Vec<(String, String)> = match record {
+        let search = ui::value_of(&self.path_search, cx);
+        let active_id = self
+            .preview_id
+            .clone()
+            .or_else(|| crate::store(cx).read(cx).selection.focused_id.clone());
+        let capture_label = active_id
+            .as_deref()
+            .and_then(|id| crate::store(cx).read(cx).row_by_id(id))
+            .map(|r| format!("{} {}", r.method, short_path(&r.url)))
+            .unwrap_or_else(|| "No capture selected".into());
+        let record = self.record_value(active_id, cx);
+        let all_leaves: Vec<(String, String)> = match record {
             None => Vec::new(),
             Some(record) => {
                 let first_json =
@@ -1345,7 +1715,7 @@ impl DailyToolsPanel {
                             .and_then(|m| m.get("body"))
                             .and_then(Value::as_str),
                     )
-                    .map(|doc| flatten_json_paths(&doc, 60))
+                    .map(|doc| flatten_json_paths(&doc, 120))
                     .unwrap_or_default(),
                     "event" => record
                         .get("events")
@@ -1355,7 +1725,7 @@ impl DailyToolsPanel {
                                 .iter()
                                 .find_map(|e| first_json(e.get("data").and_then(Value::as_str)))
                         })
-                        .map(|doc| flatten_json_paths(&doc, 60))
+                        .map(|doc| flatten_json_paths(&doc, 120))
                         .unwrap_or_default(),
                     other => {
                         let message = if other.starts_with("request") {
@@ -1389,18 +1759,26 @@ impl DailyToolsPanel {
                 }
             }
         };
+        let leaves: Vec<(String, String)> = all_leaves
+            .into_iter()
+            .filter(|(path, sample)| ui::matches_list_search(&search, &[path, sample]))
+            .collect();
         let mut list = div()
             .id("path-picker-list")
             .flex()
             .flex_col()
-            .max_h(px(170.0))
+            .max_h(px(260.0))
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .track_scroll(&self.path_picker_scroll);
         if leaves.is_empty() {
             list = list.child(tool_empty(
                 IconName::Search,
-                "Nothing to pick in this capture",
+                if !search.trim().is_empty() {
+                    "No matching paths"
+                } else {
+                    "Nothing to pick in this capture"
+                },
                 &p,
             ));
         }
@@ -1421,7 +1799,7 @@ impl DailyToolsPanel {
                     .child(
                         div()
                             .flex_none()
-                            .max_w(px(260.0))
+                            .max_w(px(240.0))
                             .truncate()
                             .font_family(ui::mono(cx))
                             .child(SharedString::from(path)),
@@ -1440,21 +1818,52 @@ impl DailyToolsPanel {
             );
         }
         let panel = div()
+            .id(SharedString::from(format!("path-picker-{target:?}")))
+            .w(px(420.0))
+            .max_h(px(360.0))
             .flex()
             .flex_col()
             .gap(px(space::SM))
             .p(px(space::MD))
             .rounded(px(radii::CARD))
             .border_1()
-            .border_color(p.accent.mix(p.line, 35.0).to_hsla())
-            .bg(p.panel.to_hsla())
+            .border_color(p.line.to_hsla())
+            .bg(p.raised.to_hsla())
+            .shadow(crate::components::menu_shadow(p.menu_shadow))
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                // The trigger button toggles the picker itself.
+                let on_trigger = this
+                    .path_picker_trigger
+                    .get()
+                    .is_some_and(|b| b.contains(&event.position));
+                if !on_trigger {
+                    this.path_picker = None;
+                    cx.notify();
+                }
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    this.path_picker = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(space::MD))
-                    .child(ui::muted("Pick a path from a recent capture", &p))
+                    .gap(px(space::SM))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .child(ui::strong("Pick a path"))
+                            .child(ui::muted(capture_label, &p).truncate()),
+                    )
                     .child(
                         Button::new("path-picker-close")
                             .icon(IconName::X)
@@ -1468,29 +1877,24 @@ impl DailyToolsPanel {
                             })),
                     ),
             )
-            .child(
-                self.render_capture_picker(
-                    "ppick",
-                    self.preview_id
-                        .clone()
-                        .or_else(|| crate::store(cx).read(cx).selection.focused_id.clone()),
-                    Self::set_preview,
-                    cx,
-                ),
-            )
-            .child(ui::nested_scroll_box(self.path_picker_scroll.clone(), list));
-        fade_slide_down(
-            panel,
-            SharedString::from(format!("path-picker-{target:?}")),
-            motion::MENU_SLIDE_PX,
-            motion::CONTENT_SWAP_MS,
+            .child(text_field(&self.path_search, &p).small())
+            .child(list);
+        deferred(
+            anchored()
+                .snap_to_window_with_margin(px(8.0))
+                .child(fade_in(
+                    panel,
+                    SharedString::from(format!("path-picker-anim-{target:?}")),
+                    motion::FAST_MS,
+                )),
         )
+        .with_priority(10)
         .into_any_element()
     }
 
     // --- journeys data ------------------------------------------------------------------
 
-    /// Re-group the most recent captures with the current (draft) correlation keys.
+    /// Re-group the most recent captures with the current (draft) correlation keys off-thread.
     fn refresh_journeys(&mut self, cx: &mut Context<Self>) {
         let Some(config) = self.config.clone() else {
             return;
@@ -1515,52 +1919,72 @@ impl DailyToolsPanel {
             rows
         };
         let bridge = crate::bridge(cx);
-        let details: Vec<streamglass_core::CaptureRecord> = rows
-            .iter()
-            .filter_map(|r| bridge.get_record_detail(r.id.clone()).ok().flatten())
-            .collect();
-        let refs: Vec<&streamglass_core::CaptureRecord> = details.iter().collect();
-        let by_id: HashMap<&str, &JourneyRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
-        let mut journeys: Vec<JourneyView> = Vec::new();
-        let mut correlated: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for cluster in streamglass_core::group_journeys(&refs, &config) {
-            if cluster.record_ids.len() < 2 {
-                continue;
-            }
-            let members: Vec<JourneyRow> = cluster
-                .record_ids
-                .iter()
-                .filter_map(|id| by_id.get(id.as_str()).map(|r| (*r).clone()))
-                .collect();
-            let started_at = members
-                .iter()
-                .map(|r| r.started_at)
-                .fold(f64::INFINITY, f64::min);
-            let span_ms = members
-                .iter()
-                .map(|r| (r.started_at - started_at) * 1000.0 + r.duration_ms.unwrap_or(0.0))
-                .fold(1.0, f64::max);
-            correlated.extend(cluster.record_ids.iter().cloned());
-            journeys.push(JourneyView {
-                correlation_id: cluster.correlation_id,
-                rows: members,
-                started_at,
-                span_ms,
-            });
-        }
-        journeys.sort_by(|a, b| b.started_at.total_cmp(&a.started_at));
-        self.uncorrelated = rows
-            .iter()
-            .filter(|r| !correlated.contains(&r.id))
-            .take(100)
-            .cloned()
-            .collect();
-        self.journeys = journeys;
-        self.updated_at = chrono::Local::now().format("%H:%M").to_string();
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        self.journeys_loading = true;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let details: Vec<streamglass_core::CaptureRecord> = ids
+                        .into_iter()
+                        .filter_map(|id| bridge.get_record_detail(id).ok().flatten())
+                        .collect();
+                    let refs: Vec<&streamglass_core::CaptureRecord> = details.iter().collect();
+                    let by_id: HashMap<&str, &JourneyRow> =
+                        rows.iter().map(|r| (r.id.as_str(), r)).collect();
+                    let mut journeys: Vec<JourneyView> = Vec::new();
+                    let mut correlated: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for cluster in streamglass_core::group_journeys(&refs, &config) {
+                        if cluster.record_ids.len() < 2 {
+                            continue;
+                        }
+                        let members: Vec<JourneyRow> = cluster
+                            .record_ids
+                            .iter()
+                            .filter_map(|id| by_id.get(id.as_str()).map(|r| (*r).clone()))
+                            .collect();
+                        let started_at = members
+                            .iter()
+                            .map(|r| r.started_at)
+                            .fold(f64::INFINITY, f64::min);
+                        let span_ms = members
+                            .iter()
+                            .map(|r| {
+                                (r.started_at - started_at) * 1000.0 + r.duration_ms.unwrap_or(0.0)
+                            })
+                            .fold(1.0, f64::max);
+                        correlated.extend(cluster.record_ids.iter().cloned());
+                        journeys.push(JourneyView {
+                            correlation_id: cluster.correlation_id,
+                            rows: members,
+                            started_at,
+                            span_ms,
+                        });
+                    }
+                    journeys.sort_by(|a, b| b.started_at.total_cmp(&a.started_at));
+                    let uncorrelated = rows
+                        .iter()
+                        .filter(|r| !correlated.contains(&r.id))
+                        .take(100)
+                        .cloned()
+                        .collect();
+                    (journeys, uncorrelated)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.journeys = result.0;
+                this.uncorrelated = result.1;
+                this.journeys_loading = false;
+                this.updated_at = chrono::Local::now().format("%H:%M").to_string();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// `Detect keys`: look for `searchId`-like fields and `x-request-id`-like headers.
+    /// `Detect keys`: look for `searchId`-like fields and `x-request-id`-like headers off-thread.
     fn detect_keys(&mut self, cx: &mut Context<Self>) {
         let (focused, mut recent) = {
             let store = crate::store(cx).read(cx);
@@ -1587,18 +2011,35 @@ impl DailyToolsPanel {
             DETECT_SCAN_LIMIT
         });
         let bridge = crate::bridge(cx);
-        let loaded: Vec<Value> = ids
-            .iter()
-            .filter_map(|id| bridge.get_record_detail(id.clone()).ok().flatten())
-            .filter_map(|r| serde_json::to_value(r).ok())
-            .collect();
-        self.suggestion_source = if focused.is_some() && loaded.len() <= 1 {
-            "the selected".into()
-        } else {
-            format!("the {} most recent", loaded.len())
-        };
-        self.suggestions = Some(detect_correlation_keys(&loaded));
+        let has_focused = focused.is_some();
+        self.detecting_keys = true;
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (source, found) = cx
+                .background_executor()
+                .spawn(async move {
+                    let loaded: Vec<Value> = ids
+                        .into_iter()
+                        .filter_map(|id| bridge.get_record_detail(id).ok().flatten())
+                        .filter_map(|r| serde_json::to_value(r).ok())
+                        .collect();
+                    let source = if has_focused && loaded.len() <= 1 {
+                        "the selected".into()
+                    } else {
+                        format!("the {} most recent", loaded.len())
+                    };
+                    let found = detect_correlation_keys(&loaded);
+                    (source, found)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.suggestion_source = source;
+                this.suggestions = Some(found);
+                this.detecting_keys = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     // --- sessions -----------------------------------------------------------
@@ -1614,7 +2055,7 @@ impl DailyToolsPanel {
                 .gap(px(space::MD))
                 .child(div().flex_1().min_w(px(0.0)).child(ui::field(
                     "Session name",
-                    Input::new(&self.session_name),
+                    text_field(&self.session_name, &p),
                     &p,
                 )))
                 .child(
@@ -1652,7 +2093,7 @@ impl DailyToolsPanel {
                 )
                 .child(
                     Button::new("session-import")
-                        .label("Import session…")
+                        .label("Import session")
                         .px(px(space::LG))
                         .cursor_pointer()
                         .on_click(cx.listener(|_, _, _, cx| {
@@ -1694,93 +2135,88 @@ impl DailyToolsPanel {
         );
         if self.sessions.is_empty() {
             col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::MD))
-                    .p(px(space::XXXL))
-                    .rounded(px(radii::CARD))
-                    .border_1()
-                    .border_color(p.line_subtle.to_hsla())
-                    .bg(p.panel.to_hsla())
-                    .child(ui::icon(IconName::Archive, 24.0, p.muted))
-                    .child(
-                        div()
-                            .text_size(px(typography::CONFIRM_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No saved sessions yet"),
-                    )
-                    .child(ui::muted(
-                        "Archive current captures as a snapshot to browse, export, or compare against live traffic.",
-                        &p,
-                    )),
+                tool_empty_card(
+                    IconName::Archive,
+                    "No saved sessions yet",
+                    "Archive current captures as a snapshot to browse, export, or compare against live traffic.",
+                    None,
+                    &p,
+                ),
             );
         }
         for meta in self.sessions.clone() {
             let (id1, id2, id3) = (meta.id.clone(), meta.id.clone(), meta.id.clone());
             let (name_browse, name_del) = (meta.name.clone(), meta.name.clone());
             let is_browsing = browsing_id.as_deref() == Some(meta.id.as_str());
-            col = col.child(
-                ui::card(&p)
-                    .when(is_browsing, |d| {
-                        d.border_color(p.accent.mix(p.line, 45.0).to_hsla())
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::MD))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(space::XXS))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(space::SM))
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child(meta.name.clone()),
-                                            )
-                                            .when(is_browsing, |d| {
-                                                d.child(ui::pill("Open", p.accent, &p))
-                                            }),
-                                    )
-                                    .child(ui::muted(
-                                        format!(
-                                            "{} requests · {}",
-                                            meta.record_count,
-                                            ui::format_bytes(meta.bytes)
-                                        ),
-                                        &p,
-                                    )),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("s-open-{}", meta.id)))
-                                    .label(if is_browsing { "Close" } else { "Browse" })
-                                    .small()
-                                    .selected(is_browsing)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if is_browsing {
-                                            this.browsing = None;
-                                            cx.notify();
-                                            return;
-                                        }
-                                        let id = id1.clone();
-                                        let session_name = name_browse.clone();
-                                        ui::spawn_bridge(
-                                            cx,
-                                            move |b| b.sessions_get(id.clone()).map(|v| (id, v)),
-                                            move |this: &mut Self, r, _| match r {
+            let is_loading = self.browsing_loading.as_deref() == Some(meta.id.as_str());
+            let mut session_card = ui::card(&p)
+                .when(is_browsing || is_loading, |d| {
+                    d.border_color(p.accent.mix(p.line, 45.0).to_hsla())
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::XXS))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(space::SM))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(meta.name.clone()),
+                                        )
+                                        .when(is_browsing, |d| {
+                                            d.child(ui::pill("Open", p.accent, &p))
+                                        }),
+                                )
+                                .child(ui::muted(
+                                    format!(
+                                        "{} requests · {}",
+                                        meta.record_count,
+                                        ui::format_bytes(meta.bytes)
+                                    ),
+                                    &p,
+                                )),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("s-open-{}", meta.id)))
+                                .label(if is_browsing || is_loading {
+                                    "Hide"
+                                } else {
+                                    "Browse"
+                                })
+                                .small()
+                                .selected(is_browsing || is_loading)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_browsing || is_loading {
+                                        this.browsing = None;
+                                        this.browsing_loading = None;
+                                        cx.notify();
+                                        return;
+                                    }
+                                    let id = id1.clone();
+                                    let session_name = name_browse.clone();
+                                    this.browsing = None;
+                                    this.browsing_loading = Some(id.clone());
+                                    cx.notify();
+                                    ui::spawn_bridge(
+                                        cx,
+                                        move |b| b.sessions_get(id.clone()).map(|v| (id, v)),
+                                        move |this: &mut Self, r, _| {
+                                            this.browsing_loading = None;
+                                            match r {
                                                 Ok((id, value)) => {
                                                     let records = value
                                                         .get("records")
@@ -1791,207 +2227,183 @@ impl DailyToolsPanel {
                                                         Some((id, session_name, records));
                                                 }
                                                 Err(e) => this.error = e,
-                                            },
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("s-export-{}", meta.id)))
-                                    .label("Export…")
-                                    .small()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        let id = id2.clone();
-                                        ui::spawn_bridge(
-                                            cx,
-                                            move |b| b.sessions_export(id),
-                                            |_: &mut Self, r, cx| {
-                                                if let Ok(payload) = r {
-                                                    save_payload(
-                                                        payload.suggested_name,
-                                                        payload.bytes,
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("s-del-{}", meta.id)))
-                                    .label("Delete")
-                                    .small()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |_, _, window, cx| {
-                                        let id = id3.clone();
-                                        let name = name_del.clone();
-                                        let answer = window.prompt(
-                                            PromptLevel::Warning,
-                                            &format!("Delete session “{name}”?"),
-                                            Some("The saved archive is permanently removed. Live captures are not affected."),
-                                            &["Delete", "Cancel"],
-                                            cx,
-                                        );
-                                        cx.spawn(async move |this, cx| {
-                                            if answer.await == Ok(0) {
-                                                let _ = this.update(cx, |_, cx| {
-                                                    ui::spawn_bridge(
-                                                        cx,
-                                                        move |b| b.sessions_delete(id),
-                                                        move |this: &mut Self, r, cx| match r {
-                                                            Ok(()) => {
-                                                                this.notice =
-                                                                    format!("Deleted {name}.");
-                                                                this.browsing = None;
-                                                                this.refresh_sessions(cx);
-                                                            }
-                                                            Err(e) => this.error = e,
-                                                        },
-                                                    );
-                                                });
                                             }
-                                        })
-                                        .detach();
-                                    })),
-                            ),
-                    ),
-            );
-        }
-        if let Some((id, session_name, records)) = self.browsing.clone() {
-            let mut list = ui::card(&p)
-                .gap(px(space::SM))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::MD))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(space::SM))
-                                .min_w(px(0.0))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(SharedString::from(session_name)),
-                                )
-                                .child(ui::muted(
-                                    format!("{} requests · read-only", records.len()),
-                                    &p,
-                                )),
-                        )
-                        .child(
-                            Button::new("s-browse-close")
-                                .icon(IconName::X)
-                                .small()
-                                .ghost()
-                                .tooltip("Close archive")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.browsing = None;
-                                    cx.notify();
+                                        },
+                                    );
                                 })),
-                        ),
-                )
-                .child(ui::divider(&p));
-            let mut rows_box = div()
-                .flex()
-                .flex_col()
-                .rounded(px(radii::BADGE))
-                .overflow_hidden();
-            for (index, record) in records.iter().take(300).enumerate() {
-                let method = record
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let url = record
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let status_num = record
-                    .get("statusCode")
-                    .and_then(Value::as_u64)
-                    .map(|s| s as u16);
-                let status = status_num
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "—".into());
-                let rec = record.clone();
-                let label = format!("{method} {url}");
-                let tip = label.clone();
-                rows_box = rows_box.child(
-                    div()
-                        .id(SharedString::from(format!("s-row-{id}-{index}")))
-                        .flex()
-                        .gap(px(space::MD))
-                        .px(px(space::SM))
-                        .py(px(space::XS))
-                        .items_center()
-                        .text_size(px(typography::TOOLBAR_LABEL))
-                        .tooltip_text(tip)
-                        .bg(if index % 2 == 1 {
-                            p.row_b.to_hsla()
-                        } else {
-                            p.row_a.to_hsla()
-                        })
-                        .hover(|s| s.bg(p.row_hover.to_hsla()))
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(52.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.method_color(&method).to_hsla())
-                                .child(SharedString::from(method.clone())),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .truncate()
-                                .child(SharedString::from(url)),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(36.0))
-                                .flex()
-                                .justify_end()
-                                .text_color(p.status_color(status_num).to_hsla())
-                                .child(SharedString::from(status)),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("s-cmp-{id}-{index}")))
-                                .label("Compare with live")
+                            Button::new(SharedString::from(format!("s-export-{}", meta.id)))
+                                .label("Export")
                                 .small()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |_, _, _, cx| {
-                                    cx.emit(DailyEvent::CompareArchived {
-                                        label: label.clone(),
-                                        record: rec.clone(),
+                                    let id = id2.clone();
+                                    ui::spawn_bridge(
+                                        cx,
+                                        move |b| b.sessions_export(id),
+                                        |this: &mut Self, r, cx| match r {
+                                            Ok(payload) => save_payload(
+                                                payload.suggested_name,
+                                                payload.bytes,
+                                                cx,
+                                            ),
+                                            Err(e) => {
+                                                this.error =
+                                                    format!("Could not export session: {e}")
+                                            }
+                                        },
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("s-del-{}", meta.id)))
+                                .label("Delete")
+                                .small()
+                                .ghost()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    let id = id3.clone();
+                                    let name = name_del.clone();
+                                    let answer = confirm_in_window(
+                                        &format!("Delete session “{name}”?"),
+                                        Some("The saved archive is permanently removed. Live captures are not affected."),
+                                        "Delete",
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.spawn(async move |this, cx| {
+                                        if answer.await {
+                                            let _ = this.update(cx, |_, cx| {
+                                                ui::spawn_bridge(
+                                                    cx,
+                                                    move |b| b.sessions_delete(id),
+                                                    move |this: &mut Self, r, cx| match r {
+                                                        Ok(()) => {
+                                                            this.notice =
+                                                                format!("Deleted {name}.");
+                                                            this.browsing = None;
+                                                            this.refresh_sessions(cx);
+                                                        }
+                                                        Err(e) => this.error = e,
+                                                    },
+                                                );
+                                            });
+                                        }
                                     })
+                                    .detach();
                                 })),
                         ),
                 );
+            if is_loading {
+                session_card = session_card
+                    .child(ui::divider(&p))
+                    .child(ui::muted("Loading archive", &p));
+            } else if is_browsing && let Some((id, _session_name, records)) = self.browsing.clone()
+            {
+                let mut rows_box = div()
+                    .flex()
+                    .flex_col()
+                    .rounded(px(radii::BADGE))
+                    .overflow_hidden();
+                for (index, record) in records.iter().take(300).enumerate() {
+                    let method = record
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let url = record
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let status_num = record
+                        .get("statusCode")
+                        .and_then(Value::as_u64)
+                        .map(|s| s as u16);
+                    let status = status_num
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "—".into());
+                    let rec = record.clone();
+                    let label = format!("{method} {url}");
+                    let tip = label.clone();
+                    rows_box = rows_box.child(
+                        div()
+                            .id(SharedString::from(format!("s-row-{id}-{index}")))
+                            .flex()
+                            .gap(px(space::MD))
+                            .px(px(space::SM))
+                            .py(px(space::XS))
+                            .items_center()
+                            .text_size(px(typography::TOOLBAR_LABEL))
+                            .tooltip_text(tip)
+                            .bg(if index % 2 == 1 {
+                                p.row_b.to_hsla()
+                            } else {
+                                p.row_a.to_hsla()
+                            })
+                            .hover(|s| s.bg(p.row_hover.to_hsla()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(52.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.method_color(&method).to_hsla())
+                                    .child(SharedString::from(method.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .child(SharedString::from(url)),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(36.0))
+                                    .flex()
+                                    .justify_end()
+                                    .text_color(p.status_color(status_num).to_hsla())
+                                    .child(SharedString::from(status)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("s-cmp-{id}-{index}")))
+                                    .label("Compare with live")
+                                    .small()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(DailyEvent::CompareArchived {
+                                            label: label.clone(),
+                                            record: rec.clone(),
+                                        })
+                                    })),
+                            ),
+                    );
+                }
+                if records.len() > 300 {
+                    rows_box =
+                        rows_box.child(div().px(px(space::SM)).py(px(space::XS)).child(ui::muted(
+                            format!("Showing first 300 of {} requests", records.len()),
+                            &p,
+                        )));
+                }
+                session_card = session_card.child(ui::divider(&p)).child(fade_in(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::XS))
+                        .child(ui::muted(
+                            format!("{} requests · read-only", records.len()),
+                            &p,
+                        ))
+                        .child(rows_box),
+                    SharedString::from(format!("session-browse-{id}")),
+                    motion::FAST_MS,
+                ));
             }
-            if records.len() > 300 {
-                rows_box =
-                    rows_box.child(div().px(px(space::SM)).py(px(space::XS)).child(ui::muted(
-                        format!("Showing first 300 of {} requests", records.len()),
-                        &p,
-                    )));
-            }
-            list = list.child(rows_box);
-            col = col.child(fade_slide_down(
-                list,
-                SharedString::from(format!("session-browse-{id}")),
-                motion::MENU_SLIDE_PX,
-                motion::CONTENT_SWAP_MS,
-            ));
+            col = col.child(session_card);
         }
         col.into_any_element()
     }
@@ -2001,7 +2413,7 @@ impl DailyToolsPanel {
     fn render_journeys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         if !self.journey_hydrated {
             self.journey_hydrated = true;
@@ -2031,7 +2443,9 @@ impl DailyToolsPanel {
             .items_center()
             .gap(px(space::MD))
             .child(div().flex_1().min_w(px(0.0)).child(ui::muted(
-                if self.updated_at.is_empty() {
+                if self.journeys_loading {
+                    "Loading journeys".to_string()
+                } else if self.updated_at.is_empty() {
                     "Not loaded".to_string()
                 } else {
                     format!("Updated {}", self.updated_at)
@@ -2042,33 +2456,40 @@ impl DailyToolsPanel {
                 Button::new("journey-refresh")
                     .label("Refresh")
                     .small()
-                    .disabled(!has_records)
-                    .when(has_records, |b| b.cursor_pointer())
+                    .disabled(!has_records || self.journeys_loading)
+                    .when(has_records && !self.journeys_loading, |b| {
+                        b.cursor_pointer()
+                    })
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_journeys(cx))),
             )
             .child(
                 Button::new("journey-detect")
-                    .label("Detect keys")
+                    .label(if self.detecting_keys {
+                        "Detecting"
+                    } else {
+                        "Detect keys"
+                    })
                     .small()
                     .when(self.journeys.is_empty(), |b| b.primary())
-                    .disabled(!has_records)
-                    .when(has_records, |b| b.cursor_pointer())
+                    .disabled(!has_records || self.detecting_keys)
+                    .when(has_records && !self.detecting_keys, |b| b.cursor_pointer())
                     .on_click(cx.listener(|this, _, _, cx| this.detect_keys(cx))),
             );
 
-        // Collapsible `Correlation settings`.
-        let mut settings = div().flex().flex_col().gap(px(space::MD)).child(
-            disclosure(
+        let mut settings = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::MD))
+            .child(ui::disclosure_header(
                 "journey-settings",
-                settings_open,
                 "Correlation settings",
+                settings_open,
                 &p,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings_open = !this.settings_open;
-                cx.notify();
-            })),
-        );
+                cx.listener(|this, _, _, cx| {
+                    this.settings_open = !this.settings_open;
+                    cx.notify();
+                }),
+            ));
         if settings_open {
             settings = settings.child(
                 ui::card(&p)
@@ -2100,7 +2521,7 @@ impl DailyToolsPanel {
                     ))
                     .child(ui::field(
                         "Inventory path",
-                        Input::new(&self.journey_inventory),
+                        text_field(&self.journey_inventory, &p),
                         &p,
                     ))
                     .child(
@@ -2218,51 +2639,34 @@ impl DailyToolsPanel {
         let mut journeys = div().flex().flex_col().gap(px(space::MD));
         if self.journeys.is_empty() {
             journeys = journeys.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::MD))
-                    .p(px(space::XXXL))
-                    .rounded(px(radii::CARD))
-                    .border_1()
-                    .border_color(p.line_subtle.to_hsla())
-                    .bg(p.panel.to_hsla())
-                    .child(ui::icon(IconName::Route, 24.0, p.muted))
-                    .child(
-                        div()
-                            .text_size(px(typography::CONFIRM_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if no_keys {
-                                "No correlation keys configured"
-                            } else {
-                                "No journeys grouped yet"
-                            }),
-                    )
-                    .child(ui::muted(
-                        "Requests sharing a correlation ID (such as searchId or x-request-id) are grouped into one timeline.",
-                        &p,
-                    ))
-                    .when(has_records, |d| {
-                        d.child(
-                            div().pt(px(space::XS)).child(
-                                Button::new("journey-empty-detect")
-                                    .primary()
-                                    .label("Detect keys from recent traffic")
-                                    .px(px(space::LG))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.detect_keys(cx))),
-                            ),
-                        )
+                tool_empty_card(
+                    IconName::Route,
+                    if no_keys {
+                        "No correlation keys configured"
+                    } else {
+                        "No journeys grouped yet"
+                    },
+                    "Requests sharing a correlation ID (such as searchId or x-request-id) are grouped into one timeline.",
+                    has_records.then(|| {
+                        Button::new("journey-empty-detect")
+                            .primary()
+                            .label("Detect keys from recent traffic")
+                            .px(px(space::LG))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.detect_keys(cx)))
+                            .into_any_element()
                     }),
+                    &p,
+                ),
             );
         }
         for (j_index, journey) in self.journeys.iter().take(20).enumerate() {
-            let short: String = journey.correlation_id.chars().take(12).collect();
+            let short = short_correlation_id(&journey.correlation_id);
             let full_id = journey.correlation_id.clone();
             let copy_id = full_id.clone();
             let filter_id = full_id.clone();
+            let copied_this = self.copied_journey_id.as_deref() == Some(full_id.as_str());
+            let filtered_this = self.filtered_journey_id.as_deref() == Some(full_id.as_str());
             let mut card = ui::card(&p).min_w(px(0.0)).child(
                 div()
                     .flex()
@@ -2273,7 +2677,7 @@ impl DailyToolsPanel {
                             .id(SharedString::from(format!("jr-id-{j_index}")))
                             .font_family(mono.clone())
                             .font_weight(FontWeight::SEMIBOLD)
-                            .tooltip_text(full_id)
+                            .tooltip_text(full_id.clone())
                             .child(SharedString::from(short)),
                     )
                     .child(ui::muted(
@@ -2287,20 +2691,41 @@ impl DailyToolsPanel {
                     .child(div().flex_1())
                     .child(
                         Button::new(SharedString::from(format!("jr-copy-{j_index}")))
-                            .icon(IconName::Copy)
+                            .icon(if copied_this {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            })
                             .small()
                             .ghost()
-                            .tooltip("Copy correlation ID")
+                            .tooltip(if copied_this {
+                                "Copied"
+                            } else {
+                                "Copy correlation ID"
+                            })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 ui::copy_text(copy_id.clone(), cx);
-                                this.notice = "Correlation ID copied.".into();
+                                let id = copy_id.clone();
+                                this.copied_journey_id = Some(id.clone());
                                 cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(1500))
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        if this.copied_journey_id.as_deref() == Some(id.as_str()) {
+                                            this.copied_journey_id = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
                             })),
                     )
                     .child(
                         Button::new(SharedString::from(format!("jr-filter-{j_index}")))
-                            .label("Filter")
+                            .label(if filtered_this { "Filtered" } else { "Filter" })
                             .small()
                             .ghost()
                             .tooltip("Filter traffic table to this journey")
@@ -2327,7 +2752,7 @@ impl DailyToolsPanel {
                         .flex()
                         .items_center()
                         .gap(px(space::MD))
-                        .h(px(22.0))
+                        .h(px(24.0))
                         .px(px(space::XS))
                         .rounded(px(radii::BADGE))
                         .text_size(px(typography::H3))
@@ -2344,8 +2769,8 @@ impl DailyToolsPanel {
                         )
                         .child(
                             div()
-                                .flex_none()
-                                .w(px(150.0))
+                                .flex_basis(gpui_kit::relative(0.4))
+                                .min_w(px(150.0))
                                 .truncate()
                                 .child(SharedString::from(short_path(&row.url))),
                         )
@@ -2395,19 +2820,21 @@ impl DailyToolsPanel {
             journeys = journeys.child(card);
         }
 
-        // `N uncorrelated` table.
-        let mut uncorrelated = div().flex().flex_col().gap(px(space::XS)).child(
-            disclosure(
-                "journey-uncorrelated",
-                self.uncorrelated_open,
-                format!("{} uncorrelated", self.uncorrelated.len()),
-                &p,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.uncorrelated_open = !this.uncorrelated_open;
-                cx.notify();
-            })),
-        );
+        let mut uncorrelated =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::XS))
+                .child(ui::disclosure_header(
+                    "journey-uncorrelated",
+                    format!("{} uncorrelated", self.uncorrelated.len()),
+                    self.uncorrelated_open,
+                    &p,
+                    cx.listener(|this, _, _, cx| {
+                        this.uncorrelated_open = !this.uncorrelated_open;
+                        cx.notify();
+                    }),
+                ));
         if self.uncorrelated_open {
             for row in self.uncorrelated.iter().take(50) {
                 let id = row.id.clone();
@@ -2468,7 +2895,7 @@ impl DailyToolsPanel {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(Input::new(&self.journey_value)),
+                            .child(text_field(&self.journey_value, &p)),
                     )
                     .child(
                         Button::new("journey-find")
@@ -2484,14 +2911,78 @@ impl DailyToolsPanel {
 
     // --- custom fields --------------------------------------------------------
 
+    fn new_location_row(
+        loc: &FieldLocation,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> LocationRow {
+        let options: Vec<SelectOption> = FIELD_SOURCES
+            .iter()
+            .map(|(k, l)| SelectOption::new(*l, *k))
+            .collect();
+        let selected = FIELD_SOURCES
+            .iter()
+            .position(|(k, _)| *k == loc.source)
+            .map(gpui_kit::component::IndexPath::new);
+        let source_state = select_state(options, selected, false, window, cx);
+        let sub = cx.subscribe_in(
+            &source_state,
+            window,
+            move |this: &mut Self, _, event: &SelectEvent<SearchableVec<SelectOption>>, _, cx| {
+                if this.hydrating {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(source)) = event
+                    && let Some(row) = this.field_locations.get_mut(index)
+                {
+                    row.source = source.clone();
+                    cx.notify();
+                }
+            },
+        );
+        let method = ui::input(window, cx, METHOD_ANY_LABEL, loc.method.clone());
+        let method_list = method_list_state(&method, window, cx);
+        LocationRow {
+            source: loc.source.clone(),
+            source_state,
+            path: ui::input(window, cx, "$.data.id", loc.path.clone()),
+            pattern: ui::input(window, cx, "*", loc.pattern.clone()),
+            method,
+            method_list,
+            _sub: sub,
+        }
+    }
+
+    fn start_new_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.path_picker = None;
+        self.creating_field = true;
+        self.open_field = Some(ui::fresh_id("field"));
+        self.field_locations.clear();
+        ui::set_input(&self.field_name, "", window, cx);
+        let default_loc = FieldLocation {
+            pattern: "*".into(),
+            method: "*".into(),
+            source: "response".into(),
+            path: "$.id".into(),
+        };
+        let row = Self::new_location_row(&default_loc, 0, window, cx);
+        self.field_locations.push(row);
+        self.field_script_on = false;
+        self.field_script.update(cx, |s, cx| {
+            s.set_value(FIELD_SCRIPT_TEMPLATE.to_string(), window, cx)
+        });
+        cx.notify();
+    }
+
     fn open_field_editor(
         &mut self,
         id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_delete_field = None;
         self.path_picker = None;
+        self.creating_field = false;
         self.open_field = id.clone();
         self.field_locations.clear();
         let Some(field) = id.and_then(|id| {
@@ -2506,13 +2997,8 @@ impl DailyToolsPanel {
             return;
         };
         ui::set_input(&self.field_name, field.name.clone(), window, cx);
-        for loc in &field.locations {
-            let row = LocationRow {
-                source: loc.source.clone(),
-                path: ui::input(window, cx, "$.data.id", loc.path.clone()),
-                pattern: ui::input(window, cx, "*", loc.pattern.clone()),
-                method: ui::input(window, cx, "*", loc.method.clone()),
-            };
+        for (index, loc) in field.locations.iter().enumerate() {
+            let row = Self::new_location_row(loc, index, window, cx);
             self.field_locations.push(row);
         }
         self.field_script_on = field
@@ -2531,15 +3017,20 @@ impl DailyToolsPanel {
     fn editor_field(&self, cx: &gpui_kit::App) -> Option<CustomFieldConfig> {
         let id = self.open_field.clone()?;
         let script = self.field_script.read(cx).value().to_string();
+        let name = ui::value_of(&self.field_name, cx).trim().to_string();
         Some(CustomFieldConfig {
             id,
-            name: ui::value_of(&self.field_name, cx).trim().to_string(),
+            name: if name.is_empty() {
+                "Unnamed field".into()
+            } else {
+                name
+            },
             locations: self
                 .field_locations
                 .iter()
                 .map(|l| FieldLocation {
                     pattern: non_empty(ui::value_of(&l.pattern, cx), "*"),
-                    method: non_empty(ui::value_of(&l.method, cx), "*").to_uppercase(),
+                    method: method_value_from_label(&ui::value_of(&l.method, cx)).to_uppercase(),
                     source: l.source.clone(),
                     path: ui::value_of(&l.path, cx).trim().to_string(),
                 })
@@ -2548,10 +3039,10 @@ impl DailyToolsPanel {
         })
     }
 
-    fn render_fields(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let total = config.fields.len();
         let mut col = div().flex().flex_col().gap(px(space::MD)).child(
@@ -2568,87 +3059,57 @@ impl DailyToolsPanel {
                     Button::new("field-add")
                         .icon(IconName::Plus)
                         .label("Add field")
-                        .when(total == 0, |b| b.primary())
+                        .when(total == 0 && !self.creating_field, |b| b.primary())
                         .px(px(space::LG))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, window, cx| {
-                            let id = ui::fresh_id("field");
-                            if let Some(c) = this.config.as_mut() {
-                                c.fields.push(CustomFieldConfig {
-                                    id: id.clone(),
-                                    name: "New field".into(),
-                                    locations: vec![FieldLocation {
-                                        pattern: "*".into(),
-                                        method: "*".into(),
-                                        source: "response".into(),
-                                        path: "$.id".into(),
-                                    }],
-                                    script: None,
-                                });
-                            }
-                            this.open_field_editor(Some(id), window, cx);
+                            this.start_new_field(window, cx);
                         })),
                 ),
         );
-        if total == 0 {
+        if self.creating_field {
+            let draft_card = ui::card(&p)
+                .border_color(p.accent.mix(p.line, 45.0).to_hsla())
+                .child(ui::strong("New custom field"))
+                .child(self.render_field_editor(cx));
+            col = col.child(draft_card);
+        }
+        if total == 0 && !self.creating_field {
             col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::MD))
-                    .p(px(space::XXXL))
-                    .rounded(px(radii::CARD))
-                    .border_1()
-                    .border_color(p.line_subtle.to_hsla())
-                    .bg(p.panel.to_hsla())
-                    .child(ui::icon(IconName::Tags, 24.0, p.muted))
-                    .child(
-                        div()
-                            .text_size(px(typography::CONFIRM_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No custom fields yet"),
-                    )
-                    .child(ui::muted(
-                        "Pull IDs, flags, or tokens from request/response bodies and headers into a dedicated column.",
-                        &p,
-                    ))
-                    .child(
-                        div().pt(px(space::XS)).child(
-                            Button::new("field-empty-add")
-                                .primary()
-                                .icon(IconName::Plus)
-                                .label("Add custom field")
-                                .px(px(space::LG))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let id = ui::fresh_id("field");
-                                    if let Some(c) = this.config.as_mut() {
-                                        c.fields.push(CustomFieldConfig {
-                                            id: id.clone(),
-                                            name: "New field".into(),
-                                            locations: vec![FieldLocation {
-                                                pattern: "*".into(),
-                                                method: "*".into(),
-                                                source: "response".into(),
-                                                path: "$.id".into(),
-                                            }],
-                                            script: None,
-                                        });
-                                    }
-                                    this.open_field_editor(Some(id), window, cx);
-                                })),
-                        ),
+                tool_empty_card(
+                    IconName::Tags,
+                    "No custom fields yet",
+                    "Pull IDs, flags, or tokens from request/response bodies and headers into a dedicated column.",
+                    Some(
+                        Button::new("field-empty-add")
+                            .primary()
+                            .icon(IconName::Plus)
+                            .label("Add custom field")
+                            .px(px(space::LG))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_new_field(window, cx);
+                            }))
+                            .into_any_element(),
                     ),
+                    &p,
+                ),
             );
         }
         for (index, field) in config.fields.iter().enumerate() {
-            let open = self.open_field.as_deref() == Some(field.id.as_str());
-            let confirming_delete = self.confirm_delete_field.as_deref() == Some(field.id.as_str());
-            let (id1, id2) = (field.id.clone(), field.id.clone());
+            let open =
+                !self.creating_field && self.open_field.as_deref() == Some(field.id.as_str());
+            let (id1, id2, del_name) = (field.id.clone(), field.id.clone(), field.name.clone());
             let first = index == 0;
             let last = index + 1 >= total;
+            let chev = rotating_chevron(
+                SharedString::from(format!("field-chev-{}", field.id)),
+                open,
+                metrics::ICON_SM,
+                p.muted,
+                window,
+                cx,
+            );
             let mut card = ui::card(&p)
                 .when(open, |d| {
                     d.border_color(p.accent.mix(p.line, 45.0).to_hsla())
@@ -2671,15 +3132,7 @@ impl DailyToolsPanel {
                                 .flex()
                                 .items_center()
                                 .gap(px(space::MD))
-                                .child(div().flex_none().child(ui::icon(
-                                    if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    },
-                                    13.0,
-                                    p.muted,
-                                )))
+                                .child(div().flex_none().child(chev))
                                 .child(
                                     div()
                                         .flex_1()
@@ -2699,16 +3152,18 @@ impl DailyToolsPanel {
                                         ),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    let next = (this.open_field.as_deref() != Some(id1.as_str()))
-                                        .then(|| id1.clone());
+                                    let next = (this.creating_field
+                                        || this.open_field.as_deref() != Some(id1.as_str()))
+                                    .then(|| id1.clone());
                                     this.open_field_editor(next, window, cx);
                                 })),
                         )
                         .child(
                             Button::new(SharedString::from(format!("f-up-{}", field.id)))
-                                .label("↑")
+                                .icon(IconName::ArrowUp)
                                 .small()
                                 .ghost()
+                                .accessibility_label("Move up")
                                 .tooltip("Move up")
                                 .disabled(first)
                                 .when(!first, |b| b.cursor_pointer())
@@ -2721,9 +3176,10 @@ impl DailyToolsPanel {
                         )
                         .child(
                             Button::new(SharedString::from(format!("f-down-{}", field.id)))
-                                .label("↓")
+                                .icon(IconName::ArrowDown)
                                 .small()
                                 .ghost()
+                                .accessibility_label("Move down")
                                 .tooltip("Move down")
                                 .disabled(last)
                                 .when(!last, |b| b.cursor_pointer())
@@ -2734,59 +3190,43 @@ impl DailyToolsPanel {
                                     cx.notify();
                                 })),
                         )
-                        .child(if confirming_delete {
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(space::XS))
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "f-del-confirm-{}",
-                                        field.id
-                                    )))
-                                    .label("Delete?")
-                                    .small()
-                                    .danger()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(c) = this.config.as_mut() {
-                                            c.fields.retain(|f| f.id != id2);
-                                        }
-                                        if this.open_field.as_deref() == Some(id2.as_str()) {
-                                            this.open_field = None;
-                                        }
-                                        this.confirm_delete_field = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "f-del-cancel-{}",
-                                        field.id
-                                    )))
-                                    .label("Cancel")
-                                    .small()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_delete_field = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .into_any_element()
-                        } else {
+                        .child(
                             Button::new(SharedString::from(format!("f-del-{}", field.id)))
-                                .label("Delete")
+                                .icon(IconName::Trash)
                                 .small()
                                 .ghost()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.confirm_delete_field = Some(id2.clone());
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        }),
+                                .accessibility_label("Delete field")
+                                .tooltip("Delete field")
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    let id = id2.clone();
+                                    let detail =
+                                        format!("Remove “{del_name}”? Changes apply after Save.");
+                                    let answer = confirm_in_window(
+                                        "Delete custom field?",
+                                        Some(&detail),
+                                        "Delete",
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.spawn(async move |this, cx| {
+                                        if answer.await {
+                                            let _ = this.update(cx, |this, cx| {
+                                                if let Some(c) = this.config.as_mut() {
+                                                    c.fields.retain(|f| f.id != id);
+                                                }
+                                                if this.open_field.as_deref() == Some(id.as_str()) {
+                                                    this.open_field = None;
+                                                    this.creating_field = false;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        ),
                 );
             if open {
                 card = card.child(self.render_field_editor(cx));
@@ -2794,7 +3234,7 @@ impl DailyToolsPanel {
             col = col.child(card);
         }
         if total > 0 {
-            col = col.child(self.render_fields_preview(&config, cx));
+            col = col.child(self.render_fields_preview(&config, window, cx));
         }
         col.into_any_element()
     }
@@ -2803,6 +3243,7 @@ impl DailyToolsPanel {
     fn render_fields_preview(
         &mut self,
         config: &ProductivityConfig,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = ui::palette(cx);
@@ -2865,7 +3306,7 @@ impl DailyToolsPanel {
             .flex_col()
             .gap(px(space::MD))
             .child(ui::h3("Preview", &p))
-            .child(self.render_capture_picker("fpick", current, Self::set_preview, cx))
+            .child(self.render_capture_dropdown("fpick", CapturePick::Preview, current, window, cx))
             .child(ui::card(&p).child(values))
             .into_any_element()
     }
@@ -2877,22 +3318,7 @@ impl DailyToolsPanel {
         let loc_count = self.field_locations.len();
         let mut locations = div().flex().flex_col().gap(px(space::SM));
         for (index, row) in self.field_locations.iter().enumerate() {
-            let mut sources = div().flex().flex_wrap().gap(px(space::XS));
-            for (key, label) in FIELD_SOURCES {
-                sources = sources.child(
-                    Button::new(SharedString::from(format!("loc-{index}-{key}")))
-                        .label(label)
-                        .small()
-                        .selected(row.source == key)
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(r) = this.field_locations.get_mut(index) {
-                                r.source = key.into();
-                            }
-                            cx.notify();
-                        })),
-                );
-            }
+            let picker_open = self.path_picker == Some(PickTarget::Location(index));
             locations = locations.child(
                 div()
                     .flex()
@@ -2903,42 +3329,90 @@ impl DailyToolsPanel {
                     .border_1()
                     .border_color(p.line_subtle.to_hsla())
                     .bg(p.raised.to_hsla())
-                    .child(sources)
                     .child(ui::grid(vec![
+                        ui::field(
+                            "Source",
+                            select_field(
+                                SharedString::from(format!("loc-src-{index}")),
+                                &row.source_state,
+                                "Source",
+                                None,
+                                &p,
+                            )
+                            .with_size(Size::Medium)
+                            .accessibility_label("Field source"),
+                            &p,
+                        )
+                        .into_any_element(),
                         ui::field(
                             if row.source.ends_with("Header") {
                                 "Header name"
                             } else {
                                 "JSONPath"
                             },
-                            Input::new(&row.path),
+                            text_field(&row.path, &p),
                             &p,
                         )
                         .into_any_element(),
-                        ui::field("URL pattern", Input::new(&row.pattern), &p).into_any_element(),
-                        ui::field("Method", Input::new(&row.method), &p).into_any_element(),
+                        ui::field("URL pattern", text_field(&row.pattern, &p), &p)
+                            .into_any_element(),
+                        ui::field(
+                            "Method",
+                            method_input(&row.method, &row.method_list, &p).with_size(Size::Medium),
+                            &p,
+                        )
+                        .into_any_element(),
+                    ]))
+                    .child(
                         div()
-                            .h_full()
                             .flex()
-                            .items_end()
+                            .items_center()
                             .gap(px(space::SM))
                             .child(
-                                Button::new(SharedString::from(format!("loc-pick-{index}")))
-                                    .label("Pick from capture")
-                                    .small()
-                                    .selected(self.path_picker == Some(PickTarget::Location(index)))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.path_picker = if this.path_picker
-                                            == Some(PickTarget::Location(index))
-                                        {
-                                            None
-                                        } else {
-                                            Some(PickTarget::Location(index))
-                                        };
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .relative()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "loc-pick-{index}"
+                                        )))
+                                        .label("Pick from capture")
+                                        .small()
+                                        .selected(picker_open)
+                                        .cursor_pointer()
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                if this.path_picker
+                                                    == Some(PickTarget::Location(index))
+                                                {
+                                                    this.path_picker = None;
+                                                } else {
+                                                    ui::set_input(
+                                                        &this.path_search,
+                                                        "",
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    this.path_picker_trigger.set(None);
+                                                    this.path_picker =
+                                                        Some(PickTarget::Location(index));
+                                                    this.path_search
+                                                        .update(cx, |s, cx| s.focus(window, cx));
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .when(picker_open, |d| {
+                                        d.child(self.path_picker_trigger_probe()).child(
+                                            self.render_path_picker(
+                                                &row.source,
+                                                PickTarget::Location(index),
+                                                cx,
+                                            ),
+                                        )
+                                    }),
                             )
+                            .child(div().flex_1())
                             .child(
                                 Button::new(SharedString::from(format!("loc-del-{index}")))
                                     .label("Remove")
@@ -2960,16 +3434,8 @@ impl DailyToolsPanel {
                                         this.path_picker = None;
                                         cx.notify();
                                     })),
-                            )
-                            .into_any_element(),
-                    ]))
-                    .when(self.path_picker == Some(PickTarget::Location(index)), |d| {
-                        d.child(self.render_path_picker(
-                            &row.source,
-                            PickTarget::Location(index),
-                            cx,
-                        ))
-                    }),
+                            ),
+                    ),
             );
         }
         let preview: Vec<String> = match (self.editor_field(cx), self.selected_record(cx)) {
@@ -2983,13 +3449,14 @@ impl DailyToolsPanel {
         };
         let has_selection = crate::store(cx).read(cx).selection.focused_id.is_some();
         let editor_id = self.open_field.clone().unwrap_or_default();
+        let is_creating = self.creating_field;
         let editor = div()
             .flex()
             .flex_col()
             .gap(px(space::MD))
             .pt(px(space::MD))
             .child(ui::divider(&p))
-            .child(ui::field("Name", Input::new(&self.field_name), &p))
+            .child(ui::field("Name", text_field(&self.field_name, &p), &p))
             .child(ui::field("Locations", locations, &p))
             .child(div().child(
                 Button::new("loc-add")
@@ -2998,12 +3465,14 @@ impl DailyToolsPanel {
                     .small()
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, window, cx| {
-                        let row = LocationRow {
+                        let index = this.field_locations.len();
+                        let loc = FieldLocation {
                             source: "response".into(),
-                            path: ui::input(window, cx, "$.data.id", ""),
-                            pattern: ui::input(window, cx, "*", "*"),
-                            method: ui::input(window, cx, "*", "*"),
+                            path: String::new(),
+                            pattern: "*".into(),
+                            method: "*".into(),
                         };
+                        let row = Self::new_location_row(&loc, index, window, cx);
                         this.field_locations.push(row);
                         cx.notify();
                     })),
@@ -3072,21 +3541,10 @@ impl DailyToolsPanel {
                         Button::new("field-done")
                             .primary()
                             .px(px(space::LG))
-                            .label("Done")
+                            .label(if is_creating { "Add" } else { "Done" })
                             .disabled(over)
                             .when(!over, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(field) = this.editor_field(cx)
-                                    && let Some(c) = this.config.as_mut()
-                                    && let Some(slot) =
-                                        c.fields.iter_mut().find(|f| f.id == field.id)
-                                {
-                                    *slot = field;
-                                }
-                                this.open_field = None;
-                                this.path_picker = None;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.commit_field(cx))),
                     )
                     .child(
                         Button::new("field-cancel")
@@ -3095,16 +3553,16 @@ impl DailyToolsPanel {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_field = None;
+                                this.creating_field = false;
                                 this.path_picker = None;
                                 cx.notify();
                             })),
                     ),
             );
-        fade_slide_down(
+        fade_in(
             editor,
             SharedString::from(format!("field-editor-{editor_id}")),
-            motion::MENU_SLIDE_PX,
-            motion::CONTENT_SWAP_MS,
+            motion::FAST_MS,
         )
         .into_any_element()
     }
@@ -3117,8 +3575,9 @@ impl DailyToolsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_delete_assertion = None;
         self.path_picker = None;
+        self.creating_assertion = false;
+        self.a_timeout_error = None;
         self.open_assertion = id.clone();
         let Some(a) = id.and_then(|id| {
             self.config
@@ -3131,6 +3590,14 @@ impl DailyToolsPanel {
             cx.notify();
             return;
         };
+        self.a_kind = a.kind.clone();
+        self.a_source = a.source.clone();
+        self.hydrating = true;
+        let kind = a.kind.clone();
+        self.a_kind_state.update(cx, |s, cx| {
+            s.set_selected_value(&kind, window, cx);
+        });
+        self.hydrating = false;
         ui::set_input(&self.a_name, a.name, window, cx);
         ui::set_input(&self.a_pattern, a.pattern, window, cx);
         ui::set_input(&self.a_method, a.method, window, cx);
@@ -3138,6 +3605,36 @@ impl DailyToolsPanel {
         ui::set_input(&self.a_event, a.event_name, window, cx);
         ui::set_input(&self.a_timeout, a.timeout_ms.to_string(), window, cx);
         cx.notify();
+    }
+
+    /// The open assertion editor's values, as [`Self::commit_assertion`] would store them.
+    fn editor_assertion(&self, cx: &App) -> Option<AssertionConfig> {
+        let id = self.open_assertion.clone()?;
+        let stored = self
+            .config
+            .as_ref()?
+            .assertions
+            .iter()
+            .find(|a| a.id == id)?
+            .clone();
+        let v = |s: &Entity<InputState>| ui::value_of(s, cx);
+        let name = v(&self.a_name).trim().to_string();
+        Some(AssertionConfig {
+            name: if name.is_empty() {
+                "Assertion".into()
+            } else {
+                name
+            },
+            pattern: non_empty(v(&self.a_pattern), "*"),
+            method: method_value_from_label(&v(&self.a_method)).to_uppercase(),
+            kind: self.a_kind.clone(),
+            path: v(&self.a_path),
+            source: self.a_source.clone(),
+            event_name: v(&self.a_event),
+            timeout_ms: validate_u32_range(&v(&self.a_timeout), 1, 3_600_000)
+                .unwrap_or(stored.timeout_ms),
+            ..stored
+        })
     }
 
     fn commit_assertion(&mut self, cx: &mut Context<Self>) {
@@ -3153,45 +3650,269 @@ impl DailyToolsPanel {
             v(&self.a_event),
             v(&self.a_timeout),
         );
-        if let Some(a) = self
-            .config
-            .as_mut()
-            .and_then(|c| c.assertions.iter_mut().find(|a| a.id == id))
-        {
-            a.name = name;
-            a.pattern = non_empty(pattern, "*");
-            a.method = non_empty(method, "*").to_uppercase();
-            a.path = path;
-            a.event_name = event;
-            if let Ok(t) = timeout.trim().parse() {
-                a.timeout_ms = t;
+        let timeout_ms = match validate_u32_range(&timeout, 1, 3_600_000) {
+            Ok(t) => {
+                self.a_timeout_error = None;
+                Some(t)
+            }
+            Err(msg) => {
+                if self.a_kind == "first-data" {
+                    self.a_timeout_error = Some(msg);
+                }
+                None
+            }
+        };
+        let method = method_value_from_label(&method).to_uppercase();
+        let name = if name.trim().is_empty() {
+            "Assertion".into()
+        } else {
+            name.trim().to_string()
+        };
+        if let Some(c) = self.config.as_mut() {
+            if let Some(a) = c.assertions.iter_mut().find(|a| a.id == id) {
+                a.name = name;
+                a.pattern = non_empty(pattern, "*");
+                a.method = method;
+                a.kind = self.a_kind.clone();
+                a.source = self.a_source.clone();
+                a.path = path;
+                a.event_name = event;
+                if let Some(t) = timeout_ms {
+                    a.timeout_ms = t;
+                }
+            } else if self.creating_assertion {
+                c.assertions.push(AssertionConfig {
+                    id,
+                    name,
+                    enabled: true,
+                    pattern: non_empty(pattern, "*"),
+                    method,
+                    kind: self.a_kind.clone(),
+                    path,
+                    source: self.a_source.clone(),
+                    event_name: event,
+                    timeout_ms: timeout_ms.unwrap_or(5000),
+                });
+                self.creating_assertion = false;
             }
         }
     }
 
     fn add_assertion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = ui::fresh_id("check");
-        if let Some(c) = self.config.as_mut() {
-            c.assertions.push(AssertionConfig {
-                id: id.clone(),
-                name: "Required field".into(),
-                enabled: true,
-                pattern: "*".into(),
-                method: "*".into(),
-                kind: "required-field".into(),
-                path: "$.id".into(),
-                source: "response".into(),
-                event_name: String::new(),
-                timeout_ms: 5000,
-            });
-        }
-        self.open_assertion_editor(Some(id), window, cx);
+        self.path_picker = None;
+        self.creating_assertion = true;
+        self.a_timeout_error = None;
+        self.open_assertion = Some(ui::fresh_id("check"));
+        self.a_kind = "required-field".into();
+        self.a_source = "response".into();
+        self.hydrating = true;
+        self.a_kind_state.update(cx, |s, cx| {
+            s.set_selected_value(&"required-field".to_string(), window, cx);
+        });
+        self.hydrating = false;
+        ui::set_input(&self.a_name, "", window, cx);
+        ui::set_input(&self.a_pattern, "*", window, cx);
+        ui::set_input(&self.a_method, "*", window, cx);
+        ui::set_input(&self.a_path, "$.id", window, cx);
+        ui::set_input(&self.a_event, "", window, cx);
+        ui::set_input(&self.a_timeout, "5000", window, cx);
+        cx.notify();
     }
 
-    fn render_assertions(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_assertion_editor_body(
+        &mut self,
+        editor_id: String,
+        is_creating: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = ui::palette(cx);
+        let mut sources = div().flex().gap(px(space::XS));
+        for (key, label) in [
+            ("response", "Response"),
+            ("request", "Request"),
+            ("event", "SSE event"),
+        ] {
+            sources = sources.child(
+                Button::new(SharedString::from(format!("a-src-{key}")))
+                    .label(label)
+                    .small()
+                    .selected(self.a_source == key)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.a_source = key.into();
+                        if let Some(id) = this.open_assertion.as_deref()
+                            && let Some(a) = this
+                                .config
+                                .as_mut()
+                                .and_then(|c| c.assertions.iter_mut().find(|a| a.id == id))
+                        {
+                            a.source = key.into();
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let is_required_field = self.a_kind == "required-field";
+        let needs_event = matches!(self.a_kind.as_str(), "first-data" | "terminal-event");
+        let needs_timeout = self.a_kind == "first-data";
+        let picker_open = self.path_picker == Some(PickTarget::Assertion);
+        let mut fields = vec![
+            ui::field("Name", text_field(&self.a_name, &p), &p).into_any_element(),
+            ui::field("URL pattern", text_field(&self.a_pattern, &p), &p).into_any_element(),
+            ui::field(
+                "Method",
+                method_input(&self.a_method, &self.a_method_list, &p).with_size(Size::Medium),
+                &p,
+            )
+            .into_any_element(),
+        ];
+        if is_required_field {
+            fields.push(
+                ui::field(
+                    "JSONPath",
+                    div()
+                        .flex()
+                        .gap(px(space::SM))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(text_field(&self.a_path, &p)),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .child(
+                                    Button::new("a-pick")
+                                        .label("Pick from capture")
+                                        .small()
+                                        .selected(picker_open)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.path_picker == Some(PickTarget::Assertion) {
+                                                this.path_picker = None;
+                                            } else {
+                                                ui::set_input(&this.path_search, "", window, cx);
+                                                this.path_picker_trigger.set(None);
+                                                this.path_picker = Some(PickTarget::Assertion);
+                                                this.path_search
+                                                    .update(cx, |s, cx| s.focus(window, cx));
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(picker_open, |d| {
+                                    d.child(self.path_picker_trigger_probe()).child(
+                                        self.render_path_picker(
+                                            &self.a_source,
+                                            PickTarget::Assertion,
+                                            cx,
+                                        ),
+                                    )
+                                }),
+                        ),
+                    &p,
+                )
+                .into_any_element(),
+            );
+        }
+        if needs_event {
+            fields.push(
+                ui::field("Event name", text_field(&self.a_event, &p), &p).into_any_element(),
+            );
+        }
+        if needs_timeout {
+            let mut input = text_field(&self.a_timeout, &p);
+            if self.a_timeout_error.is_some() {
+                input = input.border_color(p.danger.to_hsla());
+            }
+            fields.push(
+                ui::field(
+                    "Timeout (ms)",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::XXS))
+                        .child(input)
+                        .when_some(self.a_timeout_error.as_ref(), |d, msg| {
+                            d.child(ui::error_text(msg.clone(), &p))
+                        }),
+                    &p,
+                )
+                .into_any_element(),
+            );
+        }
+        let done_disabled = needs_timeout && self.a_timeout_error.is_some();
+        let editor = div()
+            .flex()
+            .flex_col()
+            .gap(px(space::MD))
+            .pt(px(space::MD))
+            .child(ui::divider(&p))
+            .child(ui::field(
+                "Type",
+                select_field(
+                    "a-kind-select",
+                    &self.a_kind_state,
+                    "Assertion type",
+                    Some(260.0),
+                    &p,
+                )
+                .with_size(Size::Medium)
+                .accessibility_label("Assertion type"),
+                &p,
+            ))
+            .when(is_required_field, |d| {
+                d.child(ui::field("Source", sources, &p))
+            })
+            .child(ui::grid(fields))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::MD))
+                    .child(
+                        Button::new("a-done")
+                            .primary()
+                            .px(px(space::LG))
+                            .label(if is_creating { "Add" } else { "Done" })
+                            .disabled(done_disabled)
+                            .when(!done_disabled, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.commit_assertion(cx);
+                                this.open_assertion = None;
+                                this.creating_assertion = false;
+                                this.path_picker = None;
+                                this.notice.clear();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("a-cancel")
+                            .px(px(space::LG))
+                            .label("Cancel")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_assertion = None;
+                                this.creating_assertion = false;
+                                this.a_timeout_error = None;
+                                this.path_picker = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        fade_in(
+            editor,
+            SharedString::from(format!("assert-editor-{editor_id}")),
+            motion::FAST_MS,
+        )
+        .into_any_element()
+    }
+
+    fn render_assertions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let (mut pass, mut fail, mut pending, mut unknown) = (0, 0, 0, 0);
         for row in crate::store(cx).read(cx).snapshot.records.iter() {
@@ -3235,7 +3956,7 @@ impl DailyToolsPanel {
                     Button::new("assert-add")
                         .icon(IconName::Plus)
                         .label("Add assertion")
-                        .when(total == 0, |b| b.primary())
+                        .when(total == 0 && !self.creating_assertion, |b| b.primary())
                         .px(px(space::LG))
                         .cursor_pointer()
                         .on_click(
@@ -3243,16 +3964,33 @@ impl DailyToolsPanel {
                         ),
                 ),
         );
+        if self.creating_assertion {
+            let draft_id = self.open_assertion.clone().unwrap_or_default();
+            let draft_card = ui::card(&p)
+                .border_color(p.accent.mix(p.line, 45.0).to_hsla())
+                .child(ui::strong("New assertion"))
+                .child(self.render_assertion_editor_body(draft_id, true, cx));
+            col = col.child(draft_card);
+        }
         for a in &config.assertions {
-            let open = self.open_assertion.as_deref() == Some(a.id.as_str());
-            let confirming_delete = self.confirm_delete_assertion.as_deref() == Some(a.id.as_str());
-            let (id1, id2, id3) = (a.id.clone(), a.id.clone(), a.id.clone());
+            let open =
+                !self.creating_assertion && self.open_assertion.as_deref() == Some(a.id.as_str());
+            let (id1, id2, id3, del_name) =
+                (a.id.clone(), a.id.clone(), a.id.clone(), a.name.clone());
             let kind_label = ASSERTION_KINDS
                 .iter()
                 .find(|k| k.0 == a.kind)
                 .map(|k| k.1)
                 .unwrap_or(a.kind.as_str())
                 .to_string();
+            let chev = rotating_chevron(
+                SharedString::from(format!("assert-chev-{}", a.id)),
+                open,
+                metrics::ICON_SM,
+                p.muted,
+                window,
+                cx,
+            );
             let mut card = ui::card(&p)
                 .when(open, |d| {
                     d.border_color(p.accent.mix(p.line, 45.0).to_hsla())
@@ -3299,15 +4037,7 @@ impl DailyToolsPanel {
                                 .flex()
                                 .items_center()
                                 .gap(px(space::MD))
-                                .child(div().flex_none().child(ui::icon(
-                                    if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    },
-                                    13.0,
-                                    p.muted,
-                                )))
+                                .child(div().flex_none().child(chev))
                                 .child(
                                     div()
                                         .flex_1()
@@ -3332,244 +4062,80 @@ impl DailyToolsPanel {
                                         ),
                                 )
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.commit_assertion(cx);
-                                    let next = (this.open_assertion.as_deref()
-                                        != Some(id2.as_str()))
+                                    if !this.creating_assertion {
+                                        this.commit_assertion(cx);
+                                    }
+                                    let next = (this.creating_assertion
+                                        || this.open_assertion.as_deref() != Some(id2.as_str()))
                                     .then(|| id2.clone());
                                     this.open_assertion_editor(next, window, cx);
                                 })),
                         )
-                        .child(if confirming_delete {
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(space::XS))
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "a-del-confirm-{}",
-                                        a.id
-                                    )))
-                                    .label("Delete?")
-                                    .small()
-                                    .danger()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(c) = this.config.as_mut() {
-                                            c.assertions.retain(|a| a.id != id3);
-                                        }
-                                        if this.open_assertion.as_deref() == Some(id3.as_str()) {
-                                            this.open_assertion = None;
-                                        }
-                                        this.confirm_delete_assertion = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "a-del-cancel-{}",
-                                        a.id
-                                    )))
-                                    .label("Cancel")
-                                    .small()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_delete_assertion = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .into_any_element()
-                        } else {
+                        .child(
                             Button::new(SharedString::from(format!("a-del-{}", a.id)))
-                                .label("Delete")
+                                .icon(IconName::Trash)
                                 .small()
                                 .ghost()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.confirm_delete_assertion = Some(id3.clone());
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        }),
-                );
-            if open {
-                let mut kinds = div().flex().flex_wrap().gap(px(space::XS));
-                for (key, label) in ASSERTION_KINDS {
-                    let id = a.id.clone();
-                    kinds = kinds.child(
-                        Button::new(SharedString::from(format!("a-kind-{key}")))
-                            .label(label)
-                            .small()
-                            .selected(a.kind == key)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(a) = this
-                                    .config
-                                    .as_mut()
-                                    .and_then(|c| c.assertions.iter_mut().find(|a| a.id == id))
-                                {
-                                    a.kind = key.into();
-                                }
-                                cx.notify();
-                            })),
-                    );
-                }
-                let mut sources = div().flex().gap(px(space::XS));
-                for (key, label) in [
-                    ("response", "Response"),
-                    ("request", "Request"),
-                    ("event", "SSE event"),
-                ] {
-                    let id = a.id.clone();
-                    sources = sources.child(
-                        Button::new(SharedString::from(format!("a-src-{key}")))
-                            .label(label)
-                            .small()
-                            .selected(a.source == key)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(a) = this
-                                    .config
-                                    .as_mut()
-                                    .and_then(|c| c.assertions.iter_mut().find(|a| a.id == id))
-                                {
-                                    a.source = key.into();
-                                }
-                                cx.notify();
-                            })),
-                    );
-                }
-                let is_required_field = a.kind == "required-field";
-                let needs_event = matches!(a.kind.as_str(), "first-data" | "terminal-event");
-                let needs_timeout = a.kind == "first-data";
-                let mut fields = vec![
-                    ui::field("Name", Input::new(&self.a_name), &p).into_any_element(),
-                    ui::field("URL pattern", Input::new(&self.a_pattern), &p).into_any_element(),
-                    ui::field("Method", Input::new(&self.a_method), &p).into_any_element(),
-                ];
-                if is_required_field {
-                    fields.push(
-                        ui::field(
-                            "JSONPath",
-                            div()
-                                .flex()
-                                .gap(px(space::SM))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .child(Input::new(&self.a_path)),
-                                )
-                                .child(
-                                    Button::new("a-pick")
-                                        .label("Pick from capture")
-                                        .small()
-                                        .selected(self.path_picker == Some(PickTarget::Assertion))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.path_picker = if this.path_picker
-                                                == Some(PickTarget::Assertion)
-                                            {
-                                                None
-                                            } else {
-                                                Some(PickTarget::Assertion)
-                                            };
-                                            cx.notify();
-                                        })),
-                                ),
-                            &p,
-                        )
-                        .into_any_element(),
-                    );
-                }
-                if needs_event {
-                    fields.push(
-                        ui::field("Event name", Input::new(&self.a_event), &p).into_any_element(),
-                    );
-                }
-                if needs_timeout {
-                    fields.push(
-                        ui::field("Timeout (ms)", Input::new(&self.a_timeout), &p)
-                            .into_any_element(),
-                    );
-                }
-                let editor = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::MD))
-                    .pt(px(space::MD))
-                    .child(ui::divider(&p))
-                    .child(ui::field("Check", kinds, &p))
-                    .when(is_required_field, |d| {
-                        d.child(ui::field("Source", sources, &p))
-                    })
-                    .child(ui::grid(fields))
-                    .when(
-                        is_required_field && self.path_picker == Some(PickTarget::Assertion),
-                        |d| d.child(self.render_path_picker(&a.source, PickTarget::Assertion, cx)),
-                    )
-                    .child(
-                        div().child(
-                            Button::new("a-done")
-                                .primary()
-                                .label("Done")
-                                .small()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.commit_assertion(cx);
-                                    this.open_assertion = None;
-                                    this.path_picker = None;
-                                    cx.notify();
+                                .accessibility_label("Delete assertion")
+                                .tooltip("Delete assertion")
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    let id = id3.clone();
+                                    let detail =
+                                        format!("Remove “{del_name}”? Changes apply after Save.");
+                                    let answer = confirm_in_window(
+                                        "Delete assertion?",
+                                        Some(&detail),
+                                        "Delete",
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.spawn(async move |this, cx| {
+                                        if answer.await {
+                                            let _ = this.update(cx, |this, cx| {
+                                                if let Some(c) = this.config.as_mut() {
+                                                    c.assertions.retain(|a| a.id != id);
+                                                }
+                                                if this.open_assertion.as_deref()
+                                                    == Some(id.as_str())
+                                                {
+                                                    this.open_assertion = None;
+                                                    this.creating_assertion = false;
+                                                }
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
                                 })),
                         ),
-                    );
-                card = card.child(fade_slide_down(
-                    editor,
-                    SharedString::from(format!("assert-editor-{}", a.id)),
-                    motion::MENU_SLIDE_PX,
-                    motion::CONTENT_SWAP_MS,
-                ));
+                );
+            if open {
+                card = card.child(self.render_assertion_editor_body(a.id.clone(), false, cx));
             }
             col = col.child(card);
         }
-        if config.assertions.is_empty() {
+        if config.assertions.is_empty() && !self.creating_assertion {
             col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::MD))
-                    .p(px(space::XXXL))
-                    .rounded(px(radii::CARD))
-                    .border_1()
-                    .border_color(p.line_subtle.to_hsla())
-                    .bg(p.panel.to_hsla())
-                    .child(ui::icon(IconName::CircleCheck, 24.0, p.muted))
-                    .child(
-                        div()
-                            .text_size(px(typography::CONFIRM_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No assertions configured"),
-                    )
-                    .child(ui::muted(
-                        "Automatically check required JSON fields, SSE first-event timing, terminal events, or duplicate IDs.",
-                        &p,
-                    ))
-                    .child(
-                        div().pt(px(space::XS)).child(
-                            Button::new("assert-empty-add")
-                                .primary()
-                                .icon(IconName::Plus)
-                                .label("Add assertion")
-                                .px(px(space::LG))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.add_assertion(window, cx)
-                                })),
-                        ),
+                tool_empty_card(
+                    IconName::CircleCheck,
+                    "No assertions configured",
+                    "Automatically check required JSON fields, SSE first-event timing, terminal events, or duplicate IDs.",
+                    Some(
+                        Button::new("assert-empty-add")
+                            .primary()
+                            .icon(IconName::Plus)
+                            .label("Add assertion")
+                            .px(px(space::LG))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_assertion(window, cx)
+                            }))
+                            .into_any_element(),
                     ),
+                    &p,
+                ),
             );
         }
         // Results matrix: every capture with at least one evaluated assertion.
@@ -3655,7 +4221,7 @@ impl DailyToolsPanel {
                         div()
                             .flex_none()
                             .text_color(p.muted.to_hsla())
-                            .child(SharedString::from(format!("{wait} … · {unk} ?"))),
+                            .child(SharedString::from(format!("{wait} ○ · {unk} ?"))),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.focus_record(id.clone(), cx))),
             );
@@ -3666,7 +4232,7 @@ impl DailyToolsPanel {
 
     // --- repeat ---------------------------------------------------------------------
 
-    fn render_repeat(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_repeat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let target_id = self
             .repeat_id
@@ -3678,11 +4244,8 @@ impl DailyToolsPanel {
                 .row_by_id(id)
                 .map(|r| format!("{} {}", r.method, r.url))
         });
-        let running = self
-            .jobs
-            .iter()
-            .any(|j| j.get("state").and_then(Value::as_str) == Some("running"));
-        let start_disabled = selected.is_none() || self.busy;
+        let running = self.has_running_job();
+        let start_disabled = selected.is_none() || self.busy || self.repeat_error.is_some();
         let count = ui::value_of(&self.repeat_count, cx)
             .trim()
             .parse::<u32>()
@@ -3708,30 +4271,24 @@ impl DailyToolsPanel {
                     .child("Contacts the upstream server repeatedly and can change server state."),
             )
             .child(ui::field(
-                "Request",
-                div()
-                    .truncate()
-                    .text_color(if selected.is_some() {
-                        p.text.to_hsla()
-                    } else {
-                        p.muted.to_hsla()
-                    })
-                    .child(SharedString::from(selected.clone().unwrap_or_else(|| {
-                        "Pick a capture below or select one in the main window.".into()
-                    }))),
+                "Capture",
+                self.render_capture_dropdown("rpick", CapturePick::Repeat, target_id, window, cx),
                 &p,
             ))
-            .child(self.render_capture_picker("rpick", target_id, Self::set_repeat_target, cx))
             .child(ui::grid(vec![
-                ui::field("Count", Input::new(&self.repeat_count), &p).into_any_element(),
+                ui::field("Count", text_field(&self.repeat_count, &p), &p).into_any_element(),
                 ui::field(
                     "Interval after completion (ms)",
-                    Input::new(&self.repeat_interval),
+                    text_field(&self.repeat_interval, &p),
                     &p,
                 )
                 .into_any_element(),
-                ui::field("Timeout (ms)", Input::new(&self.repeat_timeout), &p).into_any_element(),
+                ui::field("Timeout (ms)", text_field(&self.repeat_timeout, &p), &p)
+                    .into_any_element(),
             ]))
+            .when_some(self.repeat_error.as_ref(), |d, err| {
+                d.child(ui::error_text(err.clone(), &p))
+            })
             .child(
                 Checkbox::new("repeat-stop")
                     .label("Stop on error")
@@ -3753,6 +4310,11 @@ impl DailyToolsPanel {
                     .disabled(start_disabled)
                     .when(!start_disabled, |b| b.cursor_pointer())
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.validate_repeat_inputs(cx);
+                        if this.repeat_error.is_some() {
+                            cx.notify();
+                            return;
+                        }
                         let Some(record) = this.record_value(this.repeat_id.clone(), cx) else {
                             return;
                         };
@@ -3909,7 +4471,7 @@ impl DailyToolsPanel {
     fn render_views(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let has_name = !ui::value_of(&self.view_name, cx).trim().is_empty();
         let active_summary = describe_filters(&crate::store(cx).read(cx).filters);
@@ -3946,7 +4508,7 @@ impl DailyToolsPanel {
                     .gap(px(space::MD))
                     .child(div().flex_1().min_w(px(0.0)).child(ui::field(
                         "Filter name",
-                        Input::new(&self.view_name),
+                        text_field(&self.view_name, &p),
                         &p,
                     )))
                     .child(
@@ -3963,28 +4525,13 @@ impl DailyToolsPanel {
             );
         if config.views.is_empty() {
             col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::MD))
-                    .p(px(space::XXXL))
-                    .rounded(px(radii::CARD))
-                    .border_1()
-                    .border_color(p.line_subtle.to_hsla())
-                    .bg(p.panel.to_hsla())
-                    .child(ui::icon(IconName::Bookmark, 24.0, p.muted))
-                    .child(
-                        div()
-                            .text_size(px(typography::CONFIRM_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("No saved filters yet"),
-                    )
-                    .child(ui::muted(
-                        "Name your current traffic filters above to reuse them in one click or from the command palette.",
-                        &p,
-                    )),
+                tool_empty_card(
+                    IconName::Bookmark,
+                    "No saved filters yet",
+                    "Name your current traffic filters above to reuse them in one click or from the command palette.",
+                    None,
+                    &p,
+                ),
             );
         }
         for view in &config.views {
@@ -3998,7 +4545,7 @@ impl DailyToolsPanel {
             let (name_rename, name_del) = (view.name.clone(), view.name.clone());
             let mut row = div().flex().items_center().gap(px(space::MD));
             row = if renaming {
-                row.child(div().flex_1().child(Input::new(&self.rename).small()))
+                row.child(div().flex_1().child(text_field(&self.rename, &p).small()))
                     .child(
                         Button::new(SharedString::from(format!("view-rename-save-{}", view.id)))
                             .label("Save")
@@ -4055,18 +4602,37 @@ impl DailyToolsPanel {
                 )
                 .child(
                     Button::new(SharedString::from(format!("v-apply-{}", view.id)))
-                        .label("Apply")
+                        .label(if self.applied_view_id.as_deref() == Some(view.id.as_str()) {
+                            "Applied"
+                        } else {
+                            "Apply"
+                        })
                         .small()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let view = v1.clone();
+                            let applied_id = view.id.clone();
                             let store = crate::store(cx);
                             store.update(cx, |s, cx| {
                                 apply_view(&mut s.filters, &view);
                                 cx.emit(crate::state::StoreEvent::Changed);
                                 cx.notify();
                             });
-                            this.notice = format!("Applied {}.", view.name);
+                            this.applied_view_id = Some(applied_id.clone());
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(1500))
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.applied_view_id.as_deref() == Some(applied_id.as_str())
+                                    {
+                                        this.applied_view_id = None;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
                         })),
                 )
                 .child(
@@ -4090,15 +4656,16 @@ impl DailyToolsPanel {
                         .on_click(cx.listener(move |_, _, window, cx| {
                             let id = id4.clone();
                             let name = name_del.clone();
-                            let answer = window.prompt(
-                                PromptLevel::Warning,
+                            let answer = confirm_in_window(
                                 &format!("Delete saved filter “{name}”?"),
                                 Some("This removes the saved filter preset. Current table filters are unchanged."),
-                                &["Delete", "Cancel"],
+                                "Delete",
+                                true,
+                                window,
                                 cx,
                             );
                             cx.spawn(async move |this, cx| {
-                                if answer.await == Ok(0) {
+                                if answer.await {
                                     let _ = this.update(cx, |this, cx| {
                                         if let Some(c) = this.config.as_mut() {
                                             c.views.retain(|v| v.id != id);
@@ -4122,11 +4689,15 @@ impl DailyToolsPanel {
         let p = ui::palette(cx);
         let query = ui::value_of(&self.notes_query, cx);
         let filtering = !query.trim().is_empty();
-        let target_id = self
-            .note_id
-            .clone()
-            .or_else(|| crate::store(cx).read(cx).selection.focused_id.clone());
-        if self.note_hydrated_id != target_id {
+        let focused_id = crate::store(cx).read(cx).selection.focused_id.clone();
+        // Keep the current target pinned while the user has unsaved note edits so clicking
+        // another row in the main window cannot overwrite the typed draft.
+        let target_id = if self.note_dirty && self.note_hydrated_id.is_some() {
+            self.note_hydrated_id.clone()
+        } else {
+            self.note_id.clone().or_else(|| focused_id.clone())
+        };
+        if !self.note_dirty && self.note_hydrated_id != target_id {
             let note = target_id
                 .as_deref()
                 .and_then(|id| {
@@ -4137,10 +4708,14 @@ impl DailyToolsPanel {
                         .map(|a| a.note.clone())
                 })
                 .unwrap_or_default();
+            self.note_loaded_text = note.clone();
+            self.note_dirty = false;
             self.note_text
                 .update(cx, |s, cx| s.set_value(note, window, cx));
             self.note_hydrated_id = target_id.clone();
         }
+        let main_selection_moved =
+            self.note_dirty && focused_id.is_some() && focused_id != target_id;
         let (selected, noted): (
             Option<(String, String, CaptureAnnotation)>,
             Vec<(String, String, CaptureAnnotation)>,
@@ -4173,7 +4748,7 @@ impl DailyToolsPanel {
         let mut col = div().flex().flex_col().gap(px(space::MD)).min_w(px(0.0));
         col = col.child(ui::field(
             "Capture",
-            self.render_capture_picker("npick", target_id.clone(), Self::set_note_target, cx),
+            self.render_capture_dropdown("npick", CapturePick::Note, target_id.clone(), window, cx),
             &p,
         ));
         if let Some((id, label, annotation)) = selected {
@@ -4222,17 +4797,19 @@ impl DailyToolsPanel {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let note = this.note_text.read(cx).value().to_string();
                             let annotation = CaptureAnnotation {
-                                note,
+                                note: note.clone(),
                                 color: color.into(),
                             };
                             let id = id.clone();
                             ui::spawn_bridge(
                                 cx,
                                 move |b| b.annotate_record(id, annotation),
-                                |this: &mut Self, r, _| {
-                                    if let Err(e) = r {
-                                        this.error = e;
+                                move |this: &mut Self, r, _| match r {
+                                    Ok(()) => {
+                                        this.note_loaded_text = note;
+                                        this.note_dirty = false;
                                     }
+                                    Err(e) => this.error = e,
                                 },
                             );
                         })),
@@ -4240,17 +4817,45 @@ impl DailyToolsPanel {
             }
             let id_save = id.clone();
             let color_now = annotation.color.clone();
+            let switch_id = focused_id.clone();
             col = col.child(
                 ui::card(&p)
                     .child(
                         div()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(SharedString::from(label)),
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(SharedString::from(label)),
+                            )
+                            .when(self.note_dirty, |d| {
+                                d.child(ui::pill("Unsaved note", p.q_warn, &p))
+                            })
+                            .when(main_selection_moved, |d| {
+                                d.child(
+                                    Button::new("note-switch-selected")
+                                        .label("Discard & switch")
+                                        .small()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(next) = switch_id.clone() {
+                                                this.set_note_target(next, window, cx);
+                                            }
+                                        })),
+                                )
+                            }),
                     )
                     .child(ui::field(
                         "Note",
-                        Textarea::new(&self.note_text).h(px(72.0)),
+                        Textarea::new(&self.note_text)
+                            .bg(p.input.to_hsla())
+                            .h(px(72.0)),
                         &p,
                     ))
                     .child(ui::field("Highlight", colors, &p))
@@ -4261,16 +4866,21 @@ impl DailyToolsPanel {
                             .label("Save note and highlight")
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                let saved_note = this.note_text.read(cx).value().to_string();
                                 let annotation = CaptureAnnotation {
-                                    note: this.note_text.read(cx).value().to_string(),
+                                    note: saved_note.clone(),
                                     color: color_now.clone(),
                                 };
                                 let id = id_save.clone();
                                 ui::spawn_bridge(
                                     cx,
                                     move |b| b.annotate_record(id, annotation),
-                                    |this: &mut Self, r, _| match r {
-                                        Ok(()) => this.notice = "Note saved.".into(),
+                                    move |this: &mut Self, r, _| match r {
+                                        Ok(()) => {
+                                            this.note_loaded_text = saved_note;
+                                            this.note_dirty = false;
+                                            this.notice = "Note saved.".into();
+                                        }
                                         Err(e) => this.error = e,
                                     },
                                 );
@@ -4286,7 +4896,7 @@ impl DailyToolsPanel {
         }
         col = col
             .child(ui::h3("Notes", &p))
-            .child(Input::new(&self.notes_query));
+            .child(text_field(&self.notes_query, &p));
         if noted.is_empty() {
             col = col.child(
                 div()
@@ -4295,6 +4905,7 @@ impl DailyToolsPanel {
                     .items_center()
                     .justify_center()
                     .gap(px(space::SM))
+                    .text_center()
                     .py(px(space::XL))
                     .child(ui::icon(
                         if filtering {
@@ -4421,24 +5032,94 @@ fn dirs_downloads() -> std::path::PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+impl DailyToolsPanel {
+    /// Optional pinned footer controls for `ToolsWindow` (outside the scrolling body).
+    pub fn render_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !matches!(
+            self.tool,
+            ToolId::Journeys | ToolId::CustomFields | ToolId::Assertions
+        ) {
+            return None;
+        }
+        let p = ui::palette(cx);
+        let dirty = self.is_dirty();
+        let save_disabled = self.busy || !dirty;
+        Some(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(space::MD))
+                .child(
+                    Button::new("daily-save")
+                        .primary()
+                        .px(px(space::LG))
+                        .label(if self.busy { "Saving" } else { "Save" })
+                        .tooltip(if dirty {
+                            "Save preferences"
+                        } else {
+                            "No unsaved changes"
+                        })
+                        .disabled(save_disabled)
+                        .when(!save_disabled, |b| b.cursor_pointer())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.commit_assertion(cx);
+                            this.save_config(cx);
+                        })),
+                )
+                .when(dirty, |d| {
+                    d.child(
+                        Button::new("daily-revert")
+                            .px(px(space::LG))
+                            .label("Revert")
+                            .tooltip("Discard unsaved changes and reload")
+                            .disabled(self.busy)
+                            .when(!self.busy, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_field = None;
+                                this.creating_field = false;
+                                this.open_assertion = None;
+                                this.creating_assertion = false;
+                                this.a_timeout_error = None;
+                                this.path_picker = None;
+                                this.error.clear();
+                                this.notice.clear();
+                                this.reload(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(ui::pill("Unsaved changes", p.q_warn, &p))
+                })
+                .when(!dirty && !self.notice.is_empty(), |d| {
+                    d.child(ui::muted(self.notice.clone(), &p))
+                })
+                .into_any_element(),
+        )
+    }
+}
+
 impl Render for DailyToolsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(cx);
         let body = match self.tool {
             ToolId::Sessions => self.render_sessions(cx),
             ToolId::Journeys => self.render_journeys(window, cx),
-            ToolId::CustomFields => self.render_fields(cx),
-            ToolId::Assertions => self.render_assertions(cx),
-            ToolId::Repeat => self.render_repeat(cx),
+            ToolId::CustomFields => self.render_fields(window, cx),
+            ToolId::Assertions => self.render_assertions(window, cx),
+            ToolId::Repeat => self.render_repeat(window, cx),
             ToolId::SavedFilters => self.render_views(cx),
             _ => self.render_notes(window, cx),
+        };
+        let inline_footer = if self.external_footer {
+            None
+        } else {
+            self.render_footer(cx)
         };
         let config_tool = matches!(
             self.tool,
             ToolId::Journeys | ToolId::CustomFields | ToolId::Assertions
         );
-        let dirty = self.is_dirty();
-        let action_disabled = self.busy || !dirty;
         div()
             .flex()
             .flex_col()
@@ -4447,109 +5128,66 @@ impl Render for DailyToolsPanel {
             .when(!self.error.is_empty(), |d| {
                 d.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::MD))
-                        .p(px(space::MD))
                         .rounded(px(radii::CALLOUT))
+                        .overflow_hidden()
                         .border_1()
-                        .border_color(p.danger.mix(p.line, 45.0).to_hsla())
-                        .bg(p.danger.mix(p.bg, 10.0).to_hsla())
-                        .text_size(px(typography::TOOLBAR_LABEL))
-                        .child(ui::icon(IconName::CircleAlert, 14.0, p.danger))
-                        .child(div().flex_1().min_w(px(0.0)).child(self.error.clone()))
-                        .child(
-                            Button::new("daily-err-dismiss")
-                                .icon(IconName::X)
-                                .small()
-                                .ghost()
-                                .tooltip("Dismiss")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.error.clear();
-                                    cx.notify();
-                                })),
-                        ),
+                        .border_color(p.banner_border(BannerTone::Error).to_hsla())
+                        .child(ui::banner(
+                            BannerTone::Error,
+                            self.error.clone(),
+                            vec![
+                                Button::new("daily-err-dismiss")
+                                    .icon(IconName::X)
+                                    .small()
+                                    .ghost()
+                                    .tooltip("Dismiss")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.error.clear();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            ],
+                            &p,
+                        )),
                 )
             })
-            .when(!self.notice.is_empty(), |d| {
+            .when(!self.notice.is_empty() && !config_tool, |d| {
                 d.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::MD))
-                        .p(px(space::MD))
                         .rounded(px(radii::CALLOUT))
+                        .overflow_hidden()
                         .border_1()
-                        .border_color(p.q_ok.mix(p.line, 45.0).to_hsla())
-                        .bg(p.q_ok.mix(p.bg, 10.0).to_hsla())
-                        .text_size(px(typography::TOOLBAR_LABEL))
-                        .child(ui::icon(IconName::CircleCheck, 14.0, p.q_ok))
-                        .child(div().flex_1().min_w(px(0.0)).child(self.notice.clone()))
-                        .child(
-                            Button::new("daily-notice-dismiss")
-                                .icon(IconName::X)
-                                .small()
-                                .ghost()
-                                .tooltip("Dismiss")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.notice.clear();
-                                    cx.notify();
-                                })),
-                        ),
+                        .border_color(p.banner_border(BannerTone::Info).to_hsla())
+                        .child(ui::banner(
+                            BannerTone::Info,
+                            self.notice.clone(),
+                            vec![
+                                Button::new("daily-notice-dismiss")
+                                    .icon(IconName::X)
+                                    .small()
+                                    .ghost()
+                                    .tooltip("Dismiss")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.notice.clear();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            ],
+                            &p,
+                        )),
                 )
             })
             .child(body)
-            .when(config_tool, |d| {
+            .when_some(inline_footer, |d, footer| {
                 d.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::MD))
                         .pt(px(space::MD))
                         .border_t_1()
                         .border_color(p.line_subtle.to_hsla())
-                        .child(
-                            Button::new("daily-save")
-                                .primary()
-                                .px(px(space::LG))
-                                .label(if self.busy {
-                                    "Saving…"
-                                } else {
-                                    "Save preferences"
-                                })
-                                .disabled(action_disabled)
-                                .when(!action_disabled, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.confirm_delete_field = None;
-                                    this.confirm_delete_assertion = None;
-                                    this.commit_assertion(cx);
-                                    this.save_config(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("daily-reload")
-                                .px(px(space::LG))
-                                .label("Reload")
-                                .disabled(self.busy)
-                                .when(!self.busy, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    // Discard the draft and read the saved preferences again.
-                                    this.open_field = None;
-                                    this.open_assertion = None;
-                                    this.confirm_delete_field = None;
-                                    this.confirm_delete_assertion = None;
-                                    this.path_picker = None;
-                                    this.error.clear();
-                                    this.notice.clear();
-                                    this.reload(window, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .when(dirty, |d| {
-                            d.child(ui::pill("Unsaved changes", p.q_warn, &p))
-                        }),
+                        .flex()
+                        .child(footer),
                 )
             })
     }
@@ -4706,5 +5344,19 @@ mod tests {
         assert!(move_item(&mut v, 0, 2));
         assert_eq!(v, vec![2, 3, 1]);
         assert!(!move_item(&mut v, 0, 0) && !move_item(&mut v, 5, 0));
+    }
+
+    #[test]
+    fn daily_validation_and_labels() {
+        assert_eq!(validate_u32_range("5000", 1, 3_600_000), Ok(5000));
+        assert!(validate_u32_range("0", 1, 3_600_000).is_err());
+        assert!(validate_u32_range("abc", 1, 1000).is_err());
+        assert_eq!(short_correlation_id("short-id"), "short-id");
+        assert_eq!(short_correlation_id("1234567890123"), "123456789012…");
+        assert_eq!(
+            capture_dropdown_label("GET", Some(200), "https://api.example.com/v1/items?a=1")
+                .as_ref(),
+            "GET 200 /v1/items?a=1"
+        );
     }
 }

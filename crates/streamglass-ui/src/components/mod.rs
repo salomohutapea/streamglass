@@ -14,6 +14,7 @@
 
 pub(crate) mod brand;
 pub mod dialog;
+pub mod dropdown;
 pub mod editor_support;
 pub mod glass;
 pub mod hover_button;
@@ -24,8 +25,13 @@ pub mod window_header;
 
 pub use dialog::{
     DialogFooter, DialogFrame, DialogHeader, WindowFooter, cancel_button, close_button,
-    close_current_window, close_window, confirm_dialog_body, done_button, primary_button,
-    secondary_button,
+    close_current_window, close_window, confirm_dialog_body, confirm_in_window, dialog_backdrop,
+    done_button, primary_button, secondary_button,
+};
+pub use dropdown::{
+    METHOD_ANY_LABEL, METHOD_ANY_VALUE, METHOD_CHOICES, MethodListDelegate, SelectOption,
+    combo_input, menu_button, method_input, method_label, method_list_state, method_matches,
+    method_value_from_label, select_field, select_state, text_field,
 };
 pub use glass::{
     GlassLayer, GlassRadius, GlassSpec, GlassStyle, glass_capsule, glass_park_scope,
@@ -38,13 +44,13 @@ pub use hover_button::{
 };
 pub use motion::{
     fade_in, fade_out, fade_slide_down, fade_slide_right, fade_slide_up, pulse_ring,
-    stagger_fade_slide_up,
+    rotating_chevron, untrack_window_activity,
 };
 pub use primitives::{
-    TooltipText, badge, banner, callout, card, chip, code, disabled_opacity, divider, empty_state,
-    field, focus_ring_inset_shadow, focus_ring_shadow, focusable_button, focusable_button_inset,
-    h2, h3, icon, icon_button, kbd, menu_shadow, mono_font, muted, pill, section_heading, skeleton,
-    skeleton_pulse, strong,
+    DisclosureHeader, TooltipText, badge, banner, callout, card, chip, code, disabled_opacity,
+    disclosure_header, divider, empty_state, field, focus_ring_inset_shadow, focus_ring_shadow,
+    focusable_button, focusable_button_inset, h2, h3, icon, icon_button, kbd, menu_shadow,
+    mono_font, muted, pill, section_heading, skeleton, strong,
 };
 pub use splitter::{Splitter, SplitterAxis, SplitterState};
 pub use window_header::{

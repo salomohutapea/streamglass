@@ -2,7 +2,7 @@
 //! bar: 52px tall, hidden-inset traffic lights at (16, 20), 84px left inset (16px in full screen).
 //!
 //! Layout is the 3-column grid `minmax(max-content,1fr) minmax(0,auto) minmax(max-content,1fr)`:
-//! - left: round capture button (Start/Pause/Resume, ⌘⇧P) + capsule {Export, Clear};
+//! - left: round capture button (Start/Pause/Resume, ⇧⌘P) + capsule {Export, Clear};
 //! - center: status capsule (dot, brand, proxy address → Proxy settings, state → toggle capture,
 //!   badges "No network", "N paused", "Filtered");
 //! - right: capsules {Filter ⌘F, Commands ⌘K}, {Breakpoints, Scripts, Tools}, {Settings, Tour, Theme}.
@@ -15,22 +15,25 @@ use std::time::Duration;
 
 use crate::zoom::{self, fixed_px, px};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Action, Anchor, Animation, AnyElement, App, Bounds, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent, ParentElement as _, Pixels,
-    Render, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Window, anchored, deferred, div, point, pulsating_between,
+    Render, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Toggled, Window, anchored, deferred, div, point, pulsating_between,
 };
 
 use super::common::{self, TooltipText as _, icon};
 use crate::actions::{
-    FocusSearch, OpenBreakpoints, OpenCommandPalette, OpenScripts, OpenSettings, OpenTools,
-    ShowWelcomeTour, ToggleTheme,
+    FocusSearch, OpenBreakpoints, OpenCommandPalette, OpenPausedBreakpoints, OpenScripts,
+    OpenSettings, OpenTools, ShowWelcomeTour, ToggleTheme,
 };
+use crate::components::hover_button::{expand_icon_button_fixed, expand_icon_button_glass_fixed};
 use crate::components::{
-    GlassSpec, allow_window_drag, expand_icon_button, expand_icon_button_glass, fade_in, glass,
-    glass_capsule, glass_scope_begin, glass_scope_sweep, prevent_window_drag, window_header_frame,
+    GlassSpec, allow_window_drag, fade_in, focus_ring_inset_shadow, focusable_button,
+    focusable_button_inset, glass, glass_capsule, glass_scope_begin, glass_scope_sweep,
+    prevent_window_drag, window_header_frame,
 };
 use crate::overlays::walkthrough::{targets, walkthrough_target};
 use crate::state::{AppStore, CaptureStatus, StoreEvent};
@@ -43,6 +46,8 @@ use crate::theme::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolbarLayout {
     pub show_address: bool,
+    /// Between 981 and 1180px: show only `:port` so the port stays visible before overflowing.
+    pub show_port_only: bool,
     pub show_brand: bool,
     pub compact: bool,
     pub show_tour_and_theme: bool,
@@ -63,9 +68,12 @@ pub enum OverflowItem {
 
 impl ToolbarLayout {
     pub fn for_width(width: f32) -> Self {
+        let show_address = width > metrics::HIDE_PROXY_ADDRESS_AT;
+        let show_brand = width > metrics::HIDE_BRAND_AT;
         Self {
-            show_address: width > metrics::HIDE_PROXY_ADDRESS_AT,
-            show_brand: width > metrics::HIDE_BRAND_AT,
+            show_address,
+            show_port_only: !show_address && show_brand,
+            show_brand,
             compact: width <= metrics::COMPACT_TOOLBAR_AT,
             show_tour_and_theme: width > metrics::HIDE_TOUR_THEME_AT,
             status_state_only: width <= metrics::HIDE_TOUR_THEME_AT,
@@ -85,7 +93,7 @@ impl ToolbarLayout {
             items.push(OverflowItem::Tour);
             items.push(OverflowItem::Theme);
         }
-        if has_address && (!self.show_address || self.status_state_only) {
+        if has_address && ((!self.show_address && !self.show_port_only) || self.status_state_only) {
             items.push(OverflowItem::ProxyAddress);
         }
         items
@@ -97,6 +105,100 @@ impl ToolbarLayout {
     pub fn trailing_inset(&self) -> f32 {
         if self.compact { 10. } else { 14. }
     }
+}
+
+/// Extract `:port` from `host:port` (or `[ipv6]:port`) for the compact address view.
+pub fn compact_proxy_port(address: &str) -> Option<String> {
+    let (_, port) = address.rsplit_once(':')?;
+    if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!(":{port}"))
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    CopyAddress,
+    CopyExports,
+    OpenProxySettings,
+    ExportAll,
+    ClearAll,
+    ShowTour,
+    ToggleTheme,
+}
+
+fn address_menu_entries() -> Vec<(MenuAction, bool)> {
+    vec![
+        (MenuAction::CopyAddress, true),
+        (MenuAction::CopyExports, true),
+        (MenuAction::OpenProxySettings, true),
+    ]
+}
+
+fn overflow_menu_entries(
+    hidden: &[OverflowItem],
+    has_address: bool,
+    busy: bool,
+    has_records: bool,
+) -> Vec<(MenuAction, bool)> {
+    let mut entries = Vec::new();
+    if hidden
+        .iter()
+        .any(|i| matches!(i, OverflowItem::Export | OverflowItem::Clear))
+    {
+        let enabled = !busy && has_records;
+        entries.push((MenuAction::ExportAll, enabled));
+        entries.push((MenuAction::ClearAll, enabled));
+    }
+    if hidden
+        .iter()
+        .any(|i| matches!(i, OverflowItem::Tour | OverflowItem::Theme))
+    {
+        entries.push((MenuAction::ShowTour, true));
+        entries.push((MenuAction::ToggleTheme, true));
+    }
+    if has_address && hidden.contains(&OverflowItem::ProxyAddress) {
+        entries.push((MenuAction::CopyAddress, true));
+        entries.push((MenuAction::CopyExports, true));
+        entries.push((MenuAction::OpenProxySettings, true));
+    }
+    entries
+}
+
+/// Next enabled item index when pressing Up/Down in a toolbar menu.
+fn next_enabled_index(enabled: &[bool], current: Option<usize>, down: bool) -> Option<usize> {
+    let len = enabled.len();
+    if len == 0 || !enabled.iter().any(|&ok| ok) {
+        return None;
+    }
+    let start = match current {
+        Some(idx) if idx < len => {
+            if down {
+                (idx + 1) % len
+            } else {
+                (idx + len - 1) % len
+            }
+        }
+        _ => {
+            if down {
+                0
+            } else {
+                len - 1
+            }
+        }
+    };
+    for step in 0..len {
+        let candidate = if down {
+            (start + step) % len
+        } else {
+            (start + len - step) % len
+        };
+        if enabled[candidate] {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// `aria-label` of the status capsule.
@@ -123,6 +225,7 @@ pub struct Toolbar {
     hover: common::HoverExpandTracker,
     address_menu_open: bool,
     overflow_open: bool,
+    menu_selected: Option<usize>,
     address_menu_focus: FocusHandle,
     overflow_menu_focus: FocusHandle,
     restore_focus: Option<FocusHandle>,
@@ -132,8 +235,7 @@ pub struct Toolbar {
 }
 
 impl Toolbar {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        crate::components::motion::track_window_activity(window, cx);
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = crate::store(cx);
         let subscription = cx.subscribe(&store, |_, _, event: &StoreEvent, cx| {
             if matches!(event, StoreEvent::Changed) {
@@ -145,6 +247,7 @@ impl Toolbar {
             hover: common::HoverExpandTracker::calm(),
             address_menu_open: false,
             overflow_open: false,
+            menu_selected: None,
             address_menu_focus: cx.focus_handle(),
             overflow_menu_focus: cx.focus_handle(),
             restore_focus: None,
@@ -167,6 +270,7 @@ impl Toolbar {
     fn close_menus(&mut self, window: Option<&mut Window>, restore: bool, cx: &mut Context<Self>) {
         self.address_menu_open = false;
         self.overflow_open = false;
+        self.menu_selected = None;
         if let Some(window) = window {
             let menu_focused = self.address_menu_focus.is_focused(window)
                 || self.overflow_menu_focus.is_focused(window);
@@ -191,6 +295,7 @@ impl Toolbar {
         self.save_restore_focus(window, cx);
         self.overflow_open = false;
         self.address_menu_open = true;
+        self.menu_selected = None;
         self.address_menu_focus.focus(window, cx);
         cx.notify();
     }
@@ -203,8 +308,32 @@ impl Toolbar {
         self.save_restore_focus(window, cx);
         self.address_menu_open = false;
         self.overflow_open = true;
+        self.menu_selected = None;
         self.overflow_menu_focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn run_menu_action(
+        &mut self,
+        action: MenuAction,
+        address: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let restore = !matches!(
+            action,
+            MenuAction::OpenProxySettings | MenuAction::ClearAll | MenuAction::ShowTour
+        );
+        self.close_menus(Some(window), restore, cx);
+        match action {
+            MenuAction::CopyAddress => common::copy_proxy_address(address, cx),
+            MenuAction::CopyExports => common::copy_proxy_shell_exports(address, cx),
+            MenuAction::OpenProxySettings => common::open_proxy_settings(cx),
+            MenuAction::ExportAll => common::export_all(cx),
+            MenuAction::ClearAll => common::confirm_clear_captures(None, window, cx),
+            MenuAction::ShowTour => window.dispatch_action(ShowWelcomeTour.boxed_clone(), cx),
+            MenuAction::ToggleTheme => window.dispatch_action(ToggleTheme.boxed_clone(), cx),
+        }
     }
 
     /// Forward a hover change with the pointer position so a layout shift under a stationary
@@ -246,7 +375,7 @@ impl Toolbar {
         // On glass, idle icons use the primary text colour: the secondary gray reads muddy once the
         // material sits behind it.
         let color = if disabled {
-            palette.muted.opacity(0.5)
+            palette.muted.opacity(alpha::DISABLED)
         } else if active {
             palette.accent
         } else if glass_active {
@@ -255,42 +384,27 @@ impl Toolbar {
             palette.text_secondary
         };
         let dark = ActiveStreamglassTheme::mode(cx).is_dark();
-        let press_bg = if glass_active {
-            palette
-                .text
-                .opacity(if dark { 0.16 } else { 0.13 })
-                .to_hsla()
-        } else {
-            palette.selection.opacity(0.6).to_hsla()
-        };
-        // `expand_icon_button*` already opts the button out of window dragging.
+        let label_str: SharedString = label.into();
+        // `expand_icon_button*_fixed` keeps toolbar controls unzoomed inside the 52px titlebar,
+        // attaches any dot to the icon box, and handles immediate hover + pressed states.
         let button = if glass_active {
-            expand_icon_button_glass(id, glyph, color, active, hovered, disabled, dark, palette)
+            expand_icon_button_glass_fixed(
+                id, glyph, color, active, hovered, disabled, dark, dot, palette,
+            )
         } else {
-            expand_icon_button(id, glyph, color, active, hovered, disabled, palette)
+            expand_icon_button_fixed(id, glyph, color, active, hovered, disabled, dot, palette)
         };
         button
-            .tooltip_text(label)
+            .aria_label(label_str.clone())
+            .tooltip_text(label_str)
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 this.set_hovered(id, *hovered && !disabled, window, cx);
             }))
             .when(!disabled, |el| {
-                el.active(move |s| s.bg(press_bg))
-                    .on_click(move |_, window, cx| on_click(window, cx))
-            })
-            .when_some(dot, |el, dot_color| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(space::XS))
-                        .right(px(space::XS))
-                        .size(px(space::SM))
-                        .rounded_full()
-                        .bg(dot_color.to_hsla()),
-                )
+                el.on_click(move |_, window, cx| on_click(window, cx))
             })
             .when(!disabled, |el| {
-                el.children(self.hover.render_label(
+                el.children(self.hover.render_label_fixed(
                     id,
                     text,
                     space::SM,
@@ -312,9 +426,9 @@ impl Toolbar {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(space::XXS))
+                .gap(fixed_px(space::XXS))
                 // 3px padding puts a 28px tool button centered inside a 34px capsule matching STATUS_CAPSULE_HEIGHT.
-                .p(px(3.))
+                .p(fixed_px(3.))
                 .rounded_full(),
         )
     }
@@ -325,11 +439,15 @@ impl Toolbar {
         width: f32,
         focus: &FocusHandle,
         trigger_bounds: Option<Bounds<Pixels>>,
+        entries: Vec<(MenuAction, bool)>,
+        address: String,
         palette: &StreamglassPalette,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui_kit::Div> {
+        let enabled_flags: Vec<bool> = entries.iter().map(|(_, ok)| *ok).collect();
         div()
             .id(id)
+            .role(Role::Menu)
             .occlude()
             .track_focus(focus)
             .w(px(width))
@@ -348,10 +466,36 @@ impl Toolbar {
                     this.close_menus(None, false, cx);
                 }
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if !event.keystroke.modifiers.modified() && event.keystroke.key == "escape" {
-                    this.close_menus(Some(window), true, cx);
-                    cx.stop_propagation();
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.close_menus(Some(window), true, cx);
+                        cx.stop_propagation();
+                    }
+                    "down" => {
+                        this.menu_selected =
+                            next_enabled_index(&enabled_flags, this.menu_selected, true);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        this.menu_selected =
+                            next_enabled_index(&enabled_flags, this.menu_selected, false);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" | "space" => {
+                        if let Some(idx) = this.menu_selected
+                            && let Some(&(action, true)) = entries.get(idx)
+                        {
+                            this.run_menu_action(action, &address, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }
+                    _ => {}
                 }
             }))
     }
@@ -364,6 +508,7 @@ impl Toolbar {
         trailing: Option<SharedString>,
         tooltip: Option<SharedString>,
         enabled: bool,
+        selected: bool,
         mono: &SharedString,
         palette: &StreamglassPalette,
         on_click: impl Fn(&mut Window, &mut App) + 'static,
@@ -377,6 +522,7 @@ impl Toolbar {
         let active_bg = palette.selection.opacity(0.6).to_hsla();
         div()
             .id(id)
+            .role(Role::MenuItem)
             .flex()
             .items_center()
             .gap(px(space::MD))
@@ -384,6 +530,9 @@ impl Toolbar {
             .py(px(space::SM))
             .rounded(px(radii::COLUMN_MENU_ITEM))
             .text_color(fg.to_hsla())
+            .when(selected && enabled, |el| {
+                el.bg(hover_bg).shadow(focus_ring_inset_shadow(palette))
+            })
             .when_some(tooltip, |el, tip| el.tooltip_text(tip))
             .when(enabled, |el| {
                 el.cursor_pointer()
@@ -425,12 +574,15 @@ impl Toolbar {
         let target = self.address_bounds.get()?;
         let copy_addr = address.to_string();
         let copy_exports = address.to_string();
+        let entries = address_menu_entries();
         let panel = self
             .popup_panel(
                 "tb-address-menu",
                 260.0,
                 &self.address_menu_focus,
                 Some(target),
+                entries,
+                address.to_string(),
                 palette,
                 cx,
             )
@@ -441,6 +593,7 @@ impl Toolbar {
                 Some(SharedString::from(address.to_string())),
                 None,
                 true,
+                self.menu_selected == Some(0),
                 mono,
                 palette,
                 {
@@ -459,6 +612,7 @@ impl Toolbar {
                 None,
                 Some(SharedString::from(common::proxy_shell_exports(address))),
                 true,
+                self.menu_selected == Some(1),
                 mono,
                 palette,
                 {
@@ -474,10 +628,11 @@ impl Toolbar {
             .child(Self::menu_item(
                 "addr-settings",
                 IconName::Settings,
-                "Open Proxy settings…",
+                "Open Proxy settings",
                 None,
                 None,
                 true,
+                self.menu_selected == Some(2),
                 mono,
                 palette,
                 {
@@ -528,16 +683,20 @@ impl Toolbar {
             .iter()
             .any(|i| matches!(i, OverflowItem::Tour | OverflowItem::Theme));
         let has_proxy_group = hidden.contains(&OverflowItem::ProxyAddress) && !address.is_empty();
+        let entries = overflow_menu_entries(hidden, !address.is_empty(), busy, has_records);
 
         let mut panel = self.popup_panel(
             "tb-overflow-menu",
             232.0,
             &self.overflow_menu_focus,
             Some(target),
+            entries,
+            address.to_string(),
             palette,
             cx,
         );
 
+        let mut idx = 0usize;
         let mut need_sep = false;
         if has_records_group {
             let records_enabled = !busy && has_records;
@@ -550,6 +709,7 @@ impl Toolbar {
                     (!has_records)
                         .then_some(SharedString::from("Export all captures (no requests yet)")),
                     records_enabled,
+                    self.menu_selected == Some(idx),
                     mono,
                     palette,
                     {
@@ -569,6 +729,7 @@ impl Toolbar {
                     (!has_records)
                         .then_some(SharedString::from("Delete all records (no requests yet)")),
                     records_enabled,
+                    self.menu_selected == Some(idx + 1),
                     mono,
                     palette,
                     {
@@ -580,6 +741,7 @@ impl Toolbar {
                         }
                     },
                 ));
+            idx += 2;
             need_sep = true;
         }
 
@@ -595,6 +757,7 @@ impl Toolbar {
                     None,
                     None,
                     true,
+                    self.menu_selected == Some(idx),
                     mono,
                     palette,
                     {
@@ -617,6 +780,7 @@ impl Toolbar {
                     None,
                     None,
                     true,
+                    self.menu_selected == Some(idx + 1),
                     mono,
                     palette,
                     {
@@ -628,6 +792,7 @@ impl Toolbar {
                         }
                     },
                 ));
+            idx += 2;
             need_sep = true;
         }
 
@@ -655,6 +820,7 @@ impl Toolbar {
                     None,
                     None,
                     true,
+                    self.menu_selected == Some(idx),
                     mono,
                     palette,
                     {
@@ -673,6 +839,7 @@ impl Toolbar {
                     None,
                     Some(SharedString::from(common::proxy_shell_exports(address))),
                     true,
+                    self.menu_selected == Some(idx + 1),
                     mono,
                     palette,
                     {
@@ -687,10 +854,11 @@ impl Toolbar {
                 .child(Self::menu_item(
                     "overflow-proxy-settings",
                     IconName::Settings,
-                    "Open Proxy settings…",
+                    "Open Proxy settings",
                     None,
                     None,
                     true,
+                    self.menu_selected == Some(idx + 2),
                     mono,
                     palette,
                     {
@@ -779,7 +947,7 @@ impl Render for Toolbar {
         let capture_disabled = busy || disconnected;
         let capture_hovered = self.hover.is_hovered("capture") && !capture_disabled;
         let capture_color = if capture_disabled {
-            palette.muted.opacity(0.5)
+            palette.muted.opacity(alpha::DISABLED)
         } else if playing {
             palette.text
         } else {
@@ -787,10 +955,10 @@ impl Render for Toolbar {
         };
         let capture_inner = prevent_window_drag(div().id("capture"))
             .relative()
-            .h(px(metrics::CAPTURE_BUTTON_SIZE))
-            .min_w(px(metrics::CAPTURE_BUTTON_SIZE))
+            .h(fixed_px(metrics::CAPTURE_BUTTON_SIZE))
+            .min_w(fixed_px(metrics::CAPTURE_BUTTON_SIZE))
             // Optical horizontal padding centering the 17px icon in the 36px circular capture CTA.
-            .px(px(9.))
+            .px(fixed_px(9.))
             .flex()
             .flex_none()
             .items_center()
@@ -798,26 +966,37 @@ impl Render for Toolbar {
             .rounded_full()
             .when(capture_hovered, |el| el.bg(capsule_hover_bg))
             .text_color(capture_color.to_hsla())
-            .tooltip_text(format!("{} (⌘⇧P)", status.capture_button_aria()))
+            .aria_label(status.capture_button_aria())
+            .aria_toggled(if playing {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .tooltip_text(format!("{} (⇧⌘P)", status.capture_button_aria()))
             .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                 this.set_hovered("capture", *hovered && !capture_disabled, window, cx);
             }))
             .when(!capture_disabled, |el| {
-                el.cursor_pointer()
-                    .active(move |s| s.bg(capsule_active_bg))
-                    .on_click(|_, _, cx| common::toggle_capture(cx))
+                focusable_button(
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(capsule_hover_bg))
+                        .active(move |s| s.bg(capsule_active_bg))
+                        .on_click(|_, _, cx| common::toggle_capture(cx)),
+                    &palette,
+                )
             })
-            .child(icon(
-                if playing {
+            .when(capture_disabled, |el| el.role(Role::Button))
+            .child(
+                Icon::new(if playing {
                     IconName::Pause
                 } else {
                     IconName::Play
-                },
-                metrics::CAPTURE_ICON,
-                capture_color,
-            ))
+                })
+                .size(fixed_px(metrics::CAPTURE_ICON))
+                .text_color(capture_color.to_hsla()),
+            )
             .when(!capture_disabled, |el| {
-                el.children(self.hover.render_label(
+                el.children(self.hover.render_label_fixed(
                     "capture",
                     status.capture_button_label(),
                     space::SM,
@@ -837,7 +1016,7 @@ impl Render for Toolbar {
             .flex_1()
             .flex()
             .items_center()
-            .gap(px(if layout.compact { space::SM } else { space::MD }))
+            .gap(fixed_px(if layout.compact { space::SM } else { space::MD }))
             .child(capture)
             .when(layout.show_first_capsule, |el| {
                 el.child(Self::capsule(
@@ -888,7 +1067,15 @@ impl Render for Toolbar {
                 .text_color(palette.muted.opacity(0.45).to_hsla())
                 .child(SharedString::from("|"))
         };
-        let address_shown = !address.is_empty() && layout.show_address && !layout.status_state_only;
+        let address_label = if layout.show_address {
+            Some(address.clone())
+        } else if layout.show_port_only {
+            compact_proxy_port(&address)
+        } else {
+            None
+        }
+        .filter(|s| !s.is_empty());
+        let address_shown = address_label.is_some() && !layout.status_state_only;
         let hidden_items = layout.hidden_items(!address.is_empty());
         let has_overflow = !hidden_items.is_empty();
         if !address_shown {
@@ -897,8 +1084,15 @@ impl Render for Toolbar {
         if !has_overflow {
             self.overflow_open = false;
         }
-        let brand_shown = layout.show_brand && !layout.status_state_only;
         let has_badges = offline || paused > 0 || filter_active;
+        let brand_shown = layout.show_brand && !layout.status_state_only;
+        let brand_text_shown = brand_shown && !(has_badges && width <= 1220.0);
+        let compact_badges = layout.compact || (has_badges && width <= 1060.0);
+        let filtered_fg = if dark {
+            palette.selection_icon
+        } else {
+            palette.accent
+        };
         // `.status-paused/.status-stopped .status-state`: warn / danger tint, otherwise `--text`.
         let state_color = match status {
             CaptureStatus::Paused => palette.q_warn,
@@ -912,24 +1106,29 @@ impl Render for Toolbar {
             GlassSpec::chrome_pill("tb", palette.raised, Some(palette.line_strong)),
             allow_window_drag(div().id("status-capsule"))
                 .relative()
-                .h(px(metrics::STATUS_CAPSULE_HEIGHT))
-                .max_w(px(metrics::STATUS_CAPSULE_MAX_WIDTH))
+                .h(fixed_px(metrics::STATUS_CAPSULE_HEIGHT))
+                .max_w(fixed_px(metrics::STATUS_CAPSULE_MAX_WIDTH))
                 .flex_shrink(1.)
                 .min_w_0()
-                .pl(px(space::LG))
-                .pr(px(if has_badges { space::SM } else { space::LG }))
+                .pl(fixed_px(space::LG))
+                .pr(fixed_px(if has_badges { space::SM } else { space::LG }))
                 .flex()
                 .items_center()
-                .gap(px(space::MD))
+                .gap(fixed_px(if compact_badges {
+                    space::SM
+                } else {
+                    space::MD
+                }))
                 .rounded_full()
                 .overflow_hidden()
+                .text_size(fixed_px(typography::BASE))
                 .tooltip_text(status_aria_label(status, &address, offline))
                 .child(
-                    // 9px dot; recording adds an animated pulse ring of `--q-get` at 22%.
+                    // Always reserve the 15px pulse-ring box so toggling capture never shifts siblings.
                     div()
                         .relative()
                         .flex_none()
-                        .size(px(metrics::STATUS_DOT + if playing { space::SM } else { 0. }))
+                        .size(fixed_px(metrics::STATUS_DOT + space::SM))
                         .rounded_full()
                         .flex()
                         .items_center()
@@ -944,56 +1143,69 @@ impl Render for Toolbar {
                                     .bg(palette.recording_ring().to_hsla()),
                                 "tb-rec-ring",
                                 Animation::new(Duration::from_millis(motion::SSE_PULSE_MS))
-                                    .with_easing(pulsating_between(0.25, 1.0)),
+                                    .with_easing(pulsating_between(0.35, 1.0)),
                                 0.6,
                                 |ring, delta| ring.opacity(delta),
                             ))
                         })
-                        .child(div().size(px(metrics::STATUS_DOT)).rounded_full().bg(dot.to_hsla())),
+                        .child(
+                            div()
+                                .size(fixed_px(metrics::STATUS_DOT))
+                                .rounded_full()
+                                .bg(dot.to_hsla()),
+                        ),
                 )
                 .when(brand_shown, |el| {
-                    el.child(crate::components::brand::logo(16.0)).child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text.to_hsla())
-                            .child(SharedString::from("Streamglass")),
-                    )
+                    el.child(crate::components::brand::logo(16.0))
+                        .when(brand_text_shown, |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.text.to_hsla())
+                                    .child(SharedString::from("Streamglass")),
+                            )
+                        })
                 })
-                .when(address_shown, |el| {
+                .when_some(address_label.filter(|_| address_shown), |el, shown| {
                     // Only the interactive address opts out of dragging; the labels, separators and
                     // empty padding of the capsule keep dragging the window.
                     let address_bounds = self.address_bounds.clone();
+                    let tip = format!("{address} — copy or open Proxy settings");
                     el.child(sep()).child(
-                        prevent_window_drag(div().id("status-address"))
-                            .relative()
-                            .flex_none()
-                            .cursor_pointer()
-                            .rounded_full()
-                            .px(px(space::SM))
-                            .py(px(space::XXS))
-                            .font_family(mono.clone())
-                            .text_size(px(typography::STATUS_ADDRESS))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text.to_hsla())
-                            .when(self.address_menu_open, |s| s.bg(capsule_active_bg))
-                            .hover(move |s| s.bg(capsule_hover_bg))
-                            .active(move |s| s.bg(capsule_active_bg))
-                            .tooltip_text("Proxy address — copy or open Proxy settings")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_address_menu(window, cx)),
+                        focusable_button_inset(
+                            prevent_window_drag(div().id("status-address"))
+                                .relative()
+                                .flex_none()
+                                .cursor_pointer()
+                                .rounded_full()
+                                .px(fixed_px(space::SM))
+                                .py(fixed_px(space::XXS))
+                                .font_family(mono.clone())
+                                .text_size(fixed_px(typography::STATUS_ADDRESS))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.text.to_hsla())
+                                .aria_label(tip.clone())
+                                .when(self.address_menu_open, |s| s.bg(capsule_active_bg))
+                                .hover(move |s| s.bg(capsule_hover_bg))
+                                .active(move |s| s.bg(capsule_active_bg))
+                                .tooltip_text(tip)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_address_menu(window, cx)
+                                })),
+                            &palette,
+                        )
+                        .child(SharedString::from(shown))
+                        .child(
+                            gpui_kit::canvas(
+                                move |bounds, _, _| {
+                                    address_bounds.set(Some(bounds));
+                                },
+                                |_, _, _, _| {},
                             )
-                            .child(SharedString::from(address.clone()))
-                            .child(
-                                gpui_kit::canvas(
-                                    move |bounds, _, _| {
-                                        address_bounds.set(Some(bounds));
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            ),
+                            .absolute()
+                            .inset_0(),
+                        ),
                     )
                 })
                 // No orphan `|`: only when something (brand or address) precedes the state label.
@@ -1004,15 +1216,25 @@ impl Render for Toolbar {
                         .text_color(state_color.to_hsla())
                         .font_weight(FontWeight::SEMIBOLD)
                         .rounded_full()
-                        .px(px(space::SM))
-                        .py(px(space::XXS))
+                        .px(fixed_px(space::SM))
+                        .py(fixed_px(space::XXS))
                         .when(!state_disabled, |el| {
-                            el.cursor_pointer()
-                                .tooltip_text(format!("{} (⌘⇧P)", status.capture_button_aria()))
-                                .hover(move |s| s.bg(capsule_hover_bg))
-                                .active(move |s| s.bg(capsule_active_bg))
-                                .on_click(|_, _, cx| common::toggle_capture(cx))
+                            focusable_button_inset(
+                                el.cursor_pointer()
+                                    .aria_label(status.capture_button_aria())
+                                    .aria_toggled(if playing {
+                                        Toggled::True
+                                    } else {
+                                        Toggled::False
+                                    })
+                                    .tooltip_text(format!("{} (⇧⌘P)", status.capture_button_aria()))
+                                    .hover(move |s| s.bg(capsule_hover_bg))
+                                    .active(move |s| s.bg(capsule_active_bg))
+                                    .on_click(|_, _, cx| common::toggle_capture(cx)),
+                                &palette,
+                            )
                         })
+                        .when(state_disabled, |el| el.role(Role::Status))
                         .child(SharedString::from(status.label())),
                 )
                 .when(has_badges, |el| {
@@ -1021,54 +1243,103 @@ impl Render for Toolbar {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(px(space::SM))
+                            .gap(fixed_px(if compact_badges {
+                                space::XS
+                            } else {
+                                space::SM
+                            }))
                             .ml_auto()
                             .when(offline, |el| {
+                                let tip = "This Mac has no Wi-Fi or Ethernet connection. Phones can't reach the proxy; apps on this Mac still use 127.0.0.1.";
                                 el.child(
-                                    prevent_window_drag(badge(
+                                    prevent_window_drag(badge_pill(
                                         "badge-offline",
                                         palette.q_warn,
-                                        &palette,
+                                        palette.q_warn,
+                                        compact_badges,
                                     ))
-                                    .child(icon(IconName::WifiOff, 12., palette.q_warn))
-                                    .child(SharedString::from("No network"))
-                                    .tooltip_text("This Mac has no Wi-Fi or Ethernet connection. Phones can't reach the proxy; apps on this Mac still use 127.0.0.1."),
+                                    .role(Role::Status)
+                                    .aria_label("No network")
+                                    .child(
+                                        Icon::new(IconName::WifiOff)
+                                            .size(fixed_px(metrics::ICON_SM))
+                                            .text_color(palette.q_warn.to_hsla()),
+                                    )
+                                    .when(!compact_badges, |el| {
+                                        el.child(SharedString::from("No network"))
+                                    })
+                                    .tooltip_text(tip),
                                 )
                             })
                             .when(paused > 0, |el| {
-                                let warn_hover = palette.q_warn.mix(Color::TRANSPARENT, 26.0).to_hsla();
-                                let warn_active = palette.q_warn.mix(Color::TRANSPARENT, 34.0).to_hsla();
+                                let warn_hover =
+                                    palette.q_warn.mix(Color::TRANSPARENT, 26.0).to_hsla();
+                                let warn_active =
+                                    palette.q_warn.mix(Color::TRANSPARENT, 34.0).to_hsla();
+                                let tip = format!("Open paused breakpoints ({paused} paused)");
                                 el.child(
-                                    prevent_window_drag(badge(
-                                        "badge-paused",
-                                        palette.q_warn,
+                                    focusable_button_inset(
+                                        prevent_window_drag(badge_pill(
+                                            "badge-paused",
+                                            palette.q_warn,
+                                            palette.q_warn,
+                                            compact_badges,
+                                        ))
+                                        .cursor_pointer()
+                                        .aria_label(tip.clone())
+                                        .hover(move |s| s.bg(warn_hover))
+                                        .active(move |s| s.bg(warn_active))
+                                        .tooltip_text(tip)
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(
+                                                OpenPausedBreakpoints.boxed_clone(),
+                                                cx,
+                                            )
+                                        }),
                                         &palette,
-                                    ))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(warn_hover))
-                                    .active(move |s| s.bg(warn_active))
-                                    .tooltip_text("Open paused breakpoints")
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(OpenBreakpoints.boxed_clone(), cx)
-                                    })
-                                    .child(SharedString::from(format!("{paused} paused"))),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::CirclePause)
+                                            .size(fixed_px(metrics::ICON_SM))
+                                            .text_color(palette.q_warn.to_hsla()),
+                                    )
+                                    .child(SharedString::from(if compact_badges {
+                                        paused.to_string()
+                                    } else {
+                                        format!("{paused} paused")
+                                    })),
                                 )
                             })
                             .when(filter_active, |el| {
-                                let accent_hover = palette.accent.mix(Color::TRANSPARENT, 26.0).to_hsla();
-                                let accent_active = palette.accent.mix(Color::TRANSPARENT, 34.0).to_hsla();
+                                let accent_hover =
+                                    palette.accent.mix(Color::TRANSPARENT, 26.0).to_hsla();
+                                let accent_active =
+                                    palette.accent.mix(Color::TRANSPARENT, 34.0).to_hsla();
                                 el.child(
-                                    prevent_window_drag(badge(
-                                        "badge-filtered",
-                                        palette.accent,
+                                    focusable_button_inset(
+                                        prevent_window_drag(badge_pill(
+                                            "badge-filtered",
+                                            filtered_fg,
+                                            palette.accent,
+                                            compact_badges,
+                                        ))
+                                        .cursor_pointer()
+                                        .aria_label("Filter active — click to clear and close")
+                                        .aria_toggled(Toggled::True)
+                                        .hover(move |s| s.bg(accent_hover))
+                                        .active(move |s| s.bg(accent_active))
+                                        .tooltip_text("Filter active — click to clear and close")
+                                        .on_click(|_, window, cx| toggle_filter(window, cx)),
                                         &palette,
-                                    ))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(accent_hover))
-                                    .active(move |s| s.bg(accent_active))
-                                    .tooltip_text("Filter active — click to clear and close")
-                                    .on_click(|_, window, cx| toggle_filter(window, cx))
-                                    .child(SharedString::from("Filtered")),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .size(fixed_px(metrics::ICON_SM))
+                                            .text_color(filtered_fg.to_hsla()),
+                                    )
+                                    .when(!compact_badges, |el| {
+                                        el.child(SharedString::from("Filtered"))
+                                    }),
                                 )
                             }),
                     )
@@ -1082,7 +1353,7 @@ impl Render for Toolbar {
             .flex()
             .items_center()
             .justify_end()
-            .gap(px(if layout.compact { space::SM } else { space::MD }))
+            .gap(fixed_px(if layout.compact { space::SM } else { space::MD }))
             .child(Self::capsule(
                 "tb-cap-search",
                 &palette,
@@ -1125,7 +1396,7 @@ impl Render for Toolbar {
                             "Breakpoint rules".to_string()
                         },
                         "Breakpoints",
-                        IconName::ListFilter,
+                        IconName::CirclePause,
                         false,
                         false,
                         (paused > 0).then_some(palette.q_warn),
@@ -1258,13 +1529,13 @@ impl Render for Toolbar {
         // move on press + drag and zooms on double-click. `WorkbenchRoot` hooks the window root
         // with `window_drag_root`, so dragging straight down out of the bar keeps moving it.
         window_header_frame("toolbar", metrics::TOOLBAR_HEIGHT, &palette)
-            .gap(px(if layout.compact { space::SM } else { space::LG }))
+            .gap(fixed_px(if layout.compact { space::SM } else { space::LG }))
             .pl(fixed_px(if fullscreen {
                 metrics::TITLEBAR_INSET_LEFT_FULLSCREEN
             } else {
                 metrics::TITLEBAR_INSET_LEFT
             }))
-            .pr(px(layout.trailing_inset()))
+            .pr(fixed_px(layout.trailing_inset()))
             .child(glass_scope_begin("tb"))
             .child(left)
             .child(status_capsule)
@@ -1275,26 +1546,26 @@ impl Render for Toolbar {
     }
 }
 
-fn badge(
+fn badge_pill(
     id: &'static str,
+    fg: Color,
     tone: Color,
-    palette: &StreamglassPalette,
+    compact: bool,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let _ = palette;
     div()
         .id(id)
-        .h(px(22.))
+        .h(fixed_px(22.))
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(space::XS))
-        .px(px(space::MD))
+        .gap(fixed_px(space::XS))
+        .px(fixed_px(if compact { space::SM } else { space::MD }))
         .rounded_full()
         .border_1()
         .border_color(tone.mix(Color::TRANSPARENT, 30.0).to_hsla())
-        .text_size(px(typography::BADGE))
+        .text_size(fixed_px(typography::BADGE))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(tone.to_hsla())
+        .text_color(fg.to_hsla())
         .bg(tone.mix(Color::TRANSPARENT, 16.0).to_hsla())
 }
 
@@ -1330,18 +1601,53 @@ mod tests {
         let wide = ToolbarLayout::for_width(1480.);
         assert!(
             wide.show_address
+                && !wide.show_port_only
                 && wide.show_brand
                 && wide.show_tour_and_theme
                 && wide.show_first_capsule
         );
         assert!(!wide.compact);
-        assert!(!ToolbarLayout::for_width(1180.).show_address);
+        let mid = ToolbarLayout::for_width(1180.);
+        assert!(!mid.show_address && mid.show_port_only && mid.show_brand);
         assert!(ToolbarLayout::for_width(1181.).show_address);
-        assert!(!ToolbarLayout::for_width(980.).show_brand);
+        let no_brand = ToolbarLayout::for_width(980.);
+        assert!(!no_brand.show_brand && !no_brand.show_port_only);
         assert!(ToolbarLayout::for_width(860.).compact);
         let narrow = ToolbarLayout::for_width(760.);
         assert!(!narrow.show_tour_and_theme && narrow.status_state_only);
         assert!(!ToolbarLayout::for_width(680.).show_first_capsule);
+    }
+
+    #[test]
+    fn compact_proxy_port_extracts_numeric_port() {
+        assert_eq!(
+            compact_proxy_port("127.0.0.1:8899").as_deref(),
+            Some(":8899")
+        );
+        assert_eq!(compact_proxy_port("[::1]:9090").as_deref(), Some(":9090"));
+        assert_eq!(compact_proxy_port("127.0.0.1"), None);
+        assert_eq!(compact_proxy_port("host:abc"), None);
+    }
+
+    #[test]
+    fn menu_navigation_skips_disabled_items_and_wraps() {
+        assert_eq!(next_enabled_index(&[false, false], None, true), None);
+        assert_eq!(
+            next_enabled_index(&[false, true, true], None, true),
+            Some(1)
+        );
+        assert_eq!(
+            next_enabled_index(&[true, false, true], Some(0), true),
+            Some(2)
+        );
+        assert_eq!(
+            next_enabled_index(&[true, false, true], Some(0), false),
+            Some(2)
+        );
+        assert_eq!(
+            next_enabled_index(&[true, false, true], Some(2), true),
+            Some(0)
+        );
     }
 
     #[test]
@@ -1381,12 +1687,17 @@ mod tests {
                 .is_empty()
         );
 
+        assert!(
+            ToolbarLayout::for_width(1180.)
+                .hidden_items(true)
+                .is_empty()
+        );
         assert_eq!(
-            ToolbarLayout::for_width(1180.).hidden_items(true),
+            ToolbarLayout::for_width(980.).hidden_items(true),
             vec![OverflowItem::ProxyAddress]
         );
         assert!(
-            ToolbarLayout::for_width(1180.)
+            ToolbarLayout::for_width(980.)
                 .hidden_items(false)
                 .is_empty()
         );

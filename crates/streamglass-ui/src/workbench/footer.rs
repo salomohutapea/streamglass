@@ -8,12 +8,13 @@
 use crate::zoom::px;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div,
+    App, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Toggled, div,
 };
 
 use super::common::TooltipText as _;
 use crate::bridge::{SettingsSection, SetupPage, ToolId, UtilityWindowRoute};
+use crate::components::focusable_button_inset;
 use crate::state::{ActiveToolChip, AppStore, CaptureStatus};
 use crate::theme::{Color, StreamglassPalette, metrics, radii, space, typography};
 
@@ -119,7 +120,7 @@ pub fn render_footer(
         .child(
             div()
                 .id("footer-status")
-                .h(px(18.))
+                .h(px(metrics::BADGE_HEIGHT))
                 .px(px(space::XS))
                 .rounded(px(radii::FOOTER_CHIP))
                 .flex()
@@ -128,12 +129,23 @@ pub fn render_footer(
                 .flex_none()
                 .text_color(status_text_color.to_hsla())
                 .when(can_toggle, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg))
-                        .active(move |s| s.bg(press_bg))
-                        .tooltip_text(format!("{} (⌘⇧P)", status.capture_button_aria()))
-                        .on_click(|_, _, cx| super::common::toggle_capture(cx))
+                    let toggled = if status == CaptureStatus::Recording {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    };
+                    focusable_button_inset(
+                        el.cursor_pointer()
+                            .aria_label(status.capture_button_aria())
+                            .aria_toggled(toggled)
+                            .hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(press_bg))
+                            .tooltip_text(format!("{} (⇧⌘P)", status.capture_button_aria()))
+                            .on_click(|_, _, cx| super::common::toggle_capture(cx)),
+                        palette,
+                    )
                 })
+                .when(!can_toggle, |el| el.role(Role::Status))
                 .child(
                     div()
                         // Optical 7px indicator dot centered inside the 26px footer bar.
@@ -141,7 +153,10 @@ pub fn render_footer(
                         .rounded_full()
                         .bg(status_dot(palette, status).to_hsla()),
                 )
-                .child(SharedString::from(status.footer_label())),
+                .child(match store.unavailable_port() {
+                    Some(port) => SharedString::from(format!("Port {port} unavailable")),
+                    None => SharedString::from(status.footer_label()),
+                }),
         )
         .child(
             div()
@@ -189,7 +204,7 @@ pub fn render_footer(
                             let route = chip_route(chip);
                             div()
                                 .id(("footer-chip", idx))
-                                .h(px(18.))
+                                .h(px(metrics::BADGE_HEIGHT))
                                 .flex()
                                 .flex_none()
                                 .items_center()
@@ -241,20 +256,25 @@ pub fn render_footer(
                                         }),
                                 )
                                 .when_some(route, |el, route| {
-                                    el.cursor_pointer()
-                                        .hover(move |s| {
-                                            s.bg(chip_hover_bg)
-                                                .border_color(chip_hover_border)
-                                                .text_color(chip_hover_text)
-                                        })
-                                        .active(move |s| s.bg(chip_active_bg))
-                                        .tooltip_text(format!("Open {label}"))
-                                        .on_click(move |_, _, cx| {
-                                            super::common::route(route.clone(), cx)
-                                        })
+                                    let aria = format!("Open {label}");
+                                    focusable_button_inset(
+                                        el.cursor_pointer()
+                                            .aria_label(aria.clone())
+                                            .hover(move |s| {
+                                                s.bg(chip_hover_bg)
+                                                    .border_color(chip_hover_border)
+                                                    .text_color(chip_hover_text)
+                                            })
+                                            .active(move |s| s.bg(chip_active_bg))
+                                            .tooltip_text(aria)
+                                            .on_click(move |_, _, cx| {
+                                                super::common::route(route.clone(), cx)
+                                            }),
+                                        palette,
+                                    )
                                 })
                                 .when(suspended, |el| {
-                                    el.cursor_default().tooltip_text(
+                                    el.role(Role::Status).cursor_default().tooltip_text(
                                         "Rules and traffic tools are suspended while capture is paused or stopped",
                                     )
                                 })

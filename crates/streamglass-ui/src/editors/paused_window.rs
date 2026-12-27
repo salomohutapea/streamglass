@@ -6,7 +6,7 @@
 //! that moves to the next oldest gate when the current one goes away, gate resolution through
 //! `UiBackendBridge::resolve_gate`, and the close guard.
 //!
-//! [`PausedWindow`] is the view: a 260px rail of paused gates and the stage-aware editor
+//! [`PausedWindow`] is the view: a 300px rail of paused gates and the stage-aware editor
 //! (request URL/method/headers/body; response status/headers/body with an optional decoded
 //! body; SSE event type/id/retry/data with the read-only request context and prior events),
 //! footer **Drop connection** / **Continue ⌘↵**, or **Dismiss** for a disconnected gate.
@@ -25,7 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString,
+    MouseDownEvent, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, relative,
 };
 use serde_json::Value;
@@ -40,8 +40,8 @@ use super::json_body::{
 };
 use super::widgets::{
     banner, bordered_input, bordered_input_invalid, empty_state, field, field_error, footer,
-    method_color_selected, mono_font, section_heading, segmented_frame, stage_badge, stage_of,
-    window_header,
+    method_color_selected, mono_font, section_heading, segmented_frame, stage_badge,
+    stage_badge_selected, stage_of, window_header,
 };
 use crate::actions::{self, contexts};
 use crate::bridge::{BridgeError, BridgeResult, SharedBridge, UiBackendBridge};
@@ -49,7 +49,8 @@ use crate::components::editor_support;
 use crate::components::splitter::clamp_size;
 use crate::components::{
     DialogFooter, DialogFrame, DialogHeader, Splitter, SplitterAxis, SplitterState,
-    TooltipText as _, cancel_button, close_current_window, motion, window_drag_root,
+    TooltipText as _, cancel_button, close_current_window, disclosure_header, motion,
+    window_drag_root,
 };
 use crate::inspector::json_format::{FOLDING_LIMIT_BYTES, language_for};
 use crate::state::AppStore;
@@ -60,22 +61,45 @@ use crate::theme::{
 
 /// Invisible settle before auto-closing, so a follow-up response/event gate stays in this window.
 pub const CLOSE_SETTLE: Duration = Duration::from_millis(350);
-const LIST_WIDTH: f32 = 260.0;
+/// Wait-time threshold where the held timer turns amber.
+pub const WAIT_WARNING_MS: i64 = 30_000;
+/// Wait-time threshold where the held timer turns red.
+pub const WAIT_CRITICAL_MS: i64 = 60_000;
 /// Request context pane: starts at 45% of the editor area, so request and response split
 /// about 45:55 and the editable response pane stays the larger one.
 const REQUEST_PANE_DEFAULT_FRACTION: f32 = 0.45;
 const REQUEST_PANE_MIN: f32 = 220.0;
 const REQUEST_PANE_MAX_FRACTION: f32 = 0.55;
 
+/// Visual urgency tier for how long a breakpoint gate has been held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitUrgency {
+    Calm,
+    Warning,
+    Critical,
+}
+
+/// Classify a held duration into calm (`< 30s`), warning (`30s..60s`), or critical (`>= 60s`).
+pub fn wait_urgency(elapsed_ms: i64) -> WaitUrgency {
+    if elapsed_ms >= WAIT_CRITICAL_MS {
+        WaitUrgency::Critical
+    } else if elapsed_ms >= WAIT_WARNING_MS {
+        WaitUrgency::Warning
+    } else {
+        WaitUrgency::Calm
+    }
+}
+
 /// Initial request pane width for a window `viewport_width` wide, within the drag limits.
 pub fn request_pane_default(viewport_width: f32) -> f32 {
-    ((viewport_width - LIST_WIDTH) * REQUEST_PANE_DEFAULT_FRACTION)
+    ((viewport_width - metrics::PAUSED_LIST_WIDTH) * REQUEST_PANE_DEFAULT_FRACTION)
         .clamp(REQUEST_PANE_MIN, request_pane_max(viewport_width))
 }
 
 /// Widest the request pane may grow: 55% of the editor area (the window minus the rail).
 pub fn request_pane_max(viewport_width: f32) -> f32 {
-    ((viewport_width - LIST_WIDTH) * REQUEST_PANE_MAX_FRACTION).max(REQUEST_PANE_MIN)
+    ((viewport_width - metrics::PAUSED_LIST_WIDTH) * REQUEST_PANE_MAX_FRACTION)
+        .max(REQUEST_PANE_MIN)
 }
 
 /// Drag payload of the request-pane splitter.
@@ -459,7 +483,7 @@ impl BulkProgress {
             BulkAction::ContinueUnmodified => "Continuing",
             BulkAction::DropAll => "Dropping",
         };
-        format!("{verb} {} of {}…", self.current, self.total)
+        format!("{verb} {} of {}", self.current, self.total)
     }
 }
 
@@ -1024,6 +1048,8 @@ pub struct PausedWindow {
     pending_action: Option<GateAction>,
     bulk_progress: Option<BulkProgress>,
     confirm_drop_all: bool,
+    confirm_drop_all_closing: bool,
+    _confirm_close: Option<Task<()>>,
     copied_target: Option<SharedString>,
     _copy_reset: Option<Task<()>>,
     _ticker: Task<()>,
@@ -1143,7 +1169,12 @@ impl PausedWindow {
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let keep_going = this.update(cx, |this, cx| {
+                    if !this.model.live_gates().is_empty() {
+                        cx.notify();
+                    }
+                });
+                if keep_going.is_err() {
                     break;
                 }
             }
@@ -1187,6 +1218,8 @@ impl PausedWindow {
             pending_action: None,
             bulk_progress: None,
             confirm_drop_all: false,
+            confirm_drop_all_closing: false,
+            _confirm_close: None,
             copied_target: None,
             _copy_reset: None,
             _ticker: ticker,
@@ -1254,6 +1287,8 @@ impl PausedWindow {
             .retain(|token, _| self.model.entry(token).is_some());
         if self.model.live_gates().is_empty() {
             self.confirm_drop_all = false;
+            self.confirm_drop_all_closing = false;
+            self._confirm_close = None;
         }
         self.load_context(window, cx);
         self.sync_inputs(window, cx);
@@ -1354,8 +1389,6 @@ impl PausedWindow {
             return;
         }
         self.loaded_token = self.model.selected.clone();
-        self.show_headers = false;
-        self.show_request_headers = false;
         self.header_switch_error = None;
         self.expanded_events.clear();
         let draft = self
@@ -1638,10 +1671,14 @@ impl PausedWindow {
         let tokens = self.model.bulk_tokens(action);
         if tokens.is_empty() {
             self.confirm_drop_all = false;
+            self.confirm_drop_all_closing = false;
+            self._confirm_close = None;
             cx.notify();
             return;
         }
         self.confirm_drop_all = false;
+        self.confirm_drop_all_closing = false;
+        self._confirm_close = None;
         self.model.busy = true;
         self.model.error.clear();
         self.model.notice.clear();
@@ -1750,6 +1787,32 @@ impl PausedWindow {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn dismiss_confirm_drop_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.confirm_drop_all || self.confirm_drop_all_closing {
+            return;
+        }
+        if cx.reduce_motion() {
+            self.confirm_drop_all = false;
+            self.confirm_drop_all_closing = false;
+            self._confirm_close = None;
+            cx.notify();
+            return;
+        }
+        self.confirm_drop_all_closing = true;
+        self._confirm_close = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(theme_motion::EXIT_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.confirm_drop_all = false;
+                this.confirm_drop_all_closing = false;
+                this._confirm_close = None;
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -1957,6 +2020,7 @@ impl PausedWindow {
             .into_iter()
             .map(|GateEntry { gate, ended }| {
                 let token = gate.token.clone();
+                let dirty_token = token.clone();
                 let selected = self.model.selected.as_deref() == Some(gate.token.as_str());
                 let dirty = ended.is_none()
                     && self
@@ -1995,23 +2059,60 @@ impl PausedWindow {
                 .collect::<Vec<_>>()
                 .join(" · ");
                 let wait: AnyElement = match ended {
-                    Some(_) => div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::XS))
-                        .text_color(Hsla::from(palette.q_warn))
-                        .child(
-                            Icon::new(IconName::Unplug)
-                                .size(px(11.0))
-                                .text_color(Hsla::from(palette.q_warn)),
-                        )
-                        .child("Disconnected")
-                        .into_any_element(),
-                    None => div()
-                        .font_family(mono.clone())
-                        .text_color(secondary_text)
-                        .child(format_wait(now - gate.paused_at.unwrap_or(now)))
-                        .into_any_element(),
+                    Some(_) => {
+                        let warn_color = if selected {
+                            Hsla::from(palette.q_warn.mix(palette.panel, 82.0))
+                        } else {
+                            Hsla::from(palette.q_warn)
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .text_color(warn_color)
+                            .when(selected, |d| {
+                                d.px(px(space::XS))
+                                    .rounded(px(radii::PILL))
+                                    .bg(Hsla::from(palette.panel))
+                            })
+                            .child(
+                                Icon::new(IconName::Unplug)
+                                    .size(px(metrics::ICON_SM))
+                                    .text_color(warn_color),
+                            )
+                            .child("Disconnected")
+                            .into_any_element()
+                    }
+                    None => {
+                        let elapsed = now - gate.paused_at.unwrap_or(now);
+                        let urgency = wait_urgency(elapsed);
+                        let label = format_wait(elapsed);
+                        match urgency {
+                            WaitUrgency::Calm => div()
+                                .font_family(mono.clone())
+                                .text_color(secondary_text)
+                                .child(label)
+                                .into_any_element(),
+                            WaitUrgency::Warning | WaitUrgency::Critical => {
+                                let tone = if urgency == WaitUrgency::Critical {
+                                    palette.danger
+                                } else {
+                                    palette.q_warn
+                                };
+                                div()
+                                    .font_family(mono.clone())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Hsla::from(tone))
+                                    .when(selected, |d| {
+                                        d.px(px(space::XS))
+                                            .rounded(px(radii::PILL))
+                                            .bg(Hsla::from(tone.mix(palette.panel, 12.0)))
+                                    })
+                                    .child(label)
+                                    .into_any_element()
+                            }
+                        }
+                    }
                 };
                 let subtitle = if !host.is_empty() {
                     host
@@ -2099,7 +2200,11 @@ impl PausedWindow {
                             .items_center()
                             .gap(px(space::SM))
                             .min_w_0()
-                            .child(stage_badge(&gate.stage, false, palette))
+                            .child(if selected {
+                                stage_badge_selected(&gate.stage, false, palette)
+                            } else {
+                                stage_badge(&gate.stage, false, palette)
+                            })
                             .when(!subtitle.is_empty(), |row| {
                                 row.child(
                                     div()
@@ -2114,11 +2219,16 @@ impl PausedWindow {
                             .when(dirty, |row| {
                                 row.child(
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "paused-dirty-{dirty_token}"
+                                        )))
                                         .ml_auto()
                                         .flex_none()
                                         .size(px(6.0))
                                         .rounded(px(radii::PILL))
-                                        .bg(Hsla::from(palette.q_warn)),
+                                        .bg(Hsla::from(palette.q_warn))
+                                        .aria_label("Has unsaved local edits")
+                                        .tooltip_text("Has unsaved local edits"),
                                 )
                             }),
                     )
@@ -2157,7 +2267,7 @@ impl PausedWindow {
         let edited_count = live_count.saturating_sub(unmodified_count);
         let continue_all_label: String = match &self.bulk_progress {
             Some(progress) if progress.action == BulkAction::ContinueUnmodified => progress.label(),
-            _ => "Continue all unmodified".to_string(),
+            _ => "Continue unmodified".to_string(),
         };
         let drop_all_label: String = match &self.bulk_progress {
             Some(progress) if progress.action == BulkAction::DropAll => progress.label(),
@@ -2178,10 +2288,13 @@ impl PausedWindow {
             .flex_col()
             .bg(Hsla::from(palette.sidebar))
             .border_color(Hsla::from(palette.line))
-            .when(!stacked, |d| d.w(px(LIST_WIDTH)).h_full().border_r_1())
+            .when(!stacked, |d| {
+                d.w(px(metrics::PAUSED_LIST_WIDTH)).h_full().border_r_1()
+            })
             .when(stacked, |d| {
                 d.w_full()
-                    .max_h(px(if show_bulk_bar { 200.0 } else { 164.0 }))
+                    .min_h(px(96.0))
+                    .max_h(relative(0.28))
                     .border_b_1()
             })
             .child(rail_header)
@@ -2201,7 +2314,7 @@ impl PausedWindow {
                                 .text_center()
                                 .text_size(px(typography::H3))
                                 .text_color(Hsla::from(palette.muted))
-                                .child("No paused requests"),
+                                .child("Nothing paused"),
                         )
                     }),
             )
@@ -2212,9 +2325,9 @@ impl PausedWindow {
                     div()
                         .flex_none()
                         .flex()
-                        .flex_wrap()
                         .items_center()
-                        .gap(px(space::XS))
+                        .justify_between()
+                        .gap(px(space::MD))
                         .px(px(space::MD))
                         .py(px(space::SM))
                         .border_t_1()
@@ -2246,6 +2359,8 @@ impl PausedWindow {
                                 .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
                                     if !this.model.busy && !this.model.live_gates().is_empty() {
                                         this.confirm_drop_all = true;
+                                        this.confirm_drop_all_closing = false;
+                                        this._confirm_close = None;
                                         cx.notify();
                                     }
                                 })),
@@ -2271,7 +2386,7 @@ impl PausedWindow {
             .child("Read-only");
         let copied = self.is_copied("request-body");
         let body: AnyElement = match self.model.contexts.get(token) {
-            None => div().text_color(muted).child("Loading…").into_any_element(),
+            None => div().text_color(muted).child("Loading").into_any_element(),
             Some(Err(message)) => div()
                 .text_color(muted)
                 .child(message.clone())
@@ -2285,66 +2400,16 @@ impl PausedWindow {
                     .flex()
                     .flex_col()
                     .gap(px(space::MD))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(typography::H3))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(Hsla::from(palette.text_secondary))
-                                    .child("Body"),
-                            )
-                            .child(
-                                Button::new("copy-request-body")
-                                    .label(if copied { "Copied" } else { "Copy" })
-                                    .icon(Icon::new(if copied {
-                                        IconName::Check
-                                    } else {
-                                        IconName::Copy
-                                    }))
-                                    .small()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        let text = this.request_body.read(cx).value().to_string();
-                                        this.copy_text("request-body", text, window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div().flex_1().min_h(px(160.0)).child(
-                            editor_support::wrap_editor(
-                                &self.request_body,
-                                Editor::new(&self.request_body)
-                                    .readonly(true)
-                                    .h(relative(1.0))
-                                    .border_color(Hsla::from(palette.line_strong))
-                                    .aria_label("Request body"),
-                                None,
-                            )
-                            .h_full(),
-                        ),
-                    )
-                    .child(
-                        div().flex_none().child(
-                            disclosure(
-                                "request-headers",
-                                format!("Headers ({})", request.headers.len()),
-                                open,
-                                palette,
-                            )
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, _w, cx| {
-                                    this.show_request_headers = !this.show_request_headers;
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                    )
+                    .child(div().flex_none().child(disclosure_header(
+                        "request-headers",
+                        format!("Headers ({})", request.headers.len()),
+                        open,
+                        palette,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.show_request_headers = !this.show_request_headers;
+                            cx.notify();
+                        }),
+                    )))
                     .when(open, |pane| {
                         pane.child(
                             div()
@@ -2384,6 +2449,50 @@ impl PausedWindow {
                                 })),
                         )
                     })
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(typography::H3))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Hsla::from(palette.text_secondary))
+                                    .child("Body"),
+                            )
+                            .child(
+                                Button::new("copy-request-body")
+                                    .label(if copied { "Copied" } else { "Copy" })
+                                    .icon(Icon::new(if copied {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Copy
+                                    }))
+                                    .small()
+                                    .ghost()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        let text = this.request_body.read(cx).value().to_string();
+                                        this.copy_text("request-body", text, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().min_h(px(100.0)).child(
+                            editor_support::wrap_editor(
+                                &self.request_body,
+                                Editor::new(&self.request_body)
+                                    .readonly(true)
+                                    .h(relative(1.0))
+                                    .border_color(Hsla::from(palette.line_strong))
+                                    .aria_label("Request body"),
+                                None,
+                            )
+                            .h_full(),
+                        ),
+                    )
                     .into_any_element()
             }
         };
@@ -2405,6 +2514,7 @@ impl PausedWindow {
         &self,
         token: &str,
         palette: &StreamglassPalette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono = mono_font(cx);
@@ -2417,131 +2527,149 @@ impl PausedWindow {
             Some(Ok(context)) => context.events.len().to_string(),
             _ => "0".into(),
         };
-        let list: AnyElement =
-            match context {
-                None => div().text_color(muted).child("Loading…").into_any_element(),
-                Some(Err(message)) => div()
-                    .text_color(muted)
-                    .child(message.clone())
-                    .into_any_element(),
-                Some(Ok(context)) if context.events.is_empty() => {
-                    div().text_color(muted).child("None").into_any_element()
-                }
-                Some(Ok(context)) => div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::XXS))
-                    .children(context.events.iter().enumerate().map(|(index, event)| {
-                        let open = self.expanded_events.contains(&index);
-                        let number = if event.sequence > 0 {
-                            event.sequence
-                        } else {
-                            index as u64 + 1
-                        };
-                        let time = event
-                            .received_at
-                            .and_then(crate::state::started_at_ms)
-                            .map(crate::state::format_request_time)
-                            .unwrap_or_default();
-                        let copy_key = format!("sse-event-{index}");
-                        let copied = self.is_copied(&copy_key);
-                        let raw_data = event.data.clone().unwrap_or_default();
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::XS))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("sse-history-{index}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(space::MD))
-                                    .px(px(space::SM))
-                                    .h(px(24.0))
-                                    .rounded(px(radii::BADGE))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(Hsla::from(palette.hover)))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                        if !this.expanded_events.remove(&index) {
-                                            this.expanded_events.insert(index);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        Icon::new(if open {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .size(px(11.0))
-                                        .text_color(muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(mono.clone())
-                                            .text_color(muted)
-                                            .child(format!("{number:03}")),
-                                    )
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(
-                                        event.event.clone().unwrap_or_else(|| "message".into()),
-                                    ))
-                                    .when_some(event.id.clone(), |row, id| {
-                                        row.child(div().text_color(muted).child(format!("ID {id}")))
-                                    })
-                                    .child(
-                                        div()
-                                            .ml_auto()
-                                            .font_family(mono.clone())
-                                            .text_color(muted)
-                                            .text_size(px(typography::CELL_TIME))
-                                            .child(time),
-                                    ),
-                            )
-                            .when(open, |item| {
-                                let copy_text_val = raw_data.clone();
-                                item.child(
+        let list: AnyElement = match context {
+            None => div().text_color(muted).child("Loading").into_any_element(),
+            Some(Err(message)) => div()
+                .text_color(muted)
+                .child(message.clone())
+                .into_any_element(),
+            Some(Ok(context)) if context.events.is_empty() => {
+                div().text_color(muted).child("None").into_any_element()
+            }
+            Some(Ok(context)) => div()
+                .id("sse-history-list")
+                .max_h(px(180.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(space::XXS))
+                .children(context.events.iter().enumerate().map(|(index, event)| {
+                    let open = self.expanded_events.contains(&index);
+                    let number = if event.sequence > 0 {
+                        event.sequence
+                    } else {
+                        index as u64 + 1
+                    };
+                    let time = event
+                        .received_at
+                        .and_then(crate::state::started_at_ms)
+                        .map(crate::state::format_request_time)
+                        .unwrap_or_default();
+                    let copy_key = format!("sse-event-{index}");
+                    let copied = self.is_copied(&copy_key);
+                    let raw_data = event.data.clone().unwrap_or_default();
+                    let chevron = motion::rotating_chevron(
+                        format!("sse-history-chevron-{index}"),
+                        open,
+                        metrics::ICON_SM,
+                        palette.muted,
+                        window,
+                        cx,
+                    );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::XS))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("sse-history-{index}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::MD))
+                                .min_w_0()
+                                .px(px(space::SM))
+                                .h(px(metrics::ROW_HEIGHT_DENSE))
+                                .rounded(px(radii::BADGE))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(Hsla::from(palette.hover)))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                    if !this.expanded_events.remove(&index) {
+                                        this.expanded_events.insert(index);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(chevron)
+                                .child(
                                     div()
-                                        .relative()
-                                        .child(code_block(
-                                            prepare_json(&raw_data).text,
-                                            mono.clone(),
-                                            palette,
-                                        ))
+                                        .flex_none()
+                                        .font_family(mono.clone())
+                                        .text_color(muted)
+                                        .child(format!("{number:03}")),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .child(
-                                            div()
-                                                .absolute()
-                                                .top(px(space::XS))
-                                                .right(px(space::XS))
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "copy-sse-event-{index}"
-                                                    )))
-                                                    .label(if copied { "Copied" } else { "Copy" })
-                                                    .icon(Icon::new(if copied {
-                                                        IconName::Check
-                                                    } else {
-                                                        IconName::Copy
-                                                    }))
-                                                    .small()
-                                                    .ghost()
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(
-                                                        move |this, _: &ClickEvent, window, cx| {
-                                                            this.copy_text(
-                                                                copy_key.clone(),
-                                                                copy_text_val.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                ),
+                                            event.event.clone().unwrap_or_else(|| "message".into()),
                                         ),
                                 )
-                            })
-                    }))
-                    .into_any_element(),
-            };
+                                .when_some(event.id.clone(), |row, id| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(muted)
+                                            .child(format!("ID {id}")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .ml_auto()
+                                        .flex_none()
+                                        .font_family(mono.clone())
+                                        .text_color(muted)
+                                        .text_size(px(typography::CELL_TIME))
+                                        .child(time),
+                                ),
+                        )
+                        .when(open, |item| {
+                            let copy_text_val = raw_data.clone();
+                            item.child(
+                                div()
+                                    .relative()
+                                    .child(code_block(
+                                        prepare_json(&raw_data).text,
+                                        mono.clone(),
+                                        palette,
+                                    ))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px(space::XS))
+                                            .right(px(space::XS))
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "copy-sse-event-{index}"
+                                                )))
+                                                .label(if copied { "Copied" } else { "Copy" })
+                                                .icon(Icon::new(if copied {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Copy
+                                                }))
+                                                .small()
+                                                .ghost()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this, _: &ClickEvent, window, cx| {
+                                                        this.copy_text(
+                                                            copy_key.clone(),
+                                                            copy_text_val.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                            ),
+                                    ),
+                            )
+                        })
+                }))
+                .into_any_element(),
+        };
         let warning = context
             .and_then(|c| c.as_ref().ok())
             .and_then(|c| c.capture_warning.clone());
@@ -2602,16 +2730,50 @@ impl PausedWindow {
                 palette.q_warn.into(),
             )
             .into_any_element(),
-            None => pill(
-                IconName::Pause,
-                format!(
-                    "Held · {}",
-                    format_wait(now - gate.paused_at.unwrap_or(now))
-                )
-                .into(),
-                palette.accent.into(),
-            )
-            .into_any_element(),
+            None => {
+                let elapsed = now - gate.paused_at.unwrap_or(now);
+                let urgency = wait_urgency(elapsed);
+                let tone = match urgency {
+                    WaitUrgency::Calm => palette.accent,
+                    WaitUrgency::Warning => palette.q_warn,
+                    WaitUrgency::Critical => palette.danger,
+                };
+                let badge = pill(
+                    IconName::Pause,
+                    format!("Held · {}", format_wait(elapsed)).into(),
+                    tone.into(),
+                );
+                if urgency == WaitUrgency::Calm {
+                    badge.into_any_element()
+                } else {
+                    badge
+                        .id("paused-held-pill")
+                        .tooltip_text(if urgency == WaitUrgency::Critical {
+                            "Held over 60s — clients often time out while paused"
+                        } else {
+                            "Held over 30s — continue soon to avoid client timeouts"
+                        })
+                        .into_any_element()
+                }
+            }
+        };
+        let make_copy_url_button = || {
+            (!display_url.is_empty()).then(|| {
+                let url_to_copy = display_url.clone();
+                Button::new("copy-context-url")
+                    .label(if url_copied { "Copied" } else { "Copy URL" })
+                    .icon(Icon::new(if url_copied {
+                        IconName::Check
+                    } else {
+                        IconName::Copy
+                    }))
+                    .small()
+                    .ghost()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.copy_text("context-url", url_to_copy.clone(), window, cx);
+                    }))
+            })
         };
         let context_box = div()
             .flex()
@@ -2637,95 +2799,94 @@ impl PausedWindow {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(space::MD))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_family(mono.clone())
-                                    .text_size(px(typography::CELL_METHOD))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(Hsla::from(palette.method_color(&method)))
-                                    .child(method),
-                            )
+                            .when(stage != "request", |row| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(mono.clone())
+                                        .text_size(px(typography::CELL_METHOD))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(Hsla::from(palette.method_color(&method)))
+                                        .child(method),
+                                )
+                            })
                             .child(stage_badge(stage, false, palette))
                             .child(held)
                             .when_some(device, |row, device_name| {
                                 row.child(
                                     div()
+                                        .id("paused-device-pill")
                                         .flex()
                                         .items_center()
                                         .gap(px(space::XS))
+                                        .min_w_0()
+                                        .max_w(px(180.0))
+                                        .overflow_hidden()
                                         .px(px(space::SM))
-                                        .h(px(18.0))
+                                        .h(px(metrics::BADGE_HEIGHT))
                                         .rounded(px(radii::PILL))
                                         .bg(Hsla::from(palette.raised))
                                         .border_1()
                                         .border_color(Hsla::from(palette.line))
                                         .text_size(px(typography::BADGE))
                                         .text_color(Hsla::from(palette.text_secondary))
+                                        .tooltip_text(device_name.clone())
                                         .child(
                                             Icon::new(IconName::Smartphone)
-                                                .size(px(10.0))
-                                                .text_color(muted),
+                                                .size(px(metrics::ICON_SM))
+                                                .text_color(muted)
+                                                .flex_none(),
                                         )
-                                        .child(device_name),
+                                        .child(div().min_w_0().truncate().child(device_name)),
                                 )
                             })
                             .child(
                                 div()
                                     .ml_auto()
-                                    .font_family(mono.clone())
-                                    .text_size(px(typography::H3))
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(gate.record_id.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(space::SM))
+                                    .min_w_0()
+                                    .when(stage == "request", |right| {
+                                        right.children(make_copy_url_button())
+                                    })
+                                    .child(
+                                        div()
+                                            .id("paused-record-id")
+                                            .font_family(mono.clone())
+                                            .text_size(px(typography::H3))
+                                            .text_color(muted)
+                                            .truncate()
+                                            .tooltip_text(format!("Flow ID: {}", gate.record_id))
+                                            .child(gate.record_id.clone()),
+                                    ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::SM))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .id("paused-context-url")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(mono.clone())
-                                    .text_size(px(typography::H3))
-                                    .text_color(Hsla::from(palette.text_secondary))
-                                    .truncate()
-                                    .tooltip_text(display_url.clone())
-                                    .child(display_url.clone()),
-                            )
-                            .when(!display_url.is_empty(), |row| {
-                                let url_to_copy = display_url.clone();
-                                row.child(
-                                    Button::new("copy-context-url")
-                                        .label(if url_copied { "Copied" } else { "Copy URL" })
-                                        .icon(Icon::new(if url_copied {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        }))
-                                        .small()
-                                        .ghost()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(
-                                            move |this, _: &ClickEvent, window, cx| {
-                                                this.copy_text(
-                                                    "context-url",
-                                                    url_to_copy.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        )),
+                    .when(stage != "request", |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::SM))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .id("paused-context-url")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(mono.clone())
+                                        .text_size(px(typography::H3))
+                                        .text_color(Hsla::from(palette.text_secondary))
+                                        .truncate()
+                                        .tooltip_text(display_url.clone())
+                                        .child(display_url.clone()),
                                 )
-                            }),
-                    ),
+                                .children(make_copy_url_button()),
+                        )
+                    }),
             );
 
         let ended_alert = ended.map(|ended| {
@@ -2951,22 +3112,36 @@ impl PausedWindow {
                 .gap(px(space::MD))
                 .child(segment_group);
             if let Some(decoded) = &draft.decoded {
-                modes =
-                    modes
-                        .when(ended.is_none(), |row| {
-                            row.child(
-                                Button::new("discard-decoded")
-                                    .label("Discard decoded")
-                                    .small()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.discard_decoded(cx)
-                                    })),
-                            )
-                        })
-                        .child(div().text_size(px(typography::H3)).text_color(muted).child(
-                            format!(
+                modes = modes
+                    .when(ended.is_none(), |row| {
+                        row.child(
+                            Button::new("discard-decoded")
+                                .label("Discard decoded")
+                                .small()
+                                .ghost()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.discard_decoded(cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::XS))
+                            .text_size(px(typography::H3))
+                            .text_color(Hsla::from(palette.q_warn))
+                            .when(!decoded.warning.is_empty(), |d| {
+                                d.child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .size(px(metrics::ICON_SM))
+                                        .text_color(Hsla::from(palette.q_warn))
+                                        .flex_none(),
+                                )
+                            })
+                            .child(div().min_w_0().child(format!(
                                 "{}{}",
                                 decoded.warning,
                                 if decoded.body != draft.decoded_text {
@@ -2974,188 +3149,13 @@ impl PausedWindow {
                                 } else {
                                     ""
                                 }
-                            ),
-                        ));
+                            ))),
+                    );
             }
             fields = fields.child(div().flex_none().child(modes));
         }
 
-        let body_label = if stage == "event" {
-            "Event data"
-        } else {
-            "Body"
-        };
-        let label_text = |text: &'static str| {
-            div()
-                .text_size(px(typography::BASE))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(Hsla::from(palette.text_secondary))
-                .child(text)
-        };
-        // The editor stretches to the remaining pane height (min 260px) and scrolls inside.
-        let body_editor: AnyElement = if decoded_mode {
-            let editable = draft.decoded.as_ref().is_some_and(|d| d.editable);
-            let decoded_copied = self.is_copied("decoded-body");
-            let decoded_status = inspect_json_body(&draft.decoded_text);
-            div()
-                .flex_1()
-                .min_h(px(260.0))
-                .flex()
-                .flex_col()
-                .gap(px(space::SM))
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::MD))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(space::MD))
-                                .child(label_text("Decoded response body"))
-                                .children(json_status_pill(&decoded_status, palette)),
-                        )
-                        .child(
-                            Button::new("copy-decoded-body")
-                                .label(if decoded_copied { "Copied" } else { "Copy" })
-                                .icon(Icon::new(if decoded_copied {
-                                    IconName::Check
-                                } else {
-                                    IconName::Copy
-                                }))
-                                .small()
-                                .ghost()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    let text = this.decoded.read(cx).value().to_string();
-                                    this.copy_text("decoded-body", text, window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div().flex_1().min_h(px(220.0)).child(
-                        editor_support::wrap_editor(
-                            &self.decoded,
-                            Editor::new(&self.decoded)
-                                .h(relative(1.0))
-                                .border_color(line_strong)
-                                .readonly(!editable || read_only)
-                                .aria_label("Decoded response body"),
-                            Some(self.edit_scroll.clone()),
-                        )
-                        .h_full(),
-                    ),
-                )
-                .into_any_element()
-        } else {
-            let locked = unavailable || draft.decoded.is_some() || read_only;
-            let body_copied = self.is_copied("edit-body");
-            let json_status = inspect_json_body(&draft.body);
-            let can_format = !locked && !draft.body.trim().is_empty();
-            let body_border = if matches!(json_status, JsonBodyStatus::InvalidJson(_)) {
-                Hsla::from(palette.q_warn)
-            } else {
-                line_strong
-            };
-            div()
-                .flex_1()
-                .min_h(px(260.0))
-                .flex()
-                .flex_col()
-                .gap(px(space::SM))
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::MD))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(space::MD))
-                                .min_w_0()
-                                .child(label_text(body_label))
-                                .when(!unavailable, |row| {
-                                    row.children(json_status_pill(&json_status, palette))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(space::XS))
-                                .when(!unavailable, |row| {
-                                    row.child(
-                                        Button::new("copy-edit-body")
-                                            .label(if body_copied { "Copied" } else { "Copy" })
-                                            .icon(Icon::new(if body_copied {
-                                                IconName::Check
-                                            } else {
-                                                IconName::Copy
-                                            }))
-                                            .small()
-                                            .ghost()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(
-                                                |this, _: &ClickEvent, window, cx| {
-                                                    let text =
-                                                        this.body.read(cx).value().to_string();
-                                                    this.copy_text("edit-body", text, window, cx);
-                                                },
-                                            )),
-                                    )
-                                })
-                                .child(
-                                    Button::new("format-json")
-                                        .label("Format JSON")
-                                        .small()
-                                        .tooltip("Unchanged JSON keeps its original bytes")
-                                        .disabled(!can_format)
-                                        .when(can_format, |b| b.cursor_pointer())
-                                        .on_click(cx.listener(
-                                            |this, _: &ClickEvent, window, cx| {
-                                                this.format_body(window, cx)
-                                            },
-                                        )),
-                                ),
-                        ),
-                )
-                .child(
-                    div().flex_1().min_h(px(220.0)).child(
-                        editor_support::wrap_editor(
-                            &self.body,
-                            Editor::new(&self.body)
-                                .h(relative(1.0))
-                                .border_color(body_border)
-                                .readonly(locked)
-                                .aria_label(body_label),
-                            Some(self.edit_scroll.clone()),
-                        )
-                        .h_full(),
-                    ),
-                )
-                .when(unavailable, |col| {
-                    let reason = value_str(&gate.value, "bodyUnavailableReason")
-                        .filter(|r| !r.is_empty())
-                        .unwrap_or("Body unavailable")
-                        .to_string();
-                    col.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(typography::H3))
-                            .text_color(muted)
-                            .child(reason),
-                    )
-                })
-                .into_any_element()
-        };
-        fields = fields.child(body_editor);
-
+        // Headers appear above Body (HTTP wire order) and stay open/closed across gate switches.
         if stage != "event" {
             let open = self.show_headers;
             let parsed_headers = parse_header_pairs(&draft.headers);
@@ -3166,7 +3166,8 @@ impl PausedWindow {
             let header_mode = self.current_header_mode(&gate.token, draft);
             let table_mode = header_mode == HeaderEditMode::Table && headers_error.is_none();
             let switch_error = self.header_switch_error.clone();
-            let table_tooltip = if headers_error.is_some() {
+            let table_disabled = headers_error.is_some();
+            let table_tooltip = if table_disabled {
                 "Fix invalid JSON before switching to Table"
             } else {
                 "Edit headers as key/value rows"
@@ -3178,20 +3179,16 @@ impl PausedWindow {
                         .flex()
                         .items_center()
                         .gap(px(space::MD))
-                        .child(
-                            disclosure(
-                                "gate-headers",
-                                format!("Headers ({display_count})"),
-                                open,
-                                palette,
-                            )
-                            .on_click(cx.listener(
-                                |this, _: &ClickEvent, _w, cx| {
-                                    this.show_headers = !this.show_headers;
-                                    cx.notify();
-                                },
-                            )),
-                        )
+                        .child(disclosure_header(
+                            "gate-headers",
+                            format!("Headers ({display_count})"),
+                            open,
+                            palette,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.show_headers = !this.show_headers;
+                                cx.notify();
+                            }),
+                        ))
                         .when(headers_error.is_some(), |row| {
                             row.child(crate::components::pill(
                                 "Invalid JSON",
@@ -3213,7 +3210,8 @@ impl PausedWindow {
                                 .child(
                                     mode_button("headers-table-mode", "Table", table_mode)
                                         .tooltip(table_tooltip)
-                                        .cursor_pointer()
+                                        .disabled(table_disabled)
+                                        .when(!table_disabled, |b| b.cursor_pointer())
                                         .on_click(cx.listener(
                                             |this, _: &ClickEvent, window, cx| {
                                                 this.set_header_mode(
@@ -3281,7 +3279,14 @@ impl PausedWindow {
                                     .text_size(px(typography::COLUMN_HEADING))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(Hsla::from(palette.text_secondary))
-                                    .child(div().w(px(180.0)).flex_none().child("Name"))
+                                    .child(
+                                        div()
+                                            .w(relative(0.32))
+                                            .min_w(px(110.0))
+                                            .max_w(px(200.0))
+                                            .flex_none()
+                                            .child("Name"),
+                                    )
                                     .child(div().flex_1().min_w_0().child("Value"))
                                     .child(div().w(px(28.0)).flex_none()),
                             )
@@ -3297,84 +3302,106 @@ impl PausedWindow {
                             })
                             .when(!rows_empty, |table| {
                                 table.child(
-                                    div()
-                                        .id("headers-table-rows")
-                                        .max_h(px(220.0))
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .children(self.header_rows.iter().enumerate().map(
-                                            |(idx, row)| {
-                                                let row_id = row.id;
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "header-row-{row_id}"
-                                                    )))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(space::SM))
-                                                    .px(px(space::SM))
-                                                    .py(px(space::XS))
-                                                    .when(idx > 0, |r| {
-                                                        r.border_t_1().border_color(Hsla::from(
-                                                            palette.line_subtle,
-                                                        ))
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .w(px(180.0))
-                                                            .flex_none()
-                                                            .font_family(mono.clone())
-                                                            .child(bordered_input(
-                                                                Input::new(&row.name)
-                                                                    .small()
-                                                                    .readonly(read_only)
-                                                                    .aria_label(format!(
-                                                                        "Header name {}",
-                                                                        idx + 1
-                                                                    )),
-                                                                palette,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .font_family(mono.clone())
-                                                            .child(bordered_input(
-                                                                Input::new(&row.value)
-                                                                    .small()
-                                                                    .readonly(read_only)
-                                                                    .aria_label(format!(
-                                                                        "Header value {}",
-                                                                        idx + 1
-                                                                    )),
-                                                                palette,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "remove-header-{row_id}"
-                                                        )))
-                                                        .icon(Icon::new(IconName::X))
-                                                        .small()
-                                                        .ghost()
-                                                        .tooltip("Remove header")
-                                                        .disabled(read_only)
-                                                        .when(!read_only, |b| b.cursor_pointer())
-                                                        .on_click(cx.listener(
-                                                            move |this,
-                                                                  _: &ClickEvent,
-                                                                  window,
-                                                                  cx| {
-                                                                this.remove_header_row(
-                                                                    idx, window, cx,
-                                                                )
-                                                            },
+                                    div().id("headers-table-rows").flex().flex_col().children(
+                                        self.header_rows.iter().enumerate().map(|(idx, row)| {
+                                            let row_id = row.id;
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "header-row-{row_id}"
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(space::SM))
+                                                .px(px(space::SM))
+                                                .py(px(space::XS))
+                                                .when(idx > 0, |r| {
+                                                    r.border_t_1().border_color(Hsla::from(
+                                                        palette.line_subtle,
+                                                    ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .w(relative(0.32))
+                                                        .min_w(px(110.0))
+                                                        .max_w(px(200.0))
+                                                        .flex_none()
+                                                        .font_family(mono.clone())
+                                                        .child(bordered_input(
+                                                            Input::new(&row.name)
+                                                                .small()
+                                                                .readonly(read_only)
+                                                                .aria_label(format!(
+                                                                    "Header name {}",
+                                                                    idx + 1
+                                                                )),
+                                                            palette,
                                                         )),
-                                                    )
-                                            },
-                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .font_family(mono.clone())
+                                                        .child(bordered_input(
+                                                            Input::new(&row.value)
+                                                                .small()
+                                                                .readonly(read_only)
+                                                                .aria_label(format!(
+                                                                    "Header value {}",
+                                                                    idx + 1
+                                                                )),
+                                                            palette,
+                                                        )),
+                                                )
+                                                .child({
+                                                    let remove_bg =
+                                                        Hsla::from(palette.danger.opacity(0.14));
+                                                    if read_only {
+                                                        div()
+                                                            .size(px(metrics::CONTROL_SM))
+                                                            .flex_none()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .opacity(
+                                                                crate::components::disabled_opacity(
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                Icon::new(IconName::X)
+                                                                    .size(px(metrics::ICON_SM))
+                                                                    .text_color(muted),
+                                                            )
+                                                            .into_any_element()
+                                                    } else {
+                                                        crate::components::primitives::icon_button_with_hover(
+                                                                SharedString::from(format!(
+                                                                    "remove-header-{row_id}"
+                                                                )),
+                                                                IconName::X,
+                                                                metrics::CONTROL_SM,
+                                                                metrics::ICON_SM,
+                                                                palette.muted,
+ remove_bg,
+                                                                "Remove header",
+                                                                palette,
+                                                            )
+                                                            .tooltip_text("Remove header")
+                                                            .on_click(cx.listener(
+                                                                move |this,
+                                                                      _: &ClickEvent,
+                                                                      window,
+                                                                      cx| {
+                                                                    this.remove_header_row(
+                                                                        idx, window, cx,
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .into_any_element()
+                                                    }
+                                                })
+                                        }),
+                                    ),
                                 )
                             })
                             .into_any_element()
@@ -3421,6 +3448,209 @@ impl PausedWindow {
                 });
         }
 
+        let body_label = if stage == "event" {
+            "Event data"
+        } else {
+            "Body"
+        };
+        let label_text = |text: &'static str| {
+            div()
+                .text_size(px(typography::BASE))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(Hsla::from(palette.text_secondary))
+                .child(text)
+        };
+        // The editor stretches to the remaining pane height and scrolls inside.
+        let body_editor: AnyElement = if decoded_mode {
+            let editable = draft.decoded.as_ref().is_some_and(|d| d.editable);
+            let decoded_copied = self.is_copied("decoded-body");
+            let decoded_status = inspect_json_body(&draft.decoded_text);
+            div()
+                .flex_1()
+                .min_h(px(180.0))
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::MD))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::MD))
+                                .child(label_text("Decoded response body"))
+                                .children(json_status_pill(&decoded_status, palette)),
+                        )
+                        .child(
+                            Button::new("copy-decoded-body")
+                                .label(if decoded_copied { "Copied" } else { "Copy" })
+                                .icon(Icon::new(if decoded_copied {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                }))
+                                .small()
+                                .ghost()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    let text = this.decoded.read(cx).value().to_string();
+                                    this.copy_text("decoded-body", text, window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div().flex_1().min_h(px(140.0)).child(
+                        editor_support::wrap_editor(
+                            &self.decoded,
+                            Editor::new(&self.decoded)
+                                .h(relative(1.0))
+                                .border_color(line_strong)
+                                .readonly(!editable || read_only)
+                                .aria_label("Decoded response body"),
+                            Some(self.edit_scroll.clone()),
+                        )
+                        .h_full(),
+                    ),
+                )
+                .into_any_element()
+        } else if unavailable {
+            let reason = value_str(&gate.value, "bodyUnavailableReason")
+                .filter(|r| !r.is_empty())
+                .unwrap_or("Body unavailable")
+                .to_string();
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(label_text(body_label))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::MD))
+                        .p(px(space::XL))
+                        .rounded(px(radii::CARD))
+                        .border_1()
+                        .border_color(Hsla::from(palette.line))
+                        .bg(Hsla::from(palette.input))
+                        .text_color(muted)
+                        .text_size(px(typography::H3))
+                        .child(
+                            Icon::new(IconName::Info)
+                                .size(px(metrics::ICON_MD))
+                                .text_color(muted)
+                                .flex_none(),
+                        )
+                        .child(div().min_w_0().child(reason)),
+                )
+                .into_any_element()
+        } else {
+            let locked = draft.decoded.is_some() || read_only;
+            let body_copied = self.is_copied("edit-body");
+            let json_status = inspect_json_body(&draft.body);
+            let can_format = !locked && matches!(json_status, JsonBodyStatus::ValidJson);
+            let format_tooltip = if locked {
+                "Body is read-only"
+            } else {
+                match json_status {
+                    JsonBodyStatus::ValidJson => {
+                        "Format JSON (unchanged JSON keeps its original bytes)"
+                    }
+                    JsonBodyStatus::Empty => "Enter JSON to format",
+                    JsonBodyStatus::InvalidJson(_) | JsonBodyStatus::PlainText => {
+                        "Body is not valid JSON"
+                    }
+                }
+            };
+            let body_border = if matches!(json_status, JsonBodyStatus::InvalidJson(_)) {
+                Hsla::from(palette.q_warn)
+            } else {
+                line_strong
+            };
+            div()
+                .flex_1()
+                .min_h(px(180.0))
+                .flex()
+                .flex_col()
+                .gap(px(space::SM))
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::MD))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::MD))
+                                .min_w_0()
+                                .child(label_text(body_label))
+                                .children(json_status_pill(&json_status, palette)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(space::XS))
+                                .child(
+                                    Button::new("copy-edit-body")
+                                        .label(if body_copied { "Copied" } else { "Copy" })
+                                        .icon(Icon::new(if body_copied {
+                                            IconName::Check
+                                        } else {
+                                            IconName::Copy
+                                        }))
+                                        .small()
+                                        .ghost()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                let text = this.body.read(cx).value().to_string();
+                                                this.copy_text("edit-body", text, window, cx);
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("format-json")
+                                        .label("Format JSON")
+                                        .small()
+                                        .tooltip(format_tooltip)
+                                        .disabled(!can_format)
+                                        .when(can_format, |b| b.cursor_pointer())
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.format_body(window, cx)
+                                            },
+                                        )),
+                                ),
+                        ),
+                )
+                .child(
+                    div().flex_1().min_h(px(140.0)).child(
+                        editor_support::wrap_editor(
+                            &self.body,
+                            Editor::new(&self.body)
+                                .h(relative(1.0))
+                                .border_color(body_border)
+                                .readonly(locked)
+                                .aria_label(body_label),
+                            Some(self.edit_scroll.clone()),
+                        )
+                        .h_full(),
+                    ),
+                )
+                .into_any_element()
+        };
+        fields = fields.child(body_editor);
+
         let edit_pane = div()
             .id("editor-edit-pane")
             .flex_1()
@@ -3433,7 +3663,7 @@ impl PausedWindow {
             .overflow_y_scroll()
             .track_scroll(&self.edit_scroll)
             .when(stage == "event", |pane| {
-                pane.child(self.render_event_history(&gate.token, palette, cx))
+                pane.child(self.render_event_history(&gate.token, palette, window, cx))
             })
             .child(section_heading(
                 format!(
@@ -3476,7 +3706,9 @@ impl PausedWindow {
                         .when(!stacked, |wrap| {
                             wrap.w(px(self.request_split.size)).h_full()
                         })
-                        .when(stacked, |wrap| wrap.h(px(220.0)).border_b_1())
+                        .when(stacked, |wrap| {
+                            wrap.min_h(px(110.0)).max_h(relative(0.32)).border_b_1()
+                        })
                         .border_color(Hsla::from(palette.line))
                         .flex()
                         .flex_col()
@@ -3488,13 +3720,13 @@ impl PausedWindow {
 
         let dirty = ended.is_none() && draft.is_dirty(gate);
         let drop_label = if self.model.busy && self.pending_action == Some(GateAction::Drop) {
-            "Dropping…"
+            "Dropping"
         } else {
             "Drop connection"
         };
         let continue_label = if self.model.busy && self.pending_action == Some(GateAction::Continue)
         {
-            "Continuing…"
+            "Continuing"
         } else {
             "Continue ⌘↵"
         };
@@ -3520,6 +3752,20 @@ impl PausedWindow {
                     )
             }
             None => footer(palette)
+                .child(
+                    Button::new("drop-gate")
+                        .label(drop_label)
+                        .icon(Icon::new(IconName::Unplug))
+                        .danger()
+                        .outline()
+                        .px(px(space::LG))
+                        .tooltip("Abort and close this connection (⇧⌘⌫)")
+                        .disabled(self.model.busy)
+                        .when(!self.model.busy, |b| b.cursor_pointer())
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.resolve(GateAction::Drop, window, cx)
+                        })),
+                )
                 // "Reset draft" only exists while there is something to reset.
                 .when(dirty, |f| {
                     f.child(
@@ -3544,20 +3790,6 @@ impl PausedWindow {
                     )
                 })
                 .child(div().flex_1())
-                .child(
-                    Button::new("drop-gate")
-                        .label(drop_label)
-                        .icon(Icon::new(IconName::Unplug))
-                        .danger()
-                        .outline()
-                        .px(px(space::LG))
-                        .tooltip("Abort and close this connection")
-                        .disabled(self.model.busy)
-                        .when(!self.model.busy, |b| b.cursor_pointer())
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.resolve(GateAction::Drop, window, cx)
-                        })),
-                )
                 .child(
                     Button::new("continue-gate")
                         .label(continue_label)
@@ -3655,7 +3887,7 @@ fn pill(icon: IconName, label: SharedString, color: Hsla) -> gpui_kit::Div {
         .items_center()
         .gap(px(space::XS))
         .px(px(space::SM))
-        .h(px(18.0))
+        .h(px(metrics::BADGE_HEIGHT))
         .rounded(px(radii::PILL))
         .border_1()
         .border_color(color.opacity(0.45))
@@ -3663,7 +3895,7 @@ fn pill(icon: IconName, label: SharedString, color: Hsla) -> gpui_kit::Div {
         .text_color(color)
         .text_size(px(typography::BADGE))
         .font_weight(FontWeight::SEMIBOLD)
-        .child(Icon::new(icon).size(px(10.0)).text_color(color))
+        .child(Icon::new(icon).size(px(metrics::ICON_SM)).text_color(color))
         .child(label)
 }
 
@@ -3678,37 +3910,6 @@ fn code_block(text: String, mono: SharedString, palette: &StreamglassPalette) ->
         .font_family(mono)
         .text_size(px(typography::H3))
         .child(text)
-}
-
-fn disclosure(
-    id: &'static str,
-    label: String,
-    open: bool,
-    palette: &StreamglassPalette,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(space::XS))
-        .px(px(space::SM))
-        .py(px(space::XS))
-        .rounded(px(radii::BADGE))
-        .cursor_pointer()
-        .hover(|s| s.bg(Hsla::from(palette.hover)))
-        .text_size(px(typography::H3))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(Hsla::from(palette.text_secondary))
-        .child(
-            Icon::new(if open {
-                IconName::ChevronDown
-            } else {
-                IconName::ChevronRight
-            })
-            .size(px(12.0))
-            .text_color(Hsla::from(palette.muted)),
-        )
-        .child(label)
 }
 
 fn mode_button(id: &'static str, label: &'static str, active: bool) -> Button {
@@ -3740,7 +3941,10 @@ impl PausedWindow {
         } else {
             format!("Drop all ({live_count})")
         };
+        let closing = self.confirm_drop_all_closing;
         let dialog = DialogFrame::new(400.0, palette)
+            .id("drop-all-dialog")
+            .closing(closing)
             .child(
                 DialogHeader::new(title, palette)
                     .glyph(IconName::Unplug, palette.danger)
@@ -3752,9 +3956,8 @@ impl PausedWindow {
                 DialogFooter::new(palette)
                     .child(cancel_button(
                         "drop-all-cancel",
-                        cx.listener(|this, _: &ClickEvent, _w, cx| {
-                            this.confirm_drop_all = false;
-                            cx.notify();
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.dismiss_confirm_drop_all(window, cx);
                         }),
                     ))
                     .child(
@@ -3763,7 +3966,8 @@ impl PausedWindow {
                             .icon(Icon::new(IconName::Unplug))
                             .danger()
                             .px(px(space::XL))
-                            .cursor_pointer()
+                            .disabled(closing)
+                            .when(!closing, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.run_bulk(BulkAction::DropAll, window, cx)
                             })),
@@ -3774,22 +3978,13 @@ impl PausedWindow {
                 .id("drop-all-overlay")
                 .absolute()
                 .inset_0()
-                .child(motion::fade_in(
-                    div()
-                        .id("drop-all-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(palette.dialog_backdrop.to_hsla())
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                this.confirm_drop_all = false;
-                                cx.notify();
-                            }),
-                        ),
-                    "drop-all-backdrop-anim",
-                    theme_motion::FAST_MS,
+                .child(crate::components::dialog_backdrop(
+                    "drop-all-backdrop",
+                    palette,
+                    closing,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.dismiss_confirm_drop_all(window, cx);
+                    }),
                 ))
                 .child(
                     div()
@@ -3799,12 +3994,7 @@ impl PausedWindow {
                         .items_center()
                         .justify_center()
                         .p(px(space::XL))
-                        .child(motion::fade_slide_up(
-                            div().child(dialog),
-                            "drop-all-dialog-anim",
-                            theme_motion::DIALOG_SLIDE_PX,
-                            theme_motion::DIALOG_IN_MS,
-                        )),
+                        .child(dialog),
                 )
                 .into_any_element(),
         )
@@ -3915,7 +4105,7 @@ impl Render for PausedWindow {
                 .justify_center()
                 .p(px(space::XXXL))
                 .text_color(Hsla::from(palette.muted))
-                .child("Connecting…")
+                .child("Connecting")
                 .into_any_element()
         } else if let Some((gate, ended)) = current {
             let draft = self
@@ -3961,8 +4151,7 @@ impl Render for PausedWindow {
                     && this.confirm_drop_all
                 {
                     cx.stop_propagation();
-                    this.confirm_drop_all = false;
-                    cx.notify();
+                    this.dismiss_confirm_drop_all(window, cx);
                     return;
                 }
                 if this.confirm_drop_all
@@ -4098,19 +4287,30 @@ mod tests {
     }
 
     #[test]
+    fn wait_urgency_thresholds() {
+        assert_eq!(wait_urgency(-1_000), WaitUrgency::Calm);
+        assert_eq!(wait_urgency(0), WaitUrgency::Calm);
+        assert_eq!(wait_urgency(29_999), WaitUrgency::Calm);
+        assert_eq!(wait_urgency(30_000), WaitUrgency::Warning);
+        assert_eq!(wait_urgency(59_999), WaitUrgency::Warning);
+        assert_eq!(wait_urgency(60_000), WaitUrgency::Critical);
+        assert_eq!(wait_urgency(125_000), WaitUrgency::Critical);
+    }
+
+    #[test]
     fn request_pane_is_clamped_between_220px_and_55_percent() {
-        // 1260px window: 1000px editor area -> 550px max.
-        assert_eq!(request_pane_max(1260.0), 550.0);
+        // 1300px window: 1000px editor area (300px rail) -> 550px max.
+        assert_eq!(request_pane_max(1300.0), 550.0);
         // Very narrow windows keep the minimum instead of a negative range.
         assert_eq!(request_pane_max(400.0), REQUEST_PANE_MIN);
         // The request pane starts at 45% of the editor area, inside the limits.
-        assert_eq!(request_pane_default(1260.0), 450.0);
+        assert_eq!(request_pane_default(1300.0), 450.0);
         assert_eq!(request_pane_default(400.0), REQUEST_PANE_MIN);
         let mut split = SplitterState::new(
             SplitterAxis::Vertical,
             300.0,
             REQUEST_PANE_MIN,
-            request_pane_max(1260.0),
+            request_pane_max(1300.0),
         );
         assert_eq!(split.size, 300.0);
         split.begin(gpui_kit::Point {
@@ -4559,9 +4759,9 @@ mod tests {
             failed: 0,
             last_error: None,
         };
-        assert_eq!(progress.label(), "Continuing 3 of 10…");
+        assert_eq!(progress.label(), "Continuing 3 of 10");
         progress.action = BulkAction::DropAll;
-        assert_eq!(progress.label(), "Dropping 3 of 10…");
+        assert_eq!(progress.label(), "Dropping 3 of 10");
 
         // Gate disappeared mid-run (stale_gate Conflict or NotFound) keeps going.
         assert!(model.record_bulk_step("a", Ok(()), &mut progress));

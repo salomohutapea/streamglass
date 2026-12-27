@@ -164,10 +164,11 @@ impl ColumnId {
         Self::Ssl,
     ];
 
-    /// Working-tree `defaultColumns` (§M.1: the new set, not method/request/status/duration).
-    pub const DEFAULT_VISIBLE: [ColumnId; 6] = [
+    /// Default columns for new installs (saved layouts are never rewritten).
+    pub const DEFAULT_VISIBLE: [ColumnId; 7] = [
         Self::Method,
         Self::Request,
+        Self::Status,
         Self::Time,
         Self::Ssl,
         Self::Device,
@@ -232,7 +233,8 @@ impl ColumnId {
             Self::Method => Some(104),
             Self::Request => None,
             Self::Time | Self::ServerTime => Some(100),
-            Self::Status | Self::Duration | Self::Protocol | Self::Events => Some(85),
+            Self::Status => Some(56),
+            Self::Duration | Self::Protocol | Self::Events => Some(85),
             Self::Device | Self::Application => Some(120),
             Self::Host => Some(200),
             Self::Path => Some(240),
@@ -1519,7 +1521,9 @@ mod tests {
         assert!(!p.inspector_hidden);
         assert_eq!(
             p.columns.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-            ["method", "request", "time", "ssl", "device", "fields"]
+            [
+                "method", "request", "status", "time", "ssl", "device", "fields"
+            ]
         );
         assert!(p.column_widths.is_empty());
         assert!(!p.ssl_column_shown && !p.fields_column_shown);

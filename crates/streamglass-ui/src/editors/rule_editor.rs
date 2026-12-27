@@ -26,18 +26,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::zoom::{self, px};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::motion::{Transition, transition};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::list::ListState;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, ExternalPaths,
+    Anchor, AnyElement, AppContext as _, ClickEvent, Context, DragMoveEvent, Entity, ExternalPaths,
     FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, PathPromptOptions, Render, ScrollHandle,
+    MouseDownEvent, ParentElement as _, PathPromptOptions, PromptLevel, Render, Role, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
-    relative,
+    ease_out_quint, relative,
 };
 use streamglass_core::{
     CaptureRecord, FolderMutation, Rule, RuleFolder, StateRow, matches_pattern_method,
@@ -47,7 +51,8 @@ use super::rule_bundle::{imported_rule_notice, read_rule_bundle_files, serialize
 use super::rule_tree::{
     DropZone, FolderForm, Placement, RuleRow, RuleTree, RuleTreeEvent, TreeItemKind, TreeRef,
     apply_placement, drop_placement, duplicate_rule, filter_rule_tree, folder_path, move_to_folder,
-    reorder_item, rule_label, rule_name, set_rule_name, toggle_stage_list, upsert_rule,
+    reorder_item, rule_label, rule_name, set_rule_name, share_label, toggle_stage_list,
+    upsert_rule,
 };
 use super::widgets::{
     banner, bordered_input, bordered_input_invalid, field, field_error, field_hint, footer,
@@ -58,15 +63,17 @@ use crate::bridge::{BridgeError, RuleKind, SharedBridge, UiBackendBridge};
 use crate::components::editor_support;
 use crate::components::splitter::clamp_size;
 use crate::components::{
-    DialogFooter, DialogFrame, DialogHeader, Splitter, SplitterAxis, SplitterState,
-    TooltipText as _, cancel_button, close_button, close_current_window, menu_shadow, motion,
-    primary_button, window_drag_root,
+    DialogFooter, DialogFrame, DialogHeader, METHOD_ANY_LABEL, MethodListDelegate, SelectOption,
+    Splitter, SplitterAxis, SplitterState, TooltipText as _, cancel_button, menu_button,
+    method_input, method_list_state, method_value_from_label, motion, primary_button, select_field,
+    select_state, window_drag_root,
 };
 use crate::state::{StoreEvent, WindowKey};
 use crate::theme::{
     ActiveStreamglassTheme, BannerTone, StreamglassPalette, WindowKind, metrics,
     motion as theme_motion, radii, space, typography,
 };
+use crate::window_manager::{self, CloseReason};
 
 // ===========================================================================
 // Constants
@@ -123,6 +130,8 @@ const SPLIT_MIN_WIDTH: f32 = 900.0;
 const FORM_PANE_DEFAULT: f32 = 440.0;
 const FORM_PANE_MIN: f32 = 300.0;
 const LIST_PANE_MIN: f32 = 260.0;
+/// Narrower than this, Add rule shows only its icon so the search field keeps a usable width.
+const ADD_RULE_LABEL_MIN: f32 = 420.0;
 
 /// Widest the form pane may grow in a window `viewport_width` wide: the list keeps
 /// [`LIST_PANE_MIN`], but the form never drops below [`FORM_PANE_MIN`].
@@ -210,8 +219,8 @@ impl RuleEditorMode {
 
     pub fn search_placeholder(self) -> &'static str {
         match self {
-            Self::Breakpoints => "Search name, URL, method or stage…",
-            Self::Scripts => "Search name, URL, method or script…",
+            Self::Breakpoints => "Search name, URL, method or stage",
+            Self::Scripts => "Search name, URL, method or script",
         }
     }
 
@@ -360,9 +369,20 @@ pub enum MatchPreview {
     NoCaptures,
     Matches {
         matched: usize,
-        total: usize,
+        readable: usize,
+        encrypted: usize,
         samples: Vec<MatchSample>,
     },
+}
+
+/// Format the match preview headline using only readable captures in the denominator.
+#[must_use]
+pub fn format_match_preview_summary(matched: usize, readable: usize, encrypted: usize) -> String {
+    if encrypted > 0 {
+        format!("Matches {matched} of {readable} readable ({encrypted} encrypted not checked)")
+    } else {
+        format!("Matches {matched} of {readable} recent captures")
+    }
 }
 
 /// Evaluate `pattern` and `method` against the most recent [`MATCH_PREVIEW_CAP`] rows from the UI
@@ -378,18 +398,21 @@ pub fn evaluate_match_preview(
     if let Some(reason) = pattern_validation_error(pattern) {
         return MatchPreview::InvalidPattern(reason);
     }
-    let total = records.len().min(MATCH_PREVIEW_CAP);
-    if total == 0 {
+    if records.is_empty() {
         return MatchPreview::NoCaptures;
     }
     let mut matched = 0usize;
+    let mut readable = 0usize;
+    let mut encrypted = 0usize;
     let mut samples = Vec::with_capacity(MATCH_PREVIEW_SAMPLES);
     let mut seen: HashSet<(&str, &str)> = HashSet::with_capacity(MATCH_PREVIEW_SAMPLES);
     for row in records.iter().take(MATCH_PREVIEW_CAP) {
         // Opaque encrypted tunnels cannot be intercepted by breakpoints or scripts.
         if row.kind == "tunnel" || row.is_encrypted == Some(true) {
+            encrypted += 1;
             continue;
         }
+        readable += 1;
         if matches_pattern_method(true, method, pattern, &row.method, &row.url) {
             matched += 1;
             if samples.len() < MATCH_PREVIEW_SAMPLES
@@ -404,7 +427,8 @@ pub fn evaluate_match_preview(
     }
     MatchPreview::Matches {
         matched,
-        total,
+        readable,
+        encrypted,
         samples,
     }
 }
@@ -442,6 +466,9 @@ pub struct RuleDraft {
     pub base_revision: Option<u64>,
     /// The stored rule when editing an existing one.
     pub original: Option<Rule>,
+    /// Initial snapshot when the draft opened (equals `original` for existing rules, or the
+    /// untouched initial rule for new rules) so untouched new rules do not trigger exit prompts.
+    pub baseline: Rule,
 }
 
 impl RuleDraft {
@@ -449,10 +476,110 @@ impl RuleDraft {
         self.original.is_none()
     }
 
-    /// Unsaved changes: always for a new rule, otherwise any difference from the stored rule.
+    /// Unsaved changes relative to the draft's starting baseline.
     pub fn is_dirty(&self) -> bool {
-        self.original.as_ref() != Some(&self.rule)
+        draft_has_edits(self)
     }
+}
+
+/// Whether `draft` has user edits compared to its starting state.
+#[must_use]
+pub fn draft_has_edits(draft: &RuleDraft) -> bool {
+    if let Some(original) = &draft.original {
+        original != &draft.rule
+    } else {
+        draft.baseline != draft.rule
+    }
+}
+
+/// Pending navigation or window exit waiting on the unsaved-changes prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingExit {
+    EditRule(String),
+    NewRule(Option<String>),
+    CancelEdit,
+    Close(CloseReason),
+}
+
+/// Whether leaving the current draft may proceed immediately or must prompt first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitDecision {
+    Proceed,
+    Prompt,
+}
+
+/// Label of the Add rule button for the list's current width; `None` shows the icon alone.
+#[must_use]
+pub fn add_rule_label(list_width: f32) -> Option<&'static str> {
+    (list_width >= ADD_RULE_LABEL_MIN).then_some("Add rule")
+}
+
+/// Whether the form needs its Cancel / Save bar. An unchanged stored rule has nothing to save and
+/// is closed with the × in its heading; a form opened from a capture has no heading, so it always
+/// keeps the bar.
+#[must_use]
+pub fn form_footer_visible(draft: &RuleDraft, seeded: bool) -> bool {
+    seeded || draft.is_new() || draft.is_dirty()
+}
+
+/// Decide whether leaving `editing` requires prompting Save / Discard / Cancel.
+#[must_use]
+pub fn exit_decision(editing: Option<&RuleDraft>) -> ExitDecision {
+    match editing {
+        Some(draft) if draft_has_edits(draft) => ExitDecision::Prompt,
+        _ => ExitDecision::Proceed,
+    }
+}
+
+/// Only a completed save lets a pending exit proceed; validation errors, conflicts and failures
+/// keep the window and draft open.
+#[must_use]
+pub fn save_allows_exit(outcome: &SaveOutcome) -> bool {
+    matches!(outcome, SaveOutcome::Saved { .. })
+}
+
+/// Compute whether `Save rule` is enabled and the tooltip explaining its state.
+#[must_use]
+pub fn save_button_state(mode: RuleEditorMode, draft: &RuleDraft, busy: bool) -> (bool, String) {
+    if busy {
+        return (false, "Saving".into());
+    }
+    if let Err(reason) = validate_rule_draft(mode, &draft.rule) {
+        return (false, reason);
+    }
+    if !draft.is_new() && !draft.is_dirty() {
+        return (false, "No changes to save".into());
+    }
+    (true, "Save rule (⌘S)".into())
+}
+
+/// Snapshot of a deleted rule so inline Undo can restore its folder and position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeletedRuleUndo {
+    pub rule: Rule,
+    pub index: usize,
+    pub label: String,
+}
+
+/// Restore a deleted rule into `rules`, preserving its original folder (if still present) and
+/// list position (`order` and index). Never duplicates an existing id.
+pub fn restore_deleted_rule(
+    mut rules: Vec<Rule>,
+    folders: &[RuleFolder],
+    deleted: &DeletedRuleUndo,
+) -> Vec<Rule> {
+    if rules.iter().any(|r| r.id == deleted.rule.id) {
+        return rules;
+    }
+    let mut rule = deleted.rule.clone();
+    if let Some(fid) = &rule.folder_id
+        && !folders.iter().any(|f| &f.id == fid)
+    {
+        rule.folder_id = None;
+    }
+    let at = deleted.index.min(rules.len());
+    rules.insert(at, rule);
+    rules
 }
 
 /// A stale-write rejection waiting for the user's decision.
@@ -490,6 +617,7 @@ pub struct RuleEditorModel {
     pub conflict: Option<RevisionConflictState>,
     pub error: Option<String>,
     pub notice: Option<String>,
+    pub last_deleted: Option<DeletedRuleUndo>,
     pub query: String,
     /// Waiting for the seed capture.
     pub seed_loading: bool,
@@ -509,6 +637,7 @@ impl RuleEditorModel {
             conflict: None,
             error: None,
             notice: None,
+            last_deleted: None,
             query: String::new(),
         }
     }
@@ -589,8 +718,10 @@ impl RuleEditorModel {
 
     /// "Add rule" / "+" on a folder.
     pub fn begin_new(&mut self, folder_id: Option<String>) {
+        let rule = new_rule(self.mode, folder_id);
         self.editing = Some(RuleDraft {
-            rule: new_rule(self.mode, folder_id),
+            baseline: rule.clone(),
+            rule,
             base_revision: None,
             original: None,
         });
@@ -604,6 +735,7 @@ impl RuleEditorModel {
             return false;
         };
         self.editing = Some(RuleDraft {
+            baseline: rule.clone(),
             rule: rule.clone(),
             base_revision: Some(self.revision),
             original: Some(rule),
@@ -619,6 +751,7 @@ impl RuleEditorModel {
         match record.map(|r| seed_rule(self.mode, r)) {
             Some(Ok(rule)) => {
                 self.editing = Some(RuleDraft {
+                    baseline: rule.clone(),
                     rule,
                     base_revision: None,
                     original: None,
@@ -750,6 +883,7 @@ impl RuleEditorModel {
         match (draft.original, latest) {
             (Some(_), Some(latest)) => {
                 self.editing = Some(RuleDraft {
+                    baseline: latest.clone(),
                     rule: latest.clone(),
                     base_revision: Some(self.revision),
                     original: Some(latest),
@@ -844,14 +978,48 @@ impl RuleEditorModel {
     }
 
     pub fn delete_rule(&mut self, bridge: &dyn UiBackendBridge, id: &str) -> bool {
+        let snapshot = self
+            .rules()
+            .into_iter()
+            .enumerate()
+            .find(|(_, r)| r.id == id)
+            .map(|(index, rule)| DeletedRuleUndo {
+                label: rule_label(&rule).label,
+                rule,
+                index,
+            });
         let result = self.write_rules(
             bridge,
             &|rules| rules.into_iter().filter(|r| r.id != id).collect(),
             None,
         );
         let ok = self.report(result);
-        if ok && self.editing.as_ref().is_some_and(|d| d.rule.id == id) {
-            self.editing = None;
+        if ok {
+            self.last_deleted = snapshot;
+            if self.editing.as_ref().is_some_and(|d| d.rule.id == id) {
+                self.editing = None;
+            }
+        }
+        ok
+    }
+
+    /// Restore the last deleted rule (preserving its folder if it still exists and its position)
+    /// through the revision-checked rule write.
+    pub fn undo_delete_rule(&mut self, bridge: &dyn UiBackendBridge) -> bool {
+        let Some(deleted) = self.last_deleted.take() else {
+            return false;
+        };
+        let folders = self.folders();
+        let result = self.write_rules(
+            bridge,
+            &|rules| restore_deleted_rule(rules, &folders, &deleted),
+            None,
+        );
+        let ok = self.report(result);
+        if ok {
+            self.notice = Some(format!("Restored \"{}\".", deleted.label));
+        } else {
+            self.last_deleted = Some(deleted);
         }
         ok
     }
@@ -1036,6 +1204,7 @@ enum FormField {
 struct SharePickerState {
     selected: HashSet<String>,
     saving: bool,
+    closing: bool,
     error: Option<String>,
 }
 
@@ -1048,10 +1217,16 @@ pub struct RuleEditorWindow {
     name_input: Entity<InputState>,
     pattern_input: Entity<InputState>,
     method_input: Entity<InputState>,
+    method_list: Entity<ListState<MethodListDelegate>>,
+    folder_select: Entity<SelectState<SearchableVec<SelectOption>>>,
+    folder_select_searchable: bool,
+    folder_select_subscription: Subscription,
     script_editor: Entity<EditorState>,
-    folder_picker_open: bool,
-    method_picker_open: bool,
-    hook_menu_open: bool,
+    loading_inputs: bool,
+    unsaved_prompt_open: bool,
+    /// The draft last shown in the split pane, so the pane keeps its content while it slides
+    /// closed. Display only: saving and the unsaved-changes checks use `model.editing`.
+    pane_draft: Option<RuleDraft>,
     share_picker: Option<SharePickerState>,
     preview_records: Arc<Vec<Arc<StateRow>>>,
     preview: MatchPreview,
@@ -1103,7 +1278,19 @@ impl RuleEditorWindow {
             cx.new(|cx| InputState::new(window, cx).placeholder(mode.search_placeholder()));
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Optional name"));
         let pattern_input = cx.new(|cx| InputState::new(window, cx).placeholder(URL_PLACEHOLDER));
-        let method_input = cx.new(|cx| InputState::new(window, cx).placeholder("*"));
+        let method_input = cx.new(|cx| InputState::new(window, cx).placeholder(METHOD_ANY_LABEL));
+        let method_list = method_list_state(&method_input, window, cx);
+        let initial_folders = model.folders();
+        let folder_select_searchable = initial_folders.len() > 8;
+        let folder_options = Self::build_folder_options(&initial_folders);
+        let folder_select = select_state(
+            folder_options,
+            Some(gpui_kit::component::IndexPath::default()),
+            folder_select_searchable,
+            window,
+            cx,
+        );
+        let folder_select_subscription = Self::subscribe_folder_select(&folder_select, window, cx);
         let script_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("javascript")
@@ -1175,6 +1362,7 @@ impl RuleEditorWindow {
                     }
                 }
                 if changed {
+                    this.sync_folder_select(window, cx);
                     this.refresh_tree(cx);
                     window.set_window_title(this.model.title());
                 }
@@ -1190,10 +1378,21 @@ impl RuleEditorWindow {
                 window,
                 move |this, input, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
+                        if this.loading_inputs {
+                            return;
+                        }
                         let value = input.read(cx).value().to_string();
                         this.on_field_change(field, value, cx);
                     }
-                    InputEvent::PressEnter { .. } => this.save(window, cx),
+                    InputEvent::PressEnter { .. } => {
+                        if let Some(draft) = this.model.editing.as_ref() {
+                            let (can_save, _) =
+                                save_button_state(this.model.mode, draft, this.busy);
+                            if can_save {
+                                this.save(window, cx);
+                            }
+                        }
+                    }
                     _ => {}
                 },
             ));
@@ -1202,7 +1401,7 @@ impl RuleEditorWindow {
             &script_editor,
             window,
             |this, editor, event: &InputEvent, _window, cx| {
-                if matches!(event, InputEvent::Change) {
+                if !this.loading_inputs && matches!(event, InputEvent::Change) {
                     let value = editor.read(cx).value().to_string();
                     this.on_field_change(FormField::Script, value, cx);
                 }
@@ -1221,6 +1420,16 @@ impl RuleEditorWindow {
             });
         }
 
+        let view = cx.entity().downgrade();
+        window_manager::register_close_guard(
+            window.window_handle(),
+            move |reason, window, cx| {
+                view.upgrade()
+                    .is_none_or(|v| v.update(cx, |this, cx| this.guard_close(reason, window, cx)))
+            },
+            cx,
+        );
+
         window.set_window_title(model.title());
         let mut this = Self {
             model,
@@ -1230,10 +1439,14 @@ impl RuleEditorWindow {
             name_input,
             pattern_input,
             method_input,
+            method_list,
+            folder_select,
+            folder_select_searchable,
+            folder_select_subscription,
             script_editor,
-            folder_picker_open: false,
-            method_picker_open: false,
-            hook_menu_open: false,
+            loading_inputs: false,
+            unsaved_prompt_open: false,
+            pane_draft: None,
             share_picker: None,
             preview_records: initial_records,
             preview: MatchPreview::EmptyPattern,
@@ -1280,11 +1493,94 @@ impl RuleEditorWindow {
         this
     }
 
+    fn build_folder_options(folders: &[RuleFolder]) -> Vec<SelectOption> {
+        let mut options = Vec::with_capacity(folders.len() + 1);
+        options.push(SelectOption::new("Top level", ""));
+        for folder in folders {
+            options.push(SelectOption::new(
+                folder_path(folders, &folder.id),
+                folder.id.clone(),
+            ));
+        }
+        options
+    }
+
+    fn subscribe_folder_select(
+        select: &Entity<SelectState<SearchableVec<SelectOption>>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<SelectOption>>, _window, cx| {
+                if this.loading_inputs {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(value)) = event {
+                    let folder = (!value.is_empty()).then(|| value.clone());
+                    this.model.update_draft(|rule| rule.folder_id = folder);
+                    cx.notify();
+                }
+            },
+        )
+    }
+
+    fn sync_folder_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folders = self.model.folders();
+        let searchable = folders.len() > 8;
+        let options = Self::build_folder_options(&folders);
+        let selected = self
+            .model
+            .editing
+            .as_ref()
+            .and_then(|d| d.rule.folder_id.clone())
+            .filter(|id| folders.iter().any(|f| &f.id == id))
+            .unwrap_or_default();
+        self.loading_inputs = true;
+        if searchable != self.folder_select_searchable {
+            let selected_ix = options
+                .iter()
+                .position(|opt| opt.value == selected)
+                .map(|row| gpui_kit::component::IndexPath::default().row(row));
+            let select = select_state(options, selected_ix, searchable, window, cx);
+            self.folder_select_subscription = Self::subscribe_folder_select(&select, window, cx);
+            self.folder_select = select;
+            self.folder_select_searchable = searchable;
+        } else {
+            self.folder_select.update(cx, |state, cx| {
+                state.set_items(SearchableVec::new(options), window, cx);
+                state.set_selected_value(&selected, window, cx);
+            });
+        }
+        self.loading_inputs = false;
+    }
+
     /// Screenshot-harness hook (feature `screenshot-harness` only): select a rule exactly as a
     /// tree-row click does.
     #[cfg(feature = "screenshot-harness")]
     pub fn harness_begin_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.begin_edit(id, window, cx);
+    }
+
+    /// Screenshot-harness hook (feature `screenshot-harness` only): press Cancel in the form.
+    #[cfg(feature = "screenshot-harness")]
+    pub fn harness_cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel(window, cx);
+    }
+
+    /// Screenshot-harness hook (feature `screenshot-harness` only): change the list selection.
+    #[cfg(feature = "screenshot-harness")]
+    pub fn harness_select(&mut self, input: crate::state::SelectionInput, cx: &mut Context<Self>) {
+        self.tree
+            .update(cx, |tree, cx| tree.harness_select(input, cx));
+    }
+
+    /// Screenshot-harness hook (feature `screenshot-harness` only): edit the draft in place.
+    #[cfg(feature = "screenshot-harness")]
+    pub fn harness_edit_draft(&mut self, edit: impl FnOnce(&mut Rule), cx: &mut Context<Self>) {
+        self.model.update_draft(edit);
+        cx.notify();
     }
 
     /// The model (tests, window layer).
@@ -1321,25 +1617,29 @@ impl RuleEditorWindow {
     }
 
     fn load_draft_into_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.folder_picker_open = false;
-        self.method_picker_open = false;
-        self.hook_menu_open = false;
         let Some(draft) = self.model.editing.clone() else {
             return;
         };
         let rule = draft.rule;
         let name = rule_name(&rule).unwrap_or("").to_string();
+        let method_display = if rule.method.trim().is_empty() || rule.method.trim() == "*" {
+            String::new()
+        } else {
+            rule.method.clone()
+        };
+        self.loading_inputs = true;
         self.name_input
             .update(cx, |input, cx| input.set_value(name, window, cx));
         self.pattern_input.update(cx, |input, cx| {
             input.set_value(rule.pattern.clone(), window, cx)
         });
-        self.method_input.update(cx, |input, cx| {
-            input.set_value(rule.method.clone(), window, cx)
-        });
+        self.method_input
+            .update(cx, |input, cx| input.set_value(method_display, window, cx));
         let script = rule.script.clone().unwrap_or_default();
         self.script_editor
             .update(cx, |editor, cx| editor.set_value(script, window, cx));
+        self.loading_inputs = false;
+        self.sync_folder_select(window, cx);
     }
 
     fn refresh_preview_records(&mut self, cx: &Context<Self>) {
@@ -1408,7 +1708,7 @@ impl RuleEditorWindow {
         self.model.update_draft(|rule| match field {
             FormField::Name => set_rule_name(rule, &value),
             FormField::Pattern => rule.pattern = value,
-            FormField::Method => rule.method = value,
+            FormField::Method => rule.method = method_value_from_label(&value),
             FormField::Script => rule.script = Some(value),
         });
         if matches!(field, FormField::Pattern | FormField::Method) {
@@ -1418,7 +1718,21 @@ impl RuleEditorWindow {
         }
     }
 
+    fn is_split_mode(&self, window: &Window) -> bool {
+        self.model.seed_record_id.is_none()
+            && zoom::logical(window.viewport_size().width) >= SPLIT_MIN_WIDTH
+    }
+
     fn begin_new(&mut self, folder: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_exit(PendingExit::NewRule(folder), window, cx);
+    }
+
+    fn begin_new_now(
+        &mut self,
+        folder: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.model.begin_new(folder);
         self.preview_expanded = false;
         self.tree.update(cx, |tree, cx| tree.close_folder_form(cx));
@@ -1431,13 +1745,28 @@ impl RuleEditorWindow {
     }
 
     fn begin_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .model
+            .editing
+            .as_ref()
+            .is_some_and(|d| !d.is_new() && d.rule.id == id)
+        {
+            return;
+        }
+        self.request_exit(PendingExit::EditRule(id.to_string()), window, cx);
+    }
+
+    fn begin_edit_now(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let should_focus = !self.is_split_mode(window);
         if self.model.begin_edit(id) {
             self.preview_expanded = false;
             self.load_draft_into_inputs(window, cx);
             self.refresh_preview_records(cx);
             self.schedule_match_preview(true, cx);
             self.sync_editing_row(cx);
-            self.focus_first_field(window, cx);
+            if should_focus {
+                self.focus_first_field(window, cx);
+            }
         }
         cx.notify();
     }
@@ -1448,18 +1777,102 @@ impl RuleEditorWindow {
     }
 
     /// Split / list mode: close the draft and show the list again. Seeded (form-only) windows have
-    /// nothing to go back to, so Cancel closes the window directly.
+    /// nothing to go back to, so Cancel closes the window.
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.model.seed_record_id.is_some() {
-            close_current_window(window, cx);
-            return;
-        }
+        let exit = if self.model.seed_record_id.is_some() {
+            PendingExit::Close(CloseReason::Window)
+        } else {
+            PendingExit::CancelEdit
+        };
+        self.request_exit(exit, window, cx);
+    }
+
+    fn cancel_edit_now(&mut self, cx: &mut Context<Self>) {
         self.model.cancel_edit();
         self.preview_task = None;
         self.preview_loading = false;
         self.preview_expanded = false;
         self.sync_editing_row(cx);
         cx.notify();
+    }
+
+    fn perform_exit(&mut self, exit: PendingExit, window: &mut Window, cx: &mut Context<Self>) {
+        match exit {
+            PendingExit::EditRule(id) => self.begin_edit_now(&id, window, cx),
+            PendingExit::NewRule(folder) => self.begin_new_now(folder, window, cx),
+            PendingExit::CancelEdit => self.cancel_edit_now(cx),
+            PendingExit::Close(reason) => window_manager::resume_close(reason, window, cx),
+        }
+    }
+
+    fn guard_close(
+        &mut self,
+        reason: CloseReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if exit_decision(self.model.editing.as_ref()) == ExitDecision::Proceed {
+            return true;
+        }
+        self.prompt_unsaved_exit(PendingExit::Close(reason), window, cx);
+        false
+    }
+
+    fn request_exit(&mut self, exit: PendingExit, window: &mut Window, cx: &mut Context<Self>) {
+        if exit_decision(self.model.editing.as_ref()) == ExitDecision::Proceed {
+            self.perform_exit(exit, window, cx);
+            return;
+        }
+        self.prompt_unsaved_exit(exit, window, cx);
+    }
+
+    fn prompt_unsaved_exit(
+        &mut self,
+        exit: PendingExit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.unsaved_prompt_open {
+            return;
+        }
+        self.unsaved_prompt_open = true;
+        let receiver = window.prompt(
+            PromptLevel::Warning,
+            "Save changes to this rule?",
+            Some("Your edits will be lost if you don't save."),
+            &["Save", "Discard", "Cancel"],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.unsaved_prompt_open = false;
+                match answer {
+                    Ok(0) => this.save_and_exit(exit, window, cx),
+                    Ok(1)
+                        if matches!(&exit, PendingExit::Close(reason)
+                            if window_manager::quits_app(*reason, cx)) =>
+                    {
+                        // Another window can still cancel the quit, so keep the draft.
+                        window_manager::approve_quit_discard(window, cx);
+                        this.perform_exit(exit, window, cx);
+                    }
+                    Ok(1) => {
+                        this.model.cancel_edit();
+                        this.preview_task = None;
+                        this.preview_loading = false;
+                        this.preview_expanded = false;
+                        this.sync_editing_row(cx);
+                        this.perform_exit(exit, window, cx);
+                    }
+                    _ if matches!(exit, PendingExit::Close(CloseReason::Quit)) => {
+                        window_manager::cancel_quit(cx);
+                    }
+                    _ => {}
+                }
+            });
+        })
+        .detach();
     }
 
     fn nudge_form_split(&mut self, delta: f32, window: &Window, cx: &mut Context<Self>) {
@@ -1493,9 +1906,27 @@ impl RuleEditorWindow {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_inner(None, window, cx);
+    }
+
+    fn save_and_exit(&mut self, exit: PendingExit, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_inner(Some(exit), window, cx);
+    }
+
+    fn save_inner(
+        &mut self,
+        after_exit: Option<PendingExit>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(submitted) = self.model.editing.clone() else {
             return;
         };
+        if let Err(reason) = validate_rule_draft(self.model.mode, &submitted.rule) {
+            self.model.error = Some(reason);
+            cx.notify();
+            return;
+        }
         self.run_model_operation(
             window,
             cx,
@@ -1506,14 +1937,19 @@ impl RuleEditorWindow {
                     this.model.editing = model.editing;
                     this.model.conflict = model.conflict;
                     this.model.notice = model.notice;
-                    if matches!(outcome, SaveOutcome::Saved { close_window: true }) {
-                        close_current_window(window, cx);
+                    if save_allows_exit(&outcome) {
+                        if let Some(exit) = after_exit {
+                            this.perform_exit(exit, window, cx);
+                        } else if matches!(outcome, SaveOutcome::Saved { close_window: true }) {
+                            window_manager::resume_close(CloseReason::Window, window, cx);
+                        }
                     }
-                } else if matches!(outcome, SaveOutcome::Saved { .. })
+                } else if save_allows_exit(&outcome)
                     && let Some(draft) = this.model.editing.as_mut()
                     && draft.rule.id == submitted.rule.id
                 {
-                    draft.original = Some(submitted.rule);
+                    draft.original = Some(submitted.rule.clone());
+                    draft.baseline = submitted.rule;
                     draft.base_revision = Some(model.revision);
                 }
             },
@@ -1531,6 +1967,7 @@ impl RuleEditorWindow {
             return;
         }
         self.busy = true;
+        self.tree.update(cx, |tree, cx| tree.set_saving(true, cx));
         let bridge = self.bridge.clone();
         let mut model = self.model.clone();
         let task = cx.background_executor().spawn(async move {
@@ -1541,12 +1978,14 @@ impl RuleEditorWindow {
             let (model, result) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = false;
+                this.tree.update(cx, |tree, cx| tree.set_saving(false, cx));
                 if model.revision >= this.model.revision {
                     this.model
                         .apply_snapshot(&model.rules, &model.folders, model.revision);
                 }
                 this.model.error.clone_from(&model.error);
                 finish(this, model, result, window, cx);
+                this.sync_folder_select(window, cx);
                 this.refresh_tree(cx);
             });
         })
@@ -1563,10 +2002,11 @@ impl RuleEditorWindow {
     ) {
         match event {
             RuleTreeEvent::Edit(id) => self.begin_edit(id, window, cx),
-            RuleTreeEvent::ShareRule(id) => {
-                if let Some(rule) = self.model.rules().into_iter().find(|r| r.id == *id) {
-                    self.export_rules(vec![rule], false, window, cx);
-                }
+            RuleTreeEvent::ShareRules(ids) => self.share_rules(ids, window, cx),
+            // Only the Share button depends on it.
+            RuleTreeEvent::SelectionChanged => {
+                cx.notify();
+                return;
             }
             RuleTreeEvent::DeleteFolder(id) => self.confirm_delete_folder(id.clone(), window, cx),
             RuleTreeEvent::AddRule(folder) => self.begin_new(folder.clone(), window, cx),
@@ -1598,7 +2038,12 @@ impl RuleEditorWindow {
                                 focus = model.duplicate_rule(bridge, &id).map(TreeRef::rule);
                             }
                             RuleTreeEvent::DeleteRule(id) => {
-                                model.delete_rule(bridge, &id);
+                                return (
+                                    None,
+                                    false,
+                                    None,
+                                    model.delete_rule(bridge, &id).then_some(id),
+                                );
                             }
                             RuleTreeEvent::Place {
                                 dragged,
@@ -1618,15 +2063,28 @@ impl RuleEditorWindow {
                             }
                             _ => {}
                         }
-                        (focus, close_folder, updated_rule)
+                        (focus, close_folder, updated_rule, None)
                     },
-                    |this, model, (focus, close_folder, updated_rule), window, cx| {
+                    |this, model, (focus, close_folder, updated_rule, deleted_id), window, cx| {
+                        if let Some(deleted_id) = deleted_id {
+                            this.model.last_deleted = model.last_deleted;
+                            if this
+                                .model
+                                .editing
+                                .as_ref()
+                                .is_some_and(|d| d.rule.id == deleted_id)
+                            {
+                                this.model.editing = None;
+                                this.sync_editing_row(cx);
+                            }
+                        }
                         if let Some(updated) = updated_rule
                             && let Some(draft) = this.model.editing.as_mut()
                             && draft.rule.id == updated.id
                             && !draft.is_dirty()
                         {
                             draft.rule = updated.clone();
+                            draft.baseline = updated.clone();
                             draft.original = Some(updated);
                             draft.base_revision = Some(model.revision);
                         }
@@ -1706,6 +2164,18 @@ impl RuleEditorWindow {
         );
     }
 
+    fn undo_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_model_operation(
+            window,
+            cx,
+            RuleEditorModel::undo_delete_rule,
+            |this, model, _ok, _window, _cx| {
+                this.model.last_deleted = model.last_deleted;
+                this.model.notice = model.notice;
+            },
+        );
+    }
+
     fn toggle_stage(&mut self, stage: &'static str, checked: bool, cx: &mut Context<Self>) {
         self.model.update_draft(|rule| {
             rule.stages.retain(|s| s != stage);
@@ -1716,26 +2186,13 @@ impl RuleEditorWindow {
         cx.notify();
     }
 
-    fn set_method(&mut self, method: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.method_picker_open = false;
-        self.model.update_draft(|rule| rule.method = method.into());
-        self.method_input
-            .update(cx, |input, cx| input.set_value(method, window, cx));
-        self.schedule_match_preview(false, cx);
-    }
-
-    fn set_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
-        self.model.update_draft(|rule| rule.folder_id = folder);
-        self.folder_picker_open = false;
-        cx.notify();
-    }
-
     fn insert_hook(&mut self, hook: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.hook_menu_open = false;
         let current = self.script_editor.read(cx).value().to_string();
         if let Some(next) = insert_snippet(&current, hook) {
+            self.loading_inputs = true;
             self.script_editor
                 .update(cx, |editor, cx| editor.set_value(next.clone(), window, cx));
+            self.loading_inputs = false;
             self.model.update_draft(|rule| rule.script = Some(next));
         }
         cx.notify();
@@ -1793,6 +2250,38 @@ impl RuleEditorWindow {
                 .into_any_element(),
             );
         }
+        if let Some(deleted) = &self.model.last_deleted {
+            let busy = self.busy;
+            banners.push(
+                banner(
+                    BannerTone::Info,
+                    format!("Deleted \"{}\".", deleted.label),
+                    vec![
+                        Button::new("undo-delete-rule")
+                            .label("Undo")
+                            .small()
+                            .primary()
+                            .disabled(busy)
+                            .when(!busy, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.undo_delete(window, cx)
+                            }))
+                            .into_any_element(),
+                        Button::new("undo-delete-dismiss")
+                            .label("Dismiss")
+                            .small()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.model.last_deleted = None;
+                                cx.notify();
+                            }))
+                            .into_any_element(),
+                    ],
+                    palette,
+                )
+                .into_any_element(),
+            );
+        }
         if let Some(notice) = &self.model.notice {
             banners.push(
                 banner(
@@ -1817,7 +2306,98 @@ impl RuleEditorWindow {
         banners
     }
 
-    fn render_browser(&self, palette: &StreamglassPalette, cx: &mut Context<Self>) -> AnyElement {
+    /// Everything that acts on the list sits above it: New folder, Import, Share and Add rule.
+    fn render_list_actions(&self, list_width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let disabled = !self.model.is_loaded() || self.model.seed_loading;
+        let share_disabled = disabled || self.model.rules().is_empty();
+        let selected = self.tree.read(cx).selected_rules();
+        let add_label = add_rule_label(list_width);
+        let share_tooltip = if selected.is_empty() {
+            "Share rules (⌘-click or ⇧-click to select several)"
+        } else {
+            "Save the selected rules as one .sgrules file"
+        };
+        let share = Button::new("share-rules")
+            .icon(Icon::new(IconName::Share2))
+            .tooltip(share_tooltip)
+            .disabled(share_disabled)
+            .when(!share_disabled, |b| b.cursor_pointer());
+        let share = if selected.is_empty() {
+            share.accessibility_label("Share rules").on_click(
+                cx.listener(|this, _: &ClickEvent, _window, cx| this.open_share_picker(cx)),
+            )
+        } else {
+            share
+                .label(match add_label {
+                    Some(_) => share_label(selected.len()),
+                    None => selected.len().to_string(),
+                })
+                .accessibility_label(share_label(selected.len()))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.share_rules(&selected, window, cx)
+                }))
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(space::SM))
+            .child(
+                Button::new("new-folder")
+                    .icon(Icon::new(IconName::FolderPlus))
+                    .accessibility_label("New folder")
+                    .tooltip("New folder")
+                    .disabled(disabled)
+                    .when(!disabled, |b| b.cursor_pointer())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.model.error = None;
+                        this.tree.update(cx, |tree, cx| {
+                            tree.open_folder_form(
+                                FolderForm {
+                                    id: None,
+                                    parent_id: None,
+                                    name: String::new(),
+                                },
+                                window,
+                                cx,
+                            )
+                        });
+                    })),
+            )
+            .child(
+                Button::new("import-rules")
+                    .icon(Icon::new(IconName::FileInput))
+                    .accessibility_label("Import rules")
+                    .tooltip("Import .sgrules or .json rule files")
+                    .disabled(disabled)
+                    .when(!disabled, |b| b.cursor_pointer())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.import_via_picker(window, cx)
+                    })),
+            )
+            .child(share)
+            .child(
+                Button::new("add-rule")
+                    .primary()
+                    .icon(Icon::new(IconName::Plus))
+                    .accessibility_label("Add rule")
+                    .when_some(add_label, |b, label| b.label(label))
+                    .when(add_label.is_none(), |b| b.tooltip("Add rule"))
+                    .disabled(disabled)
+                    .when(!disabled, |b| b.cursor_pointer())
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.begin_new(None, window, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_browser(
+        &self,
+        list_width: f32,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let rows = self.model.rows();
         let (shown, total) = self.model.match_counts(&rows);
         let searching = self.model.searching();
@@ -1868,7 +2448,7 @@ impl RuleEditorWindow {
                             div()
                                 .flex_none()
                                 .px(px(space::SM))
-                                .h(px(20.0))
+                                .h(px(metrics::BADGE_HEIGHT))
                                 .flex()
                                 .items_center()
                                 .rounded(px(radii::PILL))
@@ -1880,57 +2460,10 @@ impl RuleEditorWindow {
                                 .child(format!("{shown} of {total}")),
                         )
                     })
-                    .child(
-                        Button::new("new-folder")
-                            .label("New folder")
-                            .icon(Icon::new(IconName::FolderPlus))
-                            .tooltip("Create a folder to organize rules")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.model.error = None;
-                                this.tree.update(cx, |tree, cx| {
-                                    tree.open_folder_form(
-                                        FolderForm {
-                                            id: None,
-                                            parent_id: None,
-                                            name: String::new(),
-                                        },
-                                        window,
-                                        cx,
-                                    )
-                                });
-                            })),
-                    ),
+                    .child(self.render_list_actions(list_width, cx)),
             )
             .child(div().flex_1().min_h_0().child(self.tree.clone()))
             .into_any_element()
-    }
-
-    /// Open one inline picker (folder, method suggestions, script hooks) and close the others.
-    fn toggle_picker(&mut self, which: Picker, cx: &mut Context<Self>) {
-        let was = match which {
-            Picker::Folder => self.folder_picker_open,
-            Picker::Method => self.method_picker_open,
-            Picker::Hook => self.hook_menu_open,
-        };
-        self.folder_picker_open = false;
-        self.method_picker_open = false;
-        self.hook_menu_open = false;
-        match which {
-            Picker::Folder => self.folder_picker_open = !was,
-            Picker::Method => self.method_picker_open = !was,
-            Picker::Hook => self.hook_menu_open = !was,
-        }
-        cx.notify();
-    }
-
-    fn close_pickers(&mut self, cx: &mut Context<Self>) {
-        if self.folder_picker_open || self.method_picker_open || self.hook_menu_open {
-            self.folder_picker_open = false;
-            self.method_picker_open = false;
-            self.hook_menu_open = false;
-            cx.notify();
-        }
     }
 
     fn render_match_preview(
@@ -2017,7 +2550,8 @@ impl RuleEditorWindow {
                 .into_any_element(),
             MatchPreview::Matches {
                 matched,
-                total,
+                readable,
+                encrypted,
                 samples,
             } => {
                 let can_expand = !samples.is_empty();
@@ -2027,7 +2561,7 @@ impl RuleEditorWindow {
                 } else {
                     muted
                 };
-                let summary_text = format!("Matches {matched} of {total} recent captures");
+                let summary_text = format_match_preview_summary(*matched, *readable, *encrypted);
                 let sample_count_label = format!(
                     "{} sample{}",
                     samples.len(),
@@ -2042,7 +2576,13 @@ impl RuleEditorWindow {
                     .justify_between()
                     .gap(px(space::MD))
                     .when(can_expand, |d| {
-                        d.cursor_pointer()
+                        d.role(Role::Button)
+                            .aria_label(if expanded {
+                                "Hide sample matching URLs"
+                            } else {
+                                "Show sample matching URLs"
+                            })
+                            .cursor_pointer()
                             .hover(move |s| s.bg(hover_bg))
                             .tab_index(0)
                             .tooltip_text(if expanded {
@@ -2188,27 +2728,18 @@ impl RuleEditorWindow {
     }
 
     fn render_form(&self, palette: &StreamglassPalette, cx: &mut Context<Self>) -> AnyElement {
-        let Some(draft) = self.model.editing.as_ref() else {
+        let Some(draft) = self.model.editing.as_ref().or(self.pane_draft.as_ref()) else {
             return div().into_any_element();
         };
         let rule = draft.rule.clone();
         let mode = self.model.mode;
         let seeded = self.model.seed_record_id.is_some();
-        let dirty = draft.is_dirty();
-        let mono = mono_font(cx);
-        let folders = self.model.folders();
-        let folder_label = rule
-            .folder_id
-            .as_deref()
-            .map(|id| folder_path(&folders, id))
-            .filter(|p| !p.is_empty())
-            .unwrap_or_else(|| "Top level".into());
 
-        let line_strong = Hsla::from(palette.line_strong);
+        let mono = mono_font(cx);
+
+        let line_strong = Hsla::from(palette.control_border);
         let input_fill = Hsla::from(palette.input);
         let muted = Hsla::from(palette.muted);
-        let selection = Hsla::from(palette.selection);
-        let selection_text = Hsla::from(palette.selection_text);
         let hover_bg = Hsla::from(palette.hover);
 
         let pattern_error = if rule.pattern.trim().is_empty() {
@@ -2219,200 +2750,20 @@ impl RuleEditorWindow {
         let pattern_invalid = pattern_error.is_some();
         let stages_invalid = rule.stages.is_empty();
 
-        // Select-style trigger: left-aligned label, caret on the right, 1px bordered `select`
-        // look with hover and focus ring feedback. Enter / Space / ↓ open it, Esc closes it.
-        let select_trigger =
-            |id: &'static str, label: String, which: Picker, cx: &mut Context<Self>| {
-                div()
-                    .id(id)
-                    .h(px(30.0))
-                    .w_full()
-                    .px(px(space::MD))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::MD))
-                    .rounded(px(radii::INPUT))
-                    .border_1()
-                    .border_color(line_strong)
-                    .bg(input_fill)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(|s| s.opacity(0.9))
-                    .tab_index(0)
-                    .focus(|s| s.border_color(Hsla::from(palette.accent)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                        this.toggle_picker(which, cx)
-                    }))
-                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _w, cx| {
-                        match event.keystroke.key.as_str() {
-                            "enter" | "space" | "down" => {
-                                cx.stop_propagation();
-                                this.toggle_picker(which, cx);
-                            }
-                            "escape" => {
-                                let open = match which {
-                                    Picker::Folder => this.folder_picker_open,
-                                    Picker::Method => this.method_picker_open,
-                                    Picker::Hook => this.hook_menu_open,
-                                };
-                                if open {
-                                    cx.stop_propagation();
-                                    this.toggle_picker(which, cx);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }))
-                    .child(div().min_w_0().truncate().child(label))
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .size(px(14.0))
-                            .text_color(muted),
-                    )
-            };
-        let option = |id: gpui_kit::ElementId, label: SharedString, selected: bool| {
-            div()
-                .id(id)
-                .h(px(26.0))
-                .px(px(space::MD))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::MD))
-                .rounded(px(radii::COLUMN_MENU_ITEM))
-                .cursor_pointer()
-                .hover(move |s| s.bg(selection).text_color(selection_text))
-                .when(selected, |d| d.bg(selection).text_color(selection_text))
-                .child(div().min_w_0().truncate().child(label))
-                .when(selected, |d| {
-                    d.child(
-                        Icon::new(IconName::Check)
-                            .size(px(12.0))
-                            .text_color(selection_text),
-                    )
-                })
-        };
-        let menu_panel = |id: &'static str, cx: &mut Context<Self>| {
-            div()
-                .id(id)
-                .flex()
-                .flex_col()
-                .p(px(space::XS))
-                .max_h(px(220.0))
-                .overflow_y_scroll()
-                .rounded(px(radii::POPUP_MENU))
-                .border_1()
-                .border_color(line_strong)
-                .bg(Hsla::from(palette.raised))
-                .shadow(menu_shadow(palette.rule_menu_shadow))
-                .on_mouse_down_out(
-                    cx.listener(|this, _: &MouseDownEvent, _w, cx| this.close_pickers(cx)),
-                )
-        };
+        // Floating component `Select` — opens over the form with search when there are > 8 folders.
+        let folder_picker = select_field(
+            "folder-picker",
+            &self.folder_select,
+            "Top level",
+            None,
+            palette,
+        )
+        .accessibility_label("Folder");
 
-        let folder_picker = {
-            let mut picker = div()
-                .flex()
-                .flex_col()
-                .gap(px(space::XS))
-                .child(select_trigger(
-                    "folder-picker",
-                    folder_label,
-                    Picker::Folder,
-                    cx,
-                ));
-            if self.folder_picker_open {
-                let mut list = menu_panel("folder-panel", cx).child(
-                    option(
-                        "folder-option-top".into(),
-                        "Top level".into(),
-                        rule.folder_id.is_none(),
-                    )
-                    .on_click(
-                        cx.listener(|this, _: &ClickEvent, _w, cx| this.set_folder(None, cx)),
-                    ),
-                );
-                for (ix, folder) in folders.iter().enumerate() {
-                    let id = folder.id.clone();
-                    list = list.child(
-                        option(
-                            ("folder-option", ix).into(),
-                            folder_path(&folders, &folder.id).into(),
-                            rule.folder_id.as_deref() == Some(folder.id.as_str()),
-                        )
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, _w, cx| {
-                                this.set_folder(Some(id.clone()), cx)
-                            },
-                        )),
-                    );
-                }
-                picker = picker.child(motion::fade_slide_down(
-                    list,
-                    "folder-panel-anim",
-                    theme_motion::MENU_SLIDE_PX,
-                    theme_motion::MENU_IN_MS,
-                ));
-            }
-            picker
-        };
-
-        // Method: a single bordered input like Electron's `<input list="http-methods">`; the caret
-        // opens the verb suggestions (no duplicate chip row).
-        let method_control = {
-            let suggest = div()
-                .id("method-suggest")
-                .flex_none()
-                .size(px(20.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(radii::BADGE))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .tooltip_text("Choose HTTP method")
-                .child(
-                    Icon::new(IconName::ChevronDown)
-                        .size(px(14.0))
-                        .text_color(muted),
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                    this.toggle_picker(Picker::Method, cx)
-                }));
-            let mut control = div().flex().flex_col().gap(px(space::XS)).child(
-                div().font_family(mono.clone()).child(bordered_input(
-                    Input::new(&self.method_input).suffix(suggest),
-                    palette,
-                )),
-            );
-            if self.method_picker_open {
-                let mut list = menu_panel("method-panel", cx);
-                for (ix, method) in METHOD_OPTIONS.iter().enumerate() {
-                    let method: &'static str = method;
-                    list = list.child(
-                        option(
-                            ("method-option", ix).into(),
-                            method.into(),
-                            rule.method == method,
-                        )
-                        .font_family(mono.clone())
-                        .on_click(cx.listener(
-                            move |this, _: &ClickEvent, window, cx| {
-                                this.set_method(method, window, cx)
-                            },
-                        )),
-                    );
-                }
-                control = control.child(motion::fade_slide_down(
-                    list,
-                    "method-panel-anim",
-                    theme_motion::MENU_SLIDE_PX,
-                    theme_motion::MENU_IN_MS,
-                ));
-            }
-            control
-        };
+        // Floating `Input::list` combo box — keeps free typing and stores `*` for any.
+        let method_control = div().font_family(mono.clone()).child(
+            method_input(&self.method_input, &self.method_list, palette).aria_label("HTTP method"),
+        );
 
         // `<fieldset><legend>`: bordered group with the legend notched into the top border.
         // Put the legend on an unbordered outer wrapper at top(0) so GPUI doesn't clip `.top(-9)`.
@@ -2461,6 +2812,7 @@ impl RuleEditorWindow {
                                                 Checkbox::new(SharedString::from(format!(
                                                     "stage-{key}"
                                                 )))
+                                                .small()
                                                 .label(*label)
                                                 .checked(rule.stages.iter().any(|s| s == key))
                                                 .cursor_pointer()
@@ -2512,6 +2864,7 @@ impl RuleEditorWindow {
             .bg(Hsla::from(palette.raised))
             .child(
                 Checkbox::new("rule-enabled")
+                    .small()
                     .label("Enabled")
                     .checked(rule.is_enabled())
                     .cursor_pointer()
@@ -2563,9 +2916,6 @@ impl RuleEditorWindow {
                                 .text_color(Hsla::from(palette.text))
                                 .child(form_heading),
                         )
-                        .when(dirty && !draft.is_new(), |row| {
-                            row.child(crate::components::pill("Unsaved", palette.q_warn, palette))
-                        })
                         .when(!rule.is_enabled(), |row| {
                             row.child(crate::components::pill("Disabled", palette.muted, palette))
                         }),
@@ -2573,8 +2923,10 @@ impl RuleEditorWindow {
                 .child(
                     div()
                         .id("close-rule-form")
+                        .role(Role::Button)
+                        .aria_label("Close editor")
                         .flex_none()
-                        .size(px(24.0))
+                        .size(px(metrics::CONTROL_SM))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2586,7 +2938,11 @@ impl RuleEditorWindow {
                         .on_click(
                             cx.listener(|this, _: &ClickEvent, window, cx| this.cancel(window, cx)),
                         )
-                        .child(Icon::new(IconName::X).size(px(14.0)).text_color(muted)),
+                        .child(
+                            Icon::new(IconName::X)
+                                .size(px(metrics::ICON_MD))
+                                .text_color(muted),
+                        ),
                 )
         });
 
@@ -2601,7 +2957,9 @@ impl RuleEditorWindow {
                 div()
                     .font_family(mono.clone())
                     .child(bordered_input_invalid(
-                        Input::new(&self.pattern_input),
+                        Input::new(&self.pattern_input)
+                            .small()
+                            .aria_label("URL wildcard"),
                         pattern_invalid,
                         palette,
                     )),
@@ -2629,7 +2987,10 @@ impl RuleEditorWindow {
             .child(
                 field(
                     "Name",
-                    bordered_input(Input::new(&self.name_input), palette),
+                    bordered_input(
+                        Input::new(&self.name_input).small().aria_label("Rule name"),
+                        palette,
+                    ),
                     palette,
                 )
                 .flex_none(),
@@ -2646,7 +3007,7 @@ impl RuleEditorWindow {
                             .flex()
                             .items_start()
                             .gap(px(space::MD))
-                            .child(div().w(px(116.0)).flex_none().child(field(
+                            .child(div().w(px(132.0)).flex_none().child(field(
                                 "Method",
                                 method_control,
                                 palette,
@@ -2668,75 +3029,30 @@ impl RuleEditorWindow {
             } else {
                 muted
             };
-            // One compact "Insert hook" menu instead of three buttons that wrap in a narrow pane.
-            let hook_button =
-                Button::new("insert-hook")
-                    .label("Insert hook")
-                    .small()
-                    .ghost()
-                    .dropdown_caret(true)
-                    .tooltip("Insert a lifecycle hook template")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                        this.toggle_picker(Picker::Hook, cx)
-                    }));
-            let hook_panel = if self.hook_menu_open {
-                let mut list = menu_panel("hook-panel", cx);
-                for (ix, (hook, _)) in SCRIPT_SNIPPETS.iter().enumerate() {
-                    let hook: &'static str = hook;
-                    let present = rule
-                        .script
-                        .as_deref()
-                        .is_some_and(|s| s.contains(&format!("function {hook}(")));
-                    list = list.child(
-                        div()
-                            .id(("hook-option", ix))
-                            .h(px(26.0))
-                            .px(px(space::MD))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::MD))
-                            .rounded(px(radii::COLUMN_MENU_ITEM))
-                            .font_family(mono.clone())
-                            .when(present, |d| d.opacity(0.55).cursor_default())
-                            .when(!present, |d| {
-                                d.cursor_pointer()
-                                    .hover(move |s| s.bg(selection).text_color(selection_text))
-                                    .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, window, cx| {
-                                            this.insert_hook(hook, window, cx)
-                                        },
-                                    ))
-                            })
-                            .child(hook)
-                            .when(present, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(space::XS))
-                                        .text_size(px(typography::CELL_TIME))
-                                        .text_color(muted)
-                                        .child(
-                                            Icon::new(IconName::Check)
-                                                .size(px(11.0))
-                                                .text_color(muted),
-                                        )
-                                        .child("Added"),
-                                )
-                            }),
-                    );
-                }
-                Some(motion::fade_slide_down(
-                    list,
-                    "hook-panel-anim",
-                    theme_motion::MENU_SLIDE_PX,
-                    theme_motion::MENU_IN_MS,
-                ))
-            } else {
-                None
-            };
+            // Floating component dropdown menu for inserting lifecycle hook templates.
+            let script_source = rule.script.clone().unwrap_or_default();
+            let editor_weak = cx.entity().downgrade();
+            let hook_button = menu_button("insert-hook", "Insert hook", palette)
+                .dropdown_caret(true)
+                .tooltip("Insert a lifecycle hook template")
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                    for (hook, _) in SCRIPT_SNIPPETS.iter() {
+                        let hook: &'static str = hook;
+                        let present = script_source.contains(&format!("function {hook}("));
+                        let editor = editor_weak.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(hook)
+                                .checked(present)
+                                .disabled(present)
+                                .on_click(move |_, window, cx| {
+                                    let _ = editor.update(cx, |this, cx| {
+                                        this.insert_hook(hook, window, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                });
             // The editor fills whatever height is left under the other fields (min 220px) and
             // soft-wraps, so lines never run into the border at any pane width.
             form = form.child(
@@ -2779,7 +3095,6 @@ impl RuleEditorWindow {
                             )
                             .child(hook_button),
                     )
-                    .children(hook_panel)
                     .child(
                         div()
                             .flex_1()
@@ -2820,12 +3135,65 @@ impl RuleEditorWindow {
                     }),
             );
         }
-        motion::fade_in(
+        let body = motion::fade_in(
             form,
             SharedString::from(format!("rule-form-content-{}", rule.id)),
             theme_motion::CONTENT_SWAP_MS,
-        )
-        .into_any_element()
+        );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(Hsla::from(palette.panel))
+            .child(div().flex_1().min_h_0().child(body))
+            .when(form_footer_visible(draft, seeded), |pane| {
+                pane.child(self.render_form_footer(draft, palette, cx))
+            })
+            .into_any_element()
+    }
+
+    fn render_form_footer(
+        &self,
+        draft: &RuleDraft,
+        palette: &StreamglassPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dirty = draft.is_dirty();
+        let busy = self.busy;
+        let (can_save, save_tooltip) = save_button_state(self.model.mode, draft, busy);
+        footer(palette)
+            .when(dirty, |f| {
+                f.child(
+                    div()
+                        .mr_auto()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::SM))
+                        .text_size(px(typography::H3))
+                        .text_color(Hsla::from(palette.q_warn))
+                        .child(
+                            div()
+                                .size(px(7.0))
+                                .rounded(px(radii::PILL))
+                                .bg(Hsla::from(palette.q_warn)),
+                        )
+                        .child("Unsaved changes"),
+                )
+            })
+            .child(cancel_button(
+                "cancel",
+                cx.listener(|this, _: &ClickEvent, window, cx| this.cancel(window, cx)),
+            ))
+            .child(
+                primary_button(
+                    "save-rule",
+                    if busy { "Saving" } else { "Save rule" },
+                    !can_save,
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
+                )
+                .tooltip(save_tooltip),
+            )
+            .into_any_element()
     }
 
     fn export_rules(
@@ -2921,11 +3289,11 @@ impl RuleEditorWindow {
             let written = background
                 .spawn(async move { std::fs::write(&path, &bytes) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 match written {
                     Ok(()) => {
                         if from_picker {
-                            this.share_picker = None;
+                            this.dismiss_share_picker(window, cx);
                         }
                     }
                     Err(error) => {
@@ -2946,14 +3314,50 @@ impl RuleEditorWindow {
         .detach();
     }
 
+    /// Save the given rules, in list order, as one `.sgrules` file.
+    fn share_rules(&mut self, ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let rules: Vec<Rule> = self
+            .model
+            .rules()
+            .into_iter()
+            .filter(|rule| ids.contains(&rule.id))
+            .collect();
+        self.model.error = None;
+        self.export_rules(rules, false, window, cx);
+    }
+
     fn open_share_picker(&mut self, cx: &mut Context<Self>) {
         self.model.error = None;
         self.share_picker = Some(SharePickerState {
             selected: HashSet::new(),
             saving: false,
+            closing: false,
             error: None,
         });
         cx.notify();
+    }
+
+    fn dismiss_share_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.share_picker.as_mut() else {
+            return;
+        };
+        if picker.saving || picker.closing {
+            return;
+        }
+        picker.closing = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(theme_motion::EXIT_MS))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.share_picker.as_ref().is_some_and(|p| p.closing) {
+                    this.share_picker = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn toggle_share_rule(&mut self, id: &str, checked: bool, cx: &mut Context<Self>) {
@@ -3100,6 +3504,7 @@ impl RuleEditorWindow {
         let all_selected =
             !rules.is_empty() && rules.iter().all(|r| picker.selected.contains(&r.id));
         let saving = picker.saving;
+        let closing = picker.closing;
         let selected_empty = picker.selected.is_empty();
         let mut list = div()
             .id("share-rules-list")
@@ -3191,6 +3596,8 @@ impl RuleEditorWindow {
                     .map(|e| field_error(e.clone(), palette)),
             );
         let dialog = DialogFrame::new(480.0, palette)
+            .id("share-rules-dialog")
+            .closing(closing)
             .child(
                 DialogHeader::new("Share rules", palette)
                     .message("The file includes URL patterns and JavaScript source."),
@@ -3201,19 +3608,16 @@ impl RuleEditorWindow {
                     .child(
                         Button::new("share-cancel")
                             .label("Cancel")
-                            .disabled(saving)
-                            .when(!saving, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                if this.share_picker.as_ref().is_some_and(|p| !p.saving) {
-                                    this.share_picker = None;
-                                    cx.notify();
-                                }
+                            .disabled(saving || closing)
+                            .when(!saving && !closing, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.dismiss_share_picker(window, cx);
                             })),
                     )
                     .child(primary_button(
                         "share-confirm",
-                        if saving { "Sharing…" } else { "Share" },
-                        saving || selected_empty,
+                        if saving { "Sharing" } else { "Share" },
+                        saving || closing || selected_empty,
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.confirm_share_picker(window, cx)
                         }),
@@ -3224,24 +3628,13 @@ impl RuleEditorWindow {
                 .id("share-rules-overlay")
                 .absolute()
                 .inset_0()
-                .child(motion::fade_in(
-                    div()
-                        .id("share-rules-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .bg(palette.dialog_backdrop.to_hsla())
-                        .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _: &MouseDownEvent, _w, cx| {
-                                if this.share_picker.as_ref().is_some_and(|p| !p.saving) {
-                                    this.share_picker = None;
-                                    cx.notify();
-                                }
-                            }),
-                        ),
-                    "share-rules-backdrop-anim",
-                    theme_motion::FAST_MS,
+                .child(crate::components::dialog_backdrop(
+                    "share-rules-backdrop",
+                    palette,
+                    closing,
+                    cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                        this.dismiss_share_picker(window, cx);
+                    }),
                 ))
                 .child(
                     div()
@@ -3251,24 +3644,11 @@ impl RuleEditorWindow {
                         .items_center()
                         .justify_center()
                         .p(px(space::XL))
-                        .child(motion::fade_slide_up(
-                            div().child(dialog),
-                            "share-rules-dialog-anim",
-                            theme_motion::DIALOG_SLIDE_PX,
-                            theme_motion::DIALOG_IN_MS,
-                        )),
+                        .child(dialog),
                 )
                 .into_any_element(),
         )
     }
-}
-
-/// Which inline picker of the form is open.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Picker {
-    Folder,
-    Method,
-    Hook,
 }
 
 impl Render for RuleEditorWindow {
@@ -3276,10 +3656,34 @@ impl Render for RuleEditorWindow {
         let palette = ActiveStreamglassTheme::palette(cx);
         let editing = self.model.editing.is_some();
         let seeded = self.model.seed_record_id.is_some();
-        let dirty = self.model.is_dirty();
         let viewport_width = zoom::logical(window.viewport_size().width);
         let wide = viewport_width >= SPLIT_MIN_WIDTH;
+        let split_edit = editing && !seeded && wide;
         let title = self.model.title();
+
+        // The detail pane slides open and closed; reopening mid-close reverses from where it is.
+        let pane_policy = if split_edit {
+            Transition::new(Duration::from_millis(theme_motion::SIDEBAR_MS)).ease(ease_out_quint())
+        } else {
+            Transition::new(Duration::from_millis(theme_motion::SIDEBAR_OUT_MS))
+                .ease(motion::ease_out_cubic)
+        };
+        let pane_amount = transition(
+            "rule-form-pane",
+            if split_edit { 1.0_f32 } else { 0.0 },
+            pane_policy,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        if split_edit {
+            if self.pane_draft != self.model.editing {
+                self.pane_draft = self.model.editing.clone();
+            }
+        } else if editing || seeded || !wide || pane_amount <= 0.001 {
+            self.pane_draft = None;
+        }
+        let show_split = split_edit || self.pane_draft.is_some();
 
         // Keep the splitter bounds in step with the window; a release outside any drop target
         // still ends the drag.
@@ -3306,11 +3710,10 @@ impl Render for RuleEditorWindow {
             .rounded(px(radii::PILL))
             .text_size(px(typography::H3))
             .text_color(Hsla::from(palette.muted))
-            .hover(|s| s.bg(Hsla::from(palette.hover)))
             .tooltip_text("Applies to all connected devices")
             .child(
                 Icon::new(IconName::Globe)
-                    .size(px(12.0))
+                    .size(px(metrics::ICON_SM))
                     .text_color(Hsla::from(palette.muted)),
             )
             .child("All devices");
@@ -3323,7 +3726,7 @@ impl Render for RuleEditorWindow {
                 .justify_center()
                 .p(px(space::XXXL))
                 .text_color(Hsla::from(palette.muted))
-                .child("Loading captured request…")
+                .child("Loading captured request")
                 .into_any_element()
         } else if !self.model.is_loaded() {
             div()
@@ -3333,134 +3736,65 @@ impl Render for RuleEditorWindow {
                 .justify_center()
                 .p(px(space::XXXL))
                 .text_color(Hsla::from(palette.muted))
-                .child("Connecting…")
+                .child("Connecting")
                 .into_any_element()
-        } else if editing && !seeded && wide {
+        } else if show_split {
             let this = cx.entity().downgrade();
-            let handle = Splitter::new("form-splitter", SplitterAxis::Vertical)
-                .dragging(self.form_split.is_dragging())
-                .focus_handle(&self.form_split_focus)
-                .key_context(contexts::SPLITTER_VERTICAL)
-                .on_reset(move |_window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.form_split.reset();
-                        cx.notify();
-                    });
-                })
-                .render(FormSplitDrag, &palette);
-            let form_pane = motion::fade_slide_right(
+            let handle = if pane_amount < 1.0 {
+                // Same line as the splitter, but nothing to grab while the pane is moving.
                 div()
-                    .w(px(self.form_split.size))
+                    .w(px(SplitterAxis::Vertical.default_thickness() * pane_amount))
                     .h_full()
                     .flex_none()
-                    .bg(Hsla::from(palette.panel))
-                    .child(self.render_form(&palette, cx)),
-                "rule-form-pane",
-                theme_motion::DIALOG_SLIDE_PX,
-                theme_motion::CONTENT_SWAP_MS,
-            );
+                    .bg(Hsla::from(palette.line))
+                    .into_any_element()
+            } else {
+                Splitter::new("form-splitter", SplitterAxis::Vertical)
+                    .dragging(self.form_split.is_dragging())
+                    .focus_handle(&self.form_split_focus)
+                    .key_context(contexts::SPLITTER_VERTICAL)
+                    .on_reset(move |_window, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.form_split.reset();
+                            cx.notify();
+                        });
+                    })
+                    .render(FormSplitDrag, &palette)
+                    .into_any_element()
+            };
+            // The form keeps its full width and is revealed or covered, so it never re-wraps.
+            let form_pane = div()
+                .relative()
+                .w(px(self.form_split.size * pane_amount))
+                .h_full()
+                .flex_none()
+                .overflow_hidden()
+                .bg(Hsla::from(palette.panel))
+                .child(
+                    div()
+                        .w(px(self.form_split.size))
+                        .h_full()
+                        .child(self.render_form(&palette, cx)),
+                )
+                // A closing pane only shows its last content; it no longer takes clicks.
+                .when(!split_edit, |pane| {
+                    pane.child(div().absolute().inset_0().occlude())
+                });
             div()
                 .size_full()
                 .flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(self.render_browser(&palette, cx)),
-                )
+                .child(div().flex_1().min_w_0().h_full().child(self.render_browser(
+                    viewport_width - self.form_split.size * pane_amount,
+                    &palette,
+                    cx,
+                )))
                 .child(handle)
                 .child(form_pane)
                 .into_any_element()
         } else if editing {
             self.render_form(&palette, cx)
         } else {
-            self.render_browser(&palette, cx)
-        };
-
-        let busy = self.busy;
-        let footer_bar = if editing {
-            footer(&palette)
-                .when(dirty, |f| {
-                    f.child(
-                        div()
-                            .mr_auto()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::SM))
-                            .text_size(px(typography::H3))
-                            .text_color(Hsla::from(palette.q_warn))
-                            .child(
-                                div()
-                                    .size(px(7.0))
-                                    .rounded(px(radii::PILL))
-                                    .bg(Hsla::from(palette.q_warn)),
-                            )
-                            .child("Unsaved changes"),
-                    )
-                })
-                .child(cancel_button(
-                    "cancel",
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.cancel(window, cx)),
-                ))
-                .child(
-                    primary_button(
-                        "save-rule",
-                        if busy { "Saving…" } else { "Save rule" },
-                        busy,
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.save(window, cx)),
-                    )
-                    .tooltip("Save rule (⌘S)"),
-                )
-        } else {
-            let add_disabled = !self.model.is_loaded() || self.model.seed_loading;
-            let share_disabled = add_disabled || self.model.rules().is_empty();
-            footer(&palette)
-                .child(
-                    div()
-                        .mr_auto()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::SM))
-                        .child(
-                            Button::new("import-rules")
-                                .label("Import…")
-                                .icon(Icon::new(IconName::FileInput))
-                                .tooltip("Import .sgrules or .json rule bundles")
-                                .disabled(add_disabled)
-                                .when(!add_disabled, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                    this.import_via_picker(window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("share-rules")
-                                .label("Share…")
-                                .icon(Icon::new(IconName::Share2))
-                                .tooltip("Export selected rules as a .sgrules bundle")
-                                .disabled(share_disabled)
-                                .when(!share_disabled, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.open_share_picker(cx)
-                                })),
-                        ),
-                )
-                .child(close_button(
-                    "close",
-                    "Close",
-                    cx.listener(|_, _: &ClickEvent, window, cx| close_current_window(window, cx)),
-                ))
-                .child(
-                    primary_button(
-                        "add-rule",
-                        "Add rule",
-                        add_disabled,
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.begin_new(None, window, cx)
-                        }),
-                    )
-                    .icon(Icon::new(IconName::Plus)),
-                )
+            self.render_browser(viewport_width, &palette, cx)
         };
 
         let banners = self.render_banners(&palette, cx);
@@ -3479,22 +3813,24 @@ impl Render for RuleEditorWindow {
                     && !mods.shift
                     && !mods.control
                     && matches!(key, "s" | "enter")
-                    && this.model.editing.is_some()
-                    && !this.busy
+                    && let Some(draft) = this.model.editing.as_ref()
                 {
-                    cx.stop_propagation();
-                    this.save(window, cx);
+                    let (can_save, _) = save_button_state(this.model.mode, draft, this.busy);
+                    if can_save {
+                        cx.stop_propagation();
+                        this.save(window, cx);
+                    }
                     return;
                 }
-                if key == "escape" && !mods.modified() {
-                    if this.folder_picker_open || this.method_picker_open || this.hook_menu_open {
-                        cx.stop_propagation();
-                        this.close_pickers(cx);
-                    } else if this.share_picker.as_ref().is_some_and(|p| !p.saving) {
-                        cx.stop_propagation();
-                        this.share_picker = None;
-                        cx.notify();
-                    }
+                if key == "escape"
+                    && !mods.modified()
+                    && this
+                        .share_picker
+                        .as_ref()
+                        .is_some_and(|p| !p.saving && !p.closing)
+                {
+                    cx.stop_propagation();
+                    this.dismiss_share_picker(window, cx);
                 }
             }))
             .on_action(
@@ -3544,7 +3880,6 @@ impl Render for RuleEditorWindow {
                     .font_weight(FontWeight::NORMAL)
                     .child(content),
             )
-            .child(footer_bar)
             .children(share_dialog)
     }
 }
@@ -3572,6 +3907,25 @@ mod tests {
         let mut model = RuleEditorModel::new(mode, None);
         model.refresh(bridge).unwrap();
         model
+    }
+
+    #[test]
+    fn form_footer_shows_only_when_there_is_something_to_save() {
+        let bridge = bridge_with(vec![rule("a", None, Some(0.0))], vec![], 1);
+        let mut model = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        assert!(model.begin_edit("a"));
+        assert!(!form_footer_visible(model.editing.as_ref().unwrap(), false));
+        assert!(form_footer_visible(model.editing.as_ref().unwrap(), true));
+        model.update_draft(|rule| rule.pattern = "*changed*".into());
+        assert!(form_footer_visible(model.editing.as_ref().unwrap(), false));
+        model.begin_new(None);
+        assert!(form_footer_visible(model.editing.as_ref().unwrap(), false));
+    }
+
+    #[test]
+    fn add_rule_keeps_its_label_while_the_list_is_wide_enough() {
+        assert_eq!(add_rule_label(ADD_RULE_LABEL_MIN), Some("Add rule"));
+        assert_eq!(add_rule_label(LIST_PANE_MIN), None);
     }
 
     #[test]
@@ -3615,7 +3969,7 @@ mod tests {
         model.seed_from_record(bridge.get_record_detail("rec1".into()).unwrap().as_ref());
         assert!(!model.seed_loading);
         let draft = model.editing.clone().unwrap();
-        assert!(draft.is_new() && draft.is_dirty());
+        assert!(draft.is_new() && !draft.is_dirty());
         assert_eq!(draft.rule.pattern, record.url);
         assert_eq!(draft.rule.method, "POST");
         assert_eq!(draft.rule.stages, vec!["request", "response"]);
@@ -3999,19 +4353,131 @@ mod tests {
         match preview {
             MatchPreview::Matches {
                 matched,
-                total,
+                readable,
+                encrypted,
                 samples,
             } => {
-                assert_eq!(total, MATCH_PREVIEW_CAP);
+                assert_eq!(readable, MATCH_PREVIEW_CAP - 1);
+                assert_eq!(encrypted, 1);
                 // Within the first 500 rows: 1 tunnel (ignored) + 4 POSTs (m0,m2,m4,m6) + 1 dup + 490 tail POSTs = 495.
                 assert_eq!(matched, 495);
                 assert_eq!(samples.len(), MATCH_PREVIEW_SAMPLES);
                 assert_eq!(samples[0].method, "POST");
                 assert_eq!(samples[0].url, "https://api.example.com/v1/items/0");
                 assert_eq!(samples[4].url, "https://api.example.com/v1/tail/0");
+                assert_eq!(
+                    format_match_preview_summary(matched, readable, encrypted),
+                    "Matches 495 of 499 readable (1 encrypted not checked)"
+                );
+                assert_eq!(
+                    format_match_preview_summary(3, 10, 0),
+                    "Matches 3 of 10 recent captures"
+                );
             }
             other => panic!("expected Matches, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dirty_exit_decision_and_save_button_state() {
+        let bridge = bridge_with(vec![rule("a", None, Some(1.0))], vec![], 1);
+        let mut model = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        assert_eq!(exit_decision(model.editing.as_ref()), ExitDecision::Proceed);
+
+        // Untouched new rule skips the unsaved prompt, but Save is still enabled when valid.
+        model.begin_new(None);
+        let draft = model.editing.as_ref().unwrap();
+        assert!(!draft.is_dirty());
+        assert_eq!(exit_decision(Some(draft)), ExitDecision::Proceed);
+        let (enabled, tooltip) = save_button_state(RuleEditorMode::Breakpoints, draft, false);
+        assert!(enabled);
+        assert_eq!(tooltip, "Save rule (⌘S)");
+
+        // Editing the new rule requires prompting on exit.
+        model.update_draft(|r| r.pattern = "*example.com/v2/*".into());
+        assert_eq!(exit_decision(model.editing.as_ref()), ExitDecision::Prompt);
+
+        // Invalid new rule disables Save and explains why.
+        model.update_draft(|r| r.stages.clear());
+        let (enabled, tooltip) = save_button_state(
+            RuleEditorMode::Breakpoints,
+            model.editing.as_ref().unwrap(),
+            false,
+        );
+        assert!(!enabled);
+        assert!(tooltip.contains("stage"), "{tooltip}");
+
+        // Unchanged existing rule skips exit prompt and disables Save.
+        model.begin_edit("a");
+        let draft = model.editing.as_ref().unwrap();
+        assert_eq!(exit_decision(Some(draft)), ExitDecision::Proceed);
+        let (enabled, tooltip) = save_button_state(RuleEditorMode::Breakpoints, draft, false);
+        assert!(!enabled);
+        assert_eq!(tooltip, "No changes to save");
+
+        // Busy disables Save.
+        model.update_draft(|r| r.pattern = "*changed*".into());
+        assert_eq!(exit_decision(model.editing.as_ref()), ExitDecision::Prompt);
+        let (enabled, tooltip) = save_button_state(
+            RuleEditorMode::Breakpoints,
+            model.editing.as_ref().unwrap(),
+            true,
+        );
+        assert!(!enabled);
+        assert_eq!(tooltip, "Saving");
+
+        // Only Saved allows a pending exit to proceed.
+        assert!(save_allows_exit(&SaveOutcome::Saved {
+            close_window: false
+        }));
+        assert!(!save_allows_exit(&SaveOutcome::Invalid("bad".into())));
+        assert!(!save_allows_exit(&SaveOutcome::Conflict("stale".into())));
+        assert!(!save_allows_exit(&SaveOutcome::Failed("io".into())));
+    }
+
+    #[test]
+    fn delete_and_undo_restore_folder_and_position() {
+        let f1 = folder("f1", None, Some(1.0));
+        let bridge = bridge_with(
+            vec![
+                rule("a", None, Some(1.0)),
+                rule("b", Some("f1"), Some(2.0)),
+                rule("c", None, Some(3.0)),
+            ],
+            vec![f1.clone()],
+            0,
+        );
+        let mut model = loaded_model(RuleEditorMode::Breakpoints, &bridge);
+        assert!(model.delete_rule(&bridge, "b"));
+        assert_eq!(
+            model
+                .rules()
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        let undo = model.last_deleted.clone().expect("undo snapshot recorded");
+        assert_eq!(undo.index, 1);
+        assert_eq!(undo.rule.folder_id.as_deref(), Some("f1"));
+
+        // Restore keeps folder, order and list position.
+        assert!(model.undo_delete_rule(&bridge));
+        let rules = model.rules();
+        assert_eq!(
+            rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+        assert_eq!(rules[1].folder_id.as_deref(), Some("f1"));
+        assert_eq!(rules[1].order, Some(2.0));
+        assert!(model.last_deleted.is_none());
+
+        // Missing folder falls back to top level; duplicate id is ignored.
+        let orphan_restored = restore_deleted_rule(vec![rule("a", None, Some(1.0))], &[], &undo);
+        assert_eq!(orphan_restored[1].id, "b");
+        assert_eq!(orphan_restored[1].folder_id, None);
+        let dedup = restore_deleted_rule(orphan_restored.clone(), &[f1], &undo);
+        assert_eq!(dedup.len(), orphan_restored.len());
     }
 
     #[test]

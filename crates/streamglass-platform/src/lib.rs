@@ -8,6 +8,7 @@ pub mod device_inventory;
 pub mod device_setup;
 pub mod devices;
 pub mod instance_lock;
+pub mod lan_addresses;
 pub mod os;
 pub mod power;
 pub mod runner;

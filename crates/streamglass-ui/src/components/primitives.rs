@@ -4,14 +4,16 @@
 //! renderer (`style.css`, `lab.css`, `aux-window.css`) are used in both themes. Nothing here owns
 //! state.
 
+use std::rc::Rc;
+
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    Animation, AnyElement, App, BoxShadow, Div, ElementId, FontWeight, InteractiveElement,
-    IntoElement, ParentElement as _, SharedString, Stateful, StatefulInteractiveElement,
-    Styled as _, div, point,
+    AnyElement, App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, RenderOnce, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled as _, Window, div, point,
 };
 
 use crate::theme::{
@@ -136,12 +138,11 @@ pub fn pill(text: impl Into<SharedString>, tone: Color, palette: &StreamglassPal
         .flex_none()
         .flex()
         .items_center()
-        // Fixed height (badge is 18) keeps pills on one baseline next to badges and buttons.
-        .h(px(16.0))
+        .h(px(metrics::BADGE_HEIGHT))
         .px(px(space::MD))
         .rounded(px(radii::PILL))
         .whitespace_nowrap()
-        .text_size(px(10.5))
+        .text_size(px(typography::BADGE))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(tone.to_hsla())
         .bg(tone.mix(palette.bg, 14.0).to_hsla())
@@ -154,7 +155,7 @@ pub fn badge(text: impl Into<SharedString>, tone: Color, palette: &StreamglassPa
     div()
         .flex_none()
         .px(px(space::SM))
-        .h(px(18.0))
+        .h(px(metrics::BADGE_HEIGHT))
         .flex()
         .items_center()
         .whitespace_nowrap()
@@ -191,7 +192,7 @@ pub fn kbd(text: impl Into<SharedString>, palette: &StreamglassPalette) -> Div {
         .border_1()
         .border_color(palette.line_strong.to_hsla())
         .bg(palette.input.to_hsla())
-        .text_size(px(10.0))
+        .text_size(px(typography::BADGE))
         .text_color(palette.text_secondary.to_hsla())
         .child(text.into())
 }
@@ -341,13 +342,17 @@ pub fn focus_ring_inset_shadow(palette: &StreamglassPalette) -> Vec<BoxShadow> {
     }]
 }
 
-/// Make a button-like element keyboard-focusable (`tab_index(0)`) with a visible
-/// [`focus_ring_shadow`] on keyboard navigation, while preventing mouse clicks from focusing it
-/// or showing the focus ring.
+/// Make a button-like element keyboard-focusable (`tab_index(0)`), expose `Role::Button`, and
+/// show a [`focus_ring_shadow`] on keyboard navigation while preventing mouse clicks from focusing
+/// it or showing the focus ring.
 #[must_use]
-pub fn focusable_button<E: InteractiveElement>(element: E, palette: &StreamglassPalette) -> E {
+pub fn focusable_button<E: StatefulInteractiveElement>(
+    element: E,
+    palette: &StreamglassPalette,
+) -> E {
     let palette = *palette;
     element
+        .role(Role::Button)
         .tab_index(0)
         .on_any_mouse_down(|_, window, _| window.prevent_default())
         .focus_visible(move |style| style.shadow(focus_ring_shadow(&palette)))
@@ -356,18 +361,20 @@ pub fn focusable_button<E: InteractiveElement>(element: E, palette: &Streamglass
 /// Variant of [`focusable_button`] using [`focus_ring_inset_shadow`] for elements inside
 /// clipping containers.
 #[must_use]
-pub fn focusable_button_inset<E: InteractiveElement>(
+pub fn focusable_button_inset<E: StatefulInteractiveElement>(
     element: E,
     palette: &StreamglassPalette,
 ) -> E {
     let palette = *palette;
     element
+        .role(Role::Button)
         .tab_index(0)
         .on_any_mouse_down(|_, window, _| window.prevent_default())
         .focus_visible(move |style| style.shadow(focus_ring_inset_shadow(&palette)))
 }
 
-/// Shared square icon button with hover/active states and a keyboard-only focus ring.
+/// Shared square icon button with button role, accessible label, hover/active states, and a
+/// keyboard-only focus ring.
 #[must_use]
 pub fn icon_button(
     id: impl Into<ElementId>,
@@ -375,13 +382,40 @@ pub fn icon_button(
     button_size: f32,
     icon_size: f32,
     color: Color,
+    aria_label: impl Into<SharedString>,
     palette: &StreamglassPalette,
 ) -> Stateful<Div> {
-    let hover = palette.hover.to_hsla();
+    icon_button_with_hover(
+        id,
+        glyph,
+        button_size,
+        icon_size,
+        color,
+        palette.hover.to_hsla(),
+        aria_label,
+        palette,
+    )
+}
+
+/// [`icon_button`] with its own hover fill. An element takes one hover style (GPUI asserts on a
+/// second), so callers cannot add theirs afterwards.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_with_hover(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    button_size: f32,
+    icon_size: f32,
+    color: Color,
+    hover: gpui_kit::Hsla,
+    aria_label: impl Into<SharedString>,
+    palette: &StreamglassPalette,
+) -> Stateful<Div> {
     let active = palette.selection.to_hsla();
     focusable_button(
         div()
             .id(id)
+            .aria_label(aria_label)
             .size(px(button_size))
             .flex_none()
             .flex()
@@ -396,8 +430,74 @@ pub fn icon_button(
     )
 }
 
-/// Loading placeholder block (`width` x `height`, fully rounded corners at `radius`). Static; wrap
-/// with [`skeleton_pulse`] when it should breathe.
+/// Shared keyboard-accessible disclosure header with an animated rotating chevron, button role,
+/// and `aria_expanded` state. Implements [`IntoElement`] via [`RenderOnce`] so callers do not need
+/// to thread `&mut Window` through helper functions.
+#[derive(IntoElement)]
+pub struct DisclosureHeader {
+    id: ElementId,
+    label: SharedString,
+    open: bool,
+    palette: StreamglassPalette,
+    on_toggle: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
+}
+
+impl RenderOnce for DisclosureHeader {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let hover_fill = self.palette.hover.to_hsla();
+        let hover_text = self.palette.text.to_hsla();
+        let chevron = super::motion::rotating_chevron(
+            (self.id.clone(), "chevron"),
+            self.open,
+            metrics::ICON_SM,
+            self.palette.muted,
+            window,
+            cx,
+        );
+        let on_toggle = self.on_toggle;
+        focusable_button(
+            div()
+                .id(self.id)
+                .aria_label(self.label.clone())
+                .aria_expanded(self.open)
+                .flex()
+                .items_center()
+                .gap(px(space::XS))
+                .py(px(space::XS))
+                .pl(px(space::XS))
+                .pr(px(space::SM))
+                .rounded(px(radii::BADGE))
+                .cursor_pointer()
+                .text_color(self.palette.text_secondary.to_hsla())
+                .hover(move |s| s.text_color(hover_text).bg(hover_fill))
+                .child(chevron)
+                .child(self.label)
+                .on_click(move |ev, window, cx| on_toggle(ev, window, cx)),
+            &self.palette,
+        )
+    }
+}
+
+/// Create a shared focusable disclosure header (Enter/Space toggles, exposes expanded state,
+/// rotates its chevron smoothly over 120ms).
+#[must_use]
+pub fn disclosure_header(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    open: bool,
+    palette: &StreamglassPalette,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> DisclosureHeader {
+    DisclosureHeader {
+        id: id.into(),
+        label: label.into(),
+        open,
+        palette: *palette,
+        on_toggle: Rc::new(on_toggle),
+    }
+}
+
+/// Loading placeholder block (`width` x `height`, fully rounded corners at `radius`).
 #[must_use]
 pub fn skeleton(width: f32, height: f32, radius: f32, palette: &StreamglassPalette) -> Div {
     div()
@@ -406,32 +506,6 @@ pub fn skeleton(width: f32, height: f32, radius: f32, palette: &StreamglassPalet
         .h(px(height))
         .rounded(px(radius))
         .bg(palette.muted.opacity(alpha::SKELETON_PEAK).to_hsla())
-}
-
-/// Breathing skeleton block. Pulses only while the app is foreground and not reduced-motion (see
-/// [`super::motion::pulse`]); otherwise it renders as a static block. `id` must be unique per
-/// placeholder on screen.
-#[must_use]
-pub fn skeleton_pulse(
-    id: impl Into<gpui_kit::ElementId>,
-    width: f32,
-    height: f32,
-    radius: f32,
-    palette: &StreamglassPalette,
-) -> AnyElement {
-    super::motion::pulse(
-        skeleton(width, height, radius, palette),
-        id,
-        Animation::new(std::time::Duration::from_millis(
-            crate::theme::motion::SSE_PULSE_MS,
-        )),
-        0.0,
-        |el, d| {
-            // Triangle wave 0 -> 1 -> 0 so the loop has no seam.
-            let wave = 1.0 - (2.0 * d - 1.0).abs();
-            el.opacity(0.45 + 0.55 * wave)
-        },
-    )
 }
 
 /// Opacity for a disabled control's content ([`alpha::DISABLED`]).
