@@ -4,6 +4,8 @@
 //! tagline, a bordered list of four links (52px rows) and the copyright footer. The version comes
 //! from `UiBackendBridge::about_info`, falling back to this crate's version.
 
+use std::time::Duration;
+
 use crate::components::TooltipText as _;
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
@@ -20,13 +22,13 @@ use super::ui;
 use crate::actions::{CloseAuxWindow, contexts};
 use crate::components;
 use crate::menu::MenuWindowRole;
-use crate::theme::{Color, metrics, radii, space, typography};
+use crate::theme::{Color, metrics, motion, radii, space, typography};
 
 /// `(label, hint, url, glyph)` in order.
 pub const ABOUT_LINKS: [(&str, &str, &str, &str); 4] = [
     (
         "Report an issue",
-        "github.com/…/issues",
+        "github.com/salomohutapea/streamglass/issues",
         "https://github.com/salomohutapea/streamglass/issues",
         "🐞",
     ),
@@ -76,6 +78,7 @@ pub struct AboutWindow {
     focus: FocusHandle,
     show_licenses: bool,
     notices_copied: bool,
+    notices_copied_gen: u64,
 }
 
 impl AboutWindow {
@@ -99,6 +102,7 @@ impl AboutWindow {
             focus,
             show_licenses: false,
             notices_copied: false,
+            notices_copied_gen: 0,
         }
     }
 
@@ -157,7 +161,21 @@ impl AboutWindow {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 ui::copy_text(THIRD_PARTY_NOTICES, cx);
                                 this.notices_copied = true;
+                                this.notices_copied_gen = this.notices_copied_gen.wrapping_add(1);
+                                let generation = this.notices_copied_gen;
                                 cx.notify();
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(1500))
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        if this.notices_copied_gen == generation {
+                                            this.notices_copied = false;
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
                             })),
                     ),
             )
@@ -233,9 +251,10 @@ impl Render for AboutWindow {
             .border_color(p.line.to_hsla())
             .overflow_hidden();
         for (i, (label, hint, url, _glyph)) in ABOUT_LINKS.into_iter().enumerate() {
-            links = links.child(
+            links = links.child(ui::focusable_button_inset(
                 div()
                     .id(SharedString::from(format!("about-link-{i}")))
+                    .aria_label(format!("{label}: {hint}"))
                     .h(px(52.0))
                     .px(px(space::XL))
                     .flex()
@@ -245,11 +264,11 @@ impl Render for AboutWindow {
                     .when(i > 0, |d| d.border_t_1().border_color(p.line.to_hsla()))
                     .hover(|s| s.bg(p.hover.to_hsla()))
                     .on_click(move |_, _, cx| cx.open_url(url))
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(ui::icon(about_icon(i), 16.0, p.accent)),
-                    )
+                    .child(div().flex_none().child(ui::icon(
+                        about_icon(i),
+                        metrics::ICON_LG,
+                        p.accent,
+                    )))
                     .child(
                         div()
                             .flex_1()
@@ -269,15 +288,17 @@ impl Render for AboutWindow {
                     // Links open in the browser / mail client: say so with the trailing glyph.
                     .child(div().flex_none().child(ui::icon(
                         IconName::ExternalLink,
-                        12.0,
+                        metrics::ICON_SM,
                         p.muted,
                     ))),
-            );
+                &p,
+            ));
         }
         // Same row anatomy as the links so the list reads as one set; this one stays in-window.
-        links = links.child(
+        links = links.child(ui::focusable_button_inset(
             div()
                 .id("about-third-party-licenses")
+                .aria_label("Third-party licenses")
                 .h(px(52.0))
                 .px(px(space::XL))
                 .flex()
@@ -291,11 +312,11 @@ impl Render for AboutWindow {
                     this.show_licenses = true;
                     cx.notify();
                 }))
-                .child(
-                    div()
-                        .flex_none()
-                        .child(ui::icon(IconName::FileText, 16.0, p.accent)),
-                )
+                .child(div().flex_none().child(ui::icon(
+                    IconName::FileText,
+                    metrics::ICON_LG,
+                    p.accent,
+                )))
                 .child(
                     div()
                         .flex_1()
@@ -307,15 +328,16 @@ impl Render for AboutWindow {
                             div()
                                 .text_size(px(typography::H3))
                                 .text_color(p.muted.to_hsla())
-                                .child("Open-source components Streamglass is built with"),
+                                .child("Open-source components in Streamglass"),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .child(ui::icon(IconName::ChevronRight, 12.0, p.muted)),
-                ),
-        );
+                .child(div().flex_none().child(ui::icon(
+                    IconName::ChevronRight,
+                    metrics::ICON_SM,
+                    p.muted,
+                ))),
+            &p,
+        ));
         let licenses = self
             .show_licenses
             .then(|| self.licenses(cx).into_any_element());
@@ -372,17 +394,23 @@ impl Render for AboutWindow {
                                     .font_weight(FontWeight(650.0))
                                     .child("Streamglass"),
                             )
-                            .child(
+                            .child({
                                 // Click copies "Streamglass 2.0.1" for bug reports.
-                                div()
+                                let version_el = div()
                                     .id("about-version")
-                                    .min_h(px(18.0))
+                                    .min_h(px(metrics::BADGE_HEIGHT))
                                     .px(px(space::SM))
                                     .rounded(px(radii::BADGE))
                                     .text_size(px(typography::BASE))
                                     .text_color(p.muted.to_hsla())
-                                    .when(!version.is_empty(), |d| {
-                                        d.cursor_pointer()
+                                    .child(SharedString::from(version.clone()));
+                                if version.is_empty() {
+                                    version_el
+                                } else {
+                                    ui::focusable_button(
+                                        version_el
+                                            .aria_label("Copy version for a bug report")
+                                            .cursor_pointer()
                                             .hover(|s| s.bg(p.hover.to_hsla()))
                                             .tooltip_text("Copy version for a bug report")
                                             .on_click(move |_, _, cx| {
@@ -391,10 +419,11 @@ impl Render for AboutWindow {
                                                     "Copied version",
                                                     cx,
                                                 )
-                                            })
-                                    })
-                                    .child(SharedString::from(version)),
-                            )
+                                            }),
+                                        &p,
+                                    )
+                                }
+                            })
                             .child(
                                 div()
                                     .mt(px(space::SM))
@@ -405,8 +434,8 @@ impl Render for AboutWindow {
                                     .child(TAGLINE),
                             ),
                         "about-hero",
-                        8.0,
-                        crate::theme::motion::DIALOG_IN_MS,
+                        motion::DIALOG_SLIDE_PX,
+                        motion::DIALOG_IN_MS,
                     ))
                     .child(links)
                     .child(div().flex_1())
@@ -417,7 +446,7 @@ impl Render for AboutWindow {
                         .py(px(space::XL))
                         .flex()
                         .justify_center()
-                        .text_size(px(10.0))
+                        .text_size(px(typography::BADGE))
                         .text_color(p.muted.to_hsla())
                         .child(COPYRIGHT),
                 ),

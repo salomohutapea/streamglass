@@ -27,12 +27,14 @@ use crate::theme::{ActiveStreamglassTheme, StreamglassPalette, radii, space, typ
 // `ui::…` caller keeps compiling with the same signatures.
 pub use crate::components::dialog::{
     DialogFooter, DialogFrame, DialogHeader, WindowFooter, cancel_button, close_button,
-    close_current_window, close_window, done_button, primary_button,
+    close_current_window, close_window, confirm_in_window, dialog_backdrop, done_button,
+    primary_button,
 };
 pub use crate::components::hover_button::{HoverExpandTracker, expand_icon_button};
 pub use crate::components::primitives::{
-    badge, callout, card, chip, code, divider, empty_state, field, h2, h3, icon, kbd, muted, pill,
-    section_heading, strong,
+    DisclosureHeader, badge, banner, callout, card, chip, code, disclosure_header, divider,
+    empty_state, field, focusable_button, focusable_button_inset, h2, h3, icon, icon_button, kbd,
+    muted, pill, section_heading, strong,
 };
 pub use crate::components::splitter::{Splitter, SplitterAxis, SplitterState};
 pub use crate::components::window_header::{
@@ -591,9 +593,41 @@ pub fn nested_scroll_box(scroll: ScrollHandle, content: impl IntoElement) -> Div
     div().relative().child(overlay).child(content)
 }
 
+/// Resolve the next index in a linear navigation list or segmented group for arrow / Home / End
+/// keys. Returns `None` when the key is unrelated or the selection does not move.
+#[must_use]
+pub fn nav_step_index(current: usize, count: usize, key: &str) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let last = count - 1;
+    let next = match key {
+        "up" | "left" => current.saturating_sub(1),
+        "down" | "right" => (current + 1).min(last),
+        "home" => 0,
+        "end" => last,
+        _ => return None,
+    };
+    (next != current).then_some(next)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nav_step_index_moves_and_clamps() {
+        assert_eq!(nav_step_index(0, 0, "down"), None);
+        assert_eq!(nav_step_index(0, 4, "up"), None);
+        assert_eq!(nav_step_index(0, 4, "left"), None);
+        assert_eq!(nav_step_index(0, 4, "down"), Some(1));
+        assert_eq!(nav_step_index(1, 4, "right"), Some(2));
+        assert_eq!(nav_step_index(2, 4, "up"), Some(1));
+        assert_eq!(nav_step_index(3, 4, "down"), None);
+        assert_eq!(nav_step_index(3, 4, "home"), Some(0));
+        assert_eq!(nav_step_index(0, 4, "end"), Some(3));
+        assert_eq!(nav_step_index(1, 4, "enter"), None);
+    }
 
     #[test]
     fn nested_scroll_consumes_until_bounds_then_chains() {

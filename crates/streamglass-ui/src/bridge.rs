@@ -509,6 +509,8 @@ pub enum ToastIcon {
     Copied,
     #[default]
     Shield,
+    Info,
+    Warning,
 }
 
 /// A transient toast (bottom-right, 5s, held while hovered).
@@ -539,6 +541,13 @@ impl Toast {
             icon,
             action: None,
         }
+    }
+
+    /// Replace the icon chosen from the message text.
+    #[must_use]
+    pub fn with_icon(mut self, icon: ToastIcon) -> Self {
+        self.icon = icon;
+        self
     }
 
     /// Attach an interactive action label (such as `"Undo"`) to this toast.
@@ -813,6 +822,9 @@ pub trait UiBackendBridge: Send + Sync {
     fn resume_after_cancelled_quit(&self) -> BridgeResult<()> {
         Ok(())
     }
+    /// Final cleanup, called once while the process is quitting for any reason. Must finish before
+    /// returning: the process exits right after.
+    fn shutdown(&self) {}
     /// `<userData>` directory (preferences, zoom, workspaces).
     fn data_dir(&self) -> PathBuf;
     /// Register the UI's event sink; the engine pushes [`UiEvent`]s to it.

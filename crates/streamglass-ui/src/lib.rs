@@ -20,6 +20,7 @@ pub mod app;
 pub mod bridge;
 pub mod components;
 pub mod editors;
+mod focus_return;
 pub mod inspector;
 pub mod menu;
 pub mod overlays;

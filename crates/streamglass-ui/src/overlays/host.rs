@@ -17,9 +17,12 @@ use gpui_kit::{
 };
 
 use super::command_palette::CommandPalette;
+use super::onboarding;
 use super::security_prompts;
 use super::toasts::{self, UpdateCheckMode};
+use super::walkthrough::WalkthroughTargets;
 use crate::actions;
+use crate::bridge::{ApprovalRequest, Toast, ToastIcon};
 use crate::components::motion;
 use crate::state::{ActiveOverlay, ClosingConfirm, ClosingSecurityPromptKind, StoreEvent};
 use crate::theme::metrics;
@@ -30,6 +33,13 @@ use crate::windows::ui;
 /// Overlay housekeeping cadence for MCP approval countdown refreshes.
 pub const OVERLAY_TICK: Duration = Duration::from_millis(250);
 
+/// Whether any security prompt (MCP approval or unsuppressed LAN prompt) is currently showing.
+#[must_use]
+pub fn is_prompt_showing(cx: &App) -> bool {
+    let s = crate::store(cx).read(cx);
+    s.is_security_prompt_showing()
+}
+
 /// Show an overlay in the main window.
 pub fn show(overlay: ActiveOverlay, cx: &mut App) {
     if overlay == ActiveOverlay::None {
@@ -37,6 +47,11 @@ pub fn show(overlay: ActiveOverlay, cx: &mut App) {
         return;
     }
     let store = crate::store(cx);
+    let opening_tour =
+        overlay == ActiveOverlay::Onboarding && store.read(cx).overlay != ActiveOverlay::Onboarding;
+    if opening_tour {
+        onboarding::reset_tour_state(cx);
+    }
     store.update(cx, |s, cx| {
         s.open_overlay(overlay);
         cx.emit(StoreEvent::MenuStateChanged);
@@ -117,11 +132,66 @@ pub fn register_overlay_actions(cx: &mut App) {
         return;
     }
     cx.set_global(OverlayActionsRegistered);
-    cx.on_action(|_: &actions::OpenCommandPalette, cx| show(ActiveOverlay::CommandPalette, cx));
-    cx.on_action(|_: &actions::OpenShortcutSheet, cx| show(ActiveOverlay::ShortcutSheet, cx));
-    cx.on_action(|_: &actions::ShowWelcomeTour, cx| show(ActiveOverlay::Onboarding, cx));
-    cx.on_action(|_: &actions::ShowWalkthrough, cx| show(ActiveOverlay::Walkthrough, cx));
+    let toggle_or_open = |target: ActiveOverlay, cx: &mut App| {
+        let (current, blocked) = {
+            let s = crate::store(cx).read(cx);
+            let blocked = crate::workbench::root::shortcuts_blocked_state(
+                &s.overlay,
+                !s.approvals.is_empty(),
+                security_prompts::pending_lan(s).is_some(),
+            );
+            (s.overlay.clone(), blocked)
+        };
+        if current == target && !is_prompt_showing(cx) {
+            dismiss(cx);
+        } else if !blocked {
+            show(target, cx);
+        }
+    };
+    cx.on_action(move |_: &actions::OpenCommandPalette, cx| {
+        toggle_or_open(ActiveOverlay::CommandPalette, cx);
+    });
+    cx.on_action(move |_: &actions::OpenShortcutSheet, cx| {
+        toggle_or_open(ActiveOverlay::ShortcutSheet, cx);
+    });
+    cx.on_action(|_: &actions::ShowWelcomeTour, cx| {
+        let blocked = {
+            let s = crate::store(cx).read(cx);
+            crate::workbench::root::shortcuts_blocked_state(
+                &s.overlay,
+                !s.approvals.is_empty(),
+                security_prompts::pending_lan(s).is_some(),
+            )
+        };
+        if !blocked {
+            show(ActiveOverlay::Onboarding, cx);
+        }
+    });
+    cx.on_action(|_: &actions::ShowWalkthrough, cx| {
+        let blocked = {
+            let s = crate::store(cx).read(cx);
+            crate::workbench::root::shortcuts_blocked_state(
+                &s.overlay,
+                !s.approvals.is_empty(),
+                security_prompts::pending_lan(s).is_some(),
+            )
+        };
+        if !blocked {
+            show(ActiveOverlay::Walkthrough, cx);
+        }
+    });
     cx.on_action(|_: &actions::UndoDelete, cx| {
+        let blocked = {
+            let s = crate::store(cx).read(cx);
+            crate::workbench::root::shortcuts_blocked_state(
+                &s.overlay,
+                !s.approvals.is_empty(),
+                security_prompts::pending_lan(s).is_some(),
+            )
+        };
+        if blocked {
+            return;
+        }
         let store = crate::store(cx);
         store.update(cx, |s, cx| {
             if s.undo_delete() {
@@ -135,7 +205,9 @@ pub fn register_overlay_actions(cx: &mut App) {
 pub struct OverlayHost {
     palette: Option<Entity<CommandPalette>>,
     pub(super) onboarding_step: usize,
+    pub(super) onboarding_tools_hovered: bool,
     pub(super) walkthrough_step: usize,
+    pub(super) walkthrough_tip_height: Option<f32>,
     pub(super) overlay_epoch: u64,
     /// Focus for keyboard handling of modal prompts (Esc denies, arrow keys step tours).
     pub(super) focus: FocusHandle,
@@ -145,8 +217,12 @@ pub struct OverlayHost {
     pub(super) prompt_allow_focus: FocusHandle,
     pub(super) sheet_close_focus: FocusHandle,
     restore_focus: Option<FocusHandle>,
+    last_overlay: ActiveOverlay,
     last_overlay_is_palette: bool,
+    backdrop_visible: bool,
     displayed_prompt: Option<ClosingSecurityPromptKind>,
+    prev_approvals: Vec<ApprovalRequest>,
+    guard_wake_key: Option<String>,
     scheduled_toast_exits: HashSet<u64>,
     pub(super) rendering_closing_gen: Option<u64>,
     focused_for: Option<String>,
@@ -162,123 +238,197 @@ impl OverlayHost {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         register_overlay_actions(cx);
         let store = crate::store(cx);
-        let sub = cx.observe_in(&store, window, |this: &mut Self, store, window, cx| {
-            let reduce = cx.reduce_motion();
-            let (overlay, closing_overlay, closing_toasts, closing_prompt, live_prompt) = {
-                let s = store.read(cx);
-                let live_prompt = if s.overlay == ActiveOverlay::None
-                    && s.closing_overlay.is_none()
-                    && s.closing_prompt.is_none()
-                {
-                    s.approvals
-                        .first()
-                        .cloned()
-                        .map(ClosingSecurityPromptKind::Approval)
-                        .or_else(|| {
-                            security_prompts::pending_lan(s).map(|req| {
-                                ClosingSecurityPromptKind::Lan {
-                                    request: req.clone(),
-                                    device_name: s
-                                        .device_names
-                                        .get(&req.address)
-                                        .filter(|n| **n != req.address)
-                                        .cloned(),
-                                    waiting: security_prompts::waiting_lan(
-                                        &s.snapshot.lan_requests,
-                                    )
-                                    .len()
-                                    .saturating_sub(1),
-                                    expiry: s.snapshot.lan_device_ttl_seconds > 0,
-                                }
-                            })
-                        })
-                } else {
-                    None
-                };
-                (
-                    s.overlay.clone(),
-                    s.closing_overlay.clone(),
-                    s.closing_toasts.clone(),
-                    s.closing_prompt.clone(),
+        let sub =
+            cx.observe_in(&store, window, |this: &mut Self, store, window, cx| {
+                let reduce = cx.reduce_motion();
+                let (
+                    overlay,
+                    closing_overlay,
+                    closing_toasts,
+                    closing_prompt,
+                    approvals,
                     live_prompt,
-                )
-            };
-            let palette_closing = closing_overlay
-                .as_ref()
-                .is_some_and(|c| c.overlay == ActiveOverlay::CommandPalette);
-            if overlay == ActiveOverlay::CommandPalette && !this.last_overlay_is_palette {
-                // Reopening while closing starts a fresh palette with empty query and fresh motion.
-                this.palette = None;
-            } else if overlay != ActiveOverlay::CommandPalette && !palette_closing {
-                this.palette = None;
-            }
-            this.last_overlay_is_palette = overlay == ActiveOverlay::CommandPalette;
-            if overlay == ActiveOverlay::None && closing_overlay.is_none() {
-                this.onboarding_step = 0;
-                this.walkthrough_step = 0;
-            }
-            if !closing_toasts.is_empty() {
-                if reduce {
-                    cx.defer(|cx| {
-                        let store = crate::store(cx);
-                        store.update(cx, |s, cx| {
-                            if s.clear_closing_toasts() {
-                                cx.notify();
-                            }
-                        });
-                    });
-                } else {
-                    for ct in closing_toasts {
-                        let exit_gen = ct.generation;
-                        if this.scheduled_toast_exits.insert(exit_gen) {
-                            cx.spawn(async move |this, cx| {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(motion_theme::EXIT_MS))
-                                    .await;
-                                let _ = this.update(cx, |this, cx| {
-                                    this.scheduled_toast_exits.remove(&exit_gen);
-                                    let store = crate::store(cx);
-                                    store.update(cx, |s, cx| {
-                                        if s.finish_closing_toast(exit_gen) {
-                                            cx.notify();
-                                        }
-                                    });
-                                });
+                ) = {
+                    let s = store.read(cx);
+                    let live_prompt = if s.closing_prompt.is_none() {
+                        s.approvals
+                            .first()
+                            .cloned()
+                            .map(ClosingSecurityPromptKind::Approval)
+                            .or_else(|| {
+                                security_prompts::pending_lan(s).map(|req| {
+                                    ClosingSecurityPromptKind::Lan {
+                                        request: req.clone(),
+                                        device_name: s
+                                            .device_names
+                                            .get(&req.address)
+                                            .filter(|n| **n != req.address)
+                                            .cloned(),
+                                        waiting: security_prompts::waiting_lan(
+                                            &s.snapshot.lan_requests,
+                                        )
+                                        .into_iter()
+                                        .filter(|r| {
+                                            !security_prompts::is_lan_dismissed(r, &s.dismissed_lan)
+                                        })
+                                        .count()
+                                        .saturating_sub(1),
+                                        expiry: s.snapshot.settings.settings.lan_device_expiry,
+                                    }
+                                })
                             })
-                            .detach();
+                    } else {
+                        None
+                    };
+                    (
+                        s.overlay.clone(),
+                        s.closing_overlay.clone(),
+                        s.closing_toasts.clone(),
+                        s.closing_prompt.clone(),
+                        s.approvals.clone(),
+                        live_prompt,
+                    )
+                };
+                // Detect approvals that disappeared because they timed out (not decided locally).
+                let now = security_prompts::now_ms();
+                let mut expired_titles = Vec::new();
+                for prev in std::mem::replace(&mut this.prev_approvals, approvals.clone()) {
+                    if !approvals.iter().any(|a| a.id == prev.id) {
+                        let local = security_prompts::take_locally_decided(&prev.id, cx);
+                        if security_prompts::should_toast_expired(local, prev.expires_at_ms, now) {
+                            expired_titles.push(prev.title);
                         }
                     }
                 }
-            }
-            let prev_prompt = this.displayed_prompt.take();
-            if let Some(prev) = prev_prompt
-                && overlay == ActiveOverlay::None
-                && closing_overlay.is_none()
-                && closing_prompt.is_none()
-                && live_prompt.as_ref().map(prompt_key).as_deref()
-                    != Some(prompt_key(&prev).as_str())
-                && !reduce
-            {
-                cx.defer(move |cx| {
-                    let store = crate::store(cx);
-                    let exit_gen = store.update(cx, |s, cx| {
-                        let g = s.begin_closing_prompt(prev, cx.reduce_motion());
-                        cx.notify();
-                        g
+                if !expired_titles.is_empty() {
+                    let store = store.clone();
+                    cx.defer(move |cx| {
+                        store.update(cx, |s, cx| {
+                            for title in expired_titles {
+                                s.push_toast(
+                                    Toast::new(format!("Denied automatically: {title}"))
+                                        .with_icon(ToastIcon::Warning),
+                                    None,
+                                );
+                            }
+                            cx.notify();
+                        });
                     });
-                    if let Some(exit_gen) = exit_gen {
-                        schedule_finish_closing_prompt(exit_gen, cx);
+                }
+                if overlay == ActiveOverlay::Onboarding
+                    && this.last_overlay != ActiveOverlay::Onboarding
+                {
+                    onboarding::reset_tour_state(cx);
+                    this.onboarding_step = 0;
+                    this.onboarding_tools_hovered = false;
+                }
+                if overlay != ActiveOverlay::Walkthrough {
+                    this.walkthrough_tip_height = None;
+                    let was_holding = cx
+                        .try_global::<WalkthroughTargets>()
+                        .is_some_and(|t| t.hold_sidebar);
+                    if was_holding {
+                        cx.default_global::<WalkthroughTargets>().hold_sidebar = false;
+                        let store = store.clone();
+                        cx.defer(move |cx| {
+                            store.update(cx, |_, cx| cx.notify());
+                        });
                     }
-                });
-            }
-            this.displayed_prompt = live_prompt;
-            this.focus_prompts(window, cx);
-            this.ensure_tick(cx);
-            cx.notify();
-        });
+                }
+                this.last_overlay = overlay.clone();
+                let palette_closing = closing_overlay
+                    .as_ref()
+                    .is_some_and(|c| c.overlay == ActiveOverlay::CommandPalette);
+                if overlay == ActiveOverlay::CommandPalette && !this.last_overlay_is_palette {
+                    // Reopening while closing starts a fresh palette with empty query and fresh motion.
+                    this.palette = None;
+                } else if overlay != ActiveOverlay::CommandPalette && !palette_closing {
+                    this.palette = None;
+                }
+                this.last_overlay_is_palette = overlay == ActiveOverlay::CommandPalette;
+                if overlay == ActiveOverlay::None && closing_overlay.is_none() {
+                    this.onboarding_step = 0;
+                    this.onboarding_tools_hovered = false;
+                    this.walkthrough_step = 0;
+                    this.walkthrough_tip_height = None;
+                }
+                if !closing_toasts.is_empty() {
+                    if reduce {
+                        cx.defer(|cx| {
+                            let store = crate::store(cx);
+                            store.update(cx, |s, cx| {
+                                if s.clear_closing_toasts() {
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    } else {
+                        for ct in closing_toasts {
+                            let exit_gen = ct.generation;
+                            if this.scheduled_toast_exits.insert(exit_gen) {
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(motion_theme::EXIT_MS))
+                                        .await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.scheduled_toast_exits.remove(&exit_gen);
+                                        let store = crate::store(cx);
+                                        store.update(cx, |s, cx| {
+                                            if s.finish_closing_toast(exit_gen) {
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                })
+                                .detach();
+                            }
+                        }
+                    }
+                }
+                // Keyed on what is on screen, not on `live_prompt`: that is `None` while an earlier
+                // prompt fades out, which would briefly lift the guard from the next one.
+                let guard_key = {
+                    let s = store.read(cx);
+                    s.approvals
+                        .first()
+                        .map(|a| security_prompts::approval_guard_key(&a.id))
+                        .or_else(|| {
+                            security_prompts::pending_lan(s)
+                                .map(|r| security_prompts::lan_guard_key(&r.address))
+                        })
+                };
+                if let Some(wait) = security_prompts::observe_prompt_guard(guard_key.as_deref(), cx)
+                    && let Some(key) = guard_key
+                {
+                    this.schedule_guard_wake(key, wait, cx);
+                }
+                let prev_prompt = this.displayed_prompt.take();
+                if let Some(prev) = prev_prompt
+                    && closing_prompt.is_none()
+                    && live_prompt.as_ref().map(prompt_key).as_deref()
+                        != Some(prompt_key(&prev).as_str())
+                    && !reduce
+                {
+                    cx.defer(move |cx| {
+                        let store = crate::store(cx);
+                        let exit_gen = store.update(cx, |s, cx| {
+                            let g = s.begin_closing_prompt(prev, cx.reduce_motion());
+                            cx.notify();
+                            g
+                        });
+                        if let Some(exit_gen) = exit_gen {
+                            schedule_finish_closing_prompt(exit_gen, cx);
+                        }
+                    });
+                }
+                this.displayed_prompt = live_prompt;
+                this.focus_prompts(window, cx);
+                this.ensure_tick(cx);
+                cx.notify();
+            });
         toasts::check_for_updates(UpdateCheckMode::Cached, cx);
         let focus = cx.focus_handle();
-        let confirm_cancel_focus = cx.focus_handle();
+        let confirm_cancel_focus = cx.focus_handle().tab_stop(true).tab_index(0);
         let confirm_ok_focus = cx.focus_handle().tab_stop(true).tab_index(0);
         let prompt_deny_focus = cx.focus_handle();
         let prompt_allow_focus = cx.focus_handle();
@@ -297,7 +447,9 @@ impl OverlayHost {
         let mut host = Self {
             palette: None,
             onboarding_step: 0,
+            onboarding_tools_hovered: false,
             walkthrough_step: 0,
+            walkthrough_tip_height: None,
             overlay_epoch: 1,
             focus,
             confirm_cancel_focus,
@@ -306,8 +458,16 @@ impl OverlayHost {
             prompt_allow_focus,
             sheet_close_focus,
             restore_focus: None,
+            last_overlay: if first_launch {
+                ActiveOverlay::Onboarding
+            } else {
+                ActiveOverlay::None
+            },
             last_overlay_is_palette,
+            backdrop_visible: first_launch,
             displayed_prompt: None,
+            prev_approvals: store.read(cx).approvals.clone(),
+            guard_wake_key: None,
             scheduled_toast_exits: HashSet::new(),
             rendering_closing_gen: None,
             focused_for,
@@ -316,6 +476,28 @@ impl OverlayHost {
         };
         host.ensure_tick(cx);
         host
+    }
+
+    pub(super) fn schedule_guard_wake(
+        &mut self,
+        key: String,
+        wait: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        if self.guard_wake_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.guard_wake_key = Some(key.clone());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.guard_wake_key.as_deref() == Some(key.as_str()) {
+                    this.guard_wake_key = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Run the 250 ms countdown refresh only while approvals are pending; it ends itself when
@@ -347,20 +529,24 @@ impl OverlayHost {
     /// prior focus as soon as the modal/prompt closes (including entering its closing phase).
     fn focus_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = crate::store(cx).read(cx);
-        let key = match &s.overlay {
-            ActiveOverlay::CommandPalette => Some("palette".to_string()),
-            ActiveOverlay::Onboarding => Some("tour".to_string()),
-            ActiveOverlay::Walkthrough => Some("walkthrough".to_string()),
-            ActiveOverlay::ShortcutSheet => Some("sheet".to_string()),
-            ActiveOverlay::Confirm { id } => Some(format!("confirm:{id}")),
-            _ if s.closing_overlay.is_some() || s.closing_prompt.is_some() => None,
-            _ => s
-                .approvals
-                .first()
-                .map(|a| format!("approval:{}", a.id))
-                .or_else(|| security_prompts::pending_lan(s).map(|r| format!("lan:{}", r.address))),
+        let (key, default_confirm_danger) = if let Some(a) = s.approvals.first() {
+            (Some(format!("approval:{}", a.id)), None)
+        } else if let Some(r) = security_prompts::pending_lan(s) {
+            (Some(format!("lan:{}", r.address)), None)
+        } else {
+            match &s.overlay {
+                ActiveOverlay::CommandPalette => (Some("palette".to_string()), None),
+                ActiveOverlay::Onboarding => (Some("tour".to_string()), None),
+                ActiveOverlay::Walkthrough => (Some("walkthrough".to_string()), None),
+                ActiveOverlay::ShortcutSheet => (Some("sheet".to_string()), None),
+                ActiveOverlay::Confirm { id } => {
+                    let danger = super::confirm_dialog::is_confirm_danger(id, cx);
+                    (Some(format!("confirm:{id}")), danger)
+                }
+                _ => (None, None),
+            }
         };
-        let is_palette = matches!(s.overlay, ActiveOverlay::CommandPalette);
+        let is_palette = key.as_deref() == Some("palette");
         if key.is_some() && key != self.focused_for {
             if self.focused_for.is_none() && self.restore_focus.is_none() {
                 self.restore_focus = window.focused(cx).filter(|h| {
@@ -373,8 +559,21 @@ impl OverlayHost {
                 });
             }
             self.overlay_epoch = self.overlay_epoch.wrapping_add(1);
-            if !is_palette {
-                self.focus.focus(window, cx);
+            if is_palette {
+                // Back from a security prompt that covered an already open palette.
+                if let Some(palette) = self.palette.clone() {
+                    palette.update(cx, |p, cx| p.focus_input(window, cx));
+                }
+            } else {
+                if let Some(danger) = default_confirm_danger {
+                    if danger {
+                        self.confirm_cancel_focus.focus(window, cx);
+                    } else {
+                        self.confirm_ok_focus.focus(window, cx);
+                    }
+                } else {
+                    self.focus.focus(window, cx);
+                }
             }
         } else if key.is_none() && self.focused_for.is_some() {
             if let Some(prev) = self.restore_focus.take() {
@@ -410,16 +609,20 @@ impl OverlayHost {
             )
             .into_any_element();
         }
+        let base = div()
+            .absolute()
+            .inset_0()
+            .bg(p.dialog_backdrop.to_hsla())
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
+            );
+        if self.backdrop_visible {
+            return base.into_any_element();
+        }
         motion::fade_in(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(p.dialog_backdrop.to_hsla())
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
-                ),
+            base,
             SharedString::from(format!("backdrop-in-{}", self.overlay_epoch)),
             motion_theme::DIALOG_IN_MS,
         )
@@ -463,18 +666,17 @@ impl OverlayHost {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let animated: AnyElement = if let Some(exit_gen) = self.rendering_closing_gen {
-            div()
+            dialog
+                .relative()
                 .with_animation(
-                    SharedString::from(format!("dialog-slide-out-{exit_gen}")),
+                    SharedString::from(format!("dialog-out-{exit_gen}")),
                     Animation::new(Duration::from_millis(motion_theme::EXIT_MS))
                         .with_easing(ease_out_quint()),
-                    |el, d| el.mt(px(motion_theme::DIALOG_SLIDE_PX * d)),
+                    |el, d| {
+                        el.opacity(1.0 - d)
+                            .top(px(motion_theme::DIALOG_SLIDE_PX * d))
+                    },
                 )
-                .child(motion::fade_out(
-                    dialog,
-                    SharedString::from(format!("dialog-out-{exit_gen}")),
-                    motion_theme::EXIT_MS,
-                ))
                 .into_any_element()
         } else {
             motion::fade_slide_up(
@@ -582,8 +784,12 @@ impl Render for OverlayHost {
                 None => None,
             },
         };
-        let prompt: Option<AnyElement> = if modal.is_some() {
-            None
+        let modal_open = overlay.is_host_overlay();
+        let prompt_open = has_approval || lan.is_some();
+        let prompt: Option<AnyElement> = if has_approval {
+            self.render_approval(window, cx)
+        } else if let Some(req) = lan {
+            Some(self.render_lan_prompt(req, window, cx))
         } else if let Some(closing) = closing_prompt {
             self.rendering_closing_gen = Some(closing.generation);
             let rendered = match closing.kind {
@@ -606,11 +812,10 @@ impl Render for OverlayHost {
             };
             self.rendering_closing_gen = None;
             rendered
-        } else if has_approval {
-            self.render_approval(window, cx)
         } else {
-            lan.map(|req| self.render_lan_prompt(req, window, cx))
+            None
         };
+        self.backdrop_visible = modal_open || prompt_open;
         // Keep `.track_focus` only on mounted modal/prompt layers: placing it on this always-on
         // full-window root registers a bubble-phase `MouseDown` focus handler that calls
         // `window.prevent_default()` ahead of the toolbar's `window_drag_bar` and blocks dragging.

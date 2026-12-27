@@ -6,7 +6,8 @@
 //! window update, so `handle.update(cx, …)` on the same window fails (the window is already
 //! leased) and the old implementation silently dropped the close. It now defers the update to the
 //! end of the current effect cycle, where the window is no longer borrowed. Code that already
-//! holds the `&mut Window` should use [`close_current_window`].
+//! holds the `&mut Window` can use [`close_current_window`], which defers the same way: close
+//! guards read the window's own view, and that view is still being updated inside its listeners.
 //!
 //! # `Window::open_alert_dialog`
 //!
@@ -20,6 +21,7 @@
 //! open). The only way a Cancel/OK press is "lost" is user code *inside* the callback that closes
 //! a window through a stale handle; use [`close_window`] / `window.remove_window()` there.
 
+use std::future::Future;
 use std::time::Duration;
 
 use crate::zoom::px;
@@ -29,29 +31,84 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, ClickEvent, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
-    div, ease_out_quint,
+    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, ClickEvent, ElementId,
+    FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    PromptLevel, RenderOnce, SharedString, Styled, Window, div, ease_out_quint,
 };
 
-use super::motion::{fade_out, fade_slide_up};
+use super::motion::{fade_in, fade_out, fade_slide_up};
 use super::primitives::{focus_ring_shadow, icon, menu_shadow, muted};
 use super::window_header::prevent_window_drag;
 use crate::theme::{Color, StreamglassPalette, motion, radii, space, typography};
 
-/// Close the window behind `handle`.
+/// Close the window behind `handle`, running any registered close guard first.
 ///
 /// Safe to call from `on_click` / `on_action` listeners of that same window: the removal is
 /// deferred until the window is no longer borrowed, so it is never dropped silently.
 pub fn close_window(handle: AnyWindowHandle, cx: &mut App) {
     cx.defer(move |cx| {
-        let _ = handle.update(cx, |_, window, _| window.remove_window());
+        let _ = handle.update(cx, |_, window, cx| {
+            crate::window_manager::try_close_window(window, cx);
+        });
     });
 }
 
-/// Close the window currently being updated (use when `&mut Window` is in hand).
-pub fn close_current_window(window: &mut Window, _cx: &mut App) {
-    window.remove_window();
+/// Close the window currently being updated (use when `&mut Window` is in hand), running any
+/// registered close guard first.
+pub fn close_current_window(window: &mut Window, cx: &mut App) {
+    close_window(window.window_handle(), cx);
+}
+
+/// Show a native confirmation sheet attached to `window` (for windows other than main, since
+/// `overlays::confirm` renders only in the main window). Returns a future resolving to `true` when
+/// the user picks `confirm_label`.
+///
+/// On destructive prompts, Cancel is placed first so Return cancels rather than confirms.
+pub fn confirm_in_window(
+    title: &str,
+    detail: Option<&str>,
+    confirm_label: &str,
+    destructive: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl Future<Output = bool> + 'static {
+    let level = if destructive {
+        PromptLevel::Warning
+    } else {
+        PromptLevel::Info
+    };
+    let (answers, confirm_index): ([&str; 2], usize) = if destructive {
+        (["Cancel", confirm_label], 1)
+    } else {
+        ([confirm_label, "Cancel"], 0)
+    };
+    let receiver = window.prompt(level, title, detail, &answers, cx);
+    async move { receiver.await == Ok(confirm_index) }
+}
+
+/// Modal backdrop using [`motion::DIALOG_IN_MS`] on open and [`motion::EXIT_MS`] on close so
+/// auxiliary-window dialogs match the main window's `OverlayHost`.
+#[must_use]
+pub fn dialog_backdrop(
+    id: impl Into<ElementId>,
+    palette: &StreamglassPalette,
+    closing: bool,
+    on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id: ElementId = id.into();
+    let base = div()
+        .id(id.clone())
+        .absolute()
+        .inset_0()
+        .bg(palette.dialog_backdrop.to_hsla())
+        .when(!closing, |d| {
+            d.occlude().on_mouse_down(MouseButton::Left, on_click)
+        });
+    if closing {
+        fade_out(base, (id, "backdrop-out"), motion::EXIT_MS).into_any_element()
+    } else {
+        fade_in(base, (id, "backdrop-in"), motion::DIALOG_IN_MS).into_any_element()
+    }
 }
 
 fn footer_button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Button {
@@ -193,6 +250,7 @@ impl RenderOnce for WindowFooter {
 /// swallows pointer events so nothing behind it reacts (unless [`Self::closing`] is set).
 #[derive(IntoElement)]
 pub struct DialogFrame {
+    id: ElementId,
     palette: StreamglassPalette,
     width: f32,
     closing: bool,
@@ -200,15 +258,24 @@ pub struct DialogFrame {
 }
 
 impl DialogFrame {
-    /// Creates a dialog surface of the given pixel `width`.
+    /// Creates a dialog surface of the given pixel `width`. Pass a unique [`Self::id`] whenever
+    /// more than one dialog frame may mount in the same window.
     #[must_use]
     pub fn new(width: f32, palette: &StreamglassPalette) -> Self {
         Self {
+            id: "dialog-frame".into(),
             palette: *palette,
             width,
             closing: false,
             children: Vec::new(),
         }
+    }
+
+    /// Sets a unique element id used to key focus state, focus trap, and animations.
+    #[must_use]
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
     }
 
     /// Marks the dialog as playing its exit animation (disables occlusion/focus-trap and runs
@@ -225,8 +292,9 @@ impl_children!(DialogFrame);
 impl RenderOnce for DialogFrame {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let palette = self.palette;
+        let id = self.id;
         let frame = div()
-            .id("dialog-frame")
+            .id(id.clone())
             .when(!self.closing, |d| d.occlude())
             .w(px(self.width))
             .flex()
@@ -244,19 +312,19 @@ impl RenderOnce for DialogFrame {
             return fade_out(
                 div().child(
                     frame.with_animation(
-                        "dialog-frame-slide-out",
+                        (id.clone(), "slide-out"),
                         Animation::new(Duration::from_millis(motion::EXIT_MS))
                             .with_easing(ease_out_quint()),
-                        |el, d| el.mt(px(motion::DIALOG_SLIDE_PX * d)),
+                        |el, d| el.relative().top(px(motion::DIALOG_SLIDE_PX * d)),
                     ),
                 ),
-                "dialog-frame-out",
+                (id, "out"),
                 motion::EXIT_MS,
             )
             .into_any_element();
         }
         let focus_handle = window
-            .use_keyed_state("dialog-frame-focus", cx, |_, cx| cx.focus_handle())
+            .use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
         // Entrance: fade + 8px rise. Keyed by the frame id, so it plays once per mount.
@@ -264,8 +332,8 @@ impl RenderOnce for DialogFrame {
             frame
                 .tab_stop(false)
                 .tab_group()
-                .focus_trap("dialog-frame-trap", &focus_handle),
-            "dialog-frame-in",
+                .focus_trap((id.clone(), "trap"), &focus_handle),
+            (id, "in"),
             motion::DIALOG_SLIDE_PX,
             motion::DIALOG_IN_MS,
         )
@@ -392,13 +460,16 @@ pub fn confirm_dialog_body(
     if let Some(message) = message {
         header = header.message(message);
     }
-    DialogFrame::new(400.0, palette).child(header).child(
-        DialogFooter::new(palette)
-            .child(
-                cancel_button("dialog-cancel", on_cancel)
-                    .focus_ring(false)
-                    .focus_visible(|s| s.shadow(focus_ring_shadow(palette))),
-            )
-            .child(confirm),
-    )
+    DialogFrame::new(400.0, palette)
+        .id("confirm-dialog")
+        .child(header)
+        .child(
+            DialogFooter::new(palette)
+                .child(
+                    cancel_button("dialog-cancel", on_cancel)
+                        .focus_ring(false)
+                        .focus_visible(|s| s.shadow(focus_ring_shadow(palette))),
+                )
+                .child(confirm),
+        )
 }

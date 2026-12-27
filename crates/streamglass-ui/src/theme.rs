@@ -330,6 +330,10 @@ pub struct StreamglassPalette {
     pub line_subtle: Color,
     pub line: Color,
     pub line_strong: Color,
+    /// Border for interactive controls (inputs, checkboxes, off switches) meeting ~3:1 contrast.
+    pub control_border: Color,
+    /// Switch knob fill (always light so it reads cleanly against both off-track and accent).
+    pub switch_thumb: Color,
     // Text
     pub text: Color,
     pub text_secondary: Color,
@@ -430,6 +434,8 @@ impl StreamglassPalette {
             line_subtle: Color::hex(0x1d1f24),
             line: Color::hex(0x292c33),
             line_strong: Color::hex(0x363a43),
+            control_border: Color::hex(0x606777),
+            switch_thumb: Color::WHITE,
             text: Color::hex(0xd7d9dd),
             text_secondary: Color::hex(0xa8acb4),
             muted: Color::hex(0x868b94),
@@ -458,7 +464,7 @@ impl StreamglassPalette {
             q_warn: Color::hex(0xe8a23d),
             q_put: Color::hex(0x6b8bff),
             q_delete: Color::hex(0xf26d6a),
-            q_on_accent: Color::WHITE,
+            q_on_accent: Color::hex(0x0f1012),
             signal_online: Color::hex(0x76bd8b),
             tls_warning_fallback: Color::hex(0xb7791f),
             event_gap_long: Color::hex(0xd9a441),
@@ -482,7 +488,7 @@ impl StreamglassPalette {
             assertion_pass: Color::hex(0x8acba4),
             picker_ok: Color::hex(0x8acba4),
             picker_warn: Color::hex(0xe0b155),
-            lab_diff_removed: Color::hex(0xb66969),
+            lab_diff_removed: Color::hex(0xc38383),
             lab_diff_added: Color::hex(0x65a887),
             qr_foreground: Color::BLACK,
             qr_background: Color::WHITE,
@@ -507,7 +513,7 @@ impl StreamglassPalette {
     /// Return the light theme palette.
     #[must_use]
     pub fn light() -> Self {
-        let accent = Color::hex(0x3f5fe0);
+        let accent = Color::hex(0x2b4edd);
         Self {
             mode: ThemeMode::Light,
             bg: Color::hex(0xffffff),
@@ -519,11 +525,13 @@ impl StreamglassPalette {
             line_subtle: Color::hex(0xececf1),
             line: Color::hex(0xdedee5),
             line_strong: Color::hex(0xc6c8d1),
+            control_border: Color::hex(0x868b9e),
+            switch_thumb: Color::WHITE,
             text: Color::hex(0x1f2024),
             text_secondary: Color::hex(0x4c5058),
-            muted: Color::hex(0x60646d),
+            muted: Color::hex(0x5c6069),
             accent,
-            danger: Color::hex(0xc93a37),
+            danger: Color::hex(0xaa312e),
             selection: Color::hex(0xd5ddfa),
             selection_hover: Color::hex(0xc8d2f8),
             selection_border: Color::hex(0x8fa2ea),
@@ -541,29 +549,28 @@ impl StreamglassPalette {
             row_a: Color::hex(0xffffff),
             row_b: Color::hex(0xf6f6f8),
             row_hover: Color::hex(0xececf0),
-            q_get: Color::hex(0x188a5a),
-            q_ok: Color::hex(0x188a5a),
-            q_post: Color::hex(0xa8680f),
-            q_warn: Color::hex(0xa8680f),
-            q_put: Color::hex(0x3f5fe0),
-            q_delete: Color::hex(0xc93a37),
-            // `--q-on-accent` is not redefined for light, so it stays #fff.
+            q_get: Color::hex(0x136c47),
+            q_ok: Color::hex(0x136c47),
+            q_post: Color::hex(0x87530c),
+            q_warn: Color::hex(0x87530c),
+            q_put: Color::hex(0x2b4edd),
+            q_delete: Color::hex(0xaa312e),
             q_on_accent: Color::WHITE,
-            signal_online: Color::hex(0x76bd8b),
+            signal_online: Color::hex(0x187a4a),
             tls_warning_fallback: Color::hex(0xb7791f),
-            event_gap_long: Color::hex(0xd9a441),
+            event_gap_long: Color::hex(0x7b5919),
             timing: TimingColors {
-                connect: Color::hex(0x8f8cff),
-                tls: Color::hex(0xc58cf0),
-                request: Color::hex(0x6fb7a8),
+                connect: Color::hex(0x5b57d6),
+                tls: Color::hex(0x8c47c2),
+                request: Color::hex(0x2f7d6e),
                 server: accent,
-                download: Color::hex(0x76bd8b),
-                paused: Color::hex(0xd9a441),
+                download: Color::hex(0x1d7f4e),
+                paused: Color::hex(0x9a6200),
             },
             stage: StageColors {
                 request: Color::hex(0x1f63c6),
-                response: Color::hex(0x1d7f4e),
-                event: Color::hex(0x9a6200),
+                response: Color::hex(0x136c47),
+                event: Color::hex(0x87530c),
             },
             stage_border_base: DARK_STAGES,
             highlight: HighlightColors {
@@ -576,11 +583,11 @@ impl StreamglassPalette {
             assertion_pass: Color::hex(0x246c40),
             picker_ok: Color::hex(0x8acba4),
             picker_warn: Color::hex(0xe0b155),
-            lab_diff_removed: Color::hex(0xb66969),
-            lab_diff_added: Color::hex(0x65a887),
+            lab_diff_removed: Color::hex(0x944848),
+            lab_diff_added: Color::hex(0x3b6852),
             qr_foreground: Color::BLACK,
             qr_background: Color::WHITE,
-            window_background: Color::hex(0x17191e),
+            window_background: Color::hex(0xf8f8fa),
             syntax: SyntaxColors {
                 key: Color::hex(0x0451a5),
                 string: Color::hex(0xa31515),
@@ -615,6 +622,18 @@ impl StreamglassPalette {
             HttpMethodTone::Put => self.q_put,
             HttpMethodTone::Delete => self.q_delete,
             HttpMethodTone::Other => self.muted,
+        }
+    }
+
+    /// Method color that maintains contrast on a selected row (`selection` / `traffic_selection`).
+    #[must_use]
+    pub fn method_color_selected(&self, method: &str) -> Color {
+        match HttpMethodTone::from_method(method) {
+            HttpMethodTone::Get => self.selection_get,
+            HttpMethodTone::Post => self.selection_post,
+            HttpMethodTone::Put => self.selection_put,
+            HttpMethodTone::Delete => self.selection_danger,
+            HttpMethodTone::Other => self.selection_muted,
         }
     }
 
@@ -715,10 +734,10 @@ impl StreamglassPalette {
         self.accent.mix(self.line, 75.0)
     }
 
-    /// Keyboard focus ring color (accent at 55% so it reads on both light and dark surfaces).
+    /// Keyboard focus ring color (full accent, matching gpui-component rings).
     #[must_use]
     pub fn focus_ring(&self) -> Color {
-        self.accent.mix(Color::TRANSPARENT, 55.0)
+        self.accent
     }
 
     /// Soft inner top highlight used on glass/raised surfaces (white in dark, white in light).
@@ -944,8 +963,8 @@ pub mod typography {
     pub const COLUMN_HEADING: f32 = 11.0;
     pub const CELL_PATH: f32 = 12.0;
     pub const CELL_HOST: f32 = 11.0;
-    pub const CELL_METHOD: f32 = 10.0;
-    pub const CELL_TIME: f32 = 10.0;
+    pub const CELL_METHOD: f32 = 11.0;
+    pub const CELL_TIME: f32 = 11.0;
     pub const TOOLBAR_LABEL: f32 = 11.5;
     pub const STATUS_ADDRESS: f32 = 11.0;
     pub const BADGE: f32 = 11.0;
@@ -953,9 +972,9 @@ pub mod typography {
     pub const PALETTE_INPUT: f32 = 13.0;
     pub const ONBOARDING_H2: f32 = 17.0;
     pub const INSPECTOR_TAB: f32 = 11.0;
-    pub const INSPECTOR_PILL: f32 = 10.0;
+    pub const INSPECTOR_PILL: f32 = 11.0;
     pub const CONTEXT_MENU: f32 = 11.0;
-    pub const FOOTER_CHIP: f32 = 10.0;
+    pub const FOOTER_CHIP: f32 = 11.0;
     pub const BANNER: f32 = 11.0;
     pub const ABOUT_TITLE: f32 = 20.0;
     pub const CODE: f32 = 12.0;
@@ -974,13 +993,27 @@ pub mod metrics {
     pub const WINDOW_HEADER_HEIGHT: f32 = 46.0;
     pub const PANE_TITLE_HEIGHT: f32 = 38.0;
     pub const FOOTER_HEIGHT: f32 = 26.0;
-    pub const COLUMN_HEADING_HEIGHT: f32 = 26.0;
-    /// Traffic row: td padding 3px + 12px text, about 26px.
-    pub const ROW_HEIGHT: f32 = 26.0;
+    pub const COLUMN_HEADING_HEIGHT: f32 = 29.0;
+    /// Standard control heights (24 / 28 / 32).
+    pub const CONTROL_SM: f32 = 24.0;
+    pub const CONTROL_MD: f32 = 28.0;
+    pub const CONTROL_LG: f32 = 32.0;
+    /// Inline action buttons inside compact sidebar rows.
+    pub const ROW_ACTION_SIZE: f32 = 22.0;
+    /// Standard icon sizes (12 / 14 / 16).
+    pub const ICON_SM: f32 = 12.0;
+    pub const ICON_MD: f32 = 14.0;
+    pub const ICON_LG: f32 = 16.0;
+    /// Unified badge and pill height.
+    pub const BADGE_HEIGHT: f32 = 18.0;
+    /// Dense row height (e.g. domain tree nodes).
+    pub const ROW_HEIGHT_DENSE: f32 = 24.0;
+    /// Default row height.
+    pub const ROW_HEIGHT: f32 = 28.0;
     pub const RULE_ROW_HEIGHT: f32 = 26.0;
     pub const PAUSED_ROW_HEIGHT: f32 = 34.0;
     pub const NAV_ROW_MIN_HEIGHT: f32 = 28.0;
-    pub const DOMAIN_ROW_MIN_HEIGHT: f32 = 28.0;
+    pub const DOMAIN_ROW_MIN_HEIGHT: f32 = 24.0;
     /// `domain-tree.css:6` node rows.
     pub const DOMAIN_NODE_MIN_HEIGHT: f32 = 24.0;
     pub const PALETTE_INPUT_HEIGHT: f32 = 42.0;
@@ -992,10 +1025,10 @@ pub mod metrics {
     pub const STATUS_CAPSULE_MAX_WIDTH: f32 = 720.0;
     pub const STATUS_DOT: f32 = 9.0;
     pub const FILTER_CONTROL_HEIGHT: f32 = 28.0;
-    pub const ICON_BUTTON: f32 = 27.0;
+    pub const ICON_BUTTON: f32 = 24.0;
     pub const ICON: f32 = 16.0;
     pub const CAPTURE_ICON: f32 = 17.0;
-    pub const QUICK_FILTER_SCROLL_WIDTH: f32 = 20.0;
+    pub const QUICK_FILTER_SCROLL_WIDTH: f32 = 24.0;
     pub const SAVED_FILTER_MAX_WIDTH: f32 = 140.0;
     pub const FILTER_END_MIN_WIDTH: f32 = 100.0;
     pub const FILTER_END_MAX_WIDTH: f32 = 180.0;
@@ -1039,8 +1072,7 @@ pub mod metrics {
     pub const COLUMN_WIDTH_MIN: u32 = 48;
     pub const COLUMN_WIDTH_MAX: u32 = 900;
     pub const REQUEST_COLUMN_MIN: f32 = 320.0;
-    pub const ACTIONS_COLUMN_WIDTH: f32 = 62.0;
-    pub const COLUMN_RESIZER_WIDTH: f32 = 7.0;
+    pub const COLUMN_RESIZER_WIDTH: f32 = 8.0;
     pub const COLUMN_RESIZE_KEY_STEP: u32 = 10;
     pub const ROW_OVERSCAN: usize = 20;
     pub const COLUMN_MENU_WIDTH: f32 = 255.0;
@@ -1104,34 +1136,34 @@ pub mod radii {
 
 /// Animation durations in milliseconds; all are skipped under reduced motion.
 pub mod motion {
-    pub const DIALOG_IN_MS: u64 = 200;
-    pub const TOAST_IN_MS: u64 = 220;
-    pub const ROW_FLASH_MS: u64 = 500;
+    pub const DIALOG_IN_MS: u64 = 180;
+    pub const TOAST_IN_MS: u64 = 180;
+    pub const ROW_FLASH_MS: u64 = 350;
+    pub const ROW_FLASH_MAX_FPS: f32 = 30.0;
     pub const THEME_SWITCH_MS: u64 = 320;
-    pub const INSPECTOR_POSITION_MS: u64 = 260;
-    pub const DETAILS_MS: u64 = 220;
-    pub const SIDEBAR_MS: u64 = 200;
-    pub const SIDEBAR_FADE_MS: u64 = 220;
+    pub const DETAILS_MS: u64 = 140;
+    pub const SIDEBAR_MS: u64 = 180;
+    pub const SIDEBAR_OUT_MS: u64 = 140;
     pub const SSE_PULSE_MS: u64 = 1600;
-    pub const ANIMATED_HEIGHT_MS: u64 = 200;
+    pub const PULSE_BUSY_MS: u64 = 900;
     pub const TOAST_LIFETIME_MS: u64 = 5000;
+    pub const TOAST_ACTION_LIFETIME_MS: u64 = 8000;
+    pub const EXPAND_IN_MS: u64 = 180;
+    pub const EXPAND_OUT_MS: u64 = 140;
+    pub const HOVER_INTENT_MS: u64 = 140;
     pub const SEARCH_DEBOUNCE_MS: u64 = 250;
     /// Delay after starting a user-initiated search before showing a quiet searching indicator.
     pub const SEARCH_INDICATOR_DELAY_MS: u64 = 250;
-    /// Hover / press feedback on small controls.
+    /// Chevrons, tab underline and small state changes.
     pub const FAST_MS: u64 = 120;
-    /// Popovers, menus and dropdowns appearing.
-    pub const MENU_IN_MS: u64 = 160;
-    /// Panel content swaps (tab changes, inspector record changes).
-    pub const CONTENT_SWAP_MS: u64 = 180;
+    /// Popovers, menus and dropdowns appearing (matches the component library).
+    pub const MENU_IN_MS: u64 = 150;
+    /// Panel content swaps (tab changes, tool/section switches, inspector record changes).
+    pub const CONTENT_SWAP_MS: u64 = 140;
     /// Entrance slide distance for menus/popovers (px).
     pub const MENU_SLIDE_PX: f32 = 4.0;
     /// Entrance slide distance for dialogs/toasts (px).
     pub const DIALOG_SLIDE_PX: f32 = 8.0;
-    /// Per-item delay for staggered list entrances (capped at [`STAGGER_MAX_ITEMS`] items).
-    pub const STAGGER_MS: u64 = 28;
-    /// Items beyond this index enter together with the last staggered one.
-    pub const STAGGER_MAX_ITEMS: usize = 8;
     /// Exit (fade-out) duration; shorter than the matching entrance so closing feels snappy.
     pub const EXIT_MS: u64 = 120;
 }
@@ -1228,14 +1260,14 @@ impl WindowKind {
             },
             Self::Breakpoints => WindowSpec {
                 min_size: Some((600.0, 400.0)),
-                ..aux(1040.0, 760.0, "Breakpoint rules")
+                ..aux(1100.0, 760.0, "Breakpoint rules")
             },
             Self::Scripts => WindowSpec {
                 min_size: Some((600.0, 400.0)),
-                ..aux(1040.0, 820.0, "JavaScript rules")
+                ..aux(1100.0, 820.0, "JavaScript rules")
             },
             Self::Paused => WindowSpec {
-                min_size: Some((600.0, 400.0)),
+                min_size: Some((720.0, 560.0)),
                 ..aux(1400.0, 900.0, "Breakpoints")
             },
             Self::Settings => aux(860.0, 700.0, "Settings"),
@@ -1417,7 +1449,7 @@ pub fn sync_component_theme(theme: &mut Theme, p: &StreamglassPalette, mono_font
     c.background = hsla(p.bg);
     c.foreground = hsla(p.text);
     c.border = hsla(p.line);
-    c.input = hsla(p.line_strong);
+    c.input = hsla(p.control_border);
     c.ring = hsla(p.accent);
     c.caret = hsla(p.accent);
     c.selection = hsla(p.selection);
@@ -1428,12 +1460,12 @@ pub fn sync_component_theme(theme: &mut Theme, p: &StreamglassPalette, mono_font
     c.accent_foreground = hsla(p.text);
     c.muted = hsla(p.raised);
     c.muted_foreground = hsla(p.muted);
-    c.popover = hsla(p.panel);
+    c.popover = hsla(p.raised);
     c.popover_foreground = hsla(p.text);
 
     c.primary = hsla(p.accent);
     c.primary_hover = hsla(p.primary_hover());
-    c.primary_active = hsla(p.primary_hover());
+    c.primary_active = hsla(p.accent.mix(p.text, 72.0));
     c.primary_foreground = hsla(p.q_on_accent);
     c.secondary = hsla(p.raised);
     c.secondary_hover = hsla(p.hover);
@@ -1441,7 +1473,7 @@ pub fn sync_component_theme(theme: &mut Theme, p: &StreamglassPalette, mono_font
     c.secondary_foreground = hsla(p.text);
     c.button_primary = hsla(p.accent);
     c.button_primary_hover = hsla(p.primary_hover());
-    c.button_primary_active = hsla(p.primary_hover());
+    c.button_primary_active = hsla(p.accent.mix(p.text, 72.0));
     c.button_primary_foreground = hsla(p.q_on_accent);
 
     c.danger = hsla(p.danger);
@@ -1505,10 +1537,11 @@ pub fn sync_component_theme(theme: &mut Theme, p: &StreamglassPalette, mono_font
     c.scrollbar_thumb_hover = hsla(p.scrollbar_thumb(1));
     c.drag_border = hsla(p.accent);
     c.drop_target = hsla(p.drop_target_fill());
-    c.switch = hsla(p.line_strong);
+    c.switch = hsla(p.control_border);
+    c.switch_thumb = hsla(p.switch_thumb);
     c.progress_bar = hsla(p.accent);
     c.slider_bar = hsla(p.accent);
-    c.slider_thumb = hsla(p.q_on_accent);
+    c.slider_thumb = hsla(p.switch_thumb);
     c.skeleton = hsla(p.raised);
 }
 
@@ -1582,10 +1615,57 @@ mod tests {
         assert_eq!(p.selection.to_hex_string(), "#d5ddfa");
         assert_eq!(p.traffic_selection.to_hex_string(), "#d0dafa");
         assert_eq!(p.q_on_accent, Color::WHITE);
+        assert_eq!(p.q_get.to_hex_string(), "#136c47");
+        assert_eq!(p.q_post.to_hex_string(), "#87530c");
+        assert_eq!(p.danger.to_hex_string(), "#aa312e");
+        assert_eq!(p.accent.to_hex_string(), "#2b4edd");
+        assert_eq!(p.event_gap_long.to_hex_string(), "#7b5919");
+        assert_eq!(p.signal_online.to_hex_string(), "#187a4a");
         assert_eq!(p.stage.request.to_hex_string(), "#1f63c6");
         // Borders keep the dark stage colors in both themes.
         assert_eq!(p.stage_border_base, StreamglassPalette::dark().stage);
         assert_eq!(p.assertion_pass.to_hex_string(), "#246c40");
+    }
+
+    #[test]
+    fn updated_tokens_meet_wcag_targets() {
+        let dark = StreamglassPalette::dark();
+        assert_eq!(dark.q_on_accent.to_hex_string(), "#0f1012");
+        assert!(dark.q_on_accent.contrast_ratio(dark.accent) >= 4.5);
+        assert!(dark.q_on_accent.contrast_ratio(dark.danger) >= 4.5);
+        assert_ne!(dark.switch_thumb, Color::BLACK);
+        assert_eq!(dark.focus_ring(), dark.accent);
+
+        for p in [dark, StreamglassPalette::light()] {
+            for surface in [p.bg, p.panel, p.raised] {
+                let ratio = p.control_border.contrast_ratio(surface);
+                assert!(
+                    ratio >= 3.0,
+                    "{:?} control_border on {surface:?}: {ratio}",
+                    p.mode
+                );
+            }
+            assert!(p.q_on_accent.contrast_ratio(p.accent) >= 4.5);
+            assert!(p.q_on_accent.contrast_ratio(p.danger) >= 4.5);
+            assert!(p.q_get.contrast_ratio(p.bg) >= 4.5);
+            assert!(p.q_post.contrast_ratio(p.bg) >= 4.5);
+            assert!(p.danger.contrast_ratio(p.bg) >= 4.5);
+            assert!(p.event_gap_long.contrast_ratio(p.panel) >= 4.5);
+            assert!(p.signal_online.contrast_ratio(p.panel) >= 4.5);
+            assert_eq!(p.focus_ring(), p.accent);
+        }
+
+        let light = StreamglassPalette::light();
+        for seg in [
+            light.timing.connect,
+            light.timing.tls,
+            light.timing.request,
+            light.timing.server,
+            light.timing.download,
+            light.timing.paused,
+        ] {
+            assert!(seg.contrast_ratio(light.panel) >= 3.0);
+        }
     }
 
     #[test]
@@ -1650,6 +1730,9 @@ mod tests {
         assert_eq!(WindowKind::Settings.spec().height, 700.0);
         assert_eq!(WindowKind::ConnectDevice.spec().height, 760.0);
         assert_eq!(WindowKind::Tools.spec().width, 1100.0);
+        assert_eq!(WindowKind::Breakpoints.spec().width, 1100.0);
+        assert_eq!(WindowKind::Scripts.spec().width, 1100.0);
+        assert_eq!(WindowKind::Paused.spec().min_size, Some((720.0, 560.0)));
         let about = WindowKind::About.spec();
         assert!(!about.resizable && !about.minimizable);
         assert_eq!(about.traffic_light, (16.0, 16.0));

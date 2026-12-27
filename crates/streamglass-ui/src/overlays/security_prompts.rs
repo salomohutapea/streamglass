@@ -6,14 +6,14 @@
 //! device (which shows the request inline), the device editor, the tour or the walkthrough is
 //! open (`App.tsx`). Neither prompt closes on a backdrop click.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::zoom::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{FocusTrapElement as _, FocusableExt as _};
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, FontWeight, Global, InteractiveElement as _,
@@ -25,9 +25,88 @@ use streamglass_core::LanPendingRequest;
 use super::OverlayHost;
 use crate::bridge::{ApprovalDecision, ApprovalRequest};
 use crate::components::focus_ring_shadow;
-use crate::state::{ActiveOverlay, AppStore, ClosingSecurityPromptKind, WindowRegistry};
+use crate::state::{
+    ActiveOverlay, AppStore, ClosingSecurityPromptKind, StoreEvent, WindowRegistry,
+};
 use crate::theme::{WindowKind, metrics, radii, space, typography};
 use crate::windows::ui;
+
+/// Inert cooldown on Allow and Deny whenever a new prompt appears, preventing accidental
+/// double-clicks from acting on the next queued request.
+pub const PROMPT_GUARD_MS: u64 = 500;
+
+/// Tracks when the currently displayed prompt first appeared so both UI and action handlers
+/// keep Allow and Deny inert for [`PROMPT_GUARD_MS`].
+#[derive(Debug, Default)]
+pub struct PromptGuard {
+    key: Option<String>,
+    shown_at: Option<Instant>,
+}
+
+impl Global for PromptGuard {}
+
+impl PromptGuard {
+    /// Observe the currently displayed prompt key. Returns remaining cooldown when a new prompt
+    /// appears or is still inside its inert window.
+    pub fn observe(&mut self, key: Option<&str>, now: Instant) -> Option<Duration> {
+        let guard = Duration::from_millis(PROMPT_GUARD_MS);
+        match key {
+            None => {
+                self.key = None;
+                self.shown_at = None;
+                None
+            }
+            Some(k) => {
+                if self.key.as_deref() != Some(k) {
+                    self.key = Some(k.to_string());
+                    self.shown_at = Some(now);
+                    return Some(guard);
+                }
+                let shown = self.shown_at.unwrap_or(now);
+                let elapsed = now.saturating_duration_since(shown);
+                if elapsed >= guard {
+                    None
+                } else {
+                    Some(guard - elapsed)
+                }
+            }
+        }
+    }
+
+    /// Returns whether an action for `key` is permitted at `now`. Keys not currently displayed
+    /// in the main-window modal (for example inline controls in Connect a device) are allowed.
+    #[must_use]
+    pub fn can_decide(&self, key: &str, now: Instant) -> bool {
+        if self.key.as_deref() != Some(key) {
+            return true;
+        }
+        let Some(shown) = self.shown_at else {
+            return true;
+        };
+        now.saturating_duration_since(shown) >= Duration::from_millis(PROMPT_GUARD_MS)
+    }
+}
+
+pub(crate) fn approval_guard_key(id: &str) -> String {
+    format!("approval:{id}")
+}
+
+pub(crate) fn lan_guard_key(address: &str) -> String {
+    format!("lan:{address}")
+}
+
+/// Update the global prompt guard for the currently displayed modal key and return remaining wait.
+pub(crate) fn observe_prompt_guard(key: Option<&str>, cx: &mut App) -> Option<Duration> {
+    cx.default_global::<PromptGuard>()
+        .observe(key, Instant::now())
+}
+
+/// Returns whether the displayed prompt key is still inside its 500ms inert window.
+#[must_use]
+pub(crate) fn is_cooling_down(key: &str, cx: &App) -> bool {
+    cx.try_global::<PromptGuard>()
+        .is_some_and(|g| !g.can_decide(key, Instant::now()))
+}
 
 /// Whether the main-window LAN prompt is hidden because another surface owns the decision.
 #[must_use]
@@ -45,6 +124,16 @@ pub fn lan_suppressed<H: Copy + PartialEq>(
         )
 }
 
+/// Whether `req` was dismissed with Esc and has not had a newer connection attempt since.
+#[must_use]
+pub fn is_lan_dismissed(req: &LanPendingRequest, dismissed: &HashMap<String, (u64, f64)>) -> bool {
+    dismissed
+        .get(&req.address)
+        .is_some_and(|&(attempts, last_seen)| {
+            req.attempts <= attempts && req.last_seen <= last_seen
+        })
+}
+
 /// Waiting (not denied) LAN requests, oldest first.
 #[must_use]
 pub fn waiting_lan(requests: &[LanPendingRequest]) -> Vec<&LanPendingRequest> {
@@ -59,7 +148,9 @@ pub fn pending_lan(store: &AppStore) -> Option<&LanPendingRequest> {
     if store.lan_prompt_suppressed() {
         return None;
     }
-    waiting_lan(&store.snapshot.lan_requests).into_iter().next()
+    waiting_lan(&store.snapshot.lan_requests)
+        .into_iter()
+        .find(|req| !is_lan_dismissed(req, &store.dismissed_lan))
 }
 
 /// Formats `"N connection(s) refused so far"`.
@@ -71,10 +162,28 @@ pub fn refusals(count: u64) -> String {
     )
 }
 
-/// Seconds until an approval auto-denies.
+/// Seconds until an approval auto-denies, rounded up so `"0:00"` appears only when expired.
 #[must_use]
 pub fn seconds_left(expires_at_ms: i64, now_ms: i64) -> i64 {
-    ((expires_at_ms - now_ms) / 1000).max(0)
+    let remaining = expires_at_ms - now_ms;
+    if remaining <= 0 {
+        0
+    } else {
+        (remaining + 999) / 1000
+    }
+}
+
+/// Format a countdown in `M:SS` form (e.g. `119 -> "1:59"`, `9 -> "0:09"`).
+#[must_use]
+pub fn format_countdown(seconds: i64) -> String {
+    let s = seconds.max(0);
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Whether an approval that vanished from the pending list should show an expiration toast.
+#[must_use]
+pub fn should_toast_expired(locally_decided: bool, expires_at_ms: i64, now_ms: i64) -> bool {
+    !locally_decided && expires_at_ms <= now_ms
 }
 
 /// Escapes invisible and bidirectional control characters as `\uXXXX`.
@@ -119,7 +228,7 @@ pub fn visible_line(text: &str) -> String {
         .collect()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -221,23 +330,75 @@ fn should_block_allow_key(key: &str, modified: bool, cx: &App) -> bool {
         })
 }
 
-/// Ids/addresses with a decision in flight.
+/// Ids/addresses with a decision in flight, storing which button was pressed.
 #[derive(Default)]
-struct PromptBusy(HashSet<String>);
+struct PromptBusy(HashMap<String, ApprovalDecision>);
 impl Global for PromptBusy {}
 
-/// Returns whether a security prompt or LAN decision is currently in flight for `key`.
+/// Approval ids decided locally in this session so expiration toasts only fire on timeouts.
+#[derive(Default)]
+struct LocallyDecidedApprovals(HashSet<String>);
+impl Global for LocallyDecidedApprovals {}
+
+pub(crate) fn take_locally_decided(id: &str, cx: &mut App) -> bool {
+    cx.try_global::<LocallyDecidedApprovals>()
+        .is_some_and(|s| s.0.contains(id))
+        && cx.global_mut::<LocallyDecidedApprovals>().0.remove(id)
+}
+
+/// Returns the in-flight decision for `key`, if any.
 #[must_use]
-pub(crate) fn is_busy(key: &str, cx: &App) -> bool {
+pub(crate) fn busy_decision(key: &str, cx: &App) -> Option<ApprovalDecision> {
     cx.try_global::<PromptBusy>()
-        .is_some_and(|b| b.0.contains(key))
+        .and_then(|b| b.0.get(key).copied())
+}
+
+/// Hide a LAN device prompt until that device sends another attempt (without allowing or denying).
+pub fn dismiss_lan_prompt(req: LanPendingRequest, cx: &mut App) {
+    let reduce = cx.reduce_motion();
+    let store = crate::store(cx);
+    let closing_gen = store.update(cx, |s, cx| {
+        let waiting = waiting_lan(&s.snapshot.lan_requests)
+            .into_iter()
+            .filter(|r| !is_lan_dismissed(r, &s.dismissed_lan))
+            .count()
+            .saturating_sub(1);
+        let device_name = s
+            .device_names
+            .get(&req.address)
+            .filter(|n| **n != req.address)
+            .cloned();
+        let expiry = s.snapshot.settings.settings.lan_device_expiry;
+        s.dismiss_lan(req.address.clone(), req.attempts, req.last_seen);
+        let g = s.begin_closing_prompt(
+            ClosingSecurityPromptKind::Lan {
+                request: req,
+                device_name,
+                waiting,
+                expiry,
+            },
+            reduce,
+        );
+        // The window manager watches this to raise the window again on the next attempt.
+        cx.emit(StoreEvent::Changed);
+        cx.notify();
+        g
+    });
+    if let Some(closing_gen) = closing_gen {
+        super::host::schedule_finish_closing_prompt(closing_gen, cx);
+    }
 }
 
 /// Resolve an MCP approval in the engine and drop it locally on success.
 pub fn decide_approval(id: String, decision: ApprovalDecision, cx: &mut App) {
-    if !cx.default_global::<PromptBusy>().0.insert(id.clone()) {
+    if is_cooling_down(&approval_guard_key(&id), cx) {
         return;
     }
+    let busy = cx.default_global::<PromptBusy>();
+    if busy.0.contains_key(&id) {
+        return;
+    }
+    busy.0.insert(id.clone(), decision);
     let bridge = crate::bridge(cx);
     let task = cx.background_executor().spawn({
         let id = id.clone();
@@ -249,6 +410,7 @@ pub fn decide_approval(id: String, decision: ApprovalDecision, cx: &mut App) {
             cx.default_global::<PromptBusy>().0.remove(&id);
             let reduce = cx.reduce_motion();
             let store = crate::store(cx);
+            let ok = result.is_ok();
             let (closing_gen, remaining_empty) = store.update(cx, |s, cx| {
                 let mut closing_gen = None;
                 match result {
@@ -270,6 +432,9 @@ pub fn decide_approval(id: String, decision: ApprovalDecision, cx: &mut App) {
             if remaining_empty {
                 clear_auto_activation_guard(cx);
             }
+            if ok {
+                cx.default_global::<LocallyDecidedApprovals>().0.insert(id);
+            }
             if let Some(closing_gen) = closing_gen {
                 super::host::schedule_finish_closing_prompt(closing_gen, cx);
             }
@@ -280,9 +445,14 @@ pub fn decide_approval(id: String, decision: ApprovalDecision, cx: &mut App) {
 
 /// Allow or deny a LAN device in the engine and update local state on success.
 pub fn decide_lan(address: String, decision: ApprovalDecision, cx: &mut App) {
-    if !cx.default_global::<PromptBusy>().0.insert(address.clone()) {
+    if is_cooling_down(&lan_guard_key(&address), cx) {
         return;
     }
+    let busy = cx.default_global::<PromptBusy>();
+    if busy.0.contains_key(&address) {
+        return;
+    }
+    busy.0.insert(address.clone(), decision);
     let bridge = crate::bridge(cx);
     let task = cx.background_executor().spawn({
         let address = address.clone();
@@ -313,17 +483,19 @@ pub fn decide_lan(address: String, decision: ApprovalDecision, cx: &mut App) {
                                 waiting: waiting_lan(&s.snapshot.lan_requests)
                                     .len()
                                     .saturating_sub(1),
-                                expiry: s.snapshot.lan_device_ttl_seconds > 0,
+                                expiry: s.snapshot.settings.settings.lan_device_expiry,
                             }
                         });
                         if decision == ApprovalDecision::Allow {
                             s.snapshot.lan_requests.retain(|r| r.address != address);
+                            s.dismissed_lan.remove(&address);
                         } else {
                             for req in &mut s.snapshot.lan_requests {
                                 if req.address == address {
                                     req.denied = true;
                                 }
                             }
+                            s.dismissed_lan.remove(&address);
                         }
                         if let Some(kind) = resolved {
                             closing_gen = s.begin_closing_prompt(kind, reduce);
@@ -393,13 +565,12 @@ impl OverlayHost {
             .into_any_element()
     }
 
-    fn prompt_head(glyph: IconName, kind: &str, title: &str, cx: &App) -> Div {
+    fn prompt_head(glyph: IconName, kind: &str, title: &str, waiting: usize, cx: &App) -> Div {
         let p = ui::palette(cx);
         div()
             .flex()
             .gap(px(space::LG))
             .items_start()
-            // `.approval-head`: hairline under it; same 20px inset as the confirm dialog.
             .px(px(space::XXL))
             .py(px(space::XL))
             .border_b_1()
@@ -413,20 +584,43 @@ impl OverlayHost {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(ui::icon(glyph, 18.0, p.q_warn)),
+                    .child(ui::icon(glyph, 16.0, p.q_warn)),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_1()
                     .gap(px(space::XXS))
                     .min_w(px(0.0))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.q_warn.to_hsla())
-                            .child(SharedString::from(kind.to_uppercase())),
+                            .flex()
+                            .items_center()
+                            .gap(px(space::SM))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.q_warn.to_hsla())
+                                    .child(SharedString::from(kind.to_uppercase())),
+                            )
+                            .when(waiting > 0, |d| {
+                                d.child(
+                                    div()
+                                        .h(px(metrics::BADGE_HEIGHT))
+                                        .px(px(space::SM))
+                                        .rounded(px(radii::BADGE))
+                                        .bg(p.raised.to_hsla())
+                                        .border_1()
+                                        .border_color(p.line.to_hsla())
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(p.muted.to_hsla())
+                                        .child(SharedString::from(format!("1 of {}", waiting + 1))),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -438,18 +632,14 @@ impl OverlayHost {
     }
 
     /// Footer with a status line and the button pair: Deny (safe default) left, Allow right.
-    /// `urgent` tints the status (final seconds of an auto-deny countdown).
+    /// `urgent` tints the status (final seconds of an auto-deny countdown) without resizing text.
     fn prompt_foot(status: String, urgent: bool, deny: Button, allow: Button, cx: &App) -> Div {
         let p = ui::palette(cx);
-        let status = if urgent {
-            div()
-                .text_size(px(typography::BASE))
-                .text_color(p.q_warn.to_hsla())
-                .font_weight(FontWeight::MEDIUM)
-                .child(SharedString::from(status))
-        } else {
-            ui::muted(status, &p)
-        };
+        let status = div()
+            .text_size(px(typography::BASE))
+            .text_color(if urgent { p.q_warn } else { p.muted }.to_hsla())
+            .when(urgent, |d| d.font_weight(FontWeight::MEDIUM))
+            .child(SharedString::from(status));
         div()
             .flex()
             .items_center()
@@ -495,52 +685,75 @@ impl OverlayHost {
     ) -> AnyElement {
         let p = ui::palette(cx);
         let mono = ui::mono(cx);
-        let busy = closing || is_busy(&current.id, cx);
+        let guard_key = approval_guard_key(&current.id);
+        let cooldown = if closing {
+            false
+        } else {
+            if let Some(wait) = observe_prompt_guard(Some(&guard_key), cx) {
+                self.schedule_guard_wake(guard_key.clone(), wait, cx);
+            }
+            is_cooling_down(&guard_key, cx)
+        };
+        let decision_in_flight = if closing {
+            None
+        } else {
+            busy_decision(&current.id, cx)
+        };
+        let busy = decision_in_flight.is_some();
+        let inert = busy || cooldown;
         let (deny_id, allow_id, esc_id) =
             (current.id.clone(), current.id.clone(), current.id.clone());
         // `.approval-detail li`: `--raised` cards (5px radius, 7px 10px, 11px); multiline values
         // are code that scrolls after 180px.
-        let details = div().flex().flex_col().gap(px(space::XS)).children(
-            current
-                .details
-                .iter()
-                .enumerate()
-                .map(|(index, (label, value))| {
-                    let multiline = value.contains('\n');
-                    let value_el = div()
-                        .id(SharedString::from(format!(
-                            "approval-detail-{}-{index}",
-                            current.id
-                        )))
-                        .min_w(px(0.0))
-                        .flex_1()
-                        .child(SharedString::from(visible_text(value)));
-                    div()
-                        .flex()
-                        .gap(px(space::MD))
-                        .px(px(space::LG))
-                        .py(px(space::SM))
-                        .rounded(px(radii::CARD))
-                        .bg(p.raised.to_hsla())
-                        .text_size(px(11.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_color(p.muted.to_hsla())
-                                .child(SharedString::from(visible_line(label))),
-                        )
-                        .child(if multiline {
-                            value_el
-                                .font_family(mono.clone())
-                                .text_size(px(10.0))
-                                .whitespace_normal()
-                                .max_h(px(180.0))
-                                .overflow_y_scroll()
-                        } else {
-                            value_el
-                        })
-                }),
-        );
+        let details = div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(space::XS))
+            .children(
+                current
+                    .details
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (label, value))| {
+                        let multiline = value.contains('\n');
+                        let value_el = div()
+                            .id(SharedString::from(format!(
+                                "approval-detail-{}-{index}",
+                                current.id
+                            )))
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .child(SharedString::from(visible_text(value)));
+                        div()
+                            .flex()
+                            .gap(px(space::MD))
+                            .px(px(space::LG))
+                            .py(px(space::SM))
+                            .rounded(px(radii::CARD))
+                            .bg(p.raised.to_hsla())
+                            .text_size(px(11.0))
+                            .when(!label.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .w(px(64.0))
+                                        .flex_none()
+                                        .text_color(p.muted.to_hsla())
+                                        .child(SharedString::from(visible_line(label))),
+                                )
+                            })
+                            .child(if multiline {
+                                value_el
+                                    .font_family(mono.clone())
+                                    .text_size(px(11.0))
+                                    .whitespace_normal()
+                                    .max_h(px(180.0))
+                                    .overflow_y_scroll()
+                            } else {
+                                value_el
+                            })
+                    }),
+            );
         let body = div()
             .id(SharedString::from(format!("approval-body-{}", current.id)))
             .flex()
@@ -551,46 +764,61 @@ impl OverlayHost {
             .py(px(space::XL))
             .max_h(window.viewport_size().height * 0.55)
             .overflow_y_scroll()
-            .child(ui::callout(
-                "Your AI assistant (MCP client) asked for this. Allow only if you did.",
+            .child(div().flex_none().child(ui::callout(
+                "Allow only if you asked your AI assistant to do this.",
                 p.q_warn,
                 &p,
-            ))
+            )))
             .child(details)
             .when_some(current.source.clone(), |d, source| {
                 d.child(
                     div()
-                        .id(SharedString::from(format!(
-                            "approval-source-{}",
-                            current.id
-                        )))
-                        .max_h(px(180.0))
-                        .overflow_y_scroll()
-                        .p(px(space::MD))
-                        .rounded(px(radii::CARD))
-                        .bg(p.raised.to_hsla())
-                        .font_family(mono.clone())
-                        .text_size(px(11.0))
-                        .child(SharedString::from(visible_text(&source))),
+                        .flex()
+                        .flex_col()
+                        .flex_none()
+                        .gap(px(space::XS))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.muted.to_hsla())
+                                .child("Details"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "approval-source-{}",
+                                    current.id
+                                )))
+                                .max_h(px(180.0))
+                                .overflow_y_scroll()
+                                .p(px(space::MD))
+                                .rounded(px(radii::CARD))
+                                .bg(p.raised.to_hsla())
+                                .font_family(mono.clone())
+                                .text_size(px(11.0))
+                                .child(SharedString::from(visible_text(&source))),
+                        ),
                 )
-            })
-            .when(waiting > 0, |d| {
-                d.child(ui::muted(format!("+{waiting} waiting"), &p))
             });
         let left = seconds_left(current.expires_at_ms, now_ms());
         let foot = Self::prompt_foot(
-            format!("Auto-deny in {left}s"),
+            format!("Auto-deny in {}", format_countdown(left)),
             left <= 10,
             Button::new("approval-deny")
                 .px(px(14.0))
-                .label("Deny")
-                .disabled(busy)
+                .label(if decision_in_flight == Some(ApprovalDecision::Deny) {
+                    "Sending"
+                } else {
+                    "Deny"
+                })
+                .disabled(inert)
                 .focus_ring(false)
                 .when(!closing, |b| {
                     b.track_focus(&self.prompt_deny_focus)
                         .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
                 })
-                .when(!busy, |b| b.cursor_pointer())
+                .when(!inert && !closing, |b| b.cursor_pointer())
                 .when(!closing, |b| {
                     b.on_click(move |_, _, cx| {
                         decide_approval(deny_id.clone(), ApprovalDecision::Deny, cx)
@@ -598,19 +826,18 @@ impl OverlayHost {
                 }),
             Button::new("approval-allow")
                 .px(px(14.0))
-                .primary()
-                .label(if !closing && busy {
-                    "Sending…"
+                .label(if decision_in_flight == Some(ApprovalDecision::Allow) {
+                    "Sending"
                 } else {
                     "Allow"
                 })
-                .disabled(busy)
+                .disabled(inert)
                 .focus_ring(false)
                 .when(!closing, |b| {
                     b.track_focus(&self.prompt_allow_focus)
                         .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
                 })
-                .when(!busy, |b| b.cursor_pointer())
+                .when(!inert && !closing, |b| b.cursor_pointer())
                 .when(!closing, |b| {
                     b.on_click(move |event, _, cx| {
                         if should_ignore_allow_click(event, cx) {
@@ -626,6 +853,7 @@ impl OverlayHost {
                 IconName::Bot,
                 current.kind.label(),
                 &current.title,
+                waiting,
                 cx,
             ))
             .child(body)
@@ -652,9 +880,11 @@ impl OverlayHost {
                     .filter(|n| **n != req.address)
                     .cloned(),
                 waiting_lan(&s.snapshot.lan_requests)
-                    .len()
+                    .into_iter()
+                    .filter(|r| !is_lan_dismissed(r, &s.dismissed_lan))
+                    .count()
                     .saturating_sub(1),
-                s.snapshot.lan_device_ttl_seconds > 0,
+                s.snapshot.settings.settings.lan_device_expiry,
             )
         };
         self.render_lan_prompt_view(&req, name, waiting, expiry, false, window, cx)
@@ -684,12 +914,24 @@ impl OverlayHost {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = ui::palette(cx);
-        let busy = closing || is_busy(&req.address, cx);
-        let (deny_addr, allow_addr, esc_addr) = (
-            req.address.clone(),
-            req.address.clone(),
-            req.address.clone(),
-        );
+        let guard_key = lan_guard_key(&req.address);
+        let cooldown = if closing {
+            false
+        } else {
+            if let Some(wait) = observe_prompt_guard(Some(&guard_key), cx) {
+                self.schedule_guard_wake(guard_key.clone(), wait, cx);
+            }
+            is_cooling_down(&guard_key, cx)
+        };
+        let decision_in_flight = if closing {
+            None
+        } else {
+            busy_decision(&req.address, cx)
+        };
+        let busy = decision_in_flight.is_some();
+        let inert = busy || cooldown;
+        let (deny_addr, allow_addr, esc_req) =
+            (req.address.clone(), req.address.clone(), req.clone());
         let device = ui::card(&p)
             .bg(p.raised.to_hsla())
             .gap(px(space::XXS))
@@ -710,7 +952,7 @@ impl OverlayHost {
         let expiry_note = if expiry {
             " An approval lasts 24 hours."
         } else {
-            ""
+            " An approval lasts until you remove it in Settings → Proxy."
         };
         let body = div()
             .flex()
@@ -735,23 +977,24 @@ impl OverlayHost {
                         "Denied devices stay refused until you allow them in \
                          Settings → Proxy.{expiry_note}"
                     ))),
-            )
-            .when(waiting > 0, |d| {
-                d.child(ui::muted(format!("+{waiting} waiting"), &p))
-            });
+            );
         let foot = Self::prompt_foot(
-            "Refused until you decide".into(),
+            "Refused for now · Esc hides this".into(),
             false,
             Button::new("lan-deny")
                 .px(px(14.0))
-                .label("Deny")
-                .disabled(busy)
+                .label(if decision_in_flight == Some(ApprovalDecision::Deny) {
+                    "Sending"
+                } else {
+                    "Deny"
+                })
+                .disabled(inert)
                 .focus_ring(false)
                 .when(!closing, |b| {
                     b.track_focus(&self.prompt_deny_focus)
                         .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
                 })
-                .when(!busy, |b| b.cursor_pointer())
+                .when(!inert && !closing, |b| b.cursor_pointer())
                 .when(!closing, |b| {
                     b.on_click(move |_, _, cx| {
                         decide_lan(deny_addr.clone(), ApprovalDecision::Deny, cx)
@@ -759,19 +1002,18 @@ impl OverlayHost {
                 }),
             Button::new("lan-allow")
                 .px(px(14.0))
-                .primary()
-                .label(if !closing && busy {
-                    "Sending…"
+                .label(if decision_in_flight == Some(ApprovalDecision::Allow) {
+                    "Sending"
                 } else {
                     "Allow device"
                 })
-                .disabled(busy)
+                .disabled(inert)
                 .focus_ring(false)
                 .when(!closing, |b| {
                     b.track_focus(&self.prompt_allow_focus)
                         .focus_visible(|s| s.shadow(focus_ring_shadow(&p)))
                 })
-                .when(!busy, |b| b.cursor_pointer())
+                .when(!inert && !closing, |b| b.cursor_pointer())
                 .when(!closing, |b| {
                     b.on_click(move |event, _, cx| {
                         if should_ignore_allow_click(event, cx) {
@@ -787,6 +1029,7 @@ impl OverlayHost {
                 IconName::Smartphone,
                 "New device",
                 "A device wants to use this proxy",
+                waiting,
                 cx,
             ))
             .child(body)
@@ -794,7 +1037,7 @@ impl OverlayHost {
         self.prompt_frame(
             dialog,
             closing,
-            move |cx| decide_lan(esc_addr.clone(), ApprovalDecision::Deny, cx),
+            move |cx| dismiss_lan_prompt(esc_req.clone(), cx),
             cx,
         )
     }
@@ -859,8 +1102,12 @@ mod tests {
     fn copy_helpers() {
         assert_eq!(refusals(1), "1 connection refused so far");
         assert_eq!(refusals(3), "3 connections refused so far");
-        assert_eq!(seconds_left(10_500, 1_000), 9);
+        assert_eq!(seconds_left(10_500, 1_000), 10);
+        assert_eq!(seconds_left(10_000, 1_000), 9);
         assert_eq!(seconds_left(0, 1_000), 0);
+        assert_eq!(format_countdown(119), "1:59");
+        assert_eq!(format_countdown(9), "0:09");
+        assert_eq!(format_countdown(0), "0:00");
         assert_eq!(visible_text("a\u{202e}b\nc"), "a\\u202eb\nc");
         assert_eq!(
             visible_line("a\u{202e}b\nc\td\re"),
@@ -925,5 +1172,63 @@ mod tests {
         assert!(!guard.is_active(t0));
         assert!(!guard.should_ignore_allow_click(&space_click, t0));
         assert!(guard.should_ignore_allow_click(&enter_click, t0));
+    }
+
+    #[test]
+    fn prompt_guard_disables_new_and_queued_prompts_for_500ms() {
+        let mut guard = PromptGuard::default();
+        let t0 = Instant::now();
+        assert!(guard.can_decide("approval:inline", t0));
+
+        assert_eq!(
+            guard.observe(Some("approval:a"), t0),
+            Some(Duration::from_millis(PROMPT_GUARD_MS))
+        );
+        assert!(!guard.can_decide("approval:a", t0));
+        assert!(!guard.can_decide("approval:a", t0 + Duration::from_millis(499)));
+        assert!(guard.can_decide("approval:a", t0 + Duration::from_millis(500)));
+        assert_eq!(
+            guard.observe(Some("approval:a"), t0 + Duration::from_millis(500)),
+            None
+        );
+
+        // Next queued prompt resets the 500ms window immediately.
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            guard.observe(Some("approval:b"), t1),
+            Some(Duration::from_millis(PROMPT_GUARD_MS))
+        );
+        assert!(!guard.can_decide("approval:b", t1 + Duration::from_millis(200)));
+        assert!(guard.can_decide("approval:b", t1 + Duration::from_millis(500)));
+        assert_eq!(guard.observe(None, t1 + Duration::from_secs(1)), None);
+        assert!(guard.can_decide("approval:b", t1));
+    }
+
+    #[test]
+    fn dismissed_lan_stays_hidden_until_next_attempt() {
+        let mut store = AppStore::default();
+        store.snapshot.lan_requests = vec![lan("192.0.2.5", 10.0, false)];
+        assert_eq!(pending_lan(&store).unwrap().address, "192.0.2.5");
+
+        store.dismiss_lan("192.0.2.5".into(), 1, 10.0);
+        assert!(pending_lan(&store).is_none());
+
+        // Same attempt stays hidden.
+        store.snapshot.lan_requests[0].attempts = 1;
+        store.snapshot.lan_requests[0].last_seen = 10.0;
+        assert!(pending_lan(&store).is_none());
+
+        // Next attempt re-shows the prompt.
+        store.snapshot.lan_requests[0].attempts = 2;
+        store.snapshot.lan_requests[0].last_seen = 20.0;
+        assert_eq!(pending_lan(&store).unwrap().address, "192.0.2.5");
+    }
+
+    #[test]
+    fn expired_toast_only_fires_without_local_decision() {
+        assert!(should_toast_expired(false, 1000, 1000));
+        assert!(should_toast_expired(false, 999, 1000));
+        assert!(!should_toast_expired(false, 1001, 1000));
+        assert!(!should_toast_expired(true, 999, 1000));
     }
 }

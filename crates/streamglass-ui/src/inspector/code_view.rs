@@ -22,8 +22,8 @@ use gpui_kit::component::{Icon, Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, EventEmitter,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    Render, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, WeakEntity, Window, div, point, pulsating_between, size,
 };
 
@@ -449,22 +449,23 @@ impl CodeViewer {
 }
 
 impl Render for CodeViewer {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ActiveStreamglassTheme::palette(cx);
         let fill = self.fill_pane;
         let height = editor_height(self.lines);
-        let (search_open, has_fold_candidates, has_folded_ranges) = {
+        let (search_open, has_fold_candidates, has_folded_ranges, editor_focused) = {
             let state = self.editor.read(cx);
             (
                 state.search_session().open,
                 !state.fold_candidates().is_empty(),
                 !state.display_map().folded_ranges().is_empty(),
+                state.focus_handle(cx).is_focused(window),
             )
         };
         let gutter = GutterStyle::default()
             .with_gap(px(space::MD))
             .with_line_number_font_size(px(typography::CODE - 1.0))
-            .with_line_number_color(palette.muted.opacity(0.72).to_hsla())
+            .with_line_number_color(palette.muted.to_hsla())
             .with_active_line_number_color(palette.text.to_hsla());
         let mut raw_editor = Editor::new(&self.editor)
             .readonly(true)
@@ -481,7 +482,9 @@ impl Render for CodeViewer {
         let editor =
             editor_support::wrap_editor(&self.editor, raw_editor, self.parent_scroll.clone())
                 .when(fill, |d| d.flex_1().h_full().min_h_0().flex().flex_col());
-        let show_toolbar = (self.hovered || self.copied) && !self.text.is_empty() && !search_open;
+        let show_toolbar = (self.hovered || self.copied || editor_focused)
+            && !self.text.is_empty()
+            && !search_open;
         let editor_box = div()
             .id(self.box_id.clone())
             .relative()
@@ -506,7 +509,7 @@ impl Render for CodeViewer {
                     div()
                         .absolute()
                         .top(px(space::XS))
-                        .right(px(space::LG))
+                        .right(px(space::XXL))
                         .flex()
                         .items_center()
                         .gap(px(space::XXS))
@@ -613,12 +616,12 @@ impl Render for CodeViewer {
                                 .rounded_full()
                                 .bg(palette.accent.to_hsla()),
                             self.formatting_dot_id.clone(),
-                            Animation::new(Duration::from_millis(theme_motion::SSE_PULSE_MS))
+                            Animation::new(Duration::from_millis(theme_motion::PULSE_BUSY_MS))
                                 .with_easing(pulsating_between(0.35, 1.0)),
                             0.7,
                             |dot, delta| dot.opacity(delta),
                         ))
-                        .child(ui::muted("Formatting large body…", &palette).text_size(px(11.0))),
+                        .child(ui::muted("Formatting large body", &palette).text_size(px(11.0))),
                 )
             })
             .child(editor_box)

@@ -366,17 +366,19 @@ pub enum ShortcutGroup {
     Inspector,
     Rules,
     Tools,
+    Editor,
 }
 
 impl ShortcutGroup {
     /// All shortcut groups in sheet display order.
-    pub const ALL: [ShortcutGroup; 6] = [
+    pub const ALL: [ShortcutGroup; 7] = [
         Self::General,
         Self::Capture,
         Self::Table,
         Self::Inspector,
         Self::Rules,
         Self::Tools,
+        Self::Editor,
     ];
 
     /// Human-readable group title.
@@ -389,6 +391,7 @@ impl ShortcutGroup {
             Self::Inspector => "Inspector",
             Self::Rules => "Rules",
             Self::Tools => "Tools",
+            Self::Editor => "Code editor",
         }
     }
 }
@@ -398,7 +401,7 @@ impl ShortcutGroup {
 pub struct ShortcutSpec {
     pub group: ShortcutGroup,
     pub label: &'static str,
-    /// macOS glyph form shown in `<kbd>`.
+    /// macOS glyph form shown in `<kbd>`. Separate alternatives with `" or "`.
     pub keys: &'static str,
 }
 
@@ -422,17 +425,17 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         group: ShortcutGroup::General,
         label: "Connect device",
-        keys: "⌘⇧D",
+        keys: "⇧⌘D",
     },
     ShortcutSpec {
         group: ShortcutGroup::General,
         label: "Saved capture sessions",
-        keys: "⌘⇧S",
+        keys: "⇧⌘S",
     },
     ShortcutSpec {
         group: ShortcutGroup::General,
         label: "Filter sidebar",
-        keys: "⌘⇧F",
+        keys: "⇧⌘F",
     },
     ShortcutSpec {
         group: ShortcutGroup::General,
@@ -460,14 +463,24 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         keys: "⌘0",
     },
     ShortcutSpec {
+        group: ShortcutGroup::General,
+        label: "Close window",
+        keys: "⌘W",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::General,
+        label: "Toggle full screen",
+        keys: "⌃⌘F",
+    },
+    ShortcutSpec {
         group: ShortcutGroup::Capture,
         label: "Pause or resume capture and rules",
-        keys: "⌘⇧P",
+        keys: "⇧⌘P",
     },
     ShortcutSpec {
         group: ShortcutGroup::Capture,
         label: "Stop or start proxy",
-        keys: "⌘⇧K",
+        keys: "⇧⌘K",
     },
     ShortcutSpec {
         group: ShortcutGroup::Capture,
@@ -478,6 +491,11 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         group: ShortcutGroup::Capture,
         label: "Add search condition (in filter bar)",
         keys: "⌘↵",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Capture,
+        label: "Close filter bar (in filter bar)",
+        keys: "Esc",
     },
     ShortcutSpec {
         group: ShortcutGroup::Capture,
@@ -502,7 +520,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         group: ShortcutGroup::Table,
         label: "First or last request",
-        keys: "⌘↑ ⌘↓",
+        keys: "⌘↑ or Home / ⌘↓ or End",
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
@@ -532,17 +550,17 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         group: ShortcutGroup::Table,
         label: "Delete selected",
-        keys: "⌘⌫ ⌫",
+        keys: "⌘⌫ or ⌫ or ⌦",
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
         label: "Copy as cURL",
-        keys: "⌘⇧C ⌘C",
+        keys: "⇧⌘C or ⌘C",
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
         label: "Open focused request",
-        keys: "↵ Space",
+        keys: "↵ or Space",
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
@@ -551,7 +569,7 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     },
     ShortcutSpec {
         group: ShortcutGroup::Table,
-        label: "Clear filter",
+        label: "Clear selection",
         keys: "Esc",
     },
     ShortcutSpec {
@@ -592,12 +610,12 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         group: ShortcutGroup::Inspector,
         label: "Detach inspector",
-        keys: "⌘⇧I",
+        keys: "⇧⌘I",
     },
     ShortcutSpec {
         group: ShortcutGroup::Rules,
         label: "Breakpoint rules",
-        keys: "⌘⇧B",
+        keys: "⇧⌘B",
     },
     ShortcutSpec {
         group: ShortcutGroup::Rules,
@@ -607,12 +625,12 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     ShortcutSpec {
         group: ShortcutGroup::Rules,
         label: "Drop paused request",
-        keys: "⌘⇧⌫",
+        keys: "⇧⌘⌫",
     },
     ShortcutSpec {
         group: ShortcutGroup::Rules,
         label: "Save rule (rule editor)",
-        keys: "⌘S",
+        keys: "⌘S or ⌘↵",
     },
     ShortcutSpec {
         group: ShortcutGroup::Rules,
@@ -633,6 +651,56 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
         group: ShortcutGroup::Tools,
         label: "Open first match",
         keys: "↵",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Find and replace",
+        keys: "⌥⌘F or ⇧⌘H",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Find next or previous",
+        keys: "⌘G or ⇧⌘G",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Select next or all occurrences",
+        keys: "⌘D or ⇧⌘L",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Select or delete line",
+        keys: "⌘L or ⇧⌘K",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Move line up or down",
+        keys: "⌥↑ ⌥↓",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Duplicate line up or down",
+        keys: "⌥⇧↑ ⌥⇧↓",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Toggle line comment",
+        keys: "⌘/",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Insert line above",
+        keys: "⇧⌘↵",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Fold or unfold block",
+        keys: "⌥⌘[ ⌥⌘]",
+    },
+    ShortcutSpec {
+        group: ShortcutGroup::Editor,
+        label: "Redo",
+        keys: "⌘Y",
     },
 ];
 
@@ -763,7 +831,7 @@ mod tests {
                 group.label()
             );
         }
-        assert!(SHORTCUTS.iter().any(|s| s.keys == "⌘⇧F"));
+        assert!(SHORTCUTS.iter().any(|s| s.keys == "⇧⌘F"));
         assert!(SHORTCUTS.iter().any(|s| s.keys == "⌘[ ⌘]"));
     }
 }

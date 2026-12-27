@@ -209,10 +209,10 @@ impl SearchScope {
     }
     pub fn placeholder(self) -> &'static str {
         match self {
-            Self::Url => "Filter by URL…",
-            Self::Request => "Search request headers and bodies…",
-            Self::Response => "Search response headers and bodies…",
-            Self::Event => "Search SSE event data…",
+            Self::Url => "Filter by URL",
+            Self::Request => "Search request headers and bodies",
+            Self::Response => "Search response headers and bodies",
+            Self::Event => "Search SSE event data",
         }
     }
 }
@@ -2598,6 +2598,9 @@ pub struct AppStore {
     pub rule_import_notices: HashMap<RuleKind, RuleImportNotice>,
     next_rule_import_notice_id: u64,
 
+    /// Per-address LAN prompt dismissal (`(attempts, last_seen)`) triggered by Esc.
+    /// The prompt stays hidden until the device sends another attempt (higher count or timestamp).
+    pub dismissed_lan: HashMap<String, (u64, f64)>,
     pub mcp_status: Option<McpStatus>,
     pub approvals: Vec<ApprovalRequest>,
     pub device_inventory: Option<DeviceInventory>,
@@ -2670,6 +2673,7 @@ impl AppStore {
             pending_routes: VecDeque::new(),
             rule_import_notices: HashMap::new(),
             next_rule_import_notice_id: 0,
+            dismissed_lan: HashMap::new(),
             mcp_status: None,
             approvals: Vec::new(),
             device_inventory: None,
@@ -2891,6 +2895,12 @@ impl AppStore {
                 automatic: true,
             });
         }
+        self.dismissed_lan.retain(|addr, _| {
+            snapshot
+                .lan_requests
+                .iter()
+                .any(|r| !r.denied && r.address == *addr)
+        });
         self.snapshot = snapshot;
         self.connected = true;
         self.connection_error = None;
@@ -3670,9 +3680,7 @@ impl AppStore {
                     (Some(w), _) => w as f32,
                     (None, Some(w)) => w as f32,
                     (None, None) => {
-                        let rest = table_width
-                            .map(|t| t - fixed - metrics::ACTIONS_COLUMN_WIDTH)
-                            .unwrap_or(0.0);
+                        let rest = table_width.map(|t| t - fixed).unwrap_or(0.0);
                         rest.max(metrics::REQUEST_COLUMN_MIN)
                     }
                 };
@@ -3978,21 +3986,42 @@ impl AppStore {
     pub fn push_toast(&mut self, toast: Toast, delete_tick: Option<u64>) -> u64 {
         self.toast_tick += 1;
         let id = self.toast_tick;
-        // The renderer shows one toast at a time; a new one replaces the old.
-        if let Some(old) = self.toasts.pop_front() {
-            if old.delete_tick.is_some() && delete_tick.is_none() {
-                self.toasts.push_back(old);
-            } else {
-                self.push_closing_toast(old);
-            }
-        }
-        self.toasts.push_back(ToastEntry {
+        let new_entry = ToastEntry {
             id,
             toast,
             shown_at: Instant::now(),
             held: false,
             delete_tick,
-        });
+        };
+        let mut kept_delete = None;
+        let mut kept_info = None;
+        // Keep at most one non-delete toast above one pinned delete toast so Undo stays put.
+        while let Some(old) = self.toasts.pop_front() {
+            if old.delete_tick.is_some() {
+                if delete_tick.is_none() && kept_delete.is_none() {
+                    kept_delete = Some(old);
+                } else {
+                    self.push_closing_toast(old);
+                }
+            } else if delete_tick.is_some() {
+                if let Some(prev) = kept_info.replace(old) {
+                    self.push_closing_toast(prev);
+                }
+            } else {
+                self.push_closing_toast(old);
+            }
+        }
+        if delete_tick.is_some() {
+            if let Some(info) = kept_info {
+                self.toasts.push_back(info);
+            }
+            self.toasts.push_back(new_entry);
+        } else {
+            self.toasts.push_back(new_entry);
+            if let Some(del) = kept_delete {
+                self.toasts.push_back(del);
+            }
+        }
         id
     }
 
@@ -4010,13 +4039,23 @@ impl AppStore {
         }
     }
 
-    /// Expire unheld toasts older than 5s; returns delete ids to commit.
+    /// Expire unheld toasts older than their lifetime (8s with an action, 5s otherwise);
+    /// returns delete ids to commit.
     pub fn expire_toasts(&mut self, now: Instant) -> Option<Vec<String>> {
-        let lifetime = Duration::from_millis(motion::TOAST_LIFETIME_MS);
         let expired: Vec<u64> = self
             .toasts
             .iter()
-            .filter(|t| !t.held && now.duration_since(t.shown_at) >= lifetime)
+            .filter(|t| {
+                if t.held {
+                    return false;
+                }
+                let lifetime_ms = if t.toast.action.is_some() {
+                    motion::TOAST_ACTION_LIFETIME_MS
+                } else {
+                    motion::TOAST_LIFETIME_MS
+                };
+                now.duration_since(t.shown_at) >= Duration::from_millis(lifetime_ms)
+            })
             .map(|t| t.id)
             .collect();
         let mut commit = None;
@@ -4137,6 +4176,13 @@ impl AppStore {
         }
     }
 
+    /// The configured proxy port, when the proxy could not start because it is taken.
+    pub fn unavailable_port(&self) -> Option<u16> {
+        let settings = &self.snapshot.settings;
+        (self.capture_status() == CaptureStatus::Stopped && !settings.proxy_error.is_empty())
+            .then_some(settings.settings.proxy_port)
+    }
+
     /// Toolbar address: LAN IP when listening on 0.0.0.0, empty while stopped.
     pub fn proxy_address(&self) -> String {
         let s = &self.snapshot.settings;
@@ -4211,9 +4257,20 @@ impl AppStore {
         chips
     }
 
+    /// Hide a LAN request's modal prompt until the device sends a newer attempt.
+    pub fn dismiss_lan(&mut self, address: String, attempts: u64, last_seen: f64) {
+        self.dismissed_lan.insert(address, (attempts, last_seen));
+    }
+
     /// LAN prompt is suppressed while Settings, Setup, the device editor, tour or walkthrough is open.
     pub fn lan_prompt_suppressed(&self) -> bool {
         crate::overlays::security_prompts::lan_suppressed(&self.windows, &self.overlay)
+    }
+
+    /// Whether an MCP approval or unsuppressed LAN prompt is currently waiting to be shown.
+    #[must_use]
+    pub fn is_security_prompt_showing(&self) -> bool {
+        !self.approvals.is_empty() || crate::overlays::security_prompts::pending_lan(self).is_some()
     }
 
     /// Update banner: available and not dismissed.
@@ -4614,15 +4671,17 @@ mod tests {
         let ids: Vec<&str> = config.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["method", "request", "time", "ssl", "device", "fields"]
+            [
+                "method", "request", "status", "time", "ssl", "device", "fields"
+            ]
         );
-        let fixed = 104.0 + 100.0 + 52.0 + 120.0 + 320.0;
+        let fixed = 104.0 + 56.0 + 100.0 + 52.0 + 120.0 + 320.0;
         let request = config.iter().find(|c| c.id == ColumnId::Request).unwrap();
-        assert_eq!(request.width, 1400.0 - fixed - 62.0);
+        assert_eq!(request.width, 1400.0 - fixed);
         let narrow = store.column_config(Some(500.0));
         assert_eq!(narrow[1].width, 320.0, "request column never below 320");
         store.sort_by(ColumnId::Time);
-        assert_eq!(store.column_config(None)[2].sort, Some(SortDirection::Asc));
+        assert_eq!(store.column_config(None)[3].sort, Some(SortDirection::Asc));
         // Column menu: cannot remove the last visible column.
         store.prefs.columns = vec![ColumnId::Method];
         assert!(!store.toggle_column(ColumnId::Method));
@@ -4659,7 +4718,10 @@ mod tests {
         );
         let flushed = store.request_delete(vec!["tun".into()]);
         assert_eq!(flushed, Some(vec!["sse".to_string(), "img".to_string()]));
-        let later = Instant::now() + Duration::from_secs(6);
+        // Toasts with Undo stay for 8s.
+        let early = Instant::now() + Duration::from_secs(6);
+        assert_eq!(store.expire_toasts(early), None);
+        let later = Instant::now() + Duration::from_secs(9);
         assert_eq!(store.expire_toasts(later), Some(vec!["tun".to_string()]));
     }
 
@@ -4796,6 +4858,9 @@ mod tests {
         Arc::make_mut(&mut store.snapshot.settings).proxy_running = false;
         assert_eq!(store.capture_status(), CaptureStatus::Stopped);
         assert_eq!(store.proxy_address(), "");
+        assert_eq!(store.unavailable_port(), None);
+        Arc::make_mut(&mut store.snapshot.settings).proxy_error = "port taken".into();
+        assert_eq!(store.unavailable_port(), Some(9090));
         store.apply_event(UiEvent::ConnectionLost("refused".into()));
         assert_eq!(store.capture_status(), CaptureStatus::Disconnected);
 
@@ -5657,6 +5722,45 @@ mod tests {
         assert!(store.undo_delete());
         assert!(store.toasts.is_empty());
         assert_eq!(store.closing_toasts.len(), 1);
+    }
+
+    #[test]
+    fn delete_toast_stays_pinned_and_toasts_do_not_pile_up() {
+        let mut store = AppStore::default();
+        store.request_delete(vec!["r1".into()]);
+        let del_id = store.toasts.back().unwrap().id;
+        let a = store.push_toast(Toast::new("Copied A"), None);
+        assert_eq!(store.toasts.len(), 2);
+        assert_eq!(store.toasts[0].id, a);
+        assert_eq!(store.toasts[1].id, del_id);
+
+        let b = store.push_toast(Toast::new("Copied B"), None);
+        assert_eq!(store.toasts.len(), 2);
+        assert_eq!(store.toasts[0].id, b);
+        assert_eq!(store.toasts[1].id, del_id);
+        assert!(store.pending_delete.is_some());
+
+        let c = store.push_toast(Toast::new("Copied C"), None);
+        assert_eq!(store.toasts.len(), 2);
+        assert_eq!(store.toasts[0].id, c);
+        assert_eq!(store.toasts[1].id, del_id);
+        assert_eq!(store.pending_delete.as_ref().unwrap().ids, vec!["r1"]);
+
+        // Normal toast expires at 5s while action toast stays until 8s.
+        let base = Instant::now();
+        store.toasts[0].shown_at = base;
+        store.toasts[1].shown_at = base;
+        assert_eq!(
+            store.expire_toasts(base + Duration::from_millis(5000)),
+            None
+        );
+        assert_eq!(store.toasts.len(), 1);
+        assert_eq!(store.toasts[0].id, del_id);
+        assert_eq!(
+            store.expire_toasts(base + Duration::from_millis(8000)),
+            Some(vec!["r1".to_string()])
+        );
+        assert!(store.toasts.is_empty());
     }
 
     #[test]

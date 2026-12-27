@@ -11,7 +11,7 @@ use streamglass_platform::device_inventory::{MetroFuture, MetroProber};
 use streamglass_platform::device_setup::LanInfo;
 use streamglass_platform::devices::{
     AdbEnv, DeviceActionInput, DeviceService, DeviceServiceConfig, SavedProxyEndpoint,
-    find_adb_with_env, get_lan_info, parse_ifconfig_lan_ipv4,
+    find_adb_with_env, get_lan_info,
 };
 use streamglass_platform::runner::testing::MockCommandRunner;
 use streamglass_platform::runner::{CommandOutput, PlatformError};
@@ -83,6 +83,7 @@ struct DevicesFixtureOpts {
     no_op_writes: bool,
     security_fn: Option<SecurityFn>,
     ensure_starts: Arc<AtomicUsize>,
+    listening: Arc<AtomicBool>,
 }
 
 impl Default for DevicesFixtureOpts {
@@ -101,6 +102,7 @@ impl Default for DevicesFixtureOpts {
             no_op_writes: false,
             security_fn: None,
             ensure_starts: Arc::new(AtomicUsize::new(0)),
+            listening: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -114,6 +116,8 @@ struct DevicesFixture {
     no_op_writes: Arc<AtomicBool>,
     service: DeviceService,
     restart_fn: Arc<dyn Fn() -> DeviceService + Send + Sync>,
+    /// Whether this account may change network settings without a password right now.
+    permitted: Arc<AtomicBool>,
 }
 
 fn parse_single_quoted_tokens(cmd: &str) -> Vec<String> {
@@ -143,6 +147,7 @@ impl DevicesFixture {
         let route4 = Arc::new(Mutex::new(opts.route4));
         let route6 = Arc::new(Mutex::new(opts.route6));
         let no_op_writes = Arc::new(AtomicBool::new(opts.no_op_writes));
+        let permitted = Arc::new(AtomicBool::new(opts.direct_network));
         let captured = opts.captured;
 
         let proxy_state = {
@@ -209,7 +214,7 @@ impl DevicesFixture {
             let sec_fn = opts.security_fn.clone();
             let simulators = opts.simulators.clone();
             let fail_sim = opts.fail_simulator;
-            let direct_net = opts.direct_network;
+            let permitted = Arc::clone(&permitted);
             let generic_denial = opts.generic_denial;
             let authenticated = opts.authenticated;
             let fail_elev = opts.fail_elevation;
@@ -261,7 +266,7 @@ impl DevicesFixture {
                         ));
                     }
                     if args[0].starts_with("-set") {
-                        if !direct_net {
+                        if !permitted.load(Ordering::SeqCst) {
                             return Err(PlatformError::Command(if generic_denial {
                                 format!("Command failed: /usr/sbin/networksetup {}", args.join(" "))
                             } else {
@@ -317,10 +322,12 @@ impl DevicesFixture {
         };
 
         let ensure_starts = Arc::clone(&opts.ensure_starts);
+        let listening = Arc::clone(&opts.listening);
         let data_dir = dir.path.clone();
         let runner_cl = runner.clone();
         let restart_fn: Arc<dyn Fn() -> DeviceService + Send + Sync> = Arc::new(move || {
             let es = Arc::clone(&ensure_starts);
+            let listening = Arc::clone(&listening);
             let mut cfg = DeviceServiceConfig::with_defaults(
                 data_dir.clone(),
                 cert_path.clone(),
@@ -337,6 +344,7 @@ impl DevicesFixture {
                 es.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async { Ok(()) })
             });
+            cfg.proxy_listening = Arc::new(move || listening.load(Ordering::SeqCst));
             cfg.get_lan_info = Arc::new(|| {
                 Box::pin(async {
                     Ok(LanInfo {
@@ -360,7 +368,15 @@ impl DevicesFixture {
             no_op_writes,
             service,
             restart_fn,
+            permitted,
         }
+    }
+
+    fn asked_for_password(&self) -> bool {
+        self.runner
+            .commands()
+            .iter()
+            .any(|c| c.program.ends_with("/osascript"))
     }
 
     fn restart(&self) -> DeviceService {
@@ -538,6 +554,7 @@ async fn different_ip_routes_and_unknown_vpn_routes_require_explicit_selection()
 async fn enabling_changes_only_chosen_service_and_restores_original_proxy_settings() {
     let f = DevicesFixture::new(DevicesFixtureOpts {
         route6: None,
+        direct_network: true,
         ..Default::default()
     });
     f.service
@@ -566,7 +583,10 @@ async fn enabling_changes_only_chosen_service_and_restores_original_proxy_settin
         .await
         .unwrap();
     assert_eq!(f.read_state_file(), saved);
+    assert!(!f.asked_for_password());
 
+    // macOS starts requiring a password; Disable capture is a click, so it may ask for one.
+    f.permitted.store(false, Ordering::SeqCst);
     f.service
         .perform(DeviceActionInput {
             action: "mac-restore-proxy".into(),
@@ -582,14 +602,14 @@ async fn enabling_changes_only_chosen_service_and_restores_original_proxy_settin
         .filter(|c| c.program.ends_with("/osascript"))
         .map(|c| c.args[1].clone())
         .collect();
-    assert_eq!(elevated.len(), 2);
+    assert_eq!(elevated.len(), 1);
     assert!(
         elevated
             .iter()
             .all(|c| c.contains("Wi-Fi") && !c.contains("AX88179B USB") && !c.contains("VPN"))
     );
-    assert!(elevated[1].contains("previous.example"));
-    assert!(elevated[1].contains("-setsecurewebproxystate") && elevated[1].contains("off"));
+    assert!(elevated[0].contains("previous.example"));
+    assert!(elevated[0].contains("-setsecurewebproxystate") && elevated[0].contains("off"));
     assert_eq!(f.read_state_file(), json!({}));
 }
 
@@ -597,14 +617,18 @@ async fn enabling_changes_only_chosen_service_and_restores_original_proxy_settin
 async fn cancelled_administrator_request_keeps_restoration_snapshot() {
     let f = DevicesFixture::new(DevicesFixtureOpts {
         fail_elevation: true,
+        direct_network: true,
         ..Default::default()
     });
+    let action = |action: &str| DeviceActionInput {
+        action: action.into(),
+        ..Default::default()
+    };
+    f.service.perform(action("mac-enable-proxy")).await.unwrap();
+    f.permitted.store(false, Ordering::SeqCst);
     let err = f
         .service
-        .perform(DeviceActionInput {
-            action: "mac-enable-proxy".into(),
-            ..Default::default()
-        })
+        .perform(action("mac-restore-proxy"))
         .await
         .unwrap_err();
     assert!(err.to_string().contains("User cancelled"));
@@ -664,6 +688,7 @@ async fn capture_status_requires_both_system_proxy_types_to_use_streamglass_port
 async fn manual_network_selection_works_when_default_routes_disagree() {
     let f = DevicesFixture::new(DevicesFixtureOpts {
         route6: Some("en9".into()),
+        direct_network: true,
         ..Default::default()
     });
     f.service
@@ -674,16 +699,8 @@ async fn manual_network_selection_works_when_default_routes_disagree() {
         })
         .await
         .unwrap();
-    let cmd = f
-        .runner
-        .commands()
-        .into_iter()
-        .find(|c| c.program.ends_with("/osascript"))
-        .unwrap()
-        .args[1]
-        .clone();
-    assert!(cmd.contains("AX88179B USB"));
-    assert!(!cmd.contains("Wi-Fi"));
+    assert_eq!(f.proxy_state("AX88179B USB", "web").host, "127.0.0.1");
+    assert_eq!(f.proxy_state("Wi-Fi", "web").host, "previous.example");
 }
 
 #[tokio::test]
@@ -883,7 +900,7 @@ async fn startup_reports_administrator_requirement_without_authentication_dialog
     )
     .unwrap();
     let err = f.service.restore_monitor(true).await.unwrap_err();
-    assert!(err.to_string().contains("without permission"));
+    assert!(err.to_string().contains("without a password"));
     // The UI shows manual proxy steps for this instead of the error text.
     assert!(f.service.list().await.unwrap().monitor_needs_manual_proxy);
     assert!(
@@ -1082,33 +1099,35 @@ async fn failed_combined_proxy_preparation_keeps_original_snapshot_without_monit
 }
 
 #[tokio::test]
-async fn standard_or_unknown_account_never_receives_admin_prompt_on_denial() {
-    for groups in [Some("staff everyone".to_string()), None] {
-        let f = DevicesFixture::new(DevicesFixtureOpts {
-            groups,
-            ..Default::default()
-        });
-        let err = f
-            .service
-            .perform(DeviceActionInput {
-                action: "mac-enable-proxy".into(),
-                target: Some("Wi-Fi".into()),
+async fn enabling_capture_never_asks_for_a_password() {
+    for groups in [Some("staff everyone"), Some("staff admin"), None] {
+        for generic_denial in [false, true] {
+            let f = DevicesFixture::new(DevicesFixtureOpts {
+                groups: groups.map(String::from),
+                generic_denial,
                 ..Default::default()
-            })
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("This account cannot change system proxy settings")
-        );
-        assert!(err.to_string().contains("Ask IT"));
-        assert!(
-            !f.runner
-                .commands()
-                .iter()
-                .any(|c| c.program.ends_with("/osascript"))
-        );
-        assert!(!f.service.list().await.unwrap().monitor_enabled);
+            });
+            let err = f
+                .service
+                .perform(DeviceActionInput {
+                    action: "mac-enable-proxy".into(),
+                    target: Some("Wi-Fi".into()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            // The UI answers this with the manual proxy steps.
+            assert!(err.is_proxy_permission(), "{err}");
+            assert!(err.to_string().contains("Ask IT"));
+            assert!(!f.service.list().await.unwrap().monitor_enabled);
+            assert_eq!(f.proxy_state("Wi-Fi", "web").host, "previous.example");
+
+            // Nothing was changed, so quitting has nothing to restore or report.
+            let q = f.service.prepare_quit().await.unwrap();
+            assert!(q.errors.is_empty() && q.remaining_proxy_targets.is_empty());
+            assert_eq!(f.read_state_file(), json!({}));
+            assert!(!f.asked_for_password());
+        }
     }
 }
 
@@ -1194,54 +1213,39 @@ async fn standard_account_combined_setup_completes_certs_and_reports_skipped_pro
 }
 
 #[tokio::test]
-async fn unexplained_networksetup_failure_reaches_admin_prompt_for_admins() {
-    let admin = DevicesFixture::new(DevicesFixtureOpts {
-        groups: Some("staff admin".into()),
-        generic_denial: true,
-        ..Default::default()
-    });
-    admin
-        .service
-        .perform(DeviceActionInput {
-            action: "mac-enable-proxy".into(),
+async fn disabling_asks_only_administrators_for_a_password() {
+    for (groups, generic_denial) in [
+        ("staff admin", true),
+        ("staff admin", false),
+        ("staff", true),
+    ] {
+        let f = DevicesFixture::new(DevicesFixtureOpts {
+            groups: Some(groups.into()),
+            direct_network: true,
+            generic_denial,
+            ..Default::default()
+        });
+        let action = |action: &str| DeviceActionInput {
+            action: action.into(),
             target: Some("Wi-Fi".into()),
             ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert!(
-        admin
-            .runner
-            .commands()
-            .iter()
-            .any(|c| c.program.ends_with("/osascript"))
-    );
-
-    let standard = DevicesFixture::new(DevicesFixtureOpts {
-        groups: Some("staff".into()),
-        generic_denial: true,
-        ..Default::default()
-    });
-    let err = standard
-        .service
-        .perform(DeviceActionInput {
-            action: "mac-enable-proxy".into(),
-            target: Some("Wi-Fi".into()),
-            ..Default::default()
-        })
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("This account cannot change system proxy settings")
-    );
-    assert!(
-        !standard
-            .runner
-            .commands()
-            .iter()
-            .any(|c| c.program.ends_with("/osascript"))
-    );
+        };
+        f.service.perform(action("mac-enable-proxy")).await.unwrap();
+        f.permitted.store(false, Ordering::SeqCst);
+        let result = f.service.perform(action("mac-restore-proxy")).await;
+        if groups.contains("admin") {
+            result.unwrap();
+            assert!(f.asked_for_password());
+            assert_eq!(f.proxy_state("Wi-Fi", "web").host, "previous.example");
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("This account cannot change system proxy settings"),
+                "{err}"
+            );
+            assert!(!f.asked_for_password());
+        }
+    }
 }
 
 #[tokio::test]
@@ -1372,7 +1376,10 @@ async fn automatic_monitor_follows_wifi_to_ethernet_without_device_inventory_or_
 
 #[tokio::test]
 async fn background_permission_failure_keeps_automatic_intent_without_admin_dialog() {
-    let f = DevicesFixture::new(DevicesFixtureOpts::default());
+    let f = DevicesFixture::new(DevicesFixtureOpts {
+        direct_network: true,
+        ..Default::default()
+    });
     f.service
         .perform(DeviceActionInput {
             action: "mac-enable-proxy".into(),
@@ -1380,11 +1387,12 @@ async fn background_permission_failure_keeps_automatic_intent_without_admin_dial
         })
         .await
         .unwrap();
+    f.permitted.store(false, Ordering::SeqCst);
     let before = f.runner.commands().len();
     *f.route4.lock() = Some("en9".into());
     *f.route6.lock() = Some("en9".into());
     let err = f.service.reconcile_monitor(false).await.unwrap_err();
-    assert!(err.to_string().contains("without permission"));
+    assert!(err.to_string().contains("without a password"));
     assert!(
         !f.runner.commands()[before..]
             .iter()
@@ -1576,9 +1584,10 @@ async fn quit_preserves_externally_changed_proxy_fields_while_restoring_owned_fi
 
 #[tokio::test]
 async fn quit_retains_failed_snapshots_and_never_requests_admin_credentials() {
-    for direct_network in [true, false] {
+    // Either the change silently has no effect, or the account lost its rights since enabling.
+    for still_permitted in [true, false] {
         let f = DevicesFixture::new(DevicesFixtureOpts {
-            direct_network,
+            direct_network: true,
             ..Default::default()
         });
         f.service
@@ -1589,8 +1598,10 @@ async fn quit_retains_failed_snapshots_and_never_requests_admin_credentials() {
             .await
             .unwrap();
         let original = std::fs::read_to_string(f.dir.path.join("device-proxy-state.json")).unwrap();
-        if direct_network {
+        if still_permitted {
             f.no_op_writes.store(true, Ordering::SeqCst);
+        } else {
+            f.permitted.store(false, Ordering::SeqCst);
         }
         let before = f.runner.commands().len();
         let res = f.service.prepare_quit().await.unwrap();
@@ -1606,7 +1617,7 @@ async fn quit_retains_failed_snapshots_and_never_requests_admin_credentials() {
             original
         );
         assert!(f.service.monitor_status().await.unwrap().monitor_enabled);
-        if direct_network {
+        if still_permitted {
             f.no_op_writes.store(false, Ordering::SeqCst);
             f.service.restore_monitor(false).await.unwrap();
             let q2 = f.service.prepare_quit().await.unwrap();
@@ -1907,16 +1918,7 @@ async fn find_adb_and_lan_info_helpers() {
     .await;
     assert_eq!(found.as_deref(), Some(adb.to_str().unwrap()));
 
-    let ifconfig = "\
-lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
-\tinet 127.0.0.1 netmask 0xff000000
-en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
-\tinet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255
-en9: flags=8863<UP,BROADCAST> mtu 1500
-\tinet 10.0.0.5 netmask 0xffffff00
-";
-    let addrs = parse_ifconfig_lan_ipv4(ifconfig);
-    assert_eq!(addrs, vec!["192.168.1.20", "10.0.0.5"]);
+    let addrs = vec!["192.168.1.20".to_string(), "10.0.0.5".to_string()];
     let lan = get_lan_info(&addrs, true, 9091);
     assert!(lan.enabled);
     assert_eq!(lan.address.as_deref(), Some("192.168.1.20"));
@@ -2043,4 +2045,126 @@ async fn macos_rust_os_constant_is_accepted_as_macos_platform() {
     assert!(!restored.devices.unwrap().monitor_enabled);
 
     service.dispose().await;
+}
+
+#[tokio::test]
+async fn quit_restores_the_mac_even_when_android_setup_cannot_be_reverted() {
+    let f = DevicesFixture::new(DevicesFixtureOpts {
+        direct_network: true,
+        ..Default::default()
+    });
+    f.service
+        .perform(DeviceActionInput {
+            action: "mac-enable-proxy".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.proxy_state("Wi-Fi", "web").host, "127.0.0.1");
+    // A damaged options file makes the Android step fail.
+    std::fs::write(f.dir.path.join("device-setup-options.json"), "{").unwrap();
+    let q = f.restart().prepare_quit().await.unwrap();
+    assert!(q.remaining_proxy_targets.is_empty());
+    assert_eq!(q.errors.len(), 1);
+    assert_eq!(f.proxy_state("Wi-Fi", "web").host, "previous.example");
+}
+
+#[tokio::test]
+async fn restoring_skips_a_local_proxy_that_is_gone_but_keeps_a_running_one() {
+    let other_proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = other_proxy.local_addr().unwrap().port().to_string();
+    let mut other_proxy = Some(other_proxy);
+    for running in [true, false] {
+        if !running {
+            other_proxy.take();
+        }
+        for quitting in [true, false] {
+            let f = DevicesFixture::new(DevicesFixtureOpts {
+                direct_network: true,
+                captured: true,
+                ..Default::default()
+            });
+            let previous = json!({ "enabled": true, "host": "127.0.0.1", "port": port });
+            std::fs::write(
+                f.dir.path.join("device-proxy-state.json"),
+                json!({ "mac:Wi-Fi": { "web": previous, "secureweb": previous } }).to_string(),
+            )
+            .unwrap();
+            if quitting {
+                let q = f.service.prepare_quit().await.unwrap();
+                assert!(q.errors.is_empty(), "{:?}", q.errors);
+            } else {
+                f.service
+                    .perform(DeviceActionInput {
+                        action: "mac-restore-proxy".into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            for kind in ["web", "secureweb"] {
+                assert_eq!(
+                    f.proxy_state("Wi-Fi", kind),
+                    SavedProxyEndpoint {
+                        enabled: running,
+                        host: "127.0.0.1".into(),
+                        port: port.clone(),
+                    },
+                    "running={running} quitting={quitting}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn monitoring_leaves_the_mac_alone_until_streamglass_is_listening() {
+    let listening = Arc::new(AtomicBool::new(true));
+    let f = DevicesFixture::new(DevicesFixtureOpts {
+        direct_network: true,
+        listening: Arc::clone(&listening),
+        ..Default::default()
+    });
+    f.service
+        .perform(DeviceActionInput {
+            action: "mac-enable-proxy".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    f.service.prepare_quit().await.unwrap();
+
+    // Relaunch while another app holds the port.
+    listening.store(false, Ordering::SeqCst);
+    let next = f.restart();
+    next.restore_monitor(false).await.unwrap();
+    next.reconcile_monitor(false).await.unwrap();
+    assert_eq!(f.proxy_state("Wi-Fi", "web").host, "previous.example");
+
+    // Once the port is ours, the next periodic check captures the Mac again.
+    listening.store(true, Ordering::SeqCst);
+    next.reconcile_monitor(false).await.unwrap();
+    assert_eq!(f.proxy_state("Wi-Fi", "web").host, "127.0.0.1");
+}
+
+/// IT or the user pointed the Mac at Streamglass, and this account may not change that.
+#[tokio::test]
+async fn quitting_is_silent_when_the_proxy_was_configured_outside_streamglass() {
+    let f = DevicesFixture::new(DevicesFixtureOpts {
+        captured: true,
+        groups: Some("staff".into()),
+        ..Default::default()
+    });
+    f.service
+        .perform(DeviceActionInput {
+            action: "mac-enable-proxy".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(f.service.monitor_status().await.unwrap().monitor_enabled);
+    let q = f.service.prepare_quit().await.unwrap();
+    assert!(q.errors.is_empty(), "{:?}", q.errors);
+    assert!(q.remaining_proxy_targets.is_empty());
+    assert!(!f.asked_for_password());
 }

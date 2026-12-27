@@ -8,8 +8,8 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -145,6 +145,8 @@ impl ProxyConfig {
 }
 
 struct TrackedConnection {
+    /// Set once the connection is being served; see [`ConnectionTracker::guard`].
+    guard: Weak<ConnDropGuard>,
     cancel: CancellationToken,
     active_flows: Arc<Mutex<HashSet<String>>>,
 }
@@ -162,6 +164,7 @@ impl ConnectionTracker {
         self.connections.lock().insert(
             conn_id.to_string(),
             TrackedConnection {
+                guard: Weak::new(),
                 cancel: cancel.clone(),
                 active_flows: Arc::clone(&active_flows),
             },
@@ -171,6 +174,19 @@ impl ConnectionTracker {
 
     fn unregister(&self, conn_id: &str) {
         self.connections.lock().remove(conn_id);
+    }
+
+    fn attach_guard(&self, conn_id: &str, guard: &Arc<ConnDropGuard>) {
+        if let Some(entry) = self.connections.lock().get_mut(conn_id) {
+            entry.guard = Arc::downgrade(guard);
+        }
+    }
+
+    /// Keeps the connection registered while the returned guard is held. A WebSocket outlives the
+    /// HTTP exchange that opened it; without this, stopping the proxy or removing a device's
+    /// access would no longer find the connection and the socket would stay open.
+    fn guard(&self, conn_id: &str) -> Option<Arc<ConnDropGuard>> {
+        self.connections.lock().get(conn_id)?.guard.upgrade()
     }
 
     fn close_ids(&self, ids: &[String]) -> usize {
@@ -917,12 +933,20 @@ impl ProxyRuntime {
         {
             let mut st = self.inner.state.lock();
             st.proxy_running = false;
+            st.proxy_error.clear();
             st.changed(None);
         }
         let _ = self.inner.events_tx.send(ProxyEvent::ProxyStatusChanged {
             running: false,
             error: String::new(),
         });
+    }
+
+    /// Call when the Mac joins another network or a VPN connects or disconnects. Upstream
+    /// connections opened before the change may be dead without either side noticing, so new
+    /// requests dial again instead of waiting on them. Requests already in progress continue.
+    pub fn network_changed(&self) {
+        self.inner.upstream_pools.network_changed();
     }
 
     /// Recover after system wake: restart dead listener or close stale non-gated connections.
@@ -976,6 +1000,7 @@ impl ProxyRuntime {
         &self,
         update: SettingsUpdate,
     ) -> Result<SettingsUpdateOutcome, CoreError> {
+        let start_requested = update.proxy_enabled == Some(true);
         let prev_settings = self.inner.state.lock().settings.clone();
         let outcome = {
             let mut st = self.inner.state.lock();
@@ -1008,6 +1033,16 @@ impl ProxyRuntime {
                     let _ = self.start().await;
                 }
                 return Err(CoreError::Validation(err_msg));
+            }
+        } else if start_requested && !self.is_running() {
+            // Already enabled but not listening: the port was taken at launch. Try again.
+            if let Err(err) = self.start().await {
+                let reason = self.inner.state.lock().proxy_error.clone();
+                return Err(CoreError::Validation(if reason.is_empty() {
+                    err.to_string()
+                } else {
+                    reason
+                }));
             }
         }
 
@@ -2495,6 +2530,7 @@ async fn serve_client_connection(
         inner: Arc::clone(&inner),
         conn_id: conn_id.clone(),
     });
+    inner.conn_tracker.attach_guard(&conn_id, &drop_guard);
 
     let io = TokioIo::new(stream);
     let inner_svc = Arc::clone(&inner);
@@ -5178,44 +5214,16 @@ async fn forward_websocket_upgrade(
         .body(empty_box_body())
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    let mut up_resp = if is_https {
-        let client_cfg = inner
-            .tls
-            .upstream_client_config(vec![b"http/1.1".to_vec()])
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let connector = TlsConnector::from(client_cfg);
-        let server_name =
-            upstream_server_name(&parts.host).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let tls_stream = connector
-            .connect(server_name, tcp_stream)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-            .preserve_header_case(true)
-            .handshake(TokioIo::new(tls_stream))
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.with_upgrades().await;
-        });
-        sender
-            .send_request(up_req)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?
-    } else {
-        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-            .preserve_header_case(true)
-            .handshake(TokioIo::new(tcp_stream))
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.with_upgrades().await;
-        });
-        sender
-            .send_request(up_req)
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?
-    };
+    let mut up_resp =
+        match send_websocket_upgrade(&inner, &parts, is_https, tcp_stream, up_req).await {
+            Ok(resp) => resp,
+            Err(msg) => {
+                if !passthrough {
+                    inner.cancel_flow(&flow_id, &msg);
+                }
+                return Ok(plain_response(StatusCode::BAD_GATEWAY, &msg));
+            }
+        };
 
     let status = up_resp.status();
     let resp_headers = extract_headers(up_resp.headers());
@@ -5237,7 +5245,9 @@ async fn forward_websocket_upgrade(
         && let Some(c_upg) = client_upgrade
     {
         let u_upg = hyper::upgrade::on(&mut up_resp);
+        let conn_guard = inner.conn_tracker.guard(conn_id);
         tokio::spawn(async move {
+            let _conn_guard = conn_guard;
             let Ok(client_upgraded) = c_upg.await else {
                 return;
             };
@@ -5263,6 +5273,53 @@ async fn forward_websocket_upgrade(
         &resp_headers,
         passthrough_incoming_body(up_resp.into_body()),
     ))
+}
+
+/// Send the upgrade request over a dedicated HTTP/1.1 connection and return the server's answer.
+async fn send_websocket_upgrade(
+    inner: &ProxyInner,
+    parts: &UrlParts,
+    is_https: bool,
+    tcp_stream: TcpStream,
+    request: Request<ProxyBoxBody>,
+) -> Result<Response<Incoming>, String> {
+    if !is_https {
+        return send_http1_upgrade(tcp_stream, request).await;
+    }
+    let client_cfg = inner
+        .tls
+        .upstream_client_config(vec![b"http/1.1".to_vec()])
+        .map_err(|e| e.to_string())?;
+    let server_name = upstream_server_name(&parts.host).map_err(|e| e.to_string())?;
+    let tls_stream = tokio::time::timeout(
+        UPSTREAM_TLS_TIMEOUT,
+        TlsConnector::from(client_cfg).connect(server_name, tcp_stream),
+    )
+    .await
+    .map_err(|_| format!("Upstream TLS handshake timed out ({})", parts.host))?
+    .map_err(|e| format!("Upstream TLS handshake failed ({}): {e}", parts.host))?;
+    send_http1_upgrade(tls_stream, request).await
+}
+
+async fn send_http1_upgrade<S>(
+    stream: S,
+    request: Request<ProxyBoxBody>,
+) -> Result<Response<Incoming>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(async move {
+        let _ = conn.with_upgrades().await;
+    });
+    sender
+        .send_request(request)
+        .await
+        .map_err(|e| format!("WebSocket upgrade failed: {e}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5557,6 +5614,7 @@ async fn send_upstream(
         dial: dial.clone(),
         host: parts.host.to_ascii_lowercase(),
         alpn: UPSTREAM_ALPN,
+        network: inner.upstream_pools.network(),
     };
     let pool = inner.upstream_pools.get(conn_id);
 

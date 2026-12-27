@@ -13,25 +13,32 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::list::ListState;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Toggled, Window, div,
 };
 use streamglass_core::{
     BlockRule, HeaderOp, MapLocalRule, MapRemoteRule, NetworkConditioner, RewriteRule,
     TrafficRulesConfig,
 };
 
+use super::tools_window::tool_empty_card;
 use super::ui;
 use crate::bridge::ToolId;
 use crate::components::TooltipText as _;
+use crate::components::dropdown::{
+    MethodListDelegate, method_input, method_list_state, method_value_from_label,
+};
 use crate::components::editor_support;
-use crate::components::motion::fade_slide_down;
-use crate::theme::{StreamglassPalette, metrics, motion, radii, space, typography};
+use crate::components::motion::{fade_in, rotating_chevron};
+use crate::components::text_field;
+use crate::components::{confirm_in_window, focusable_button};
+use crate::theme::{BannerTone, StreamglassPalette, metrics, motion, radii, space, typography};
 
 /// Network Conditioner presets (`TrafficTools.tsx` `PRESETS`).
 pub const PRESETS: [(&str, &str, u32, u64, u64); 7] = [
@@ -427,6 +434,103 @@ pub fn content_type_for(file_name: &str) -> &'static str {
     }
 }
 
+/// Engine-matching range validation for status codes (Map Local / Rewrite: 200..=599, Block: 400..=599).
+#[must_use]
+pub fn validate_status_code(
+    raw: &str,
+    min: u16,
+    max: u16,
+    optional: bool,
+) -> Result<Option<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if optional {
+            Ok(None)
+        } else {
+            Err(format!("Enter a number from {min} to {max}."))
+        };
+    }
+    match trimmed.parse::<u16>() {
+        Ok(code) if (min..=max).contains(&code) => Ok(Some(code)),
+        _ => Err(format!("Enter a number from {min} to {max}.")),
+    }
+}
+
+/// Engine-matching validation for optional TCP port numbers (1..=65535).
+#[must_use]
+pub fn validate_optional_port(raw: &str) -> Result<Option<u16>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u16>() {
+        Ok(port) if port >= 1 => Ok(Some(port)),
+        _ => Err("Enter a port from 1 to 65535."),
+    }
+}
+
+/// Engine-matching range validation for numeric network conditioner fields.
+#[must_use]
+pub fn validate_u64_range(raw: &str, min: u64, max: u64) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<u64>() {
+        Ok(val) if (min..=max).contains(&val) => Ok(val),
+        _ => Err(format!("Enter a number from {min} to {max}.")),
+    }
+}
+
+/// Whether `tool`'s section differs between `config` and `baseline`.
+#[must_use]
+pub fn tool_section_dirty(
+    config: &TrafficRulesConfig,
+    baseline: &TrafficRulesConfig,
+    tool: ToolId,
+) -> bool {
+    match tool {
+        ToolId::MapLocal => config.map_local_rules != baseline.map_local_rules,
+        ToolId::MapRemote => config.map_remote_rules != baseline.map_remote_rules,
+        ToolId::Rewrite => config.rewrite_rules != baseline.rewrite_rules,
+        ToolId::Block => config.block_rules != baseline.block_rules,
+        ToolId::NetworkConditioner => config.network != baseline.network,
+        _ => false,
+    }
+}
+
+/// Restore only `tool`'s section in `config` from `baseline`.
+pub fn revert_tool_section(
+    config: &mut TrafficRulesConfig,
+    baseline: &TrafficRulesConfig,
+    tool: ToolId,
+) {
+    match tool {
+        ToolId::MapLocal => config.map_local_rules = baseline.map_local_rules.clone(),
+        ToolId::MapRemote => config.map_remote_rules = baseline.map_remote_rules.clone(),
+        ToolId::Rewrite => config.rewrite_rules = baseline.rewrite_rules.clone(),
+        ToolId::Block => config.block_rules = baseline.block_rules.clone(),
+        ToolId::NetworkConditioner => config.network = baseline.network.clone(),
+        _ => {}
+    }
+}
+
+#[derive(Default)]
+struct ValidationErrors {
+    status: Option<String>,
+    port: Option<String>,
+    delay: Option<String>,
+    download: Option<String>,
+    upload: Option<String>,
+}
+
+impl ValidationErrors {
+    fn has_any(&self) -> bool {
+        self.status.is_some()
+            || self.port.is_some()
+            || self.delay.is_some()
+            || self.download.is_some()
+            || self.upload.is_some()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // View
 // ---------------------------------------------------------------------------
@@ -434,6 +538,7 @@ pub fn content_type_for(file_name: &str) -> &'static str {
 struct EditorInputs {
     name: Entity<InputState>,
     method: Entity<InputState>,
+    method_list: Entity<ListState<MethodListDelegate>>,
     pattern: Entity<InputState>,
     status: Entity<InputState>,
     group: Entity<InputState>,
@@ -461,10 +566,11 @@ pub struct TrafficToolsPanel {
     baseline: Option<TrafficRulesConfig>,
     revision: u64,
     open: Option<(RuleList, String)>,
-    confirm_delete: Option<(RuleList, String)>,
     inputs: EditorInputs,
+    validation: ValidationErrors,
     loading_editor: bool,
     network_inputs_loaded: bool,
+    external_footer: bool,
     busy: bool,
     error: String,
     notice: String,
@@ -488,9 +594,12 @@ impl TrafficToolsPanel {
                         .placeholder(placeholder)
                 })
             };
+        let method = ui::input(window, cx, "* (any)", "");
+        let method_list = method_list_state(&method, window, cx);
         let inputs = EditorInputs {
             name: ui::input(window, cx, "Name", ""),
-            method: ui::input(window, cx, "*", ""),
+            method,
+            method_list,
             pattern: ui::input(window, cx, "*api.example.com/v1/*", ""),
             status: ui::input(window, cx, "200", ""),
             group: ui::input(window, cx, "Group (optional)", ""),
@@ -501,7 +610,7 @@ impl TrafficToolsPanel {
             header_name: ui::input(window, cx, "Header name", ""),
             header_value: ui::input(window, cx, "Value", ""),
             find: ui::input(window, cx, "Find in body", ""),
-            replace: ui::input(window, cx, "With", ""),
+            replace: ui::input(window, cx, "Replace with", ""),
             headers: code_editor("Content-Type: application/json", window, cx),
             body: code_editor("Response text", window, cx),
             delay: ui::input(window, cx, "0", ""),
@@ -571,10 +680,11 @@ impl TrafficToolsPanel {
             baseline: None,
             revision: 0,
             open: None,
-            confirm_delete: None,
             inputs,
+            validation: ValidationErrors::default(),
             loading_editor: false,
             network_inputs_loaded: false,
+            external_footer: false,
             busy: false,
             error: String::new(),
             notice: String::new(),
@@ -589,9 +699,13 @@ impl TrafficToolsPanel {
         self.parent_scroll = Some(scroll);
     }
 
+    /// Tell the panel that `ToolsWindow` renders [`Self::render_footer`] outside the scroll area.
+    pub fn set_external_footer(&mut self, external: bool) {
+        self.external_footer = external;
+    }
+
     pub fn set_tool(&mut self, tool: ToolId, cx: &mut Context<Self>) {
         self.tool = tool;
-        self.confirm_delete = None;
         self.error.clear();
         self.notice.clear();
         cx.notify();
@@ -599,6 +713,90 @@ impl TrafficToolsPanel {
 
     pub fn is_dirty(&self) -> bool {
         self.config.is_some() && self.config != self.baseline
+    }
+
+    /// Whether a specific traffic tool section differs from the saved baseline.
+    #[must_use]
+    pub fn is_tool_dirty(&self, tool: ToolId) -> bool {
+        match (self.config.as_ref(), self.baseline.as_ref()) {
+            (Some(c), Some(b)) => tool_section_dirty(c, b, tool),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// The tool to show while unsaved edits are saved on close: the one with an invalid value,
+    /// otherwise the first one with changes.
+    pub(super) fn unsaved_tool(&self) -> Option<ToolId> {
+        let v = &self.validation;
+        if v.delay.is_some() || v.download.is_some() || v.upload.is_some() {
+            return Some(ToolId::NetworkConditioner);
+        }
+        let tools = [
+            ToolId::MapLocal,
+            ToolId::MapRemote,
+            ToolId::Rewrite,
+            ToolId::Block,
+            ToolId::NetworkConditioner,
+        ];
+        if (v.status.is_some() || v.port.is_some())
+            && let Some((list, _)) = &self.open
+        {
+            return tools
+                .into_iter()
+                .find(|t| RuleList::for_tool(*t) == Some(*list));
+        }
+        tools.into_iter().find(|t| self.is_tool_dirty(*t))
+    }
+
+    /// Save every section before the window closes. Returns `false` (with the reason on screen)
+    /// when an invalid value blocks saving.
+    pub(super) fn save_on_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.validation.has_any() {
+            self.error = "Fix the invalid value before saving.".into();
+            cx.notify();
+            return false;
+        }
+        self.save(cx);
+        true
+    }
+
+    /// Discard unsaved edits across all traffic sections.
+    pub fn discard_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(baseline) = self.baseline.clone() {
+            self.config = Some(baseline);
+            self.network_inputs_loaded = false;
+            self.open = None;
+            self.validation = ValidationErrors::default();
+            self.error.clear();
+            self.notice.clear();
+            cx.notify();
+        }
+    }
+
+    fn revert_current_section(&mut self, cx: &mut Context<Self>) {
+        let tool = self.tool;
+        if let (Some(config), Some(baseline)) = (self.config.as_mut(), self.baseline.as_ref()) {
+            revert_tool_section(config, baseline, tool);
+        }
+        if tool == ToolId::NetworkConditioner {
+            self.network_inputs_loaded = false;
+            self.validation.delay = None;
+            self.validation.download = None;
+            self.validation.upload = None;
+        } else if let Some(list) = RuleList::for_tool(tool)
+            && self.open.as_ref().is_some_and(|(l, _)| *l == list)
+        {
+            self.open = None;
+            self.validation.status = None;
+            self.validation.port = None;
+        }
+        self.notice.clear();
+        self.error.clear();
+        cx.notify();
     }
 
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
@@ -622,6 +820,9 @@ impl TrafficToolsPanel {
         let Some(config) = self.config.clone() else {
             return;
         };
+        if self.validation.has_any() {
+            return;
+        }
         let revision = self.revision;
         self.busy = true;
         self.error.clear();
@@ -652,8 +853,9 @@ impl TrafficToolsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_delete = None;
         self.open = id.clone().map(|id| (list, id.clone()));
+        self.validation.status = None;
+        self.validation.port = None;
         let Some(id) = id else {
             cx.notify();
             return;
@@ -822,19 +1024,20 @@ impl TrafficToolsPanel {
         let Some(config) = self.config.as_mut() else {
             return;
         };
-        let method = if method.trim().is_empty() {
-            "*".to_string()
-        } else {
-            method.trim().to_uppercase()
-        };
+        self.notice.clear();
+        let method = method_value_from_label(&method).to_uppercase();
+        self.validation.status = None;
+        self.validation.port = None;
         match list {
             RuleList::MapLocal => {
                 if let Some(r) = config.map_local_rules.iter_mut().find(|r| r.id == id) {
                     r.name = name;
                     r.method = method;
                     r.pattern = pattern;
-                    if let Ok(s) = status.trim().parse() {
-                        r.status_code = s;
+                    match validate_status_code(&status, 200, 599, false) {
+                        Ok(Some(s)) => r.status_code = s,
+                        Ok(None) => {}
+                        Err(msg) => self.validation.status = Some(msg),
                     }
                     r.headers = ui::parse_header_lines(&headers);
                 }
@@ -846,7 +1049,10 @@ impl TrafficToolsPanel {
                     r.pattern = pattern;
                     r.group = opt(group);
                     r.host = host.trim().to_string();
-                    r.port = port.trim().parse().ok();
+                    match validate_optional_port(&port) {
+                        Ok(p) => r.port = p,
+                        Err(msg) => self.validation.port = Some(msg.to_string()),
+                    }
                     r.path_from = opt(from);
                     r.path_to = opt(to);
                 }
@@ -857,7 +1063,10 @@ impl TrafficToolsPanel {
                     r.method = method;
                     r.pattern = pattern;
                     r.group = opt(group);
-                    r.status_code = status.trim().parse().ok();
+                    match validate_status_code(&status, 200, 599, true) {
+                        Ok(s) => r.status_code = s,
+                        Err(msg) => self.validation.status = Some(msg),
+                    }
                     let op_kind = r
                         .header_ops
                         .as_ref()
@@ -881,8 +1090,12 @@ impl TrafficToolsPanel {
                     r.method = method;
                     r.pattern = pattern;
                     r.group = opt(group);
-                    if let Ok(s) = status.trim().parse() {
-                        r.status_code = s;
+                    if r.action == "respond" {
+                        match validate_status_code(&status, 400, 599, false) {
+                            Ok(Some(s)) => r.status_code = s,
+                            Ok(None) => {}
+                            Err(msg) => self.validation.status = Some(msg),
+                        }
                     }
                     r.body = (!body.is_empty()).then_some(body);
                 }
@@ -929,14 +1142,21 @@ impl TrafficToolsPanel {
         let Some(n) = self.config.as_mut().map(|c| &mut c.network) else {
             return;
         };
-        if let Ok(x) = d.trim().parse() {
-            n.delay_ms = x;
+        self.notice.clear();
+        self.validation.delay = None;
+        self.validation.download = None;
+        self.validation.upload = None;
+        match validate_u64_range(&d, 0, 60_000) {
+            Ok(x) => n.delay_ms = x as u32,
+            Err(msg) => self.validation.delay = Some(msg),
         }
-        if let Ok(x) = down.trim().parse() {
-            n.download_kbps = x;
+        match validate_u64_range(&down, 0, 10_000_000) {
+            Ok(x) => n.download_kbps = x,
+            Err(msg) => self.validation.download = Some(msg),
         }
-        if let Ok(x) = up.trim().parse() {
-            n.upload_kbps = x;
+        match validate_u64_range(&up, 0, 10_000_000) {
+            Ok(x) => n.upload_kbps = x,
+            Err(msg) => self.validation.upload = Some(msg),
         }
         n.host_pattern = if hp.trim().is_empty() {
             "*".into()
@@ -1007,18 +1227,18 @@ impl TrafficToolsPanel {
         &mut self,
         list: RuleList,
         compact: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = ui::palette(cx);
         let Some(config) = self.config.clone() else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         let query = ui::value_of(&self.inputs.query, cx);
         let filtering = !query.trim().is_empty();
         let rows = rule_rows(&config, list);
         let total = rows.len();
         let enabled_count = rows.iter().filter(|r| r.enabled).count();
-        // `TrafficRules.tsx:69`: a one-line lead; the long intro lives in the info tooltip.
         let lead = div()
             .flex()
             .items_center()
@@ -1028,15 +1248,16 @@ impl TrafficToolsPanel {
                 &p,
             ))
             .child(
-                div()
-                    .id("rule-info")
-                    .flex_none()
-                    .p(px(space::XXS))
-                    .rounded(px(radii::BADGE))
-                    .hover(|s| s.bg(p.hover.to_hsla()))
-                    .cursor_pointer()
-                    .tooltip_text(list.intro())
-                    .child(ui::icon(IconName::Info, 13.0, p.muted)),
+                ui::icon_button(
+                    "rule-info",
+                    IconName::Info,
+                    metrics::CONTROL_SM,
+                    metrics::ICON_MD,
+                    p.muted,
+                    "About this rule list",
+                    &p,
+                )
+                .tooltip_text(list.intro()),
             )
             .when(total > 0, |d| {
                 d.child(div().flex_1())
@@ -1086,6 +1307,7 @@ impl TrafficToolsPanel {
                         .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                             if let Some(c) = this.config.as_mut() {
                                 set_group_enabled(c, list, &g, *checked);
+                                this.notice.clear();
                             }
                             cx.notify();
                         })),
@@ -1136,52 +1358,28 @@ impl TrafficToolsPanel {
             })
             .collect();
         if total == 0 {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(space::MD))
-                    .px(px(space::XXXL))
-                    .py(px(space::XXXL))
-                    .rounded(px(radii::CARD))
-                    .border_1()
-                    .border_color(p.line_subtle.to_hsla())
-                    .bg(p.panel.to_hsla())
-                    .child(ui::icon(list.icon(), 24.0, p.muted))
-                    .child(
-                        div()
-                            .text_size(px(typography::CONFIRM_TITLE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text.to_hsla())
-                            .child(list.empty_label()),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(360.0))
-                            .text_size(px(typography::BASE))
-                            .text_color(p.muted.to_hsla())
-                            .child(list.intro()),
-                    )
-                    .child(
-                        div().pt(px(space::XS)).child(
-                            Button::new("rule-empty-add")
-                                .primary()
-                                .icon(IconName::Plus)
-                                .label("Add rule")
-                                .px(px(space::LG))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let Some(c) = this.config.as_mut() else {
-                                        return;
-                                    };
-                                    let id = add_rule(c, list);
-                                    this.open_rule(list, Some(id), window, cx);
-                                })),
-                        ),
-                    ),
-            );
+            col = col.child(tool_empty_card(
+                list.icon(),
+                list.empty_label(),
+                list.intro(),
+                Some(
+                    Button::new("rule-empty-add")
+                        .primary()
+                        .icon(IconName::Plus)
+                        .label("Add rule")
+                        .px(px(space::LG))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let Some(c) = this.config.as_mut() else {
+                                return;
+                            };
+                            let id = add_rule(c, list);
+                            this.open_rule(list, Some(id), window, cx);
+                        }))
+                        .into_any_element(),
+                ),
+                &p,
+            ));
         } else if visible.is_empty() {
             col = col.child(
                 div()
@@ -1190,6 +1388,7 @@ impl TrafficToolsPanel {
                     .items_center()
                     .justify_center()
                     .gap(px(space::MD))
+                    .text_center()
                     .p(px(space::XXL))
                     .rounded(px(radii::CARD))
                     .border_1()
@@ -1217,15 +1416,24 @@ impl TrafficToolsPanel {
                 .open
                 .as_ref()
                 .is_some_and(|(l, id)| *l == list && *id == row.id);
-            let confirming_delete = self
-                .confirm_delete
-                .as_ref()
-                .is_some_and(|(l, id)| *l == list && *id == row.id);
-            let (id1, id2, id3) = (row.id.clone(), row.id.clone(), row.id.clone());
+            let (id1, id2, id3, del_name) = (
+                row.id.clone(),
+                row.id.clone(),
+                row.id.clone(),
+                row.name.clone(),
+            );
             let first = index == 0;
             let last = index + 1 >= total;
             let up_disabled = first || filtering;
             let down_disabled = last || filtering;
+            let chev = rotating_chevron(
+                SharedString::from(format!("rule-chev-{}", row.id)),
+                open,
+                metrics::ICON_SM,
+                p.muted,
+                window,
+                cx,
+            );
             let mut card = ui::card(&p)
                 .min_w(px(0.0))
                 .when(open, |d| {
@@ -1255,6 +1463,7 @@ impl TrafficToolsPanel {
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     if let Some(c) = this.config.as_mut() {
                                         set_rule_enabled(c, list, &id1, *checked);
+                                        this.notice.clear();
                                     }
                                     cx.notify();
                                 })),
@@ -1273,20 +1482,14 @@ impl TrafficToolsPanel {
                                 .rounded(px(radii::BADGE))
                                 .hover(|s| s.bg(p.hover.to_hsla()))
                                 .cursor_pointer()
-                                .child(div().flex_none().child(ui::icon(
-                                    if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    },
-                                    13.0,
-                                    p.muted,
-                                )))
+                                .child(div().flex_none().child(chev))
                                 .child(
                                     div()
-                                        .min_w(px(40.0))
-                                        .max_w(px(200.0))
+                                        .id(SharedString::from(format!("rule-name-{}", row.id)))
+                                        .flex_shrink(1.0)
+                                        .min_w(px(0.0))
                                         .truncate()
+                                        .tooltip_text(row.name.clone())
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if row.enabled {
                                             p.text.to_hsla()
@@ -1295,8 +1498,6 @@ impl TrafficToolsPanel {
                                         })
                                         .child(row.name.clone()),
                                 )
-                                // `lab.css:71`: the pattern shrinks and ellipsizes instead of running
-                                // behind the summary chip.
                                 .child(
                                     div()
                                         .flex_1()
@@ -1327,28 +1528,29 @@ impl TrafficToolsPanel {
                                     this.open_rule(list, next, window, cx);
                                 })),
                         )
-                        // `lab.css:152`: the summary chip hides in a narrow tools body.
                         .when(!compact, |d| {
                             d.child(
-                                div()
-                                    .flex_none()
-                                    .max_w(px(220.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .child(ui::chip(
-                                        row.summary.clone(),
-                                        if row.enabled { p.accent } else { p.muted },
-                                        &p,
-                                    )),
+                                ui::chip(
+                                    row.summary.clone(),
+                                    if row.enabled { p.accent } else { p.muted },
+                                    &p,
+                                )
+                                .id(SharedString::from(format!("rule-summary-{}", row.id)))
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .max_w(px(220.0))
+                                .truncate()
+                                .tooltip_text(row.summary.clone()),
                             )
                         })
                         .child(
                             Button::new(SharedString::from(format!("rule-up-{}", row.id)))
-                                .label("↑")
+                                .icon(IconName::ArrowUp)
                                 .small()
                                 .ghost()
                                 .disabled(up_disabled)
                                 .when(!up_disabled, |b| b.cursor_pointer())
+                                .accessibility_label("Move up")
                                 .tooltip(if filtering {
                                     "Clear search to reorder rules"
                                 } else {
@@ -1357,17 +1559,19 @@ impl TrafficToolsPanel {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(c) = this.config.as_mut() {
                                         move_rule(c, list, index, -1);
+                                        this.notice.clear();
                                     }
                                     cx.notify();
                                 })),
                         )
                         .child(
                             Button::new(SharedString::from(format!("rule-down-{}", row.id)))
-                                .label("↓")
+                                .icon(IconName::ArrowDown)
                                 .small()
                                 .ghost()
                                 .disabled(down_disabled)
                                 .when(!down_disabled, |b| b.cursor_pointer())
+                                .accessibility_label("Move down")
                                 .tooltip(if filtering {
                                     "Clear search to reorder rules"
                                 } else {
@@ -1376,63 +1580,47 @@ impl TrafficToolsPanel {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(c) = this.config.as_mut() {
                                         move_rule(c, list, index, 1);
+                                        this.notice.clear();
                                     }
                                     cx.notify();
                                 })),
                         )
-                        .child(if confirming_delete {
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(space::XS))
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "rule-del-confirm-{}",
-                                        row.id
-                                    )))
-                                    .label("Delete?")
-                                    .small()
-                                    .danger()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(c) = this.config.as_mut() {
-                                            remove_rule(c, list, &id3);
-                                        }
-                                        if this.open.as_ref().is_some_and(|(_, id)| *id == id3) {
-                                            this.open = None;
-                                        }
-                                        this.confirm_delete = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "rule-del-cancel-{}",
-                                        row.id
-                                    )))
-                                    .label("Cancel")
-                                    .small()
-                                    .ghost()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm_delete = None;
-                                        cx.notify();
-                                    })),
-                                )
-                                .into_any_element()
-                        } else {
+                        .child(
                             Button::new(SharedString::from(format!("rule-del-{}", row.id)))
-                                .label("Delete")
+                                .icon(IconName::Trash)
                                 .small()
                                 .ghost()
                                 .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.confirm_delete = Some((list, id3.clone()));
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        }),
+                                .accessibility_label("Delete rule")
+                                .tooltip("Delete rule")
+                                .on_click(cx.listener(move |_this, _, window, cx| {
+                                    let detail = format!("Remove “{del_name}” from this list? Changes apply after Save.");
+                                    let answer = confirm_in_window(
+                                        "Delete rule?",
+                                        Some(&detail),
+                                        "Delete",
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                    let id = id3.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        if answer.await {
+                                            let _ = this.update(cx, |this, cx| {
+                                                if let Some(c) = this.config.as_mut() {
+                                                    remove_rule(c, list, &id);
+                                                }
+                                                if this.open.as_ref().is_some_and(|(_, oid)| oid == &id) {
+                                                    this.open = None;
+                                                }
+                                                this.notice.clear();
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .detach();
+                                })),
+                        ),
                 );
             if open {
                 card = card.child(self.render_editor(list, &config, &row.id, cx));
@@ -1451,10 +1639,31 @@ impl TrafficToolsPanel {
     ) -> AnyElement {
         let p = ui::palette(cx);
         let i = &self.inputs;
+        let validated_input = |input: &Entity<InputState>,
+                               err: Option<&String>,
+                               p: &StreamglassPalette|
+         -> AnyElement {
+            let mut el = text_field(input, &p);
+            if err.is_some() {
+                el = el.border_color(p.danger.to_hsla());
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::XXS))
+                .child(el)
+                .when_some(err, |d, msg| d.child(ui::error_text(msg.clone(), p)))
+                .into_any_element()
+        };
         let common = vec![
-            ui::field("Name", Input::new(&i.name), &p).into_any_element(),
-            ui::field("Method", Input::new(&i.method), &p).into_any_element(),
-            ui::field("URL pattern", Input::new(&i.pattern), &p).into_any_element(),
+            ui::field("Name", text_field(&i.name, &p), &p).into_any_element(),
+            ui::field(
+                "Method",
+                method_input(&i.method, &i.method_list, &p).with_size(Size::Medium),
+                &p,
+            )
+            .into_any_element(),
+            ui::field("URL pattern", text_field(&i.pattern, &p), &p).into_any_element(),
         ];
         let mut col = div()
             .flex()
@@ -1466,7 +1675,14 @@ impl TrafficToolsPanel {
             RuleList::MapLocal => {
                 let rule = config.map_local_rules.iter().find(|r| r.id == id).cloned();
                 let mut fields = common;
-                fields.push(ui::field("Status code", Input::new(&i.status), &p).into_any_element());
+                fields.push(
+                    ui::field(
+                        "Status code",
+                        validated_input(&i.status, self.validation.status.as_ref(), &p),
+                        &p,
+                    )
+                    .into_any_element(),
+                );
                 let file_name = rule.as_ref().and_then(|r| r.file_name.clone());
                 let size = rule
                     .as_ref()
@@ -1487,7 +1703,7 @@ impl TrafficToolsPanel {
                             .gap(px(space::MD))
                             .child(
                                 Button::new("map-local-file")
-                                    .label("Choose response file…")
+                                    .label("Choose response file")
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| this.choose_file(cx))),
                             )
@@ -1515,12 +1731,21 @@ impl TrafficToolsPanel {
                     .unwrap_or_else(|| "https".into());
                 let rid = id.to_string();
                 let mut fields = common;
-                fields.push(ui::field("Group", Input::new(&i.group), &p).into_any_element());
-                fields.push(ui::field("Host", Input::new(&i.host), &p).into_any_element());
-                fields.push(ui::field("Port", Input::new(&i.port), &p).into_any_element());
+                fields.push(ui::field("Group", text_field(&i.group, &p), &p).into_any_element());
+                fields.push(ui::field("Host", text_field(&i.host, &p), &p).into_any_element());
+                fields.push(
+                    ui::field(
+                        "Port",
+                        validated_input(&i.port, self.validation.port.as_ref(), &p),
+                        &p,
+                    )
+                    .into_any_element(),
+                );
+                fields.push(
+                    ui::field("Path from", text_field(&i.path_from, &p), &p).into_any_element(),
+                );
                 fields
-                    .push(ui::field("Path from", Input::new(&i.path_from), &p).into_any_element());
-                fields.push(ui::field("Path to", Input::new(&i.path_to), &p).into_any_element());
+                    .push(ui::field("Path to", text_field(&i.path_to, &p), &p).into_any_element());
                 let scheme_buttons =
                     ["http", "https"]
                         .into_iter()
@@ -1537,6 +1762,7 @@ impl TrafficToolsPanel {
                                             c.map_remote_rules.iter_mut().find(|r| r.id == rid)
                                         }) {
                                             r.scheme = s.into();
+                                            this.notice.clear();
                                         }
                                         cx.notify();
                                     })),
@@ -1558,18 +1784,34 @@ impl TrafficToolsPanel {
                     .and_then(|o| o.first())
                     .map(|o| o.op.clone())
                     .unwrap_or_else(|| "set".into());
+                let is_remove = op == "remove";
                 let mut fields = common;
-                fields.push(ui::field("Group", Input::new(&i.group), &p).into_any_element());
-                fields.push(ui::field("Status code", Input::new(&i.status), &p).into_any_element());
-                fields.push(ui::field("Header", Input::new(&i.header_name), &p).into_any_element());
-                if op != "remove" {
-                    fields.push(
-                        ui::field("Header value", Input::new(&i.header_value), &p)
-                            .into_any_element(),
-                    );
-                }
-                fields.push(ui::field("Find in body", Input::new(&i.find), &p).into_any_element());
-                fields.push(ui::field("With", Input::new(&i.replace), &p).into_any_element());
+                fields.push(ui::field("Group", text_field(&i.group, &p), &p).into_any_element());
+                fields.push(
+                    ui::field(
+                        "Status code",
+                        validated_input(&i.status, self.validation.status.as_ref(), &p),
+                        &p,
+                    )
+                    .into_any_element(),
+                );
+                fields.push(
+                    ui::field("Header", text_field(&i.header_name, &p), &p).into_any_element(),
+                );
+                fields.push(
+                    ui::field(
+                        "Header value",
+                        Input::new(&i.header_value).disabled(is_remove),
+                        &p,
+                    )
+                    .into_any_element(),
+                );
+                fields.push(
+                    ui::field("Find in body", text_field(&i.find, &p), &p).into_any_element(),
+                );
+                fields.push(
+                    ui::field("Replace with", text_field(&i.replace, &p), &p).into_any_element(),
+                );
                 let rid = id.to_string();
                 let phase_buttons = [("request", "Request"), ("response", "Response")]
                     .into_iter()
@@ -1586,6 +1828,7 @@ impl TrafficToolsPanel {
                                         c.rewrite_rules.iter_mut().find(|r| r.id == rid)
                                     }) {
                                         r.phase = key.into();
+                                        this.notice.clear();
                                     }
                                     cx.notify();
                                 })),
@@ -1617,6 +1860,7 @@ impl TrafficToolsPanel {
                                         if key == "remove" {
                                             ops[0].value = None;
                                         }
+                                        this.notice.clear();
                                     }
                                     cx.notify();
                                 })),
@@ -1642,7 +1886,7 @@ impl TrafficToolsPanel {
                     .unwrap_or_else(|| "respond".into());
                 let rid = id.to_string();
                 let mut fields = common;
-                fields.push(ui::field("Group", Input::new(&i.group), &p).into_any_element());
+                fields.push(ui::field("Group", text_field(&i.group, &p), &p).into_any_element());
                 let action_buttons = [("respond", "Respond"), ("close", "Close connection")]
                     .into_iter()
                     .fold(div().flex().gap(px(space::XS)), |d, (key, label)| {
@@ -1658,6 +1902,10 @@ impl TrafficToolsPanel {
                                         c.block_rules.iter_mut().find(|r| r.id == rid)
                                     }) {
                                         r.action = key.into();
+                                        if key == "close" {
+                                            this.validation.status = None;
+                                        }
+                                        this.notice.clear();
                                     }
                                     cx.notify();
                                 })),
@@ -1668,9 +1916,9 @@ impl TrafficToolsPanel {
                     .child(ui::field("Action", action_buttons, &p));
                 if action == "respond" {
                     col = col
-                        .child(div().w(px(160.0)).child(ui::field(
+                        .child(div().w(px(180.0)).child(ui::field(
                             "Status code",
-                            Input::new(&i.status),
+                            validated_input(&i.status, self.validation.status.as_ref(), &p),
                             &p,
                         )))
                         .child(ui::field(
@@ -1689,11 +1937,10 @@ impl TrafficToolsPanel {
                 }
             }
         }
-        fade_slide_down(
+        fade_in(
             col,
             SharedString::from(format!("rule-editor-{id}")),
-            motion::MENU_SLIDE_PX,
-            motion::CONTENT_SWAP_MS,
+            motion::FAST_MS,
         )
         .into_any_element()
     }
@@ -1701,17 +1948,23 @@ impl TrafficToolsPanel {
     fn render_network(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = ui::palette(cx);
         let Some(network) = self.config.as_ref().map(|c| c.network.clone()) else {
-            return ui::muted("Connecting to Streamglass…", &p).into_any_element();
+            return ui::muted("Connecting to Streamglass", &p).into_any_element();
         };
         if !self.network_inputs_loaded {
             self.load_network_inputs(window, cx);
         }
-        let current = matching_preset(&network);
-        let active_label = current
+        let saved_network = self
+            .baseline
+            .as_ref()
+            .map(|c| c.network.clone())
+            .unwrap_or_else(|| network.clone());
+        let network_dirty = saved_network != network;
+        let saved_preset = matching_preset(&saved_network);
+        let saved_label = saved_preset
             .and_then(|k| PRESETS.iter().find(|p| p.0 == k))
             .map(|p| p.1)
             .unwrap_or("Custom");
-        // `TrafficTools.tsx:55`: `● Active/Inactive` + what is being throttled + enable switch.
+        let current = matching_preset(&network);
         let status = div()
             .flex()
             .items_center()
@@ -1722,27 +1975,28 @@ impl TrafficToolsPanel {
                     .w(px(space::MD))
                     .h(px(space::MD))
                     .rounded_full()
-                    .bg(if network.enabled {
+                    .bg(if saved_network.enabled {
                         p.q_ok.to_hsla()
                     } else {
-                        p.muted.opacity(0.6).to_hsla()
+                        p.muted.to_hsla()
                     }),
             )
-            .child(ui::strong(if network.enabled {
+            .child(ui::strong(if saved_network.enabled {
                 "Active"
             } else {
                 "Inactive"
             }))
             .child(
                 ui::muted(
-                    if network.enabled {
+                    if saved_network.enabled {
                         format!(
-                            "Throttling {} · {active_label}",
-                            if network.host_pattern.trim().is_empty() || network.host_pattern == "*"
+                            "Throttling {} · {saved_label}",
+                            if saved_network.host_pattern.trim().is_empty()
+                                || saved_network.host_pattern == "*"
                             {
                                 "all hosts"
                             } else {
-                                network.host_pattern.as_str()
+                                saved_network.host_pattern.as_str()
                             }
                         )
                     } else {
@@ -1754,6 +2008,9 @@ impl TrafficToolsPanel {
                 .min_w(px(0.0))
                 .truncate(),
             )
+            .when(network_dirty, |d| {
+                d.child(ui::pill("Changes after Save", p.q_warn, &p))
+            })
             .child(
                 Switch::new("network-enabled")
                     .checked(network.enabled)
@@ -1767,38 +2024,46 @@ impl TrafficToolsPanel {
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         if let Some(c) = this.config.as_mut() {
                             c.network.enabled = *checked;
+                            this.notice.clear();
                         }
                         cx.notify();
                     })),
             );
-        // Pill-shaped presets (`.tt-chip`), pressed state uses the selection tokens.
         let pill_chip = |id: SharedString,
                          label: &'static str,
                          tooltip: String,
                          pressed: bool,
                          p: &StreamglassPalette| {
-            div()
-                .id(id)
-                .flex_none()
-                .px(px(space::LG))
-                .py(px(space::XS))
-                .rounded(px(radii::PILL))
-                .border_1()
-                .border_color(if pressed {
-                    p.selection_border.to_hsla()
-                } else {
-                    p.line_strong.to_hsla()
-                })
-                .text_size(px(typography::H3))
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .tooltip_text(tooltip)
-                .when(pressed, |d| {
-                    d.bg(p.selection.to_hsla())
-                        .text_color(p.selection_text.to_hsla())
-                })
-                .when(!pressed, |d| d.hover(|s| s.bg(p.hover.to_hsla())))
-                .child(label)
+            focusable_button(
+                div()
+                    .id(id)
+                    .aria_toggled(if pressed {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .flex_none()
+                    .px(px(space::LG))
+                    .py(px(space::XS))
+                    .rounded(px(radii::PILL))
+                    .border_1()
+                    .border_color(if pressed {
+                        p.selection_border.to_hsla()
+                    } else {
+                        p.control_border.to_hsla()
+                    })
+                    .text_size(px(typography::H3))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .tooltip_text(tooltip)
+                    .when(pressed, |d| {
+                        d.bg(p.selection.to_hsla())
+                            .text_color(p.selection_text.to_hsla())
+                    })
+                    .when(!pressed, |d| d.hover(|s| s.bg(p.hover.to_hsla())))
+                    .child(label),
+                p,
+            )
         };
         let mut chips = div().flex().flex_wrap().gap(px(space::SM));
         for (key, label, delay, down, up) in PRESETS {
@@ -1818,7 +2083,11 @@ impl TrafficToolsPanel {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(c) = this.config.as_mut() {
                         apply_preset(&mut c.network, key);
+                        this.notice.clear();
                     }
+                    this.validation.delay = None;
+                    this.validation.download = None;
+                    this.validation.upload = None;
                     this.load_network_inputs(window, cx);
                     cx.notify();
                 })),
@@ -1840,18 +2109,27 @@ impl TrafficToolsPanel {
                     .child("Custom"),
             );
         }
+        let validated_input = |input: &Entity<InputState>,
+                               err: Option<&String>,
+                               p: &StreamglassPalette|
+         -> AnyElement {
+            let mut el = text_field(input, &p);
+            if err.is_some() {
+                el = el.border_color(p.danger.to_hsla());
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(space::XXS))
+                .child(el)
+                .when_some(err, |d, msg| d.child(ui::error_text(msg.clone(), p)))
+                .into_any_element()
+        };
         let i = &self.inputs;
-        // `fieldset > legend`: a bordered card with grouped throttle and scope fields.
         ui::card(&p)
             .p(px(space::LG))
             .gap(px(space::LG))
-            .child(
-                div()
-                    .text_size(px(typography::H3))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.muted.to_hsla())
-                    .child("NETWORK PROFILE"),
-            )
+            .child(ui::h3("Network profile", &p))
             .child(status)
             .child(ui::field("Presets", chips, &p))
             .child(ui::divider(&p))
@@ -1861,33 +2139,88 @@ impl TrafficToolsPanel {
                     .gap(px(space::LG))
                     .child(div().flex_1().min_w(px(0.0)).child(ui::field(
                         "Delay (ms)",
-                        Input::new(&i.delay),
+                        validated_input(&i.delay, self.validation.delay.as_ref(), &p),
                         &p,
                     )))
                     .child(div().flex_1().min_w(px(0.0)).child(ui::field(
                         "Download (Kbps)",
-                        Input::new(&i.download),
+                        validated_input(&i.download, self.validation.download.as_ref(), &p),
                         &p,
                     )))
                     .child(div().flex_1().min_w(px(0.0)).child(ui::field(
                         "Upload (Kbps)",
-                        Input::new(&i.upload),
+                        validated_input(&i.upload, self.validation.upload.as_ref(), &p),
                         &p,
                     ))),
             )
             .child(ui::grid(vec![
-                ui::field("Host pattern", Input::new(&i.host_pattern), &p).into_any_element(),
-                ui::field("Device ID", Input::new(&i.device), &p).into_any_element(),
+                ui::field("Host pattern", text_field(&i.host_pattern, &p), &p).into_any_element(),
+                ui::field("Device ID", text_field(&i.device, &p), &p).into_any_element(),
             ]))
             .into_any_element()
+    }
+
+    /// Optional pinned footer controls for `ToolsWindow` (outside the scrolling body).
+    pub fn render_footer(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = ui::palette(cx);
+        let section_dirty = self.is_tool_dirty(self.tool);
+        let any_dirty = self.is_dirty();
+        let has_errors = self.validation.has_any();
+        let save_disabled = self.busy || !any_dirty || has_errors;
+        let save_tooltip = if has_errors {
+            "Fix invalid values before saving"
+        } else if !any_dirty {
+            "No unsaved changes"
+        } else {
+            "Save traffic settings"
+        };
+        Some(
+            div()
+                .flex()
+                .flex_1()
+                .min_w(px(0.0))
+                .items_center()
+                .gap(px(space::MD))
+                .child(
+                    Button::new("traffic-save")
+                        .primary()
+                        .px(px(space::LG))
+                        .label(if self.busy { "Saving" } else { "Save" })
+                        .tooltip(save_tooltip)
+                        .disabled(save_disabled)
+                        .when(!save_disabled, |b| b.cursor_pointer())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save(cx);
+                        })),
+                )
+                .when(section_dirty, |d| {
+                    d.child(
+                        Button::new("traffic-revert")
+                            .px(px(space::LG))
+                            .label("Revert")
+                            .tooltip("Discard unsaved changes in this tool")
+                            .disabled(self.busy)
+                            .when(!self.busy, |b| b.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.revert_current_section(cx);
+                            })),
+                    )
+                    .child(ui::pill("Unsaved changes", p.q_warn, &p))
+                })
+                .when(!section_dirty && any_dirty, |d| {
+                    d.child(ui::muted("Unsaved changes in other traffic tools", &p))
+                })
+                .when(!any_dirty && !self.notice.is_empty(), |d| {
+                    d.child(ui::muted(self.notice.clone(), &p))
+                })
+                .into_any_element(),
+        )
     }
 }
 
 impl Render for TrafficToolsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ui::palette(cx);
-        // `lab.css:152` (`@container labbody (max-width: 560px)`): the tools body is the window
-        // minus the navigation column and its 14px padding.
         let nav = if window.viewport_size().width <= px(760.0) {
             metrics::TOOLS_NAV_WIDTH_COMPACT
         } else {
@@ -1895,11 +2228,14 @@ impl Render for TrafficToolsPanel {
         };
         let compact = zoom::logical(window.viewport_size().width) - nav - 28.0 <= 560.0;
         let body = match RuleList::for_tool(self.tool) {
-            Some(list) => self.render_rule_list(list, compact, cx),
+            Some(list) => self.render_rule_list(list, compact, window, cx),
             None => self.render_network(window, cx),
         };
-        let dirty = self.is_dirty();
-        let action_disabled = self.busy || !dirty;
+        let inline_footer = if self.external_footer {
+            None
+        } else {
+            self.render_footer(cx)
+        };
         div()
             .flex()
             .flex_col()
@@ -1907,110 +2243,41 @@ impl Render for TrafficToolsPanel {
             .when(!self.error.is_empty(), |d| {
                 d.child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::MD))
-                        .p(px(space::MD))
                         .rounded(px(radii::CALLOUT))
+                        .overflow_hidden()
                         .border_1()
-                        .border_color(p.danger.mix(p.line, 45.0).to_hsla())
-                        .bg(p.danger.mix(p.bg, 10.0).to_hsla())
-                        .text_size(px(typography::TOOLBAR_LABEL))
-                        .child(ui::icon(IconName::CircleAlert, 14.0, p.danger))
-                        .child(div().flex_1().min_w(px(0.0)).child(self.error.clone()))
-                        .child(
-                            Button::new("traffic-err-dismiss")
-                                .icon(IconName::X)
-                                .small()
-                                .ghost()
-                                .tooltip("Dismiss")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.error.clear();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .when(!self.notice.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::MD))
-                        .p(px(space::MD))
-                        .rounded(px(radii::CALLOUT))
-                        .border_1()
-                        .border_color(p.q_ok.mix(p.line, 45.0).to_hsla())
-                        .bg(p.q_ok.mix(p.bg, 10.0).to_hsla())
-                        .text_size(px(typography::TOOLBAR_LABEL))
-                        .child(ui::icon(IconName::CircleCheck, 14.0, p.q_ok))
-                        .child(div().flex_1().min_w(px(0.0)).child(self.notice.clone()))
-                        .child(
-                            Button::new("traffic-notice-dismiss")
-                                .icon(IconName::X)
-                                .small()
-                                .ghost()
-                                .tooltip("Dismiss")
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.notice.clear();
-                                    cx.notify();
-                                })),
-                        ),
+                        .border_color(p.banner_border(BannerTone::Error).to_hsla())
+                        .child(ui::banner(
+                            BannerTone::Error,
+                            self.error.clone(),
+                            vec![
+                                Button::new("traffic-err-dismiss")
+                                    .icon(IconName::X)
+                                    .small()
+                                    .ghost()
+                                    .tooltip("Dismiss")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.error.clear();
+                                        cx.notify();
+                                    }))
+                                    .into_any_element(),
+                            ],
+                            &p,
+                        )),
                 )
             })
             .child(body)
-            .child(
-                div()
-                    .flex()
-                    .gap(px(space::MD))
-                    .items_center()
-                    .pt(px(space::MD))
-                    .border_t_1()
-                    .border_color(p.line_subtle.to_hsla())
-                    .child(
-                        Button::new("traffic-save")
-                            .primary()
-                            .px(px(space::LG))
-                            .label(if self.busy {
-                                "Saving…"
-                            } else if matches!(
-                                self.tool,
-                                ToolId::MapLocal | ToolId::NetworkConditioner
-                            ) {
-                                "Save traffic settings"
-                            } else {
-                                "Save"
-                            })
-                            .disabled(action_disabled)
-                            .when(!action_disabled, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirm_delete = None;
-                                this.save(cx);
-                            })),
-                    )
-                    // Electron has no Revert; here it only appears once there is something to discard.
-                    .when(dirty, |d| {
-                        d.child(
-                            Button::new("traffic-revert")
-                                .px(px(space::LG))
-                                .label("Revert")
-                                .disabled(self.busy)
-                                .when(!self.busy, |b| b.cursor_pointer())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.config = this.baseline.clone();
-                                    this.network_inputs_loaded = false;
-                                    this.open = None;
-                                    this.confirm_delete = None;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(dirty, |d| {
-                        d.child(ui::pill("Unsaved changes", p.q_warn, &p))
-                    }),
-            )
+            .when_some(inline_footer, |d, footer| {
+                d.child(
+                    div()
+                        .pt(px(space::MD))
+                        .border_t_1()
+                        .border_color(p.line_subtle.to_hsla())
+                        .flex()
+                        .child(footer),
+                )
+            })
     }
 }
 
@@ -2069,5 +2336,46 @@ mod tests {
         );
         assert_eq!(content_type_for("orders.JSON"), "application/json");
         assert_eq!(content_type_for("blob"), "application/octet-stream");
+    }
+
+    #[test]
+    fn validation_matches_engine_limits() {
+        assert_eq!(validate_status_code("200", 200, 599, false), Ok(Some(200)));
+        assert!(validate_status_code("199", 200, 599, false).is_err());
+        assert!(validate_status_code("", 200, 599, false).is_err());
+        assert_eq!(validate_status_code("", 200, 599, true), Ok(None));
+        assert!(validate_status_code("302", 400, 599, false).is_err());
+        assert_eq!(validate_status_code("403", 400, 599, false), Ok(Some(403)));
+        assert_eq!(validate_optional_port(""), Ok(None));
+        assert_eq!(validate_optional_port("8080"), Ok(Some(8080)));
+        assert!(validate_optional_port("0").is_err());
+        assert!(validate_optional_port("70000").is_err());
+        assert_eq!(validate_u64_range("60000", 0, 60_000), Ok(60_000));
+        assert!(validate_u64_range("60001", 0, 60_000).is_err());
+    }
+
+    #[test]
+    fn section_dirty_and_revert_are_isolated() {
+        let mut baseline = TrafficRulesConfig::default();
+        add_rule(&mut baseline, RuleList::Block);
+        let mut draft = baseline.clone();
+        add_rule(&mut draft, RuleList::Rewrite);
+        draft.network.enabled = true;
+
+        assert!(!tool_section_dirty(&draft, &baseline, ToolId::Block));
+        assert!(tool_section_dirty(&draft, &baseline, ToolId::Rewrite));
+        assert!(tool_section_dirty(
+            &draft,
+            &baseline,
+            ToolId::NetworkConditioner
+        ));
+
+        revert_tool_section(&mut draft, &baseline, ToolId::Rewrite);
+        assert!(!tool_section_dirty(&draft, &baseline, ToolId::Rewrite));
+        assert!(tool_section_dirty(
+            &draft,
+            &baseline,
+            ToolId::NetworkConditioner
+        ));
     }
 }

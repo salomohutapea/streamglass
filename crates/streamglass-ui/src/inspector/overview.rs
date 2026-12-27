@@ -309,9 +309,9 @@ impl InspectorPanel {
                         let text =
                             custom_fields::pretty_value(value).unwrap_or_else(|| value.clone());
                         div()
+                            .relative()
                             .flex()
                             .items_start()
-                            .gap(px(space::XS))
                             .child(
                                 ui::selectable_mono(format!("ov-cf-{i}-val-{j}"), text.clone(), cx)
                                     .flex_1(),
@@ -423,12 +423,14 @@ impl InspectorPanel {
                     .into_any_element();
             }
             let hover_fill = palette.hover.opacity(0.55).to_hsla();
+            let key_w = ui::kv_key_col_width(self.request_pane_width()).min(ui::DT_WIDTH + 30.0);
             div()
                 .flex()
                 .flex_col()
                 .pl(px(space::XL))
                 .children(headers.iter().enumerate().map(|(i, (name, value))| {
                     div()
+                        .relative()
                         .group(HEADER_ROW_GROUP)
                         .flex()
                         .items_start()
@@ -443,7 +445,7 @@ impl InspectorPanel {
                                 format!("hdr-{key}-k-{i}"),
                                 SharedString::from(name.clone()),
                             )
-                            .w(px(ui::DT_WIDTH + 30.0))
+                            .w(px(key_w))
                             .flex_shrink_0()
                             .text_color(palette.text_secondary.to_hsla()),
                         )
@@ -453,8 +455,8 @@ impl InspectorPanel {
                         )
                         .child(ui::hover_copy_button(
                             format!("hdr-{key}-copy-{i}"),
-                            format!("{name}: {value}"),
-                            format!("Copied {name}"),
+                            value.clone(),
+                            format!("Copied {name} value"),
                             HEADER_ROW_GROUP,
                             &palette,
                         ))
@@ -478,7 +480,7 @@ impl InspectorPanel {
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
         let server = failure.side == "server";
-        let color = palette.tls_warning_fallback;
+        let color = palette.q_warn;
         let hints = if server {
             Vec::new()
         } else {
@@ -525,16 +527,25 @@ impl InspectorPanel {
                     .pl(px(space::MD))
             }))
             .when(!host.is_empty(), |d| {
+                let tooltip = format!("Stop inspecting {host}");
                 d.child(
-                    div().flex().gap(px(space::SM)).child(
-                        Button::new("tls-stop-inspecting")
-                            .label(format!("Stop inspecting {host}"))
-                            .disabled(busy)
-                            .when(!busy, |b| b.cursor_pointer())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_from_allowlist(host_owned.clone(), cx)
-                            })),
-                    ),
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .max_w_full()
+                        .gap(px(space::SM))
+                        .child(
+                            Button::new("tls-stop-inspecting")
+                                .label(format!("Stop inspecting {host}"))
+                                .max_w_full()
+                                .overflow_hidden()
+                                .tooltip(tooltip)
+                                .disabled(busy)
+                                .when(!busy, |b| b.cursor_pointer())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_from_allowlist(host_owned.clone(), cx)
+                                })),
+                        ),
                 )
             })
             .into_any_element()
@@ -917,7 +928,7 @@ impl InspectorPanel {
                                 .label(if enabled {
                                     "SSL inspection settings"
                                 } else {
-                                    "Enable SSL inspection…"
+                                    "Enable SSL inspection"
                                 })
                                 .disabled(busy)
                                 .when(!busy, |b| b.cursor_pointer())

@@ -25,8 +25,10 @@
 
 use std::time::{Duration, Instant};
 
-use crate::zoom::px;
+use crate::zoom::{fixed_px, px};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Context, Div, ElementId, FontWeight,
     InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Point, SharedString,
@@ -35,19 +37,19 @@ use gpui_kit::{
 
 use super::primitives::{focusable_button, icon};
 use super::window_header::prevent_window_drag;
-use crate::theme::{Color, StreamglassPalette, metrics};
+use crate::theme::{Color, StreamglassPalette, metrics, motion, space};
 
 /// Label expand-in duration.
-pub const EXPAND_IN_MS: u64 = 260;
+pub const EXPAND_IN_MS: u64 = motion::EXPAND_IN_MS;
 /// Label expand-out (collapse) duration; a collapsing entry older than this is finished.
-pub const EXPAND_OUT_MS: u64 = 200;
+pub const EXPAND_OUT_MS: u64 = motion::EXPAND_OUT_MS;
 /// Delay after which [`schedule_collapse_cleanup`] prunes finished collapse nodes.
-pub const COLLAPSE_CLEANUP_MS: u64 = 210;
+pub const COLLAPSE_CLEANUP_MS: u64 = 150;
 /// How long after a switch a spurious reflow `hover = true` bounce is still suppressed.
 /// Covers the whole expand-in so the reflow it causes cannot bounce.
-pub const SETTLE_WINDOW_MS: u64 = 340;
+pub const SETTLE_WINDOW_MS: u64 = 260;
 /// Hover-intent delay before the first label of a visit expands.
-pub const INTENT_MS: u64 = 140;
+pub const INTENT_MS: u64 = motion::HOVER_INTENT_MS;
 /// After a label closes, a hover within this window expands immediately (sibling handoff).
 pub const HANDOFF_MS: u64 = 300;
 
@@ -306,12 +308,38 @@ impl HoverExpandTracker {
         font_size: f32,
         weight: FontWeight,
     ) -> Option<AnyElement> {
-        let max_w = (text.chars().count() as f32 * 7.5 + 12.0).clamp(44.0, 120.0);
+        self.render_label_inner(id, text, gap, font_size, weight, false)
+    }
+
+    /// Fixed-pixel variant of [`Self::render_label`] for controls inside the unzoomed 52px titlebar.
+    #[must_use]
+    pub fn render_label_fixed(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        gap: f32,
+        font_size: f32,
+        weight: FontWeight,
+    ) -> Option<AnyElement> {
+        self.render_label_inner(id, text, gap, font_size, weight, true)
+    }
+
+    fn render_label_inner(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        gap: f32,
+        font_size: f32,
+        weight: FontWeight,
+        fixed: bool,
+    ) -> Option<AnyElement> {
+        let size = move |v: f32| if fixed { fixed_px(v) } else { px(v) };
+        let max_w = (text.chars().count() as f32 * 6.5 + 12.0).clamp(36.0, 112.0);
         let label = || {
             div()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_size(px(font_size))
+                .text_size(size(font_size))
                 .font_weight(weight)
                 .child(SharedString::from(text))
         };
@@ -322,7 +350,7 @@ impl HoverExpandTracker {
                         ElementId::NamedInteger("expand-in".into(), self.hovered_anim),
                         Animation::new(Duration::from_millis(EXPAND_IN_MS))
                             .with_easing(ease_out_cubic),
-                        move |el, d| el.max_w(px(max_w * d)).ml(px(gap * d)).opacity(d),
+                        move |el, d| el.max_w(size(max_w * d)).ml(size(gap * d)).opacity(d),
                     )
                     .into_any_element(),
             );
@@ -341,7 +369,7 @@ impl HoverExpandTracker {
                         .with_easing(ease_out_cubic),
                     move |el, d| {
                         let r = (1.0 - d.max(started)).max(0.0);
-                        el.max_w(px(max_w * r)).ml(px(gap * r)).opacity(r)
+                        el.max_w(size(max_w * r)).ml(size(gap * r)).opacity(r)
                     },
                 )
                 .into_any_element(),
@@ -438,6 +466,9 @@ pub fn expand_icon_button(
         disabled,
         palette.hover,
         palette.selection,
+        palette.selection,
+        None,
+        false,
         palette,
     )
 }
@@ -460,7 +491,72 @@ pub fn expand_icon_button_glass(
     let hover_bg = palette.text.opacity(if dark { 0.09 } else { 0.07 });
     let active_bg = palette.accent.opacity(if dark { 0.22 } else { 0.18 });
     build_expand_icon_button(
-        id, glyph, color, active, hovered, disabled, hover_bg, active_bg, palette,
+        id, glyph, color, active, hovered, disabled, hover_bg, active_bg, active_bg, None, false,
+        palette,
+    )
+}
+
+/// Fixed-pixel variant of [`expand_icon_button`] for the unzoomed 52px main-window titlebar.
+/// Anchors any status dot to the icon box so label expansion never slides the dot over text.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn expand_icon_button_fixed(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    color: Color,
+    active: bool,
+    hovered: bool,
+    disabled: bool,
+    dot: Option<Color>,
+    palette: &StreamglassPalette,
+) -> Stateful<Div> {
+    let press_bg = palette.selection.opacity(0.6);
+    build_expand_icon_button(
+        id,
+        glyph,
+        color,
+        active,
+        hovered,
+        disabled,
+        palette.hover,
+        palette.selection,
+        press_bg,
+        dot.map(|c| (c, Some(palette.raised))),
+        true,
+        palette,
+    )
+}
+
+/// Glass, fixed-pixel variant of [`expand_icon_button`] for the unzoomed 52px main-window titlebar.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn expand_icon_button_glass_fixed(
+    id: impl Into<ElementId>,
+    glyph: IconName,
+    color: Color,
+    active: bool,
+    hovered: bool,
+    disabled: bool,
+    dark: bool,
+    dot: Option<Color>,
+    palette: &StreamglassPalette,
+) -> Stateful<Div> {
+    let hover_bg = palette.text.opacity(if dark { 0.09 } else { 0.07 });
+    let active_bg = palette.accent.opacity(if dark { 0.22 } else { 0.18 });
+    let press_bg = palette.text.opacity(if dark { 0.16 } else { 0.13 });
+    build_expand_icon_button(
+        id,
+        glyph,
+        color,
+        active,
+        hovered,
+        disabled,
+        hover_bg,
+        active_bg,
+        press_bg,
+        dot.map(|c| (c, None)),
+        true,
+        palette,
     )
 }
 
@@ -474,16 +570,20 @@ fn build_expand_icon_button(
     disabled: bool,
     hover_bg: Color,
     active_bg: Color,
+    press_bg: Color,
+    dot: Option<(Color, Option<Color>)>,
+    fixed: bool,
     palette: &StreamglassPalette,
 ) -> Stateful<Div> {
+    let size = |v: f32| if fixed { fixed_px(v) } else { px(v) };
     let palette_copy = *palette;
     let button = div()
         .id(id)
         .relative()
-        .h(px(metrics::TOOL_BUTTON_HEIGHT))
-        .min_w(px(metrics::TOOL_BUTTON_MIN_WIDTH))
+        .h(size(metrics::TOOL_BUTTON_HEIGHT))
+        .min_w(size(metrics::TOOL_BUTTON_MIN_WIDTH))
         // Optical: (30px min width - 16px icon) / 2, tied to the fixed control size.
-        .px(px(7.0))
+        .px(size(7.0))
         .flex()
         .items_center()
         .justify_center()
@@ -499,15 +599,53 @@ fn build_expand_icon_button(
     let button = if disabled {
         button
     } else {
-        // Pressed feedback (accent tint) and a keyboard-only focus ring (no ring on mouse click).
+        // Immediate hover fill (the intent delay governs label expansion only), pressed feedback,
+        // and a keyboard-only focus ring (no ring on mouse click).
+        let button = if active {
+            button
+        } else {
+            button.hover(move |style| style.bg(hover_bg.to_hsla()))
+        };
         focusable_button(
             button
                 .cursor_pointer()
-                .active(move |style| style.bg(active_bg.to_hsla())),
+                .active(move |style| style.bg(press_bg.to_hsla())),
             &palette_copy,
         )
     };
-    prevent_window_drag(button).child(icon(glyph, metrics::ICON, color))
+    let glyph_el = if fixed {
+        Icon::new(glyph)
+            .size(fixed_px(metrics::ICON))
+            .text_color(color.to_hsla())
+    } else {
+        icon(glyph, metrics::ICON, color)
+    };
+    let icon_box = div()
+        .relative()
+        .flex_none()
+        .size(size(metrics::ICON))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph_el)
+        .when_some(dot, |el, (dot_color, cutout)| {
+            let dot_size = if cutout.is_some() {
+                space::SM + 2.0
+            } else {
+                space::SM
+            };
+            el.child(
+                div()
+                    .absolute()
+                    .top(size(-2.0))
+                    .right(size(-2.0))
+                    .size(size(dot_size))
+                    .rounded_full()
+                    .when_some(cutout, |d, ring| d.border_1().border_color(ring.to_hsla()))
+                    .bg(dot_color.to_hsla()),
+            )
+        });
+    prevent_window_drag(button).child(icon_box)
 }
 
 #[cfg(test)]
@@ -645,11 +783,11 @@ mod tests {
 
         // Scripts collapsing slides it back under the stationary cursor: it reports hover=true
         // over and over while the layout settles. None of it may flip the state back.
-        for step in [16, 32, 64, 120, 280] {
+        for step in [16, 32, 64, 120, 250] {
             // The first call after the collapse finished also prunes it, which asks for one
             // refresh (`Changed`); the bounce itself must still never take the hover.
             let outcome = tracker.set_hovered_at("scripts", true, at(141.0, 20.5), ms(t1, step));
-            let expected = if step == 280 {
+            let expected = if step == 250 {
                 HoverUpdate::Changed
             } else {
                 HoverUpdate::IgnoredReflow

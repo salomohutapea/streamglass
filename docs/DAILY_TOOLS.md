@@ -24,7 +24,7 @@ The waterfall shows overlapping requests and elapsed time. First data means the 
 
 ## Custom fields
 
-Highlight the values of specific APIs, such as `searchId` or `journeyIndex`, in the traffic table and inspector. Open **Tools → Daily work → Custom Fields** (**Custom Fields…** in the Tools menu). Each field has a **Name**, shown in the table and inspector, and one to ten **locations** saying where to read it:
+Highlight the values of specific APIs, such as `searchId` or `journeyIndex`, in the traffic table and inspector. Open **Tools → Daily work → Custom Fields** (**Custom Fields** in the Tools menu). Each field has a **Name**, shown in the table and inspector, and one to ten **locations** saying where to read it:
 
 - **URL wildcard**, matched against the full URL with the same matcher as assertions, and **Method** (`*` or one method).
 - **Read from**: Response body, Request body, SSE events, Response header, or Request header.
@@ -48,7 +48,7 @@ function onCustomField(values, context) {
 
 The transform runs in the JavaScript sandbox after extraction. It formats the table, inspector, and MCP field results and leaves captured and forwarded messages unchanged. A timeout or error marks that field unavailable and hides the original values in Custom Fields. The original capture remains accessible through its usual views.
 
-Right-click a request in the table and choose **Add custom field…** to open Custom Fields with a new, unsaved field whose one location is that request's URL without the query, plus `*`, and its method. **Pick from capture** opens on that capture so you can click a JSON path or header.
+Right-click a request in the table and choose **Add custom field** to open Custom Fields with a new, unsaved field whose one location is that request's URL without the query, plus `*`, and its method. **Pick from capture** opens on that capture so you can click a JSON path or header.
 
 In the table, a **Custom Fields** column appears the first time a custom field exists. It shows `name=value` chips for the fields found in that row, with `+N` when more distinct values exist, and it is sortable. Arrays and objects appear as `[3 items]` or `{7 keys}`; long values end in an ellipsis, and hovering a chip shows its value. When chips don't fit, scroll the cell sideways with a trackpad or Shift and the scroll wheel. Hide it from the column header menu like any other column; it stays hidden. The inspector has a **Custom fields** section at the top of Overview (all matching fields) and of the Request, Response, and SSE events tabs (fields read from that tab's content), above the JSON viewer. Strings and numbers are shown in full width, and arrays and objects as pretty-printed JSON in a scrolling box. Each value has a copy button. A field is shown as found, **Waiting for content** while the request is still in progress, **Not found**, or unknown with a reason: body not JSON, not fully retained, over the per-body budget, incomplete SSE history, or scan limit. Unknown is different from a missing field or a passed check.
 
@@ -77,7 +77,7 @@ One repeat job runs at a time. The result table compares status, duration, obser
 
 ## Saved filters
 
-**Saved filters → Save current filters** stores the search text, content scope, matching mode (plus up to seven extra AND/OR conditions, where AND binds tighter than OR; older filters without them still load), HTTP/HTTPS/SSE filters, status-family filters, selected library, device, and application; each saved filter is described in words. Apply one from the **Saved filters** chooser beside the traffic filters or with **Apply** on the page. The chooser shows the applied filter's name while the traffic filters still equal it, and returns to **Saved filters…** as soon as you change them. A saved device or application filter can match nothing when that device/app is no longer present.
+**Saved filters → Save current filters** stores the search text, content scope, matching mode (plus up to seven extra AND/OR conditions, where AND binds tighter than OR; older filters without them still load), HTTP/HTTPS/SSE filters, status-family filters, selected library, device, and application; each saved filter is described in words. Apply one from the **Saved filters** chooser beside the traffic filters or with **Apply** on the page. The chooser shows the applied filter's name while the traffic filters still equal it, and returns to **Saved filters** as soon as you change them. A saved device or application filter can match nothing when that device/app is no longer present.
 
 ## Notes and highlights
 

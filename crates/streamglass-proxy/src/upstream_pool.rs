@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hyper::client::conn::{http1, http2};
@@ -40,6 +41,9 @@ pub(crate) struct UpstreamKey {
     pub host: String,
     /// Restricted ALPN offers (for example WebSocket upgrades) must not share a connection.
     pub alpn: &'static str,
+    /// [`UpstreamPools::network`] when the request started, so nothing opened on a previous
+    /// network is reused.
+    pub network: u64,
 }
 
 pub(crate) enum UpstreamSender {
@@ -76,6 +80,7 @@ struct PooledSender {
 /// Upstream senders owned by one client connection.
 #[derive(Default)]
 pub(crate) struct ConnUpstreamPool {
+    network: Arc<AtomicU64>,
     targets: Mutex<HashMap<UpstreamKey, Vec<PooledSender>>>,
 }
 
@@ -122,6 +127,10 @@ impl ConnUpstreamPool {
             return;
         }
         let mut targets = self.targets.lock();
+        // Checked under the lock so a network change cannot clear the pool in between.
+        if key.network != self.network.load(Ordering::Acquire) {
+            return;
+        }
         let entries = targets.entry(key).or_default();
         entries.retain(|entry| !entry.sender.is_closed());
         if sender.is_h2() {
@@ -158,6 +167,8 @@ impl ConnUpstreamPool {
 /// Pools for every live client connection, keyed by connection id.
 #[derive(Default)]
 pub(crate) struct UpstreamPools {
+    /// Counts network changes; part of every [`UpstreamKey`].
+    network: Arc<AtomicU64>,
     /// Read on every request, written only when a client connection opens or closes.
     conns: RwLock<HashMap<String, Arc<ConnUpstreamPool>>>,
 }
@@ -165,9 +176,27 @@ pub(crate) struct UpstreamPools {
 impl UpstreamPools {
     /// Called when a client connection is accepted.
     pub fn register(&self, conn_id: &str) {
+        let pool = ConnUpstreamPool {
+            network: Arc::clone(&self.network),
+            targets: Mutex::default(),
+        };
         self.conns
             .write()
-            .insert(conn_id.to_string(), Arc::new(ConnUpstreamPool::default()));
+            .insert(conn_id.to_string(), Arc::new(pool));
+    }
+
+    pub fn network(&self) -> u64 {
+        self.network.load(Ordering::Acquire)
+    }
+
+    /// Stop reusing every current upstream connection. Idle ones close now; busy ones close after
+    /// their response completes.
+    pub fn network_changed(&self) {
+        self.network.fetch_add(1, Ordering::AcqRel);
+        for pool in self.conns.read().values() {
+            let dropped = std::mem::take(&mut *pool.targets.lock());
+            drop(dropped);
+        }
     }
 
     /// Called when a client connection closes. Dropping the pool drops its senders, which closes

@@ -16,13 +16,13 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, div,
 };
 use serde_json::Value;
 use streamglass_core::CaptureRecord;
 
 use super::{InspectorPanel, custom_fields, ui};
-use crate::theme::{ActiveStreamglassTheme, Color, StreamglassPalette, radii, space, typography};
+use crate::theme::{ActiveStreamglassTheme, Color, StreamglassPalette, metrics, radii, space};
 
 /// Cap rendered console rows so verbose script runs never stall layout; the full payload remains
 /// available in the collapsible Raw log payload viewer and Copy all.
@@ -150,7 +150,7 @@ fn count_pill(
     palette: &StreamglassPalette,
 ) -> AnyElement {
     let (bg, border) = if tinted {
-        (tone.mix(palette.bg, 12.0), tone.mix(palette.line, 38.0))
+        (tone.mix(palette.bg, 10.0), tone.mix(palette.line, 38.0))
     } else {
         (palette.raised, palette.line)
     };
@@ -290,13 +290,7 @@ impl InspectorPanel {
                         .flex()
                         .items_center()
                         .gap(px(space::SM))
-                        .child(
-                            div()
-                                .text_size(px(typography::H3))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(palette.muted.to_hsla())
-                                .child("SCRIPT CONSOLE"),
-                        )
+                        .child(ui::h3("Script console", &palette).pt(px(0.0)).pb(px(0.0)))
                         .children(pills),
                 )
                 .child(
@@ -350,18 +344,29 @@ impl InspectorPanel {
                 let copy_msg = entry.message.clone();
                 let copy_btn = div()
                     .id(SharedString::from(format!("con-copy-{i}")))
-                    .size(px(20.0))
-                    .flex_shrink_0()
+                    .role(Role::Button)
+                    .aria_label("Copy message")
+                    .absolute()
+                    .top(px(space::XS))
+                    .right(px(space::SM))
+                    .size(px(metrics::CONTROL_SM))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded(px(radii::BADGE))
+                    .border_1()
+                    .border_color(palette.line_subtle.to_hsla())
+                    .bg(palette.raised.to_hsla())
                     .cursor_pointer()
-                    .opacity(0.0)
-                    .group_hover(CONSOLE_ROW_GROUP, |s| s.opacity(1.0))
+                    .invisible()
+                    .group_hover(CONSOLE_ROW_GROUP, |s| s.visible())
                     .hover(move |s| s.bg(hover_bg))
                     .tooltip(|window, cx| Tooltip::new("Copy message").build(window, cx))
-                    .child(ui::icon(IconName::Copy, 11.0, palette.text_secondary))
+                    .child(ui::icon(
+                        IconName::Copy,
+                        metrics::ICON_SM,
+                        palette.text_secondary,
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_msg.clone()));
                         this.toast("Copied log entry".into(), cx);
@@ -416,8 +421,10 @@ impl InspectorPanel {
                                 ),
                         )
                         .when_some(entry.source.as_ref().filter(|s| !s.is_empty()), |d, src| {
+                            let tip = src.clone();
                             d.child(
                                 div()
+                                    .id(SharedString::from(format!("con-src-{i}")))
                                     .flex_none()
                                     .max_w(px(130.0))
                                     .overflow_hidden()
@@ -431,6 +438,9 @@ impl InspectorPanel {
                                     .bg(palette.raised.to_hsla())
                                     .text_size(px(10.5))
                                     .text_color(palette.text_secondary.to_hsla())
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
                                     .child(SharedString::from(src.clone())),
                             )
                         })
@@ -481,7 +491,7 @@ impl InspectorPanel {
                 if self.record.is_some() && self.hydrated_console {
                     self.console.clone().into_any_element()
                 } else {
-                    ui::selectable_muted("con-loading", "Loading…", &palette).into_any_element()
+                    ui::selectable_muted("con-loading", "Loading", &palette).into_any_element()
                 }
             });
             children.push(

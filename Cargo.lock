@@ -7402,6 +7402,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "libc",
  "parking_lot 0.13.0",
  "qrcode",
  "rand 0.10.4",

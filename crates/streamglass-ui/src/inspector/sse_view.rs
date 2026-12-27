@@ -18,8 +18,9 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent,
-    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, pulsating_between,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
+    pulsating_between,
 };
 use streamglass_core::{CaptureRecord, SseEvent, SseStatus, StateRow};
 
@@ -229,13 +230,13 @@ fn event_type_badge(
     let (fg, bg, border) = if is_error {
         (
             palette.danger,
-            palette.danger.mix(palette.bg, 14.0),
+            palette.danger.mix(palette.bg, 10.0),
             palette.danger.mix(palette.line, 38.0),
         )
     } else if !is_default {
         (
             palette.accent,
-            palette.accent.mix(palette.bg, 14.0),
+            palette.accent.mix(palette.bg, 10.0),
             palette.accent.mix(palette.line, 38.0),
         )
     } else if selected {
@@ -316,14 +317,14 @@ pub const ROW_PREVIEW: usize = 240;
 const ROW_H: f32 = 26.0;
 /// Width of the sequence `#` column.
 const SEQ_W: f32 = 42.0;
-/// Width of the Gap (`+Δ`) column when wide enough.
-const GAP_W: f32 = 68.0;
+/// Width of the Gap (`+Δ`) column when wide enough (fits warning icon + `+999.99 ms`).
+const GAP_W: f32 = 82.0;
 /// Width of the Time column.
 const TIME_W: f32 = 92.0;
-/// Below this content width the Time column is hidden.
+/// Below this Response-pane content width the Time column is hidden.
 const NARROW_W: f32 = 420.0;
-/// Above this content width the Gap column is also shown alongside Time.
-const WIDE_W: f32 = 540.0;
+/// Above this Response-pane content width the Gap column is also shown alongside Time.
+const WIDE_W: f32 = 560.0;
 /// Smallest SSE detail pane (meta line + the viewer's 140px minimum).
 const DETAIL_MIN_H: f32 = 170.0;
 /// Space kept for the list (header row + a few rows) when dragging the detail pane up.
@@ -332,6 +333,70 @@ const LIST_MIN_H: f32 = 96.0;
 const DETAIL_DEFAULT_H: f32 = 240.0;
 /// Hit height of the list / detail splitter.
 const SPLIT_HANDLE_H: f32 = 6.0;
+
+/// Progressive visibility for optional SSE detail meta-bar metadata as the Response pane narrows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SseMetaVisibility {
+    pub show_received: bool,
+    pub show_id: bool,
+    pub show_size: bool,
+}
+
+/// Decide which secondary metadata items fit in the SSE detail bar alongside the pinned actions.
+#[must_use]
+pub fn sse_meta_visibility(pane_width: Option<f32>) -> SseMetaVisibility {
+    match pane_width {
+        None => SseMetaVisibility {
+            show_received: true,
+            show_id: true,
+            show_size: true,
+        },
+        Some(w) => SseMetaVisibility {
+            show_received: w >= 540.0,
+            show_id: w >= 460.0,
+            show_size: w >= 360.0,
+        },
+    }
+}
+
+/// Clamp a saved SSE detail height so shrinking the window or pane never crushes the event list.
+#[must_use]
+pub fn clamp_detail_height(height: f32, container_height: Option<f32>) -> f32 {
+    match container_height {
+        Some(total) => {
+            let max = (total - LIST_MIN_H - SPLIT_HANDLE_H).max(DETAIL_MIN_H);
+            height.clamp(DETAIL_MIN_H, max)
+        }
+        None => height.max(DETAIL_MIN_H),
+    }
+}
+
+/// Compute the next selected event index for keyboard navigation inside the SSE event list.
+///
+/// Returns `None` if `key` is not a handled navigation key, `Some(None)` to clear the pin and
+/// follow the latest event (`Escape`), or `Some(Some(index))` to pin that event.
+#[must_use]
+pub fn sse_list_nav_index(
+    key: &str,
+    current: usize,
+    first: usize,
+    len: usize,
+) -> Option<Option<usize>> {
+    if len == 0 || first >= len {
+        return None;
+    }
+    let last = len - 1;
+    let clamped = current.clamp(first, last);
+    match key {
+        "up" => Some(Some(clamped.saturating_sub(1).max(first))),
+        "down" => Some(Some((clamped + 1).min(last))),
+        "home" => Some(Some(first)),
+        "end" => Some(Some(last)),
+        "enter" => Some(Some(clamped)),
+        "escape" => Some(None),
+        _ => None,
+    }
+}
 
 /// Detail pane height for a drag to `pointer_y` in a container spanning `top..bottom`.
 #[must_use]
@@ -357,6 +422,10 @@ impl InspectorPanel {
         let stream_status = status(row, record);
         let (status_label, status_tone, status_desc) = status_info(stream_status);
         let live = is_sse && !stream_status.is_ended();
+
+        let pane_width = self.response_pane_width();
+        let pane_height_state = window.use_keyed_state("sse-pane-height", cx, |_, _| None::<f32>);
+        let measured_height = *pane_height_state.read(cx);
 
         let status_strip = is_sse.then(|| {
             let default = Default::default();
@@ -390,10 +459,21 @@ impl InspectorPanel {
                     _ => None,
                 }
             };
+            let show_timing = pane_width.is_none_or(|w| w >= 420.0);
+            let status_tooltip = if !show_timing {
+                if let Some(note) = &timing_note {
+                    format!("{status_desc} ({note})")
+                } else {
+                    status_desc.to_string()
+                }
+            } else {
+                status_desc.to_string()
+            };
             div()
                 .flex_none()
                 .h(px(28.0))
                 .px(px(space::LG))
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(space::MD))
@@ -404,26 +484,35 @@ impl InspectorPanel {
                 .child(
                     div()
                         .id("sse-tab-status")
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(space::SM))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(status_tone.color(&palette).to_hsla())
-                        .tooltip(move |window, cx| Tooltip::new(status_desc).build(window, cx))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(status_tooltip.clone()).build(window, cx)
+                        })
                         .child(status_dot(status_tone, "sse-tab-live-pulse", &palette))
-                        .child(status_label),
+                        .child(div().min_w_0().truncate().child(status_label)),
                 )
                 .child(
                     div()
+                        .flex_none()
+                        .whitespace_nowrap()
                         .text_color(palette.muted.to_hsla())
                         .child(SharedString::from(count_label)),
                 )
-                .child(div().flex_1())
-                .children(timing_note.map(|note| {
-                    ui::mono(note, cx)
-                        .text_size(px(10.5))
-                        .text_color(palette.muted.to_hsla())
-                }))
+                .child(div().flex_1().min_w_0())
+                .when(show_timing, |strip| {
+                    strip.children(timing_note.map(|note| {
+                        ui::mono(note, cx)
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(px(10.5))
+                            .text_color(palette.muted.to_hsla())
+                    }))
+                })
         });
 
         let spilled_banner = record
@@ -476,7 +565,7 @@ impl InspectorPanel {
                         Button::new("sse-load-all-events")
                             .xsmall()
                             .label(if loading {
-                                "Loading…"
+                                "Loading"
                             } else {
                                 "Load all events"
                             })
@@ -486,29 +575,34 @@ impl InspectorPanel {
                     )
             });
 
-        let warning = record.capture_warning.clone().map(|w| {
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(space::SM))
-                .px(px(space::LG))
-                .py(px(space::SM))
-                .bg(palette.q_warn.mix(palette.bg, 8.0).to_hsla())
-                .border_b_1()
-                .border_color(palette.line_subtle.to_hsla())
-                .child(ui::icon(IconName::TriangleAlert, 12.0, palette.q_warn))
-                .child(ui::selectable_muted("sse-capture-warning", w, &palette).text_size(px(11.0)))
-        });
+        let height_probe = {
+            let state = pane_height_state.clone();
+            canvas(
+                move |bounds, _window, cx| {
+                    let h = crate::zoom::logical(bounds.size.height);
+                    let changed = state.read(cx).is_none_or(|prev| (prev - h).abs() > 0.5);
+                    if changed && h > 0.0 {
+                        state.update(cx, |slot, cx| {
+                            *slot = Some(h);
+                            cx.notify();
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
         let fields = self.render_custom_fields(InspectorTab::Events, cx);
         let root = div()
+            .relative()
             .min_w_0()
             .flex()
             .flex_col()
             .when(fill, |d| d.size_full().min_h_0())
+            .child(height_probe)
             .children(status_strip)
-            .children(spilled_banner)
-            .children(warning);
+            .children(spilled_banner);
         if record.events.is_empty() {
             self.sse_list.detail = None;
             self.sse_list.detail_index = None;
@@ -535,7 +629,7 @@ impl InspectorPanel {
                                     .text_size(px(typography::BASE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text.to_hsla())
-                                    .child("Waiting for SSE events…"),
+                                    .child("Waiting for SSE events"),
                             ),
                     )
                     .child(
@@ -569,7 +663,16 @@ impl InspectorPanel {
                 .into_any_element();
         }
         let (gaps, long_threshold) = compute_event_gaps(record);
-        let list = self.render_event_list(record, &gaps, long_threshold, fill, fields, cx);
+        let list = self.render_event_list(
+            record,
+            &gaps,
+            long_threshold,
+            pane_width,
+            fill,
+            fields,
+            window,
+            cx,
+        );
         // The splitter only works when the tab fills the pane: in a scrolling pane the list has a
         // fixed height, so there is nothing to trade space with.
         let splitter = if fill {
@@ -580,7 +683,16 @@ impl InspectorPanel {
                 .bg(palette.line.to_hsla())
                 .into_any_element()
         };
-        let detail = self.render_event_detail(record, &gaps, long_threshold, fill, window, cx);
+        let detail = self.render_event_detail(
+            record,
+            &gaps,
+            long_threshold,
+            pane_width,
+            measured_height,
+            fill,
+            window,
+            cx,
+        );
         root.on_drag_move(cx.listener(Self::on_detail_drag_move))
             .on_drop(cx.listener(|this, _: &SseDetailDrag, _, cx| {
                 this.sse_detail_dragging = false;
@@ -807,19 +919,22 @@ impl InspectorPanel {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_event_list(
         &mut self,
         record: &CaptureRecord,
         gaps: &[Option<f64>],
         long_threshold: f64,
+        pane_width: Option<f32>,
         fill: bool,
         trailing: Option<AnyElement>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = ActiveStreamglassTheme::palette(cx);
         let events = &record.events;
-        let narrow = self.panel_width.is_some_and(|w| w - 20.0 <= NARROW_W);
-        let wide = self.panel_width.is_none_or(|w| w - 20.0 >= WIDE_W);
+        let narrow = pane_width.is_some_and(|w| w - 20.0 <= NARROW_W);
+        let wide = pane_width.is_none_or(|w| w - 20.0 >= WIDE_W);
         let first = events.len().saturating_sub(self.sse_list.shown);
         if self
             .sse_list
@@ -830,6 +945,15 @@ impl InspectorPanel {
         }
         let shown_index = self.sse_list.selected.unwrap_or(events.len() - 1);
         let following = self.sse_list.selected.is_none();
+        let events_len = events.len();
+        let list_focus = window
+            .use_keyed_state("sse-event-list-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
+        let list_scroll = window
+            .use_keyed_state("sse-event-list-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
         let all_zero = events.iter().all(|e| e.sequence == 0);
         let zero_indexed = !all_zero && events.first().is_some_and(|e| e.sequence == 0);
         let show_gap = wide
@@ -931,19 +1055,23 @@ impl InspectorPanel {
                 } else {
                     Color::TRANSPARENT
                 };
-                let seq_color = if selected && !following {
+                let seq_color = if selected {
                     palette.selection_muted
                 } else {
                     palette.muted
                 };
                 let preview_color = if preview.is_empty() {
-                    palette.muted
-                } else if selected && !following {
+                    if selected {
+                        palette.selection_muted
+                    } else {
+                        palette.muted
+                    }
+                } else if selected {
                     palette.selection_text
                 } else {
                     palette.text_secondary
                 };
-                let time_color = if selected && !following {
+                let time_color = if selected {
                     palette.selection_muted
                 } else {
                     palette.muted
@@ -1060,7 +1188,7 @@ impl InspectorPanel {
                                 .flex()
                                 .justify_end()
                                 .text_size(px(10.5))
-                                .text_color(palette.muted.opacity(0.6).to_hsla())
+                                .text_color(time_color.to_hsla())
                                 .into_any_element(),
                         };
                         d.child(gap_cell)
@@ -1094,8 +1222,36 @@ impl InspectorPanel {
                     .into_any_element()
             })
             .collect();
+        let ring_palette = palette;
+        let nav_scroll = list_scroll.clone();
+        let earlier_offset = usize::from(first > 0);
         let body = div()
             .id("sse-event-list")
+            .role(Role::ListBox)
+            .aria_label("SSE events")
+            .tab_index(0)
+            .track_focus(&list_focus)
+            .track_scroll(&list_scroll)
+            .focus_visible(move |s| {
+                s.shadow(crate::components::focus_ring_inset_shadow(&ring_palette))
+            })
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                if let Some(next) =
+                    sse_list_nav_index(event.keystroke.key.as_str(), shown_index, first, events_len)
+                {
+                    cx.stop_propagation();
+                    this.sse_list.selected = next;
+                    if let Some(idx) = next {
+                        nav_scroll.scroll_to_item(earlier_offset + (idx - first));
+                    } else if events_len > first {
+                        nav_scroll.scroll_to_item(earlier_offset + (events_len - 1 - first));
+                    }
+                    cx.notify();
+                }
+            }))
             .min_w_0()
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
@@ -1117,11 +1273,14 @@ impl InspectorPanel {
     }
 
     /// The selected (or newest) event: meta line plus a read-only viewer of its data.
+    #[allow(clippy::too_many_arguments)]
     fn render_event_detail(
         &mut self,
         record: &CaptureRecord,
         gaps: &[Option<f64>],
         long_threshold: f64,
+        pane_width: Option<f32>,
+        container_height: Option<f32>,
         fill: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1166,19 +1325,15 @@ impl InspectorPanel {
             _ => palette.muted,
         };
         let copy_text = event.data.clone().unwrap_or_default();
-        let meta = div()
-            .flex_none()
+        let vis = sse_meta_visibility(pane_width);
+        let id_hover = palette.hover.to_hsla();
+        let meta_left = div()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(space::MD))
-            .h(px(30.0))
-            .px(px(space::LG))
-            .bg(palette.raised.opacity(0.45).to_hsla())
-            .border_b_1()
-            .border_color(palette.line_subtle.to_hsla())
-            .text_size(px(11.0))
-            .text_color(palette.text_secondary.to_hsla())
-            .overflow_hidden()
             .child(
                 div()
                     .flex_none()
@@ -1192,16 +1347,37 @@ impl InspectorPanel {
                     )
                     .child(event_type_badge(event_type, false, &palette)),
             )
-            .child(ui::mono(format!("{} B", group_thousands(size)), cx).text_size(px(10.5)))
-            .children(event_id.map(|id| {
-                ui::mono(format!("id: {id}"), cx)
-                    .max_w(px(120.0))
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_size(px(10.5))
-                    .text_color(palette.muted.to_hsla())
-            }))
+            .when(vis.show_size, |d| {
+                d.child(
+                    ui::mono(format!("{} B", group_thousands(size)), cx)
+                        .flex_none()
+                        .text_size(px(10.5)),
+                )
+            })
+            .when(vis.show_id, |d| {
+                d.children(event_id.clone().map(|id| {
+                    let tip = format!("{id} — click to copy");
+                    let copy_id = id.clone();
+                    ui::mono(format!("id: {id}"), cx)
+                        .id("sse-detail-id")
+                        .min_w_0()
+                        .max_w(px(140.0))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .px(px(space::XS))
+                        .rounded(px(radii::BADGE))
+                        .text_size(px(10.5))
+                        .text_color(palette.muted.to_hsla())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(id_hover))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()));
+                            this.toast("Copied event ID".into(), cx);
+                        }))
+                }))
+            })
             .children(gap.map(|ms| {
                 if is_long_gap {
                     div()
@@ -1233,7 +1409,9 @@ impl InspectorPanel {
                         .into_any_element()
                 }
             }))
-            .children(received.map(|t| ui::mono(t, cx).flex_none().text_size(px(10.5))))
+            .when(vis.show_received, |d| {
+                d.children(received.map(|t| ui::mono(t, cx).flex_none().text_size(px(10.5))))
+            })
             .child(
                 div()
                     .flex_none()
@@ -1243,8 +1421,12 @@ impl InspectorPanel {
                     .text_color(state_color.to_hsla())
                     .child(div().size(px(6.0)).rounded_full().bg(state_color.to_hsla()))
                     .child(state),
-            )
-            .child(div().flex_1())
+            );
+        let meta_actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(space::XS))
             .when(following, |d| {
                 d.child(
                     div()
@@ -1293,8 +1475,25 @@ impl InspectorPanel {
                         this.toast("Copied event data".into(), cx);
                     })),
             );
+        let meta = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(space::MD))
+            .h(px(30.0))
+            .px(px(space::LG))
+            .bg(palette.raised.opacity(0.45).to_hsla())
+            .border_b_1()
+            .border_color(palette.line_subtle.to_hsla())
+            .text_size(px(11.0))
+            .text_color(palette.text_secondary.to_hsla())
+            .overflow_hidden()
+            .child(meta_left)
+            .child(meta_actions);
         let height = if fill {
             self.sse_detail_height
+                .map(|h| clamp_detail_height(h, container_height))
         } else {
             Some(DETAIL_DEFAULT_H)
         };
@@ -1325,6 +1524,43 @@ impl InspectorPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_height_reclamps_on_container_shrink() {
+        assert_eq!(clamp_detail_height(450.0, None), 450.0);
+        assert_eq!(clamp_detail_height(100.0, None), DETAIL_MIN_H);
+        assert_eq!(
+            clamp_detail_height(450.0, Some(360.0)),
+            360.0 - LIST_MIN_H - SPLIT_HANDLE_H
+        );
+        assert_eq!(clamp_detail_height(450.0, Some(200.0)), DETAIL_MIN_H);
+    }
+
+    #[test]
+    fn meta_visibility_hides_secondary_items_progressively() {
+        let wide = sse_meta_visibility(Some(600.0));
+        assert!(wide.show_received && wide.show_id && wide.show_size);
+        let medium = sse_meta_visibility(Some(500.0));
+        assert!(!medium.show_received && medium.show_id && medium.show_size);
+        let narrow = sse_meta_visibility(Some(400.0));
+        assert!(!narrow.show_received && !narrow.show_id && narrow.show_size);
+        let tiny = sse_meta_visibility(Some(320.0));
+        assert!(!tiny.show_received && !tiny.show_id && !tiny.show_size);
+    }
+
+    #[test]
+    fn sse_list_keyboard_navigation_bounds() {
+        assert_eq!(sse_list_nav_index("up", 10, 10, 20), Some(Some(10)));
+        assert_eq!(sse_list_nav_index("up", 15, 10, 20), Some(Some(14)));
+        assert_eq!(sse_list_nav_index("down", 19, 10, 20), Some(Some(19)));
+        assert_eq!(sse_list_nav_index("down", 15, 10, 20), Some(Some(16)));
+        assert_eq!(sse_list_nav_index("home", 15, 10, 20), Some(Some(10)));
+        assert_eq!(sse_list_nav_index("end", 12, 10, 20), Some(Some(19)));
+        assert_eq!(sse_list_nav_index("enter", 12, 10, 20), Some(Some(12)));
+        assert_eq!(sse_list_nav_index("escape", 12, 10, 20), Some(None));
+        assert_eq!(sse_list_nav_index("space", 12, 10, 20), None);
+        assert_eq!(sse_list_nav_index("up", 0, 0, 0), None);
+    }
 
     #[test]
     fn detail_drag_is_clamped() {

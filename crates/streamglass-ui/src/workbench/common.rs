@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use gpui_kit::{App, AppContext as _, ClipboardItem, Context, SharedString, Window};
 
-use crate::bridge::{BridgeError, ExportKind, Toast, ToolId, UtilityWindowRoute};
+use crate::bridge::{BridgeError, ExportKind, Toast, ToastIcon, ToolId, UtilityWindowRoute};
 use crate::overlays::{ConfirmRequest, confirm};
 use crate::state::{AppStore, CaptureStatus, StoreEvent, TableSelection, is_tunnel};
 
@@ -133,7 +133,7 @@ pub(crate) fn bridge_task<T: Send + 'static>(
 // Commands
 // ---------------------------------------------------------------------------
 
-/// ⌘⇧P / capture button / status state button.
+/// ⇧⌘P / capture button / status state button.
 pub(crate) fn toggle_capture(cx: &mut App) {
     let store = crate::store(cx);
     let (busy, status) = {
@@ -158,7 +158,7 @@ pub(crate) fn toggle_capture(cx: &mut App) {
     );
 }
 
-/// ⌘⇧K: stop/start the proxy listener.
+/// ⇧⌘K: stop/start the proxy listener.
 pub(crate) fn toggle_proxy(cx: &mut App) {
     let store = crate::store(cx);
     let (busy, connected) = {
@@ -360,7 +360,10 @@ fn save_payload(payload: crate::bridge::ExportPayload, cx: &mut App) {
         match written {
             Ok(()) => cx.update(|cx| {
                 update_store(cx, false, |s, _| {
-                    s.push_toast(Toast::new(format!("Saved {filename}")), None);
+                    s.push_toast(
+                        Toast::new(format!("Saved {filename}")).with_icon(ToastIcon::Info),
+                        None,
+                    );
                 });
             }),
             Err(error) => cx.update(|cx| report_error(BridgeError::Io(error.to_string()), cx)),
@@ -446,14 +449,14 @@ pub(crate) fn import_rule_paths(paths: Vec<PathBuf>, cx: &mut App) {
 pub(crate) fn confirm_clear_captures(device: Option<String>, _window: &mut Window, cx: &mut App) {
     let title = match &device {
         Some(id) => format!(
-            "Delete all captures for {}?",
+            "Delete captures for {}?",
             crate::store(cx).read(cx).device_display_name(id)
         ),
-        None => "Delete all captured requests?".to_string(),
+        None => "Delete captured requests?".to_string(),
     };
     confirm(
         ConfirmRequest::new(title, "Delete")
-            .message("This cannot be undone.")
+            .message("Pinned and saved requests are kept. This cannot be undone.")
             .danger(),
         move |ok, _, cx| {
             if !ok {

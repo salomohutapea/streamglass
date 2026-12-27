@@ -62,6 +62,12 @@ const STATE_PUSH_COALESCE: Duration = Duration::from_millis(100);
 /// does not push two UI events per request through the channel to the main thread.
 const RECORD_PUSH_COALESCE: Duration = Duration::from_millis(33);
 
+/// How often the Mac's LAN addresses are re-read (one system call, no process is started).
+const LAN_ADDRESS_POLL: Duration = Duration::from_secs(2);
+
+/// Longest a quit waits for the Mac's and devices' own proxy settings to be restored.
+const QUIT_RESTORE_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// Configuration options for starting [`AppRuntime`].
 #[derive(Clone)]
 pub struct AppRuntimeOptions {
@@ -310,35 +316,51 @@ impl RuntimeInner {
     async fn shutdown_async_components(&self) {
         self.bg_shutdown.cancel();
 
-        // 1. Stop MCP server and reject any in-flight interactive approvals.
+        // 1. Reject in-flight interactive approvals, then stop the MCP server, the management API
+        // and the setup page together. macOS gives a quitting app limited time, and the Mac's own
+        // proxy settings still have to be restored, so none of them may take long.
         self.approval_broker.set_shutting_down(true);
-        let mcp_srv = self.mcp_server.lock().await.take();
-        if let Some(srv) = mcp_srv {
-            srv.close().await;
-        }
-
-        // 2. Stop loopback management API.
         self.api_shutdown.cancel();
+        let mcp_srv = self.mcp_server.lock().await.take();
         let api_handle = self.api_task.lock().take();
-        if let Some(handle) = api_handle {
-            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        }
-
-        // 3. Stop setup HTTP site.
-        self.setup_site.close().await;
-
-        // Restore proxies while the listener is still available to clients.
-        match self.device_service.prepare_quit().await {
-            Ok(result)
-                if !result.errors.is_empty() || !result.remaining_proxy_targets.is_empty() =>
-            {
-                tracing::warn!(errors = ?result.errors, remaining = ?result.remaining_proxy_targets,
-                    "proxy restoration was incomplete during shutdown");
+        let close_mcp = async {
+            if let Some(srv) = mcp_srv {
+                srv.close().await;
             }
-            Err(err) => tracing::warn!(%err, "DeviceService::prepare_quit failed during shutdown"),
-            _ => {}
+        };
+        let close_api = async {
+            if let Some(handle) = api_handle {
+                let _ = handle.await;
+            }
+        };
+        let _ = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(2), close_mcp),
+            tokio::time::timeout(Duration::from_secs(2), close_api),
+            tokio::time::timeout(Duration::from_secs(3), self.setup_site.close()),
+        );
+
+        // 2. Restore proxies while the listener is still available to clients.
+        let restore = async {
+            match self.device_service.prepare_quit().await {
+                Ok(result)
+                    if !result.errors.is_empty() || !result.remaining_proxy_targets.is_empty() =>
+                {
+                    tracing::warn!(errors = ?result.errors, remaining = ?result.remaining_proxy_targets,
+                        "proxy restoration was incomplete during shutdown");
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "DeviceService::prepare_quit failed during shutdown");
+                }
+                _ => {}
+            }
+            self.device_service.dispose().await;
+        };
+        if tokio::time::timeout(QUIT_RESTORE_TIMEOUT, restore)
+            .await
+            .is_err()
+        {
+            tracing::warn!("proxy restoration timed out during shutdown; it is retried at launch");
         }
-        self.device_service.dispose().await;
 
         // Stop the listener after restoration and flush pending capture writes.
         self.proxy.stop(Some("Streamglass shutting down")).await;
@@ -351,13 +373,13 @@ impl RuntimeInner {
     }
 
     fn cleanup_storage_and_lock(&self) {
-        // 7. SQLite shutdown cleanup (clears live captures unless keep_captures=1).
+        // 7. SQLite shutdown cleanup. Pinned and saved captures survive, as they do at startup.
         {
             let mut guard = self.state.lock();
             if !self.keep_captures
-                && let Err(err) = guard.discard_captures()
+                && let Err(err) = guard.clear_unpinned_captures()
             {
-                tracing::warn!(%err, "EngineState::discard_captures failed during shutdown");
+                tracing::warn!(%err, "clearing captures failed during shutdown");
             }
             if let Err(err) = guard.storage.shutdown_cleanup(true) {
                 tracing::warn!(%err, "Storage::shutdown_cleanup failed during shutdown");
@@ -543,9 +565,8 @@ impl AppRuntime {
         let initial_proxy_port = engine.settings.proxy_port;
         let state: SharedProxyState = Arc::new(Mutex::new(engine));
 
-        let lan_addresses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(
-            handle.block_on(devices::list_lan_ipv4_addresses(runner.as_ref())),
-        ));
+        let lan_addresses: Arc<Mutex<Vec<String>>> =
+            Arc::new(Mutex::new(streamglass_platform::lan_addresses::list()));
         let sandbox = Arc::new(ScriptSandbox::new());
         let mut resolver_cfg = ApplicationResolverConfig::with_defaults(
             effective_proxy_port(initial_proxy_port),
@@ -657,8 +678,17 @@ impl AppRuntime {
             &ui_sinks,
             &bg_shutdown,
         );
+        bg_tasks.push(spawn_lan_address_watcher(
+            &handle,
+            &proxy,
+            &state,
+            &lan_addresses,
+            &ui_sinks,
+            &bg_shutdown,
+        ));
         bg_tasks.push(spawn_system_proxy_follower(
             &handle,
+            &proxy,
             &state,
             &init.device_service,
             &bg_shutdown,
@@ -1366,6 +1396,8 @@ fn init_after_proxy(
                 Ok(())
             })
         });
+        let proxy_status = proxy.clone();
+        dev_cfg.proxy_listening = Arc::new(move || proxy_status.is_running());
         let st_lan = Arc::clone(state);
         let lan_for_dev = Arc::clone(lan_addresses);
         let setup_for_dev = setup_site.clone();
@@ -1635,6 +1667,53 @@ fn push_snapshot_to_sinks(
     broadcast_ui_event(sinks_proxy, UiEvent::StateUpdated(Box::new(snap)));
 }
 
+/// Keep the Mac's LAN addresses current while the app runs. Joining another network, connecting a
+/// VPN or waking up elsewhere changes them; everything that shows or checks the address (toolbar,
+/// Settings, setup QR code and page, app attribution) reads the shared list updated here.
+fn spawn_lan_address_watcher(
+    handle: &tokio::runtime::Handle,
+    proxy: &ProxyRuntime,
+    state: &SharedProxyState,
+    lan_addresses: &Arc<Mutex<Vec<String>>>,
+    ui_sinks: &Arc<UiSinks>,
+    shutdown: &CancellationToken,
+) -> JoinHandle<()> {
+    let proxy = proxy.clone();
+    let state = Arc::clone(state);
+    let lan_addresses = Arc::clone(lan_addresses);
+    let ui_sinks = Arc::clone(ui_sinks);
+    let cancel = shutdown.clone();
+    handle.spawn(async move {
+        let mut ticker = tokio::time::interval(LAN_ADDRESS_POLL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
+            let current = streamglass_platform::lan_addresses::list();
+            if !replace_if_changed(&lan_addresses, current) {
+                continue;
+            }
+            tracing::info!("LAN addresses changed");
+            proxy.network_changed();
+            if !ui_sinks.is_empty() {
+                push_snapshot_to_sinks(&state, &proxy, &lan_addresses, &ui_sinks);
+            }
+        }
+    })
+}
+
+/// Store `next` and report whether it differs from the previous list.
+fn replace_if_changed(shared: &Mutex<Vec<String>>, next: Vec<String>) -> bool {
+    let mut guard = shared.lock();
+    if *guard == next {
+        return false;
+    }
+    *guard = next;
+    true
+}
+
 /// Resume Mac capture at launch, as the Electron app did (`restoreMonitor()` after the device
 /// service starts). Quitting restores the network's own proxy settings, so without this the
 /// Mac sends no traffic through Streamglass until capture is toggled. Does nothing unless Mac
@@ -1719,8 +1798,14 @@ fn spawn_setup_site_lan_follower(
     })
 }
 
+/// Track whether a port conflict blocks the listener; true once when it starts after one.
+fn port_recovered(blocked: &mut bool, running: bool, has_error: bool) -> bool {
+    std::mem::replace(blocked, has_error) && running && !has_error
+}
+
 fn spawn_system_proxy_follower(
     handle: &tokio::runtime::Handle,
+    proxy: &ProxyRuntime,
     state: &SharedProxyState,
     device_service: &DeviceService,
     shutdown: &CancellationToken,
@@ -1728,6 +1813,9 @@ fn spawn_system_proxy_follower(
     let published = state.lock().published();
     let mut rx = published.subscribe_proxy_enabled();
     let initial = *rx.borrow_and_update();
+    let mut status = proxy.subscribe();
+    let mut port_blocked = !state.lock().proxy_error.is_empty();
+    let state = Arc::clone(state);
     let devices = device_service.clone();
     let cancel = shutdown.clone();
     handle.spawn(async move {
@@ -1739,6 +1827,25 @@ fn spawn_system_proxy_follower(
                     if res.is_err() {
                         break;
                     }
+                }
+                res = status.recv() => {
+                    match res {
+                        Ok(ProxyEvent::ProxyStatusChanged { .. }) | Err(RecvError::Lagged(_)) => {}
+                        Ok(_) => continue,
+                        Err(RecvError::Closed) => break,
+                    }
+                    let (running, has_error) = {
+                        let guard = state.lock();
+                        (guard.proxy_running, !guard.proxy_error.is_empty())
+                    };
+                    // Mac monitoring gives up while the port is taken, so resume it here.
+                    if port_recovered(&mut port_blocked, running, has_error)
+                        && !cancel.is_cancelled()
+                        && let Err(err) = devices.restore_monitor(false).await
+                    {
+                        tracing::warn!(%err, "Mac proxy monitoring did not resume once the port was free");
+                    }
+                    continue;
                 }
             }
             let enabled = *rx.borrow_and_update();
@@ -2203,6 +2310,19 @@ pub(crate) fn sanitize_export_stem(raw: &str, fallback: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn lan_addresses_report_a_change_only_when_the_list_differs() {
+        let shared = parking_lot::Mutex::new(vec!["192.168.1.20".to_string()]);
+        assert!(!super::replace_if_changed(
+            &shared,
+            vec!["192.168.1.20".into()]
+        ));
+        assert!(super::replace_if_changed(&shared, vec!["10.0.0.5".into()]));
+        assert_eq!(*shared.lock(), ["10.0.0.5"]);
+        assert!(super::replace_if_changed(&shared, Vec::new()));
+        assert!(shared.lock().is_empty());
+    }
+
+    #[test]
     fn record_ui_batch_sends_one_event_per_record_with_latest_values() {
         let mut batch = super::RecordUiBatch::default();
         assert!(batch.is_empty());
@@ -2355,6 +2475,22 @@ mod tests {
             .decode(ev.raw_base64.as_deref().expect("event raw_base64"))
             .expect("decode sanitized raw_base64");
         assert!(!String::from_utf8_lossy(&decoded_ev_b64).contains(secret));
+    }
+
+    #[test]
+    fn port_recovery_is_reported_once_and_only_after_a_conflict() {
+        let mut blocked = true;
+        assert!(!port_recovered(&mut blocked, false, true), "still taken");
+        assert!(port_recovered(&mut blocked, true, false));
+        assert!(
+            !port_recovered(&mut blocked, true, false),
+            "ordinary restart"
+        );
+        assert!(
+            !port_recovered(&mut blocked, false, false),
+            "stopped by the user"
+        );
+        assert!(!port_recovered(&mut blocked, true, false));
     }
 
     #[test]
