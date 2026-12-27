@@ -528,7 +528,7 @@ fn run_in_worker(
         .spawn(move || {
             // Keep the concurrency permit owned by the worker thread so a stalled runtime
             // continues occupying its slot until cleanup completes.
-            let _permit = permit;
+            let permit = permit;
             let result = execute_quickjs_sync(
                 memory_limit_bytes,
                 max_stack_bytes,
@@ -538,6 +538,9 @@ fn run_in_worker(
                 &source,
                 &input_json,
             );
+            // Free the slot before reporting: a caller that starts another script as soon as this
+            // one returns must not find it still counted as running.
+            drop(permit);
             let _ = tx.send(result);
         });
 
