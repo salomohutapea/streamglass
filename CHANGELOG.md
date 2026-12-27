@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [2.0.5] - 2026-12-27
+
+### Added
+
+- Select several scripts or breakpoints with ⌘ or ⇧ and share them together.
+- When the proxy port is already in use, the main window says so and offers **Try again** and **Change port**.
+
+### Changed
+
+- Streamglass turns the Mac proxy on only when macOS allows it without a password; otherwise it shows the manual steps. Only **Disable capture** may ask for an administrator password.
+- Quitting clears captures from disk, except pinned and saved ones.
+- Dropdowns and pickers open as overlays. Script and breakpoint details have fewer buttons, and windows share consistent motion, focus and accessibility labels.
+- Closing the paused traffic window returns to the app you were using.
+
+### Fixed
+
+- Quitting from the Dock, by logging out, or by restarting now restores the Mac's proxy. A saved local proxy that no longer answers is turned off instead of restored.
+- The LAN address updates after a network or VPN change, and new requests no longer reuse connections opened on the previous network.
+- WebSockets close when the proxy stops or a device loses access. A failed upstream upgrade answers 502 and shows the reason in the capture.
+
 ## [2.0.4] - 2026-12-14
 
 ### Added
